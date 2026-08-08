@@ -13,3 +13,4 @@ export * from "./property";
 export * from "./lead";
 export * from "./messaging";
 export * from "./ai";
+export * from "./webhook-events";

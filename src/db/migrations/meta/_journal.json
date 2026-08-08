@@ -50,6 +50,20 @@
       "when": 1786208237529,
       "tag": "0006_ai-governance",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1786208672434,
+      "tag": "0007_webhook-events",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1786208673000,
+      "tag": "0008_webhook-events-lockdown",
+      "breakpoints": true
     }
   ]
 }
