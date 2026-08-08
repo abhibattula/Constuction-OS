@@ -30,15 +30,21 @@ import {
 /**
  * Estimate domain module (T036 binding decision 6): createEstimate,
  * per-line CRUD, assembly insert (formula-driven, from the linked
- * measurement), approve, newRevision, and the read helpers the builder UI
- * needs. FR-009: nothing here calls AI — the builder is fully usable with
- * zero AI configured.
+ * measurement), submitForReview, approve, newRevision, and the read helpers
+ * the builder UI needs. FR-009: nothing here calls AI — the builder is
+ * fully usable with zero AI configured.
  *
  * Approved-lock (data-model.md: "approved estimates lock line editing") is
  * enforced HERE, not just hidden in the UI — every line mutation checks
  * `assertEditable` before writing. Totals recompute inside the SAME
  * transaction as every mutation, via `recomputeEstimateTotalsInTx` (never a
  * separate nested transaction) — see totals.ts.
+ *
+ * Visibility/ownership (FR-021) is enforced HERE too, not just in the list
+ * queries: EVERY per-id lookup — read (`getWithLines`) and every mutation —
+ * routes through `requireEstimate`, which applies the same "owner_office
+ * sees all; sales sees only what they created" rule `scopedToAssignments`
+ * expresses for the list queries. See `assertAccessible`/`isAccessible`.
  */
 
 export class EstimateDomainError extends Error {
@@ -48,10 +54,10 @@ export class EstimateDomainError extends Error {
       | "not_found"
       | "locked"
       | "no_measurement_linked"
-      | "forbidden"
       | "already_approved"
       | "invalid_formula"
-      | "empty_assembly",
+      | "empty_assembly"
+      | "invalid_transition",
   ) {
     super(message);
     this.name = "EstimateDomainError";
@@ -67,14 +73,39 @@ function assertEditable(status: string, estimateId: string): void {
   }
 }
 
+/**
+ * Visibility/ownership scope (FR-021, same rule `scopedToAssignments`
+ * applies to the list queries): `owner_office` can see/touch every estimate
+ * in the company; `sales` can see/touch only estimates they created. This
+ * is the single access gate for every per-id estimate lookup in this
+ * module — `requireEstimate` below applies it uniformly, so there is no
+ * entry point (read or mutation) that resolves an estimate by id without
+ * it. A sales user who supplies another user's estimate id gets exactly
+ * the same "not found" outcome as a genuinely nonexistent id — deliberately
+ * indistinguishable, so this never confirms another user's estimate even
+ * exists (RLS only scopes by company, not by creator, so this check is the
+ * ONLY thing standing between a sales session and another rep's estimate).
+ */
+function isAccessible(session: Session, estimateRow: { createdBy: string }): boolean {
+  return session.role === "owner_office" || estimateRow.createdBy === session.userId;
+}
+
+function assertAccessible(session: Session, estimateRow: typeof estimate.$inferSelect): void {
+  if (!isAccessible(session, estimateRow)) {
+    throw new EstimateDomainError(`Estimate ${estimateRow.id} not found`, "not_found");
+  }
+}
+
 async function requireEstimate(
   tx: DatabaseTransaction,
+  session: Session,
   estimateId: string,
 ): Promise<typeof estimate.$inferSelect> {
   const [row] = await tx.select().from(estimate).where(eq(estimate.id, estimateId)).limit(1);
   if (!row) {
     throw new EstimateDomainError(`Estimate ${estimateId} not found`, "not_found");
   }
+  assertAccessible(session, row);
   return row;
 }
 
@@ -169,7 +200,15 @@ export interface EstimateWithLines {
   totals: RecomputeEstimateTotalsResult;
 }
 
-/** The estimate, its lines (ordered by position, each with its computed amounts), and freshly recomputed totals — everything the builder UI renders in one call. */
+/**
+ * The estimate, its lines (ordered by position, each with its computed
+ * amounts), and freshly recomputed totals — everything the builder UI
+ * renders in one call. Returns `null` (never throws) both when the id
+ * doesn't exist AND when it exists but the calling session can't see it
+ * (a sales user viewing another user's estimate) — same "not found" shape
+ * either way, so the UI's existing `if (!result) notFound()` handles the
+ * authorization case for free, with no separate forbidden-state branch.
+ */
 export async function getWithLines(
   session: Session,
   estimateId: string,
@@ -183,7 +222,7 @@ export async function getWithLines(
         .from(estimate)
         .where(and(eq(estimate.id, estimateId), isNull(estimate.deletedAt)))
         .limit(1);
-      if (!row) {
+      if (!row || !isAccessible(session, row)) {
         return null;
       }
       const rawLines = await tx
@@ -313,7 +352,7 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
   return withCompany(
     session.companyId,
     async (tx) => {
-      const estRow = await requireEstimate(tx, params.estimateId);
+      const estRow = await requireEstimate(tx, session, params.estimateId);
       assertEditable(estRow.status, params.estimateId);
 
       const position = await nextPosition(tx, params.estimateId);
@@ -390,7 +429,7 @@ export async function updateLine(
       if (!existing) {
         throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
       }
-      const estRow = await requireEstimate(tx, existing.estimateId);
+      const estRow = await requireEstimate(tx, session, existing.estimateId);
       assertEditable(estRow.status, existing.estimateId);
 
       const changes: Partial<typeof estimateLine.$inferInsert> = {};
@@ -442,7 +481,7 @@ export async function deleteLine(
       if (!existing) {
         throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
       }
-      const estRow = await requireEstimate(tx, existing.estimateId);
+      const estRow = await requireEstimate(tx, session, existing.estimateId);
       assertEditable(estRow.status, existing.estimateId);
 
       await tx.delete(estimateLine).where(eq(estimateLine.id, params.estimateLineId));
@@ -491,7 +530,7 @@ export async function insertAssembly(
   return withCompany(
     session.companyId,
     async (tx) => {
-      const estRow = await requireEstimate(tx, params.estimateId);
+      const estRow = await requireEstimate(tx, session, params.estimateId);
       assertEditable(estRow.status, params.estimateId);
 
       if (!estRow.measurementReportId) {
@@ -603,20 +642,61 @@ export async function insertAssembly(
 
 // --- status transitions ------------------------------------------------------------
 
-/** Approve (draft/review -> approved): owner_office, or the estimate's creator. Locks line editing. */
+/**
+ * Submit a draft estimate for review (draft -> review). Review is an
+ * OPTIONAL workflow stage between draft and approved — a builder can skip
+ * it entirely and `approve` straight from draft; this just gives a second
+ * pair of eyes a checkpoint before approval when a company wants one.
+ * Review does NOT lock line editing (`assertEditable` only locks
+ * `approved`) — only approval does. Rejects any status other than draft
+ * (already in review, or already approved — approved estimates go through
+ * `newRevision` instead, never back to review).
+ */
+export async function submitForReview(session: Session, estimateId: string, db?: Database): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const row = await requireEstimate(tx, session, estimateId);
+      if (row.status !== "draft") {
+        throw new EstimateDomainError(
+          `Estimate ${estimateId} must be in draft status to submit for review (current status: ${row.status}).`,
+          "invalid_transition",
+        );
+      }
+
+      await tx.update(estimate).set({ status: "review" }).where(eq(estimate.id, estimateId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "estimate",
+        entityId: estimateId,
+        action: "submitted_for_review",
+        actorUserId: session.userId,
+        previousValue: { status: row.status },
+        newValue: { status: "review" },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * Approve (draft or review -> approved; review is an optional workflow
+ * stage — see `submitForReview` — so approve accepts either starting
+ * status, it just refuses to re-approve). `requireEstimate`'s access gate
+ * already restricts this to owner_office or the estimate's creator (the
+ * SAME rule "who can approve" used to check explicitly here — folded into
+ * the general visibility gate since the two predicates were identical: a
+ * sales user who can't even see this estimate obviously can't approve it
+ * either). Locks line editing.
+ */
 export async function approve(session: Session, estimateId: string, db?: Database): Promise<void> {
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireEstimate(tx, estimateId);
+      const row = await requireEstimate(tx, session, estimateId);
       if (row.status === "approved") {
         throw new EstimateDomainError(`Estimate ${estimateId} is already approved.`, "already_approved");
-      }
-      if (session.role !== "owner_office" && row.createdBy !== session.userId) {
-        throw new EstimateDomainError(
-          "Only the owner/office role or the estimate's creator can approve it.",
-          "forbidden",
-        );
       }
 
       await tx.update(estimate).set({ status: "approved" }).where(eq(estimate.id, estimateId));
@@ -640,7 +720,7 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
   return withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireEstimate(tx, estimateId);
+      const row = await requireEstimate(tx, session, estimateId);
       const lines = await tx
         .select()
         .from(estimateLine)

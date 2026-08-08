@@ -11,6 +11,7 @@ import {
   EstimateDomainError,
   insertAssembly,
   newRevision,
+  submitForReview,
   updateLine,
 } from "@/modules/estimate";
 
@@ -18,9 +19,15 @@ import {
  * Server actions for the estimate builder (T036). Every action:
  * requireSession -> zod-parse -> domain call (withCompany-scoped inside the
  * module) -> revalidatePath. `EstimateDomainError` (locked estimate, no
- * measurement linked, forbidden approve, ...) is caught and turned into a
- * `?error=` redirect back to the builder — a real HTTP redirect, so this
- * degrades correctly with client JS disabled.
+ * measurement linked, not found/not accessible to this session, invalid
+ * status transition, ...) is caught and turned into a `?error=` redirect
+ * back to the builder — a real HTTP redirect, so this degrades correctly
+ * with client JS disabled. A sales user who supplies another user's
+ * estimate id gets the module's "not_found" error here (the domain layer
+ * makes it indistinguishable from a genuinely missing id — see
+ * src/modules/estimate/index.ts's `requireEstimate`); the builder page
+ * itself never even reaches that far for such a request, since
+ * `getWithLines` returns `null` and the page calls `notFound()`.
  */
 
 function path(estimateId: string): string {
@@ -164,6 +171,23 @@ export async function insertAssemblyAction(formData: FormData): Promise<void> {
 
   try {
     await insertAssembly(session, { estimateId, assemblyId: parsed.data.assemblyId });
+  } catch (err) {
+    if (err instanceof EstimateDomainError) {
+      redirectWithError(estimateId, err.message);
+    }
+    throw err;
+  }
+
+  revalidatePath(path(estimateId));
+  redirect(path(estimateId));
+}
+
+export async function submitForReviewAction(formData: FormData): Promise<void> {
+  const session = await requireSessionOrRedirectToSignIn();
+  const estimateId = String(formData.get("estimateId") ?? "");
+
+  try {
+    await submitForReview(session, estimateId);
   } catch (err) {
     if (err instanceof EstimateDomainError) {
       redirectWithError(estimateId, err.message);

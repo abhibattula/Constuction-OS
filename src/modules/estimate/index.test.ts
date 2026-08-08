@@ -25,12 +25,15 @@ import {
   insertAssembly,
   listEstimates,
   newRevision,
+  submitForReview,
   updateLine,
 } from "./index";
 
 let testDb: TestDb;
 let ownerSession: Session;
 let salesSession: Session;
+/** A SECOND, distinct sales user — needed to test "sales user A cannot see/touch sales user B's estimate" (salesSession alone can't exercise that, since it's always the creator in the other describe blocks). */
+let otherSalesSession: Session;
 let propertyId: string;
 let measurementReportId: string;
 let assemblyId: string;
@@ -57,6 +60,10 @@ beforeAll(async () => {
       const [sales] = await tx
         .insert(appUser)
         .values({ companyId, email: "sales@mike-roofing.test", name: "Sales", role: "sales" })
+        .returning({ id: appUser.id });
+      const [otherSales] = await tx
+        .insert(appUser)
+        .values({ companyId, email: "other-sales@mike-roofing.test", name: "Other Sales", role: "sales" })
         .returning({ id: appUser.id });
       const [cust] = await tx
         .insert(customer)
@@ -130,13 +137,22 @@ beforeAll(async () => {
         quantityFormula: "unknown_identifier_xyz",
       });
 
-      return { ownerId: owner!.id, salesId: sales!.id, propertyId: prop!.id, measurementReportId: mr!.id, assemblyId: asm!.id, badAsmId: badAsm!.id };
+      return {
+        ownerId: owner!.id,
+        salesId: sales!.id,
+        otherSalesId: otherSales!.id,
+        propertyId: prop!.id,
+        measurementReportId: mr!.id,
+        assemblyId: asm!.id,
+        badAsmId: badAsm!.id,
+      };
     },
     testDb.db,
   );
 
   ownerSession = { userId: setup.ownerId, companyId, role: "owner_office" };
   salesSession = { userId: setup.salesId, companyId, role: "sales" };
+  otherSalesSession = { userId: setup.otherSalesId, companyId, role: "sales" };
   propertyId = setup.propertyId;
   measurementReportId = setup.measurementReportId;
   assemblyId = setup.assemblyId;
@@ -227,15 +243,19 @@ describe("line CRUD", () => {
   });
 
   it("an all-undefined patch is a no-op (no audit row, unchanged updatedBy)", async () => {
-    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    // Created (and lined) by salesSession; the no-op call comes from a
+    // DIFFERENT-but-still-accessible session (owner_office can touch any
+    // estimate) so this can still prove "a different caller's no-op update
+    // doesn't clobber attribution" now that per-id access is scoped.
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
     const added = await addLine(
-      ownerSession,
+      salesSession,
       { estimateId, line: { description: "Solo", quantity: 1, unit: "ea", unitCostCents: 500, source: "manual" } },
       testDb.db,
     );
-    await updateLine(salesSession, { estimateLineId: added.lineId, patch: {} }, testDb.db);
+    await updateLine(ownerSession, { estimateLineId: added.lineId, patch: {} }, testDb.db);
     const result = await getWithLines(ownerSession, estimateId, testDb.db);
-    expect(result?.lines[0]?.updatedBy).toBe(ownerSession.userId); // not clobbered by salesSession's no-op call
+    expect(result?.lines[0]?.updatedBy).toBe(salesSession.userId); // not clobbered by ownerSession's no-op call
 
     const audits = await withCompany(
       ownerSession.companyId,
@@ -271,9 +291,9 @@ describe("approve / lock / newRevision", () => {
     });
   });
 
-  it("approve() rejects a sales user who did not create the estimate", async () => {
+  it("approve() rejects a sales user who did not create the estimate (not_found — the access gate, not a distinct 'forbidden')", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    await expect(approve(salesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(approve(salesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "not_found" });
   });
 
   it("approve() allows the creator even as a sales user", async () => {
@@ -354,6 +374,141 @@ describe("insertAssembly", () => {
 
     const withLines = await getWithLines(ownerSession, estimateId, testDb.db);
     expect(withLines?.lines).toHaveLength(0); // nothing partially committed
+  });
+});
+
+describe("per-id access scope (FR-021): a sales user cannot view/edit/delete/clone another user's estimate", () => {
+  it("getWithLines returns null for a non-owning sales user, but the data for its creator and for owner_office", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+
+    expect(await getWithLines(otherSalesSession, estimateId, testDb.db)).toBeNull();
+    expect(await getWithLines(salesSession, estimateId, testDb.db)).not.toBeNull();
+    expect(await getWithLines(ownerSession, estimateId, testDb.db)).not.toBeNull();
+  });
+
+  it("addLine rejects a non-owning sales user with 'not_found'; the creator can still add", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const line = { description: "X", quantity: 1, unit: "ea", unitCostCents: 100, source: "manual" } as const;
+
+    await expect(addLine(otherSalesSession, { estimateId, line }, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(addLine(salesSession, { estimateId, line }, testDb.db)).resolves.toBeDefined();
+  });
+
+  it("updateLine rejects a non-owning sales user with 'not_found'; the creator can still edit", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const added = await addLine(
+      salesSession,
+      { estimateId, line: { description: "X", quantity: 1, unit: "ea", unitCostCents: 100, source: "manual" } },
+      testDb.db,
+    );
+
+    await expect(
+      updateLine(otherSalesSession, { estimateLineId: added.lineId, patch: { quantity: 2 } }, testDb.db),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(
+      updateLine(salesSession, { estimateLineId: added.lineId, patch: { quantity: 2 } }, testDb.db),
+    ).resolves.toBeDefined();
+  });
+
+  it("deleteLine rejects a non-owning sales user with 'not_found'; the creator can still delete", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const added = await addLine(
+      salesSession,
+      { estimateId, line: { description: "X", quantity: 1, unit: "ea", unitCostCents: 100, source: "manual" } },
+      testDb.db,
+    );
+
+    await expect(deleteLine(otherSalesSession, { estimateLineId: added.lineId }, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(deleteLine(salesSession, { estimateLineId: added.lineId }, testDb.db)).resolves.toBeDefined();
+  });
+
+  it("insertAssembly rejects a non-owning sales user with 'not_found'; the creator can still insert", async () => {
+    const { id: estimateId } = await createEstimate(
+      salesSession,
+      { propertyId, jobType: "replacement", measurementReportId },
+      testDb.db,
+    );
+
+    await expect(insertAssembly(otherSalesSession, { estimateId, assemblyId }, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(insertAssembly(salesSession, { estimateId, assemblyId }, testDb.db)).resolves.toBeDefined();
+  });
+
+  it("newRevision rejects a non-owning sales user with 'not_found'; the creator can still clone", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await approve(salesSession, estimateId, testDb.db);
+
+    await expect(newRevision(otherSalesSession, estimateId, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(newRevision(salesSession, estimateId, testDb.db)).resolves.toBeDefined();
+  });
+
+  it("approve rejects a non-owning sales user with 'not_found'; owner_office can always approve", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
+
+    await expect(approve(otherSalesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "not_found" });
+    await expect(approve(ownerSession, estimateId, testDb.db)).resolves.toBeUndefined();
+  });
+});
+
+describe("submitForReview (draft -> review, an optional workflow stage)", () => {
+  it("transitions draft -> review and audits it", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await submitForReview(ownerSession, estimateId, testDb.db);
+
+    const result = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(result?.estimate.status).toBe("review");
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, estimateId)),
+      testDb.db,
+    );
+    expect(audits.some((a) => a.action === "submitted_for_review")).toBe(true);
+  });
+
+  it("approve() accepts a 'review' estimate (review -> approved)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await submitForReview(ownerSession, estimateId, testDb.db);
+    await approve(ownerSession, estimateId, testDb.db);
+
+    const result = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(result?.estimate.status).toBe("approved");
+  });
+
+  it("review does not lock line editing — only approved does", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await submitForReview(ownerSession, estimateId, testDb.db);
+
+    await expect(
+      addLine(
+        ownerSession,
+        { estimateId, line: { description: "Still editable in review", quantity: 1, unit: "ea", unitCostCents: 100, source: "manual" } },
+        testDb.db,
+      ),
+    ).resolves.toBeDefined();
+  });
+
+  it("rejects submitting an already-in-review estimate again", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await submitForReview(ownerSession, estimateId, testDb.db);
+    await expect(submitForReview(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({
+      code: "invalid_transition",
+    });
+  });
+
+  it("rejects submitting an approved estimate for review", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await approve(ownerSession, estimateId, testDb.db);
+    await expect(submitForReview(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({
+      code: "invalid_transition",
+    });
   });
 });
 

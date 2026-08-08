@@ -15,6 +15,7 @@ import {
   deleteLineAction,
   insertAssemblyAction,
   newRevisionAction,
+  submitForReviewAction,
   updateLineAction,
 } from "./actions";
 
@@ -102,7 +103,12 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
 
   const authorNameById = new Map(lineAuthors.map((u) => [u.id, u.name]));
   const isLocked = estimate.status === "approved";
-  const canApprove = !isLocked && (session.role === "owner_office" || estimate.createdBy === session.userId);
+  // Same predicate as the domain layer's access gate (owner_office, or the
+  // estimate's creator) — matches src/modules/estimate/index.ts's
+  // `isAccessible`/`assertAccessible`, which is what actually enforces this;
+  // this is only the UI's "should I show the button" mirror of that rule.
+  const canTransitionStatus = !isLocked && (session.role === "owner_office" || estimate.createdBy === session.userId);
+  const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
   const taxNotConfigured = companyRow?.taxRateBps == null;
 
   return (
@@ -252,13 +258,25 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
         <span className="text-right font-medium">{(totals.marginBps / 100).toFixed(1)}%</span>
       </section>
 
-      {canApprove && (
-        <form action={approveAction}>
-          <input type="hidden" name="estimateId" value={estimate.id} />
-          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-            Approve
-          </button>
-        </form>
+      {(canSubmitForReview || canTransitionStatus) && (
+        <div className="flex flex-wrap gap-3">
+          {canSubmitForReview && (
+            <form action={submitForReviewAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className={SECONDARY_BUTTON_CLASS}>
+                Submit for review
+              </button>
+            </form>
+          )}
+          {canTransitionStatus && (
+            <form action={approveAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+                Approve
+              </button>
+            </form>
+          )}
+        </div>
       )}
     </div>
   );
