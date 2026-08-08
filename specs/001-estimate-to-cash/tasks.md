@@ -71,20 +71,20 @@ baseline-priced lines block proposal generation.
 
 ### Tests for User Story 1 (constitution: TDD on money math; evals in CI)
 
-- [ ] T025 [P] [US1] Failing unit tests for estimate totals math (markup, tax, waste, derived customer price, cents-only) in src/modules/estimate/totals.test.ts
-- [ ] T026 [P] [US1] Failing unit tests for assembly quantity formulas over measurement keys in src/modules/pricebook/formula.test.ts
-- [ ] T027 [P] [US1] Eval harness + first 10 golden replacement cases (measurement + price book + expert estimate) in evals/runner.ts, evals/golden/
+- [X] T025 [P] [US1] Failing unit tests for estimate totals math (markup, tax, waste, derived customer price, cents-only) in src/modules/estimate/totals.test.ts
+- [X] T026 [P] [US1] Failing unit tests for assembly quantity formulas over measurement keys in src/modules/pricebook/formula.test.ts
+- [X] T027 [P] [US1] Eval harness + first 10 golden replacement cases (measurement + price book + expert estimate) in evals/runner.ts, evals/golden/
 
 ### Implementation for User Story 1
 
-- [ ] T028 [P] [US1] measurement_report schema + domain module (+ append measurement fixtures to seed script) in src/db/schema/measurement.ts, src/modules/measurement/index.ts, src/db/seed.ts
+- [X] T028 [P] [US1] measurement_report schema + domain module (+ append measurement fixtures to seed script) in src/db/schema/measurement.ts, src/modules/measurement/index.ts, src/db/seed.ts
 - [ ] T029 [US1] MeasurementProvider adapter interface + manual adapter in src/integrations/measurement-providers/{types.ts,manual.ts}
 - [ ] T030 [US1] Manual + photo-assisted measurement entry UI (quantities editable with attribution; verified values never silently overwritten; photo-assisted entry is human-keyed from photos in this slice — any future AI extraction must route through the T016 AI gateway with confidence/source on every quantity) in src/app/(office)/properties/[id]/measurement/page.tsx
-- [ ] T031 [P] [US1] price_book_item + assembly + assembly_item schema and CRUD module (+ append labeled baseline price-book seeding to seed script) in src/db/schema/pricebook.ts, src/modules/pricebook/index.ts, src/db/seed.ts
+- [X] T031 [P] [US1] price_book_item + assembly + assembly_item schema and CRUD module (+ append labeled baseline price-book seeding to seed script) in src/db/schema/pricebook.ts, src/modules/pricebook/index.ts, src/db/seed.ts
 - [ ] T032 [US1] Price book UI with visible "industry baseline" labeling in src/app/(office)/settings/price-book/page.tsx
-- [ ] T033 [US1] Formula evaluator (deterministic, server-side; makes T026 pass) in src/modules/pricebook/formula.ts
-- [ ] T034 [P] [US1] estimate + estimate_line schema (trust fields: confidence, source, review_state, ai_event_id) in src/db/schema/estimate.ts
-- [ ] T035 [US1] Estimate totals engine (makes T025 pass; totals always derived from lines; transactional recompute proven intact under concurrent per-line writes, with test) in src/modules/estimate/totals.ts
+- [X] T033 [US1] Formula evaluator (deterministic, server-side; makes T026 pass) in src/modules/pricebook/formula.ts
+- [X] T034 [P] [US1] estimate + estimate_line schema (trust fields: confidence, source, review_state, ai_event_id) in src/db/schema/estimate.ts
+- [X] T035 [US1] Estimate totals engine (makes T025 pass; totals always derived from lines; transactional recompute proven intact under concurrent per-line writes, with test) in src/modules/estimate/totals.ts
 - [ ] T036 [US1] Manual estimate builder UI (lines CRUD, assembly insert, markup/tax/waste; complete without AI per FR-009; per-line last-write-wins with visible updated_by/updated_at attribution for concurrent editors) in src/app/(office)/estimates/[id]/page.tsx
 - [ ] T037 [US1] AI drafting pipeline (estimate/draft.requested): prompt-cached price book context, claude-opus-5 structured output, server-side pricing validation, ai_event write, lines land review_state=unreviewed, streaming — in src/jobs/estimate-draft.ts, src/modules/ai/prompts/estimate.ts
 - [ ] T038 [US1] Streaming review UI: confidence chips, source labels, accept/edit/reject per line in src/app/(office)/estimates/[id]/review/page.tsx
