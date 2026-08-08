@@ -28,7 +28,7 @@ import { AiUnavailableError } from "@/modules/ai/client";
 import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/draft-estimate";
 import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
-import { assertAccessible, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
+import { assertAccessible, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
@@ -489,12 +489,30 @@ async function applyPricedLines(
  * marking the estimate `failed` (+ `draft_error`) and notifying the
  * requester when a valid identity is known — the estimate stays fully
  * editable manually throughout (FR-009).
+ *
+ * FR-021 (T091, group-I-brief.md): `loadContextAndMarkDrafting` re-derives
+ * the requester's session from the DB and calls `assertAccessible` — the
+ * SAME "sales sees only what they created" gate `requireEstimate` applies
+ * everywhere else — which THROWS `EstimateDomainError("not_found")` when the
+ * requester can't see this estimate. That throw is caught SEPARATELY here,
+ * before the generic catch below, and mapped to the identical
+ * `skipped-not-found` outcome a genuinely nonexistent estimate id produces —
+ * WITHOUT touching `draft_status`/`draft_error` at all. Folding it into the
+ * generic catch (as an earlier version of this function did) would leak a
+ * distinguishing signal to an out-of-scope caller: a nonexistent id left the
+ * estimate untouched, while an access-DENIED id got mutated to `failed`
+ * with a generic error message — two different outcomes an attacker could
+ * use to confirm an estimate exists at a given id even though they can't
+ * see it. This keeps the two cases genuinely indistinguishable.
  */
 export async function runEstimateDraft(data: EstimateDraftRequestedData, db?: Database): Promise<RunEstimateDraftResult> {
   let contextResult: ContextResult;
   try {
     contextResult = await loadContextAndMarkDrafting(data, db);
   } catch (error) {
+    if (error instanceof EstimateDomainError && error.code === "not_found") {
+      return { status: "skipped-not-found" };
+    }
     captureError(error, { ...data, stage: "estimate-draft-context" });
     await markFailedBestEffort(data.companyId, data.estimateId, "Unexpected error while preparing this AI draft.", db);
     return { status: "failed" };

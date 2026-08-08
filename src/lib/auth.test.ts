@@ -7,6 +7,10 @@ import { and, sql } from "drizzle-orm";
 import { text, uuid } from "drizzle-orm/pg-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
+import { customer } from "@/db/schema/customer";
+import { estimate } from "@/db/schema/estimate";
+import { lead } from "@/db/schema/lead";
+import { property } from "@/db/schema/property";
 import { tenantTable } from "@/db/schema/tenant";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db/tenancy";
@@ -295,5 +299,132 @@ describe("scopedToAssignments (against pglite, composed with RLS)", () => {
       testDb.db,
     );
     expect(rows.map((r) => r.title)).toEqual(["assigned-to-rep2"]);
+  });
+});
+
+/**
+ * T091 (group-I-brief.md): the SAME FR-021 visibility proof as above, but
+ * against the REAL `lead`/`estimate` tables rather than the synthetic
+ * `assignment_probe` fixture — proves the production schema, not just the
+ * helper's contract in isolation, gives a sales user only their own
+ * assigned leads and their own created estimates, with another rep's rows
+ * (and another company's rows entirely) genuinely invisible.
+ */
+describe("scopedToAssignments against real lead/estimate tables (T091)", () => {
+  let testDb: TestDb;
+  let companyId: string;
+  let otherCompanyId: string;
+  let repOne: string;
+  let repTwo: string;
+  let propertyId: string;
+  let customerId: string;
+
+  beforeAll(async () => {
+    testDb = await createTestDb();
+    const { db } = testDb;
+
+    const setup = await withoutTenant(async (tx) => {
+      const [c] = await tx.insert(company).values({ name: "Foxtrot Roofing", slug: "foxtrot-roofing" }).returning({ id: company.id });
+      const [other] = await tx.insert(company).values({ name: "Golf Roofing", slug: "golf-roofing" }).returning({ id: company.id });
+      const reps = await tx
+        .insert(appUser)
+        .values([
+          { companyId: c!.id, email: "rep1@foxtrot.test", name: "Rep One", role: "sales" },
+          { companyId: c!.id, email: "rep2@foxtrot.test", name: "Rep Two", role: "sales" },
+        ])
+        .returning({ id: appUser.id });
+      const [cust] = await tx.insert(customer).values({ companyId: c!.id, primaryName: "Scope Test Customer" }).returning({ id: customer.id });
+      const [prop] = await tx
+        .insert(property)
+        .values({ companyId: c!.id, customerId: cust!.id, addressLine1: "1 Scope Ln", city: "Testville", state: "TX", zip: "78700" })
+        .returning({ id: property.id });
+      return {
+        companyId: c!.id,
+        otherCompanyId: other!.id,
+        repOne: reps[0]!.id,
+        repTwo: reps[1]!.id,
+        propertyId: prop!.id,
+        customerId: cust!.id,
+      };
+    }, db);
+    companyId = setup.companyId;
+    otherCompanyId = setup.otherCompanyId;
+    repOne = setup.repOne;
+    repTwo = setup.repTwo;
+    propertyId = setup.propertyId;
+    customerId = setup.customerId;
+
+    await withCompany(
+      companyId,
+      async (tx) => {
+        await tx.insert(lead).values([
+          { companyId, customerId, propertyId, assignedUserId: repOne, source: "manual", stage: "new" },
+          { companyId, customerId, propertyId, assignedUserId: repTwo, source: "manual", stage: "new" },
+          { companyId, customerId, propertyId, assignedUserId: null, source: "manual", stage: "new" },
+        ]);
+        await tx.insert(estimate).values([
+          { companyId, propertyId, createdBy: repOne, jobType: "replacement", revision: 1, status: "draft", taxRateBps: 0 },
+          { companyId, propertyId, createdBy: repTwo, jobType: "replacement", revision: 1, status: "draft", taxRateBps: 0 },
+        ]);
+      },
+      testDb.db,
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await testDb.close();
+  });
+
+  it("a sales session sees only leads ASSIGNED to them, not another rep's or unassigned leads", async () => {
+    const session = sessionFor("sales", repOne, companyId);
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(scopedToAssignments(session, lead)),
+      testDb.db,
+    );
+    expect(rows).toEqual([{ assignedUserId: repOne }]);
+  });
+
+  it("owner_office sees every lead in the company, assigned or not", async () => {
+    const session = sessionFor("owner_office", repOne, companyId);
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(scopedToAssignments(session, lead)),
+      testDb.db,
+    );
+    expect(rows).toHaveLength(3);
+  });
+
+  it("a sales session sees only estimates they CREATED, not another rep's", async () => {
+    const session = sessionFor("sales", repTwo, companyId);
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select({ createdBy: estimate.createdBy }).from(estimate).where(scopedToAssignments(session, estimate)),
+      testDb.db,
+    );
+    expect(rows).toEqual([{ createdBy: repTwo }]);
+  });
+
+  it("owner_office sees every estimate in the company", async () => {
+    const session = sessionFor("owner_office", repTwo, companyId);
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select({ createdBy: estimate.createdBy }).from(estimate).where(scopedToAssignments(session, estimate)),
+      testDb.db,
+    );
+    expect(rows).toHaveLength(2);
+  });
+
+  it("RLS composes with the assignment scope: a session in a DIFFERENT company sees nothing at all, regardless of role", async () => {
+    // otherCompanyId has no leads/estimates of its own — this proves the
+    // tenant boundary independently of the assignment filter (RLS alone
+    // already returns zero rows before scopedToAssignments even applies).
+    const session = sessionFor("owner_office", repOne, otherCompanyId);
+    const rows = await withCompany(
+      otherCompanyId,
+      (tx) => tx.select({ id: lead.id }).from(lead).where(scopedToAssignments(session, lead)),
+      testDb.db,
+    );
+    expect(rows).toEqual([]);
   });
 });
