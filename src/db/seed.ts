@@ -349,14 +349,28 @@ export async function seedInto(db: Database): Promise<SeedResult> {
     })
     .returning({ id: assembly.id });
 
+  // Pair each returned row back to its formula by `name` (not array
+  // position): `INSERT ... RETURNING` preserves input order for this exact
+  // single-statement shape on Postgres in practice, but that isn't a
+  // documented guarantee, and price-book seeding is money-critical data —
+  // an explicit name lookup costs nothing and removes the assumption
+  // entirely. Every seeded name is unique (BASELINE_PRICE_BOOK_ITEMS
+  // above), so this is a safe 1:1 join.
+  const priceBookRowIdByName = new Map(priceBookRows.map((row) => [row.name, row.id]));
   await db.insert(assemblyItem).values(
-    priceBookRows.map((row, i) => ({
-      companyId,
-      assemblyId: standardAssembly!.id,
-      priceBookItemId: row.id,
-      quantityFormula: BASELINE_PRICE_BOOK_ITEMS[i]!.quantityFormula,
-      note: null,
-    })),
+    BASELINE_PRICE_BOOK_ITEMS.map((item) => {
+      const priceBookItemId = priceBookRowIdByName.get(item.name);
+      if (!priceBookItemId) {
+        throw new Error(`seedInto: no inserted price_book_item row found for baseline item "${item.name}"`);
+      }
+      return {
+        companyId,
+        assemblyId: standardAssembly!.id,
+        priceBookItemId,
+        quantityFormula: item.quantityFormula,
+        note: null,
+      };
+    }),
   );
 
   // --- Measurement report (T028): one complete, manually-measured report -----

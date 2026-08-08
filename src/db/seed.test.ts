@@ -4,6 +4,7 @@
  * fixture set on a first run and is idempotent — a second run against the
  * same database inserts nothing more (identical row counts).
  */
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "./schema/company";
 import { conversation, message } from "./schema/messaging";
@@ -181,6 +182,26 @@ describe("seedInto", () => {
     for (const item of items) {
       expect(item.quantityFormula.length).toBeGreaterThan(0);
     }
+  });
+
+  it("pairs each assembly item with the RIGHT price book item's formula, not just any formula", async () => {
+    // Guards against an item/formula mispairing bug (e.g. an off-by-one in
+    // how seed.ts joins the two arrays it builds these rows from) — checks
+    // actual (name -> formula) pairs, not just that 15 non-empty formulas
+    // exist somewhere in the table.
+    const rows = await testDb.db
+      .select({ name: priceBookItem.name, quantityFormula: assemblyItem.quantityFormula })
+      .from(assemblyItem)
+      .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId));
+    const formulaByName = new Map(rows.map((r) => [r.name, r.quantityFormula]));
+
+    expect(formulaByName.get("Pipe Boot")).toBe("penetrations_count");
+    expect(formulaByName.get("Drip Edge")).toBe("eave_ft + rake_ft");
+    expect(formulaByName.get("Ridge Cap Shingles")).toBe("ridge_ft + hip_ft");
+    expect(formulaByName.get("Roofing Permit")).toBe("1");
+    expect(formulaByName.get("Architectural Shingles (bundle)")).toBe(
+      "ceil(squares * (1 + waste_bps/10000) * 3)",
+    );
   });
 
   it("seeds one complete, manually-measured measurement report", async () => {
