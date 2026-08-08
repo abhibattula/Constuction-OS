@@ -323,72 +323,82 @@ const SOURCE_PATTERN = /^(baseline|price_book|assembly):(.+)$/;
  * proposal-generation rules (e.g. a rejected line whose gap in coverage was
  * never manually filled) — this function does not produce it.
  */
+/**
+ * Core of `getProposalReadiness`, on an ALREADY-OPEN transaction (mirrors
+ * totals.ts's `recomputeEstimateTotals`/`InTx` split) — so
+ * src/modules/proposal/index.ts's `createProposal` can check the FR-008
+ * gate atomically, in the SAME transaction as the supersede+insert it
+ * guards, rather than as a separate pre-check subject to a TOCTOU race.
+ */
+export async function getProposalReadinessInTx(
+  tx: DatabaseTransaction,
+  session: Session,
+  estimateId: string,
+): Promise<ProposalReadiness> {
+  await requireEstimate(tx, session, estimateId);
+
+  const lines = await tx
+    .select({ id: estimateLine.id, source: estimateLine.source, reviewState: estimateLine.reviewState })
+    .from(estimateLine)
+    .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
+
+  const directItemIds = new Set<string>(); // ids referenced via price_book:<id> or baseline:<id>
+  const assemblyIds = new Set<string>(); // ids referenced via assembly:<id>
+  for (const line of lines) {
+    const match = SOURCE_PATTERN.exec(line.source);
+    if (!match) continue;
+    const [, prefix, id] = match;
+    if (prefix === "assembly") assemblyIds.add(id!);
+    else directItemIds.add(id!);
+  }
+
+  const baselineItemIds = new Set<string>();
+  if (directItemIds.size > 0) {
+    const items = await tx
+      .select({ id: priceBookItem.id })
+      .from(priceBookItem)
+      .where(and(inArray(priceBookItem.id, [...directItemIds]), eq(priceBookItem.baselineLabeled, true)));
+    for (const item of items) baselineItemIds.add(item.id);
+  }
+
+  // Assembly -> "does ANY of its items resolve to a baseline_labeled
+  // price_book_item" (see the over-approximation note above).
+  const baselineAssemblyIds = new Set<string>();
+  if (assemblyIds.size > 0) {
+    const rows = await tx
+      .select({ assemblyId: assemblyItem.assemblyId })
+      .from(assemblyItem)
+      .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
+      .where(and(inArray(assemblyItem.assemblyId, [...assemblyIds]), eq(priceBookItem.baselineLabeled, true)));
+    for (const row of rows) baselineAssemblyIds.add(row.assemblyId);
+  }
+
+  const blockers: ProposalBlocker[] = [];
+  for (const line of lines) {
+    if (line.reviewState === "unreviewed") {
+      blockers.push({ lineId: line.id, reason: "unreviewed" });
+      continue;
+    }
+    const match = SOURCE_PATTERN.exec(line.source);
+    if (!match) continue;
+    const [, prefix, id] = match;
+    const isBaseline =
+      prefix === "baseline" ||
+      (prefix === "price_book" && baselineItemIds.has(id!)) ||
+      (prefix === "assembly" && baselineAssemblyIds.has(id!));
+    if (isBaseline) {
+      blockers.push({ lineId: line.id, reason: "baseline" });
+    }
+  }
+
+  return { ready: blockers.length === 0, blockers };
+}
+
+/** `getProposalReadinessInTx`, opening its own tenant-scoped transaction — the shape the review UI (T038) and every other non-atomic caller need. */
 export async function getProposalReadiness(
   session: Session,
   estimateId: string,
   db?: Database,
 ): Promise<ProposalReadiness> {
-  return withCompany(
-    session.companyId,
-    async (tx) => {
-      await requireEstimate(tx, session, estimateId);
-
-      const lines = await tx
-        .select({ id: estimateLine.id, source: estimateLine.source, reviewState: estimateLine.reviewState })
-        .from(estimateLine)
-        .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
-
-      const directItemIds = new Set<string>(); // ids referenced via price_book:<id> or baseline:<id>
-      const assemblyIds = new Set<string>(); // ids referenced via assembly:<id>
-      for (const line of lines) {
-        const match = SOURCE_PATTERN.exec(line.source);
-        if (!match) continue;
-        const [, prefix, id] = match;
-        if (prefix === "assembly") assemblyIds.add(id!);
-        else directItemIds.add(id!);
-      }
-
-      const baselineItemIds = new Set<string>();
-      if (directItemIds.size > 0) {
-        const items = await tx
-          .select({ id: priceBookItem.id })
-          .from(priceBookItem)
-          .where(and(inArray(priceBookItem.id, [...directItemIds]), eq(priceBookItem.baselineLabeled, true)));
-        for (const item of items) baselineItemIds.add(item.id);
-      }
-
-      // Assembly -> "does ANY of its items resolve to a baseline_labeled
-      // price_book_item" (see the over-approximation note above).
-      const baselineAssemblyIds = new Set<string>();
-      if (assemblyIds.size > 0) {
-        const rows = await tx
-          .select({ assemblyId: assemblyItem.assemblyId })
-          .from(assemblyItem)
-          .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
-          .where(and(inArray(assemblyItem.assemblyId, [...assemblyIds]), eq(priceBookItem.baselineLabeled, true)));
-        for (const row of rows) baselineAssemblyIds.add(row.assemblyId);
-      }
-
-      const blockers: ProposalBlocker[] = [];
-      for (const line of lines) {
-        if (line.reviewState === "unreviewed") {
-          blockers.push({ lineId: line.id, reason: "unreviewed" });
-          continue;
-        }
-        const match = SOURCE_PATTERN.exec(line.source);
-        if (!match) continue;
-        const [, prefix, id] = match;
-        const isBaseline =
-          prefix === "baseline" ||
-          (prefix === "price_book" && baselineItemIds.has(id!)) ||
-          (prefix === "assembly" && baselineAssemblyIds.has(id!));
-        if (isBaseline) {
-          blockers.push({ lineId: line.id, reason: "baseline" });
-        }
-      }
-
-      return { ready: blockers.length === 0, blockers };
-    },
-    db,
-  );
+  return withCompany(session.companyId, (tx) => getProposalReadinessInTx(tx, session, estimateId), db);
 }

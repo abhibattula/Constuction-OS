@@ -1,0 +1,539 @@
+// SERVER-ONLY MODULE: writes to the database via withCompany. Under plain
+// Vitest/Node the `server-only` specifier is aliased to an empty stub —
+// see vitest.config.ts.
+import "server-only";
+
+import { randomBytes } from "node:crypto";
+import { and, desc, eq, ne } from "drizzle-orm";
+import { z } from "zod";
+import type { Database, DatabaseTransaction } from "@/db";
+import { withCompany } from "@/db";
+import { company } from "@/db/schema/company";
+import { estimate, estimateLine } from "@/db/schema/estimate";
+import {
+  proposal,
+  proposalOption,
+  PROPOSAL_OPTION_TIERS,
+  type ProposalOptionTier,
+  type ProposalStatus,
+} from "@/db/schema/proposal";
+import { property } from "@/db/schema/property";
+import { isAccessible, requireEstimate } from "@/modules/estimate";
+import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estimate/dispositions";
+import { computeEstimateTotals, computeLineAmounts } from "@/modules/estimate/totals";
+import { scopedToAssignments, type Session } from "@/lib/auth";
+import { writeAudit } from "@/modules/audit";
+
+/**
+ * Proposal domain module (T042, group-I-brief.md binding decision 2):
+ * `createProposal` (FR-008 + UPL gate), `updateProposalOptions` (the
+ * builder's "Save" action, still-draft only), and the read/access helpers
+ * `render.ts`/`send.ts`/the builder & list pages consume. `approveAndSend`
+ * (the FR-016 human gate) lives in `send.ts`; document assembly lives in
+ * `render.ts` — both import `requireProposalWithEstimate`/
+ * `ProposalDomainError` from here so every entry point shares the SAME
+ * access rule this module enforces.
+ */
+export class ProposalDomainError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "not_found"
+      | "estimate_not_approved"
+      | "not_ready"
+      | "terms_not_configured"
+      | "invalid_options"
+      | "invalid_payment_schedule"
+      | "not_draft"
+      | "already_sent",
+    readonly blockers?: ProposalBlocker[],
+  ) {
+    super(message);
+    this.name = "ProposalDomainError";
+  }
+}
+
+/** 32 bytes of crypto-random entropy, base64url-encoded (data-model.md: "share_token (unguessable, unique)") — the public share page's ONLY access control (no session exists there; see share.ts). */
+export function generateShareToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+// --- Access -----------------------------------------------------------------------
+
+export interface ProposalWithEstimate {
+  proposal: typeof proposal.$inferSelect;
+  estimate: typeof estimate.$inferSelect;
+}
+
+/**
+ * The single access gate every per-id proposal lookup routes through
+ * (mirrors src/modules/estimate/index.ts's `requireEstimate`): a proposal is
+ * visible/actionable exactly when its underlying ESTIMATE is
+ * (`isAccessible` — owner_office sees all; sales sees only estimates they
+ * created). A sales user supplying another user's proposal id gets the same
+ * "not found" a genuinely missing id would — deliberately indistinguishable.
+ */
+export async function requireProposalWithEstimate(
+  tx: DatabaseTransaction,
+  session: Session,
+  proposalId: string,
+): Promise<ProposalWithEstimate> {
+  const [row] = await tx
+    .select({ proposal, estimate })
+    .from(proposal)
+    .innerJoin(estimate, eq(estimate.id, proposal.estimateId))
+    .where(eq(proposal.id, proposalId))
+    .limit(1);
+  if (!row || !isAccessible(session, row.estimate)) {
+    throw new ProposalDomainError(`Proposal ${proposalId} not found`, "not_found");
+  }
+  return row;
+}
+
+// --- Option input validation --------------------------------------------------------
+
+const proposalOptionInputSchema = z.object({
+  tier: z.enum(PROPOSAL_OPTION_TIERS),
+  title: z.string().trim().min(1),
+  description: z.string().trim().nullish(),
+  includedLineIds: z.array(z.string().uuid()).min(1, "each option needs at least one line"),
+  upgradeLineIds: z.array(z.string().uuid()).default([]),
+});
+export type ProposalOptionInput = z.input<typeof proposalOptionInputSchema>;
+
+/** Payment schedule row (builder UI's "label + percent-or-amount" editor). Exactly one of `percentBps`/`amountCents` per row — never both, never neither. */
+const paymentScheduleRowSchema = z
+  .object({
+    label: z.string().trim().min(1),
+    percentBps: z.number().int().min(1).max(10_000).optional(),
+    amountCents: z.number().int().min(1).optional(),
+  })
+  .refine((row) => (row.percentBps != null) !== (row.amountCents != null), {
+    message: "each payment schedule row needs exactly one of percentBps or amountCents",
+  });
+export type PaymentScheduleRow = z.infer<typeof paymentScheduleRowSchema>;
+
+export interface CreateProposalParams {
+  options: ProposalOptionInput[];
+  paymentSchedule: PaymentScheduleRow[];
+}
+
+/**
+ * Validates a parsed, non-empty option list: unique tiers (from
+ * `PROPOSAL_OPTION_TIERS`), and every referenced line id belongs to
+ * `eligibleLineIds` (the estimate's own non-rejected lines) — never a
+ * cross-estimate/cross-tenant id. Throws `ProposalDomainError("invalid_
+ * options")` on any violation.
+ */
+function validateOptionLines(
+  options: z.infer<typeof proposalOptionInputSchema>[],
+  eligibleLineIds: Set<string>,
+): void {
+  if (options.length === 0) {
+    throw new ProposalDomainError("At least one option (Good/Better/Best) is required.", "invalid_options");
+  }
+  const seenTiers = new Set<ProposalOptionTier>();
+  for (const option of options) {
+    if (seenTiers.has(option.tier)) {
+      throw new ProposalDomainError(`Tier "${option.tier}" is used by more than one option.`, "invalid_options");
+    }
+    seenTiers.add(option.tier);
+    for (const lineId of [...option.includedLineIds, ...option.upgradeLineIds]) {
+      if (!eligibleLineIds.has(lineId)) {
+        throw new ProposalDomainError(
+          `Line ${lineId} does not belong to this estimate (or is rejected) and cannot be part of a proposal option.`,
+          "invalid_options",
+        );
+      }
+    }
+  }
+}
+
+/**
+ * Payment schedule total rule (group-I-brief.md: "must total 100% / contract
+ * total — validated"). A schedule is either ALL percent rows (summing to
+ * exactly 10000 bps = 100%, the common case — a fixed split works regardless
+ * of which tier the homeowner eventually picks) or ALL amount rows (summing
+ * to exactly `referenceTotalCents` — deliberately the FIRST priced option's
+ * total, conventionally "Good"/the base tier, since dollar amounts can't
+ * simultaneously match every tier's different price); mixing the two forms
+ * in one schedule is rejected as ambiguous.
+ */
+function validatePaymentSchedule(
+  rows: PaymentScheduleRow[],
+  referenceTotalCents: number,
+): PaymentScheduleRow[] {
+  if (rows.length === 0) {
+    throw new ProposalDomainError("A payment schedule needs at least one row.", "invalid_payment_schedule");
+  }
+  const allPercent = rows.every((r) => r.percentBps != null);
+  const allAmount = rows.every((r) => r.amountCents != null);
+  if (!allPercent && !allAmount) {
+    throw new ProposalDomainError(
+      "A payment schedule must use either percentages or dollar amounts for every row, not a mix.",
+      "invalid_payment_schedule",
+    );
+  }
+  if (allPercent) {
+    const total = rows.reduce((sum, r) => sum + (r.percentBps ?? 0), 0);
+    if (total !== 10_000) {
+      throw new ProposalDomainError(
+        `Payment schedule percentages must total 100% (got ${(total / 100).toFixed(2)}%).`,
+        "invalid_payment_schedule",
+      );
+    }
+  } else {
+    const total = rows.reduce((sum, r) => sum + (r.amountCents ?? 0), 0);
+    if (total !== referenceTotalCents) {
+      throw new ProposalDomainError(
+        `Payment schedule amounts must total the contract price (got ${total} of ${referenceTotalCents} cents).`,
+        "invalid_payment_schedule",
+      );
+    }
+  }
+  return rows;
+}
+
+interface PricedOption extends z.infer<typeof proposalOptionInputSchema> {
+  totalPriceCents: number;
+}
+
+/** Server-side pricing authority (never client-supplied): each option's `total_price_cents` is the totals engine run over ONLY its `included_line_ids` (+ the estimate's tax rate) — upgrade lines are optional add-ons, not part of the tier's base price. */
+function priceOptions(
+  options: z.infer<typeof proposalOptionInputSchema>[],
+  lineById: Map<string, typeof estimateLine.$inferSelect>,
+  taxRateBps: number,
+): PricedOption[] {
+  return options.map((option) => {
+    const lineAmounts = option.includedLineIds.map((id) => {
+      const line = lineById.get(id)!;
+      return computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps });
+    });
+    const totals = computeEstimateTotals(lineAmounts, taxRateBps);
+    return { ...option, totalPriceCents: totals.totalCents };
+  });
+}
+
+async function loadEligibleLines(
+  tx: DatabaseTransaction,
+  estimateId: string,
+): Promise<Map<string, typeof estimateLine.$inferSelect>> {
+  const rows = await tx
+    .select()
+    .from(estimateLine)
+    .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
+export interface CreateProposalResult {
+  id: string;
+  shareToken: string;
+}
+
+/**
+ * Create a draft proposal from an approved, ready estimate (T042, binding
+ * decision 2). Guards, in order:
+ *   1. estimate must be `approved` (`estimate_not_approved` otherwise);
+ *   2. `getProposalReadinessInTx` (FR-008) must report `ready` — checked
+ *      atomically in THIS transaction, not as a separate pre-check;
+ *   3. `company.terms_text` must be configured (non-empty after trim) — the
+ *      UPL guardrail (T088): "proposals cannot be sent without them," and a
+ *      proposal that could never legally be sent should never be creatable
+ *      either. `terms_snapshot` is copied from it HERE, immutably.
+ * Every referenced line must belong to this estimate's own non-rejected
+ * lines; every option's price is computed server-side. Creating a new
+ * proposal for an estimate that already has a live (non-superseded) one
+ * supersedes it in the SAME transaction (data-model.md: "exactly one
+ * signable version per estimate at a time").
+ */
+export async function createProposal(
+  session: Session,
+  estimateId: string,
+  params: CreateProposalParams,
+  db?: Database,
+): Promise<CreateProposalResult> {
+  const parsedOptions = params.options.map((o) => proposalOptionInputSchema.parse(o));
+  const parsedPaymentSchedule = params.paymentSchedule.map((r) => paymentScheduleRowSchema.parse(r));
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const estRow = await requireEstimate(tx, session, estimateId);
+
+      if (estRow.status !== "approved") {
+        throw new ProposalDomainError(
+          `Estimate ${estimateId} must be approved before a proposal can be created (current status: ${estRow.status}).`,
+          "estimate_not_approved",
+        );
+      }
+
+      const readiness = await getProposalReadinessInTx(tx, session, estimateId);
+      if (!readiness.ready) {
+        throw new ProposalDomainError(
+          `This estimate has ${readiness.blockers.length} line(s) that need review before a proposal can be created (FR-008).`,
+          "not_ready",
+          readiness.blockers,
+        );
+      }
+
+      const [companyRow] = await tx
+        .select({ termsText: company.termsText })
+        .from(company)
+        .where(eq(company.id, session.companyId))
+        .limit(1);
+      const termsText = companyRow?.termsText?.trim();
+      if (!termsText) {
+        throw new ProposalDomainError(
+          "This company has not configured its contract terms yet — add attorney-approved terms in Settings > Company before creating a proposal (UPL guardrail).",
+          "terms_not_configured",
+        );
+      }
+
+      const lineById = await loadEligibleLines(tx, estimateId);
+      validateOptionLines(parsedOptions, new Set(lineById.keys()));
+      const pricedOptions = priceOptions(parsedOptions, lineById, estRow.taxRateBps);
+      const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
+
+      // Exactly one signable/live version per estimate: supersede every
+      // existing non-superseded proposal for this estimate.
+      const existing = await tx
+        .select({ id: proposal.id, version: proposal.version })
+        .from(proposal)
+        .where(and(eq(proposal.estimateId, estimateId), ne(proposal.status, "superseded")));
+      const nextVersion = existing.reduce((max, row) => Math.max(max, row.version), 0) + 1;
+
+      const shareToken = generateShareToken();
+      const [row] = await tx
+        .insert(proposal)
+        .values({
+          companyId: session.companyId,
+          estimateId,
+          leadId: estRow.leadId,
+          version: nextVersion,
+          status: "draft",
+          shareToken,
+          termsSnapshot: termsText,
+          paymentSchedule,
+        })
+        .returning({ id: proposal.id });
+      if (!row) {
+        throw new Error("createProposal: insert returned no row");
+      }
+
+      await tx.insert(proposalOption).values(
+        pricedOptions.map((option) => ({
+          companyId: session.companyId,
+          proposalId: row.id,
+          tier: option.tier,
+          title: option.title,
+          description: option.description ?? null,
+          includedLineIds: option.includedLineIds,
+          upgradeLineIds: option.upgradeLineIds,
+          totalPriceCents: option.totalPriceCents,
+        })),
+      );
+
+      for (const old of existing) {
+        await tx.update(proposal).set({ status: "superseded", supersededBy: row.id }).where(eq(proposal.id, old.id));
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "proposal",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: { estimateId, version: nextVersion, optionCount: pricedOptions.length },
+        previousValue: existing.length > 0 ? { supersedes: existing.map((e) => e.id) } : undefined,
+      });
+
+      return { id: row.id, shareToken };
+    },
+    db,
+  );
+}
+
+export interface UpdateProposalOptionsParams {
+  options: ProposalOptionInput[];
+  paymentSchedule: PaymentScheduleRow[];
+}
+
+/**
+ * The builder's "Save" action (T041): replace a still-`draft` proposal's
+ * options + payment schedule. Never touches `share_token`/`version` — this
+ * is editing, not re-versioning (re-versioning only happens by creating a
+ * NEW proposal via `createProposal`, which supersedes this one). Locked once
+ * `status` leaves `draft` (`not_draft` otherwise) — same "approved/sent
+ * proposals don't change under the homeowner" invariant `assertEditable`
+ * gives estimates.
+ */
+export async function updateProposalOptions(
+  session: Session,
+  proposalId: string,
+  params: UpdateProposalOptionsParams,
+  db?: Database,
+): Promise<void> {
+  const parsedOptions = params.options.map((o) => proposalOptionInputSchema.parse(o));
+  const parsedPaymentSchedule = params.paymentSchedule.map((r) => paymentScheduleRowSchema.parse(r));
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const { proposal: proposalRow, estimate: estRow } = await requireProposalWithEstimate(tx, session, proposalId);
+      if (proposalRow.status !== "draft") {
+        throw new ProposalDomainError(
+          `Proposal ${proposalId} is ${proposalRow.status} — only a draft proposal can be edited.`,
+          "not_draft",
+        );
+      }
+
+      const lineById = await loadEligibleLines(tx, estRow.id);
+      validateOptionLines(parsedOptions, new Set(lineById.keys()));
+      const pricedOptions = priceOptions(parsedOptions, lineById, estRow.taxRateBps);
+      const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
+
+      await tx.delete(proposalOption).where(eq(proposalOption.proposalId, proposalId));
+      await tx.insert(proposalOption).values(
+        pricedOptions.map((option) => ({
+          companyId: session.companyId,
+          proposalId,
+          tier: option.tier,
+          title: option.title,
+          description: option.description ?? null,
+          includedLineIds: option.includedLineIds,
+          upgradeLineIds: option.upgradeLineIds,
+          totalPriceCents: option.totalPriceCents,
+        })),
+      );
+      await tx.update(proposal).set({ paymentSchedule }).where(eq(proposal.id, proposalId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "proposal",
+        entityId: proposalId,
+        action: "options_updated",
+        actorUserId: session.userId,
+        newValue: { optionCount: pricedOptions.length },
+      });
+    },
+    db,
+  );
+}
+
+// --- Reads --------------------------------------------------------------------------
+
+export interface ProposalOptionRow {
+  id: string;
+  tier: ProposalOptionTier;
+  title: string;
+  description: string | null;
+  includedLineIds: string[];
+  upgradeLineIds: string[];
+  totalPriceCents: number;
+  selected: boolean;
+}
+
+const TIER_ORDER: Record<ProposalOptionTier, number> = { good: 0, better: 1, best: 2 };
+
+export interface ProposalBuilderLine {
+  id: string;
+  description: string;
+  quantity: number;
+  unit: string;
+  customerPriceCents: number;
+}
+
+export interface ProposalBuilderData {
+  proposal: typeof proposal.$inferSelect;
+  estimate: typeof estimate.$inferSelect;
+  options: ProposalOptionRow[];
+  /** The estimate's eligible (non-rejected) lines — the universe the builder's line x tier checkbox matrix assigns from. */
+  lines: ProposalBuilderLine[];
+}
+
+/** Everything the builder UI (T041) renders in one call: the proposal, its parent estimate, its eligible lines, and its options sorted good/better/best. Returns `null` (never throws) for a nonexistent id OR one this session can't see — same indistinguishable shape `getWithLines` uses. */
+export async function getProposalBuilderData(
+  session: Session,
+  proposalId: string,
+  db?: Database,
+): Promise<ProposalBuilderData | null> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      let row: ProposalWithEstimate;
+      try {
+        row = await requireProposalWithEstimate(tx, session, proposalId);
+      } catch (err) {
+        if (err instanceof ProposalDomainError) return null;
+        throw err;
+      }
+      const lineById = await loadEligibleLines(tx, row.estimate.id);
+      const lines: ProposalBuilderLine[] = [...lineById.values()]
+        .sort((a, b) => a.position - b.position)
+        .map((line) => ({
+          id: line.id,
+          description: line.description,
+          quantity: line.quantity,
+          unit: line.unit,
+          customerPriceCents: computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps })
+            .customerPriceCents,
+        }));
+
+      const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
+      const options: ProposalOptionRow[] = optionRows
+        .slice()
+        .sort((a, b) => TIER_ORDER[a.tier] - TIER_ORDER[b.tier])
+        .map((o) => ({
+          id: o.id,
+          tier: o.tier,
+          title: o.title,
+          description: o.description,
+          includedLineIds: o.includedLineIds,
+          upgradeLineIds: o.upgradeLineIds,
+          totalPriceCents: o.totalPriceCents,
+          selected: o.selected,
+        }));
+      return { proposal: row.proposal, estimate: row.estimate, options, lines };
+    },
+    db,
+  );
+}
+
+export interface ProposalListItem {
+  id: string;
+  status: ProposalStatus;
+  version: number;
+  estimateId: string;
+  propertyAddressLine1: string;
+  propertyCity: string;
+  propertyState: string;
+  updatedAt: Date;
+}
+
+/** Company-scoped proposal list (FR-021: sales sees only proposals on estimates they created — via the estimate's `created_by`, same scope rule as `listEstimates`; owner sees all). Superseded proposals are hidden — the list shows only the live version of each estimate's proposal history. */
+export async function listProposals(session: Session, db?: Database): Promise<ProposalListItem[]> {
+  return withCompany(
+    session.companyId,
+    (tx) =>
+      tx
+        .select({
+          id: proposal.id,
+          status: proposal.status,
+          version: proposal.version,
+          estimateId: proposal.estimateId,
+          propertyAddressLine1: property.addressLine1,
+          propertyCity: property.city,
+          propertyState: property.state,
+          updatedAt: proposal.updatedAt,
+        })
+        .from(proposal)
+        .innerJoin(estimate, eq(estimate.id, proposal.estimateId))
+        .innerJoin(property, eq(property.id, estimate.propertyId))
+        .where(and(ne(proposal.status, "superseded"), scopedToAssignments(session, estimate)))
+        .orderBy(desc(proposal.updatedAt)),
+    db,
+  );
+}
+
+export { PROPOSAL_OPTION_TIERS };
+export type { ProposalOptionTier, ProposalStatus };

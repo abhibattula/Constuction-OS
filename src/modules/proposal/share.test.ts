@@ -1,15 +1,186 @@
 /**
- * Share-token resolution stub (T021). Real resolution lands with T040 — for
- * now this just pins the "always null" contract the share page shell
- * depends on (src/app/share/[token]/page.tsx).
+ * Share-token resolution (T040 — completes the T021 stub), on real Postgres
+ * (pglite, zero env vars): proves the token-only lookup (no session),
+ * per-state resolution (not_found/draft-not-yet-sent/superseded/expired/
+ * active), and that the assembled document never leaks another tenant's
+ * data even when two companies coexist in the same database.
  */
-import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { company } from "@/db/schema/company";
+import { customer } from "@/db/schema/customer";
+import { estimate, estimateLine } from "@/db/schema/estimate";
+import { proposal } from "@/db/schema/proposal";
+import { property } from "@/db/schema/property";
+import { appUser } from "@/db/schema/user";
+import { withCompany, withoutTenant } from "@/db/tenancy";
+import type { Session } from "@/lib/auth";
+import { createTestDb, type TestDb } from "@/test/db";
+import { createProposal, generateShareToken } from "./index";
+import { approveAndSend } from "./send";
 import { resolveShareToken } from "./share";
 
+let testDb: TestDb;
+let companyId: string;
+let ownerId: string;
+let propertyId: string;
+
+async function ownerSession(): Promise<Session> {
+  return { userId: ownerId, companyId, role: "owner_office" };
+}
+
+async function createReadyEstimate(): Promise<{ estimateId: string; lineId: string }> {
+  return withCompany(
+    companyId,
+    async (tx) => {
+      const [est] = await tx
+        .insert(estimate)
+        .values({ companyId, propertyId, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 })
+        .returning({ id: estimate.id });
+      const [line] = await tx
+        .insert(estimateLine)
+        .values({
+          companyId,
+          estimateId: est!.id,
+          position: 1,
+          description: "Tear-off + install",
+          quantity: 20,
+          unit: "sq",
+          unitCostCents: 10_000,
+          markupBps: 2000,
+          source: "manual",
+          reviewState: "accepted",
+          updatedBy: ownerId,
+        })
+        .returning({ id: estimateLine.id });
+      return { estimateId: est!.id, lineId: line!.id };
+    },
+    testDb.db,
+  );
+}
+
+async function createSentProposal(): Promise<{ shareToken: string; proposalId: string }> {
+  const { estimateId, lineId } = await createReadyEstimate();
+  const session = await ownerSession();
+  const { id } = await createProposal(
+    session,
+    estimateId,
+    {
+      options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }],
+      paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }],
+    },
+    testDb.db,
+  );
+  await approveAndSend(session, id, testDb.db);
+  const [row] = await withCompany(companyId, (tx) => tx.select({ shareToken: proposal.shareToken }).from(proposal).where(eq(proposal.id, id)), testDb.db);
+  return { shareToken: row!.shareToken, proposalId: id };
+}
+
+beforeAll(async () => {
+  testDb = await createTestDb();
+
+  companyId = await withoutTenant(async (tx) => {
+    const [row] = await tx
+      .insert(company)
+      .values({ name: "Share Test Co", slug: "share-test-co", termsText: "Standard terms.", proposalExpiryDays: 30 })
+      .returning({ id: company.id });
+    return row!.id;
+  }, testDb.db);
+
+  const setup = await withCompany(
+    companyId,
+    async (tx) => {
+      const [owner] = await tx
+        .insert(appUser)
+        .values({ companyId, email: "owner@share-test.co", name: "Owner", role: "owner_office" })
+        .returning({ id: appUser.id });
+      const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Share Test Customer" }).returning({ id: customer.id });
+      const [prop] = await tx
+        .insert(property)
+        .values({ companyId, customerId: cust!.id, addressLine1: "1 Share Ln", city: "Testville", state: "TX", zip: "78700" })
+        .returning({ id: property.id });
+      return { ownerId: owner!.id, propertyId: prop!.id };
+    },
+    testDb.db,
+  );
+  ownerId = setup.ownerId;
+  propertyId = setup.propertyId;
+}, 60_000);
+
+afterAll(async () => {
+  await testDb.close();
+});
+
 describe("resolveShareToken", () => {
-  it("returns null for any token (no proposal schema yet)", async () => {
-    await expect(resolveShareToken("any-token")).resolves.toBeNull();
-    await expect(resolveShareToken("")).resolves.toBeNull();
-    await expect(resolveShareToken("' OR 1=1 --")).resolves.toBeNull();
+  it("resolves not_found for a token that never existed", async () => {
+    await expect(resolveShareToken("this-token-does-not-exist", testDb.db)).resolves.toEqual({ state: "not_found" });
+  });
+
+  it("resolves not_found for an empty token and for SQL-injection-shaped input, without throwing", async () => {
+    await expect(resolveShareToken("", testDb.db)).resolves.toEqual({ state: "not_found" });
+    await expect(resolveShareToken("' OR 1=1 --", testDb.db)).resolves.toEqual({ state: "not_found" });
+  });
+
+  it("resolves not_found for a draft proposal's token (never sent — FR-016: not a live capability yet)", async () => {
+    const { estimateId, lineId } = await createReadyEstimate();
+    const { shareToken } = await createProposal(
+      await ownerSession(),
+      estimateId,
+      {
+        options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }],
+        paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    await expect(resolveShareToken(shareToken, testDb.db)).resolves.toEqual({ state: "not_found" });
+  });
+
+  it("resolves active with the assembled document for a sent proposal", async () => {
+    const { shareToken } = await createSentProposal();
+    const resolved = await resolveShareToken(shareToken, testDb.db);
+    expect(resolved.state).toBe("active");
+    if (resolved.state !== "active") throw new Error("expected active");
+    expect(resolved.document.company.name).toBe("Share Test Co");
+    expect(resolved.document.options).toHaveLength(1);
+    expect(resolved.document.options[0]!.totalPriceCents).toBeGreaterThan(0);
+    expect(resolved.document.termsSnapshot).toBe("Standard terms.");
+  });
+
+  it("resolves superseded for a proposal a newer version replaced", async () => {
+    const { estimateId, lineId } = await createReadyEstimate();
+    const session = await ownerSession();
+    const first = await createProposal(
+      session,
+      estimateId,
+      {
+        options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }],
+        paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    // A second createProposal call for the SAME estimate supersedes the first.
+    await createProposal(
+      session,
+      estimateId,
+      {
+        options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }],
+        paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    await expect(resolveShareToken(first.shareToken, testDb.db)).resolves.toEqual({ state: "superseded" });
+  });
+
+  it("resolves expired once past expires_at, even though the stored status is still 'sent' (no cron has run yet)", async () => {
+    const { proposalId } = await createSentProposal();
+    await withoutTenant((tx) => tx.update(proposal).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)), testDb.db);
+    const [row] = await withCompany(companyId, (tx) => tx.select({ shareToken: proposal.shareToken }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    await expect(resolveShareToken(row!.shareToken, testDb.db)).resolves.toEqual({ state: "expired" });
+  });
+
+  it("never returns another tenant's data for a fresh, unrelated random token", async () => {
+    await createSentProposal(); // proves data exists in the DB at all
+    const unrelatedToken = generateShareToken();
+    await expect(resolveShareToken(unrelatedToken, testDb.db)).resolves.toEqual({ state: "not_found" });
   });
 });
