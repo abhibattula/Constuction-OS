@@ -1,0 +1,15 @@
+/**
+ * Background job execution endpoint (contracts/api.md: `POST /api/inngest`
+ * — "Inngest / job delivery / background job execution endpoint"). Public
+ * (see src/middleware.ts's PUBLIC_ROUTES): Inngest itself authenticates
+ * these requests via the client's `signingKey` (src/jobs/client.ts), not
+ * via this app's Clerk session.
+ */
+import { serve } from "inngest/next";
+import { inngest } from "@/jobs/client";
+import { healthCheck } from "@/jobs/health";
+
+export const { GET, POST, PUT } = serve({
+  client: inngest,
+  functions: [healthCheck],
+});
