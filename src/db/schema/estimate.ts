@@ -16,6 +16,19 @@ export const ESTIMATE_STATUSES = ["draft", "review", "approved"] as const;
 export type EstimateStatus = (typeof ESTIMATE_STATUSES)[number];
 
 /**
+ * `estimate.draft_status` — the AI drafting pipeline's lifecycle (T037,
+ * group-H-brief.md binding decision 1): `none` (never requested, the
+ * default) -> `queued` (domain call accepted a "Draft with AI" request,
+ * before the Inngest event is even sent) -> `drafting` (the pipeline is
+ * running) -> `ready` | `failed`. Independent of `estimate.status` — a
+ * draft can be requested/fail/retry any number of times while the estimate
+ * itself stays in `draft` status throughout (FR-009: the manual builder
+ * keeps working regardless of this column's value).
+ */
+export const ESTIMATE_DRAFT_STATUSES = ["none", "queued", "drafting", "ready", "failed"] as const;
+export type EstimateDraftStatus = (typeof ESTIMATE_DRAFT_STATUSES)[number];
+
+/**
  * data-model.md "estimate" (versioned within property via `revision`;
  * soft-delete). Deliberately carries NO stored totals columns — totals are
  * ALWAYS computed from `estimate_line` rows by
@@ -39,11 +52,19 @@ export const estimate = tenantTable(
     status: text("status", { enum: ESTIMATE_STATUSES }).notNull().default("draft"),
     /** Copied from `company.tax_rate_bps` at creation time (data-model.md). */
     taxRateBps: integer("tax_rate_bps").notNull().default(0),
+    /** AI drafting pipeline lifecycle (T037) — see `ESTIMATE_DRAFT_STATUSES`. */
+    draftStatus: text("draft_status", { enum: ESTIMATE_DRAFT_STATUSES }).notNull().default("none"),
+    /** Human-readable failure reason, set alongside `draft_status = 'failed'`; cleared on the next successful draft/queue. */
+    draftError: text("draft_error"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
     check("estimate_job_type_check", sql`${t.jobType} in ('replacement', 'repair')`),
     check("estimate_status_check", sql`${t.status} in ('draft', 'review', 'approved')`),
+    check(
+      "estimate_draft_status_check",
+      sql`${t.draftStatus} in ('none', 'queued', 'drafting', 'ready', 'failed')`,
+    ),
   ],
 );
 
