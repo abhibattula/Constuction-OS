@@ -43,6 +43,7 @@ describe("hasIntegration", () => {
     expect(hasIntegration("anthropic", empty)).toBe(false);
     expect(hasIntegration("r2", empty)).toBe(false);
     expect(hasIntegration("googleMaps", empty)).toBe(false);
+    expect(hasIntegration("resend", empty)).toBe(false);
     expect(hasIntegration("inngest", empty)).toBe(false);
     expect(hasIntegration("sentry", empty)).toBe(false);
     expect(hasIntegration("posthog", empty)).toBe(false);
@@ -75,6 +76,11 @@ describe("hasIntegration", () => {
   it("is true for anthropic once the API key is present", () => {
     const complete = parseEnv({ ANTHROPIC_API_KEY: "sk-ant-x" });
     expect(hasIntegration("anthropic", complete)).toBe(true);
+  });
+
+  it("is true for resend once RESEND_API_KEY is present", () => {
+    const complete = parseEnv({ RESEND_API_KEY: "re_x" });
+    expect(hasIntegration("resend", complete)).toBe(true);
   });
 
   it("is true for sentry once SENTRY_DSN is present", () => {

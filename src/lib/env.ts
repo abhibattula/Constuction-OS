@@ -63,6 +63,9 @@ export const envSchema = z.object({
   // --- Google Maps (geocoding) ---------------------------------------------
   GOOGLE_MAPS_KEY: z.string().optional(),
 
+  // --- Resend (transactional email — notification fallback) ----------------
+  RESEND_API_KEY: z.string().optional(),
+
   // --- Inngest (background jobs) -------------------------------------------
   INNGEST_EVENT_KEY: z.string().optional(),
   INNGEST_SIGNING_KEY: z.string().optional(),
@@ -123,6 +126,7 @@ export type IntegrationName =
   | "anthropic"
   | "r2"
   | "googleMaps"
+  | "resend"
   | "inngest"
   | "sentry"
   | "posthog";
@@ -139,6 +143,7 @@ const integrationChecks: Record<IntegrationName, (e: Env) => boolean> = {
   r2: (e) =>
     Boolean(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET_NAME),
   googleMaps: (e) => Boolean(e.GOOGLE_MAPS_KEY),
+  resend: (e) => Boolean(e.RESEND_API_KEY),
   inngest: (e) => Boolean(e.INNGEST_EVENT_KEY && e.INNGEST_SIGNING_KEY),
   sentry: (e) => Boolean(e.SENTRY_DSN),
   posthog: (e) => Boolean(e.POSTHOG_API_KEY),

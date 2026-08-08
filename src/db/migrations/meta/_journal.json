@@ -71,6 +71,13 @@
       "when": 1786210841925,
       "tag": "0009_webhook-events-enqueued-at",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1786212144119,
+      "tag": "0010_notification",
+      "breakpoints": true
     }
   ]
 }
