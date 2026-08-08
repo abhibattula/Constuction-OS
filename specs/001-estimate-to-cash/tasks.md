@@ -21,16 +21,16 @@ independently testable increment.
 
 **Purpose**: Project initialization, toolchain, CI, external accounts
 
-- [ ] T001 Scaffold Next.js 15 + TypeScript app with repo layout per plan.md (src/app, src/modules, src/db, src/integrations, src/jobs, src/lib, e2e/, evals/), pnpm workspace files
-- [ ] T002 [P] Configure ESLint + Prettier + strict tsconfig; `pnpm lint`/`pnpm typecheck` scripts
-- [ ] T003 [P] Vitest setup with first smoke test in vitest.config.ts, src/lib/env.test.ts
-- [ ] T004 [P] Playwright setup with baseline fixture in e2e/playwright.config.ts
-- [ ] T005 CI pipeline in .github/workflows/ci.yml: typecheck, lint, unit, e2e, evals, migrations-apply-on-Neon-branch
-- [ ] T006 [P] Zod-validated env module in src/lib/env.ts + .env.example (all variables from quickstart.md)
-- [ ] T007 [P] Sentry + PostHog wiring in src/lib/observability.ts (errors, traces) with named SC funnels: `sc001_address_to_proposal` (property created → proposal approved), `sc003_homeowner_completion` (share viewed → deposit succeeded), `sc008_payment_dead_end` (failed → no retry within 7d)
-- [ ] T008 Provision external services (test mode) and record setup in docs/ops/services.md: Neon, Vercel, R2, Inngest, Clerk, Stripe, Dropbox Sign, Twilio, Anthropic, Google Maps — no secrets committed
-- [ ] T009 Start Twilio A2P 10DLC brand + campaign registration (weeks-long external lead time); track status in docs/ops/10dlc.md
-- [ ] T010 [P] shadcn/ui + Tailwind init with placeholder tokens in src/app/globals.css, components.json (visual world re-skins later — see T073)
+- [X] T001 Scaffold Next.js 15 + TypeScript app with repo layout per plan.md (src/app, src/modules, src/db, src/integrations, src/jobs, src/lib, e2e/, evals/), pnpm workspace files
+- [X] T002 [P] Configure ESLint + Prettier + strict tsconfig; `pnpm lint`/`pnpm typecheck` scripts
+- [X] T003 [P] Vitest setup with first smoke test in vitest.config.ts, src/lib/env.test.ts
+- [X] T004 [P] Playwright setup with baseline fixture in e2e/playwright.config.ts
+- [X] T005 CI pipeline in .github/workflows/ci.yml: typecheck, lint, unit, e2e, evals, migrations-apply-on-Neon-branch
+- [X] T006 [P] Zod-validated env module in src/lib/env.ts + .env.example (all variables from quickstart.md)
+- [X] T007 [P] Sentry + PostHog wiring in src/lib/observability.ts (errors, traces) with named SC funnels: `sc001_address_to_proposal` (property created → proposal approved), `sc003_homeowner_completion` (share viewed → deposit succeeded), `sc008_payment_dead_end` (failed → no retry within 7d)
+- [X] T008 Provision external services (test mode) and record setup in docs/ops/services.md: Neon, Vercel, R2, Inngest, Clerk, Stripe, Dropbox Sign, Twilio, Anthropic, Google Maps — no secrets committed (runbook written; account creation = founder action, tracked PENDING)
+- [X] T009 Start Twilio A2P 10DLC brand + campaign registration (weeks-long external lead time); track status in docs/ops/10dlc.md (runbook + tracker written; registration = founder action, tracked PENDING)
+- [X] T010 [P] shadcn/ui + Tailwind init with placeholder tokens in src/app/globals.css, components.json (visual world re-skins later — see T073)
 
 ---
 
