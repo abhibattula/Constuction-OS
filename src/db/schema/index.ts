@@ -1,0 +1,9 @@
+/**
+ * Drizzle schema barrel — drizzle.config.ts points drizzle-kit at this file,
+ * and src/db/index.ts passes it to the drizzle client for typed queries.
+ * Every new table module must be re-exported here to be migrated.
+ */
+export * from "./roles";
+export * from "./company";
+export * from "./tenant";
+export * from "./user";

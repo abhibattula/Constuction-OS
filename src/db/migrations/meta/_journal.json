@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1786178266472,
+      "tag": "0000_app-role",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1786178413969,
+      "tag": "0001_tenancy-auth-core",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1786178415440,
+      "tag": "0002_app-role-grants",
+      "breakpoints": true
+    }
+  ]
+}
