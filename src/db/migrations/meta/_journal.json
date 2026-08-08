@@ -99,6 +99,20 @@
       "when": 1786221751126,
       "tag": "0013_estimate-draft-status",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1786225845330,
+      "tag": "0014_proposal-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1786225846500,
+      "tag": "0015_proposal-event-append-only",
+      "breakpoints": true
     }
   ]
 }

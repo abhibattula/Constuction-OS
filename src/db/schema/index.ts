@@ -16,6 +16,7 @@ export * from "./messaging";
 export * from "./measurement";
 export * from "./pricebook";
 export * from "./estimate";
+export * from "./proposal";
 export * from "./ai";
 export * from "./webhook-events";
 export * from "./notification";
