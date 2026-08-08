@@ -21,15 +21,41 @@
  *     for free on every push (package.json `evals` script), and also runs
  *     inside `pnpm test` via evals/runner.test.ts so goldens can't rot
  *     silently between the (secret-gated) CI evals job's runs.
- *   - `ai`: reserved for T037's AI-drafting pipeline. Not implemented yet —
- *     prints a message and exits 0 regardless of whether
- *     ANTHROPIC_API_KEY is configured, so wiring this mode into CI now
- *     doesn't hard-fail before T037 lands.
+ *   - `ai`: for each golden case, builds a price book catalog + assemblies
+ *     from the case's OWN JSON (no database), calls the real Claude model
+ *     with the SAME prompt src/modules/ai/draft-estimate.ts builds
+ *     (src/modules/ai/prompts/estimate.ts — a pure module, safe to import
+ *     here), and scores the proposed lines with the exact same
+ *     `scoreActualLines` logic the deterministic mode uses. Requires
+ *     `ANTHROPIC_API_KEY`; without it, prints a message and exits 0 (CI-safe
+ *     — see `resolveMode`'s caller in `main`).
+ *
+ *     Deliberately does NOT call src/modules/ai/draft-estimate.ts's
+ *     `draftEstimateLines` (the governed, `aiCall`-gateway path the real
+ *     product pipeline uses) — that module (transitively, via
+ *     src/modules/ai/client.ts) carries `import "server-only"`, and the
+ *     real `server-only` npm package THROWS UNCONDITIONALLY when resolved
+ *     outside Next's webpack "react-server" condition, which plain `tsx`
+ *     never sets (verified empirically; only Next's bundler maps it to a
+ *     no-op). That is the same reason this file avoids src/db/client.ts,
+ *     src/db/tenancy.ts, and src/lib/env.ts (see below) — it now also rules
+ *     out anything that imports the AI gateway. This mode therefore makes
+ *     its own, UNGOVERNED model call (no `ai_event` row — there is no
+ *     company/session for one to belong to) purely for offline model-
+ *     quality measurement; it is not, and must never become, a path real
+ *     product estimate data flows through.
  */
 import { readFile, readdir } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { join } from "node:path";
+import Anthropic from "@anthropic-ai/sdk";
 import { z } from "zod";
+import {
+  buildEstimateDraftPrompt,
+  estimateDraftOutputSchema,
+  type EstimateDraftAssembly,
+  type EstimateDraftCatalogItem,
+} from "../src/modules/ai/prompts/estimate";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "../src/modules/pricebook/formula";
 
 const GOLDEN_DIR = fileURLToPath(new URL("./golden", import.meta.url));
@@ -97,7 +123,7 @@ export type GoldenCase = z.infer<typeof goldenCaseSchema>;
 
 // --- Scoring -------------------------------------------------------------------
 
-interface ActualLine {
+export interface ActualLine {
   description: string;
   price_book_item_ref: string;
   quantity: number;
@@ -136,44 +162,55 @@ export interface EvalCaseResult {
   details: string[];
 }
 
-function scoreCase(goldenCase: GoldenCase): EvalCaseResult {
+/**
+ * Score a set of ALREADY-BUILT actual lines against a golden case's
+ * `expected_estimate` — every expected `price_book_item_ref` must be
+ * present within tolerance, and no actual line may reference a ref the
+ * case didn't expect. Pure and mode-agnostic: the deterministic mode below
+ * builds `actualLines` via `evaluateFormula`; `runAiEvals` builds them from
+ * the model's proposed lines — both score through this ONE function so
+ * "pass" means the same thing in either mode.
+ */
+export function scoreActualLines(goldenCase: GoldenCase, actualLines: ActualLine[]): EvalCaseResult {
   const details: string[] = [];
   let passed = true;
 
-  try {
-    const actualLines = buildActualLines(goldenCase);
-    const actualByRef = new Map(actualLines.map((line) => [line.price_book_item_ref, line]));
-    const expectedRefs = new Set(goldenCase.expected_estimate.lines.map((line) => line.price_book_item_ref));
-    const tolerancePct = goldenCase.expected_estimate.tolerance.quantity_pct;
+  const actualByRef = new Map(actualLines.map((line) => [line.price_book_item_ref, line]));
+  const expectedRefs = new Set(goldenCase.expected_estimate.lines.map((line) => line.price_book_item_ref));
+  const tolerancePct = goldenCase.expected_estimate.tolerance.quantity_pct;
 
-    for (const expected of goldenCase.expected_estimate.lines) {
-      const actual = actualByRef.get(expected.price_book_item_ref);
-      if (!actual) {
-        passed = false;
-        details.push(`missing expected line "${expected.price_book_item_ref}" (${expected.description})`);
-        continue;
-      }
-      if (!withinTolerance(actual.quantity, expected.quantity, tolerancePct)) {
-        passed = false;
-        details.push(
-          `quantity out of tolerance for "${expected.price_book_item_ref}": expected ${expected.quantity}, got ${actual.quantity} (tolerance ${tolerancePct}%)`,
-        );
-      }
+  for (const expected of goldenCase.expected_estimate.lines) {
+    const actual = actualByRef.get(expected.price_book_item_ref);
+    if (!actual) {
+      passed = false;
+      details.push(`missing expected line "${expected.price_book_item_ref}" (${expected.description})`);
+      continue;
     }
+    if (!withinTolerance(actual.quantity, expected.quantity, tolerancePct)) {
+      passed = false;
+      details.push(
+        `quantity out of tolerance for "${expected.price_book_item_ref}": expected ${expected.quantity}, got ${actual.quantity} (tolerance ${tolerancePct}%)`,
+      );
+    }
+  }
 
-    for (const actual of actualLines) {
-      if (!expectedRefs.has(actual.price_book_item_ref)) {
-        passed = false;
-        details.push(`unexpected extra line "${actual.price_book_item_ref}" (${actual.description}), quantity ${actual.quantity}`);
-      }
+  for (const actual of actualLines) {
+    if (!expectedRefs.has(actual.price_book_item_ref)) {
+      passed = false;
+      details.push(`unexpected extra line "${actual.price_book_item_ref}" (${actual.description}), quantity ${actual.quantity}`);
     }
-  } catch (error) {
-    passed = false;
-    const message = error instanceof FormulaError || error instanceof Error ? error.message : String(error);
-    details.push(`error: ${message}`);
   }
 
   return { id: goldenCase.id, passed, details };
+}
+
+function scoreCase(goldenCase: GoldenCase): EvalCaseResult {
+  try {
+    return scoreActualLines(goldenCase, buildActualLines(goldenCase));
+  } catch (error) {
+    const message = error instanceof FormulaError || error instanceof Error ? error.message : String(error);
+    return { id: goldenCase.id, passed: false, details: [`error: ${message}`] };
+  }
 }
 
 // --- Loading + running -----------------------------------------------------------
@@ -210,6 +247,116 @@ export async function runDeterministicEvals(goldenDir: string = GOLDEN_DIR): Pro
   return { total: results.length, passed, failed: results.length - passed, results };
 }
 
+const AI_EVAL_MODEL = "claude-opus-5";
+
+/** Build one golden case's `price_book`/`assemblies` into the shapes src/modules/ai/prompts/estimate.ts's prompt builder expects. */
+function buildAiEvalContext(goldenCase: GoldenCase): { catalog: EstimateDraftCatalogItem[]; assemblies: EstimateDraftAssembly[] } {
+  const catalog: EstimateDraftCatalogItem[] = goldenCase.price_book.map((item) => ({
+    id: item.id,
+    name: item.name,
+    kind: item.kind,
+    unit: item.unit,
+    cost: item.unit_cost_cents,
+  }));
+  const assemblies: EstimateDraftAssembly[] = goldenCase.assemblies.map((asm) => ({
+    id: asm.id,
+    name: asm.name,
+    jobType: asm.job_type,
+    items: asm.items.map((item) => ({
+      priceBookItemId: item.price_book_item_id,
+      quantityFormula: item.quantity_formula,
+      note: item.note ?? null,
+    })),
+  }));
+  return { catalog, assemblies };
+}
+
+/**
+ * Call the real Claude model for one golden case (see this file's top
+ * docstring for why this is an UNGOVERNED call, not `draftEstimateLines`)
+ * and score its proposed lines. Never throws — any failure (network,
+ * malformed output, schema mismatch) becomes a failed `EvalCaseResult`,
+ * same as a deterministic-mode formula error.
+ */
+async function scoreCaseWithAi(goldenCase: GoldenCase, apiKey: string): Promise<EvalCaseResult> {
+  try {
+    const { catalog, assemblies } = buildAiEvalContext(goldenCase);
+    const { system, contentBlocks } = buildEstimateDraftPrompt({
+      jobType: "replacement",
+      measurement: goldenCase.measurement,
+      catalog,
+      assemblies,
+    });
+
+    const client = new Anthropic({ apiKey });
+    const message = await client.messages.create({
+      model: AI_EVAL_MODEL,
+      max_tokens: 4096,
+      system,
+      messages: [
+        {
+          role: "user",
+          content: contentBlocks.map((block) => ({
+            type: "text" as const,
+            text: block.text,
+            ...(block.cacheControl ? { cache_control: { type: "ephemeral" as const } } : {}),
+          })),
+        },
+      ],
+    });
+
+    const textBlock = message.content.find(
+      (block): block is Extract<typeof block, { type: "text" }> => block.type === "text",
+    );
+    if (!textBlock) {
+      return { id: goldenCase.id, passed: false, details: ["error: model response contained no text content block"] };
+    }
+
+    const output = estimateDraftOutputSchema.parse(JSON.parse(textBlock.text));
+    const priceBookById = new Map(goldenCase.price_book.map((item) => [item.id, item]));
+    const actualLines: ActualLine[] = output.lines.map((line) => {
+      const priced = priceBookById.get(line.price_book_item_id);
+      // Unknown to this case's catalog (the model hallucinated an id) maps
+      // to a ref that can never be in `expected_estimate` — scoreActualLines
+      // correctly reports that as an "unexpected extra line", exactly the
+      // outcome we want to catch.
+      return {
+        description: priced?.name ?? line.price_book_item_id,
+        price_book_item_ref: line.price_book_item_id,
+        quantity: line.quantity,
+        unit: priced?.unit ?? "unknown",
+      };
+    });
+
+    return scoreActualLines(goldenCase, actualLines);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return { id: goldenCase.id, passed: false, details: [`error: ${message}`] };
+  }
+}
+
+/**
+ * Run the `ai` eval mode: `null` when `ANTHROPIC_API_KEY` is absent (the
+ * CI-safe skip — checked via `process.env` directly, NOT
+ * src/lib/env.ts, which is `server-only`-gated and would throw under plain
+ * `tsx`; see this file's top docstring), otherwise a real summary scored
+ * against the live model.
+ */
+export async function runAiEvals(goldenDir: string = GOLDEN_DIR): Promise<EvalSummary | null> {
+  const apiKey = process.env.ANTHROPIC_API_KEY;
+  if (!apiKey) {
+    return null;
+  }
+
+  const cases = await loadGoldenCases(goldenDir);
+  const results: EvalCaseResult[] = [];
+  for (const goldenCase of cases) {
+    results.push(await scoreCaseWithAi(goldenCase, apiKey));
+  }
+  const passed = results.filter((result) => result.passed).length;
+  return { total: results.length, passed, failed: results.length - passed, results };
+}
+
 function printSummary(summary: EvalSummary): void {
   for (const result of summary.results) {
     console.log(`${result.passed ? "PASS" : "FAIL"}  ${result.id}`);
@@ -230,9 +377,15 @@ async function main(): Promise<void> {
   const mode = resolveMode();
 
   if (mode === "ai") {
-    // Reserved for T037's AI-drafting pipeline (group-F-brief.md binding
-    // decision 4). Always exits 0 for now — this is not yet a real gate.
-    console.log("ai mode pending T037");
+    const summary = await runAiEvals();
+    if (!summary) {
+      console.log("ai mode: ANTHROPIC_API_KEY not set — skipping (CI-safe).");
+      return;
+    }
+    printSummary(summary);
+    if (summary.failed > 0) {
+      process.exitCode = 1;
+    }
     return;
   }
 

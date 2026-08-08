@@ -14,7 +14,19 @@
  * `pnpm evals` with a key configured.
  */
 import { describe, expect, it } from "vitest";
-import { runDeterministicEvals } from "./runner";
+import { runAiEvals, runDeterministicEvals } from "./runner";
+
+describe("eval harness: ai mode (T037 — completes the T027 reservation)", () => {
+  it("returns null (CI-safe skip) when ANTHROPIC_API_KEY is not set", async () => {
+    const saved = process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      await expect(runAiEvals()).resolves.toBeNull();
+    } finally {
+      if (saved !== undefined) process.env.ANTHROPIC_API_KEY = saved;
+    }
+  });
+});
 
 describe("eval harness: deterministic mode", () => {
   it("scores every golden case, and all of them pass", async () => {

@@ -33,7 +33,7 @@ pnpm evals
 tsx evals/runner.ts
 ```
 
-### `ai` (reserved for T037)
+### `ai`
 
 ```sh
 tsx evals/runner.ts --mode=ai
@@ -41,11 +41,29 @@ tsx evals/runner.ts --mode=ai
 EVAL_MODE=ai tsx evals/runner.ts
 ```
 
-Not implemented yet — prints `ai mode pending T037` and exits `0`
-regardless of whether `ANTHROPIC_API_KEY` is configured. Once T037 lands
-the AI-drafting pipeline, this mode will score the pipeline's actual
-Claude-drafted lines against the same golden set (requiring
-`ANTHROPIC_API_KEY`, skipped cleanly without it).
+For each golden case: build a price book catalog + assemblies from the
+case's own JSON (no database), call the real Claude model with the SAME
+prompt the estimate-drafting pipeline builds
+(`src/modules/ai/prompts/estimate.ts`), and score the proposed lines with
+the exact same tolerance/match logic (`scoreActualLines`) the
+deterministic mode uses. **Requires `ANTHROPIC_API_KEY`** — without it,
+prints a message and exits `0` (CI-safe; the always-on `checks` job and a
+plain `pnpm evals` never set `ANTHROPIC_API_KEY`, so this mode never runs
+there today).
+
+This mode deliberately does **not** call
+`src/modules/ai/draft-estimate.ts`'s `draftEstimateLines` — the governed
+path the real product pipeline (`src/jobs/estimate-draft.ts`) uses, which
+goes through the `aiCall` gateway (`ai_event` write, etc.). That module is
+`server-only`-gated, and the real `server-only` npm package throws
+unconditionally when resolved outside Next's webpack "react-server"
+condition — which plain `tsx` never sets. So this mode makes its own,
+UNGOVERNED model call purely for offline model-quality measurement (no
+`ai_event` row — there is no company/session for one to belong to); it is
+not, and must never become, a path real product estimate data flows
+through. It does reuse the real prompt-building logic
+(`buildEstimateDraftPrompt`), which lives in a deliberately dependency-free
+module for exactly this reason — see that file's docstring.
 
 ## Golden case shape
 
