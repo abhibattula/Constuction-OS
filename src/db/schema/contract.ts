@@ -1,0 +1,100 @@
+import { sql } from "drizzle-orm";
+import { check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { proposal, PROPOSAL_OPTION_TIERS, type ProposalOptionTier } from "./proposal";
+import { tenantTable } from "./tenant";
+
+/**
+ * data-model.md groups `contract` and `signature_record` in one section
+ * ("### contract / signature_record (immutable once signed)") and
+ * group-J-brief.md's file list (`src/db/schema/{proposal-events,contract,
+ * payment}.ts`) has no separate file for `signature_record` — it lives here,
+ * next to the table it is 1:1 with. `proposal_event` already exists in
+ * `./proposal.ts` (Group I) and needed no new file (its CHECK list already
+ * covers the full data-model.md vocabulary — see that file's docstring).
+ */
+
+export { PROPOSAL_OPTION_TIERS };
+export type { ProposalOptionTier };
+
+/**
+ * data-model.md "contract": binds a signed proposal version + selected
+ * option to a fixed price/deposit and (once signing lands, T049) a rendered
+ * document. `proposal_id` is UNIQUE — "contract binds to the exact proposal
+ * version + option; post-signature edits require a new proposal version
+ * (never mutation)" (data-model.md), so a new contract for a re-versioned
+ * proposal always targets the NEW proposal row's id, never updates this one.
+ *
+ * IMMUTABLE ONCE SIGNED (data-model.md; group-J-brief.md binding decision
+ * 3): while no `signature_record` exists yet for this contract, ordinary
+ * UPDATEs are allowed (e.g. `document_url`/`sign_provider_ref` filling in as
+ * the e-sign flow progresses, T049). The MOMENT a `signature_record` row
+ * exists for it, further UPDATEs are refused — enforced at the DATABASE
+ * layer by a trigger (migration `0018_contract-immutable-after-signature.sql`,
+ * same two-layer append-only pattern as `audit_log`/`proposal_event`, but
+ * CONDITIONAL rather than unconditional): the trigger raises only when a
+ * matching `signature_record` row is found, so pre-signature updates keep
+ * working. DELETE is unconditionally revoked/blocked — a contract, signed or
+ * not, is never deleted. See src/db/schema/contract.test.ts.
+ */
+export const contract = tenantTable(
+  "contract",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    proposalId: uuid("proposal_id")
+      .notNull()
+      .unique()
+      .references(() => proposal.id),
+    selectedOptionTier: text("selected_option_tier", { enum: PROPOSAL_OPTION_TIERS }).notNull(),
+    contractPriceCents: integer("contract_price_cents").notNull(),
+    depositDueCents: integer("deposit_due_cents").notNull(),
+    /** Rendered, version-bound document (R2 URL) — filled in once T049's document render completes. */
+    documentUrl: text("document_url"),
+    /** Dropbox Sign's own reference for the signature request (T049) — e.g. `signature_request_id`. */
+    signProviderRef: text("sign_provider_ref"),
+  },
+  (t) => [
+    check("contract_selected_option_tier_check", sql`${t.selectedOptionTier} in ('good', 'better', 'best')`),
+  ],
+);
+
+/** `signature_record.verification_mode` — data-model.md; mirrors `company.sign_verification_mode`. `stub` is recorded per FR-013a whenever it was actually used (audit-flagged, never silently indistinguishable from a real OTP verification). */
+export const SIGNATURE_VERIFICATION_MODES = ["stub", "otp_sms", "otp_email"] as const;
+export type SignatureVerificationMode = (typeof SIGNATURE_VERIFICATION_MODES)[number];
+
+/**
+ * data-model.md "signature_record": one row per signed contract (`contract_id`
+ * UNIQUE — a contract is signed at most once; a re-sign after a homeowner
+ * decline/expiry always happens on a NEW contract row for a re-versioned
+ * proposal, never a second signature_record on this one). APPEND-ONLY at the
+ * database layer (migration `0018_...`, same pattern as `audit_log`/
+ * `proposal_event`: `REVOKE UPDATE, DELETE` + an unconditionally-raising
+ * trigger) — a signature, once recorded, is never edited or removed.
+ *
+ * `document_hash` binds this record to the EXACT document version that was
+ * signed (data-model.md), so a later dispute can prove which bytes the
+ * homeowner actually saw and signed, independent of whatever
+ * `contract.document_url` currently points at.
+ */
+export const signatureRecord = tenantTable(
+  "signature_record",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    contractId: uuid("contract_id")
+      .notNull()
+      .unique()
+      .references(() => contract.id),
+    signerName: text("signer_name").notNull(),
+    signerContact: text("signer_contact").notNull(),
+    signedAt: timestamp("signed_at", { withTimezone: true }).notNull(),
+    verificationMode: text("verification_mode", { enum: SIGNATURE_VERIFICATION_MODES }).notNull(),
+    /** Dropbox Sign's own audit-trail reference for this signature event (T049) — e.g. the event id from the `signature_request_signed` callback. */
+    providerAuditRef: text("provider_audit_ref"),
+    documentHash: text("document_hash").notNull(),
+  },
+  (t) => [
+    check(
+      "signature_record_verification_mode_check",
+      sql`${t.verificationMode} in ('stub', 'otp_sms', 'otp_email')`,
+    ),
+  ],
+);

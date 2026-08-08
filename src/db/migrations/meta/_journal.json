@@ -120,6 +120,20 @@
       "when": 1786229040390,
       "tag": "0016_proposal-live-unique-index",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1786231590659,
+      "tag": "0017_contract-signature-payment-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1786231591000,
+      "tag": "0018_contract-immutable-after-signature",
+      "breakpoints": true
     }
   ]
 }
