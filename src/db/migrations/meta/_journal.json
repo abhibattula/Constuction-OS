@@ -43,6 +43,13 @@
       "when": 1786208147115,
       "tag": "0005_spine-schema",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1786208237529,
+      "tag": "0006_ai-governance",
+      "breakpoints": true
     }
   ]
 }

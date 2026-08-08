@@ -12,3 +12,4 @@ export * from "./customer";
 export * from "./property";
 export * from "./lead";
 export * from "./messaging";
+export * from "./ai";
