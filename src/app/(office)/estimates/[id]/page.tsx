@@ -15,6 +15,7 @@ import {
   deleteLineAction,
   insertAssemblyAction,
   newRevisionAction,
+  requestAiDraftAction,
   submitForReviewAction,
   updateLineAction,
 } from "./actions";
@@ -111,6 +112,12 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
   const taxNotConfigured = companyRow?.taxRateBps == null;
 
+  // Mirrors requestAiDraft's own guard (group-H-brief.md binding decision 1)
+  // — this is only the UI's "should I show the button" reflection of that
+  // rule; requestAiDraft enforces it server-side regardless.
+  const draftInFlight = estimate.draftStatus === "queued" || estimate.draftStatus === "drafting";
+  const canRequestAiDraft = estimate.jobType === "replacement" && Boolean(estimate.measurementReportId) && !isLocked && !draftInFlight;
+
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-1">
@@ -125,8 +132,31 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
             Estimate &middot; {estimate.jobType} &middot; revision {estimate.revision}
           </h1>
           <span className="rounded-default bg-muted px-2 py-0.5 text-xs font-medium capitalize">{estimate.status}</span>
+          {estimate.draftStatus !== "none" && (
+            <Link
+              href={`/estimates/${estimate.id}/review`}
+              className="rounded-default bg-muted px-2 py-0.5 text-xs font-medium capitalize underline underline-offset-2"
+            >
+              AI draft: {estimate.draftStatus}
+            </Link>
+          )}
         </div>
       </header>
+
+      {canRequestAiDraft && (
+        <form action={requestAiDraftAction} className="flex flex-wrap items-center gap-3 rounded-default border border-accent/40 bg-accent/5 p-4">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-sm font-medium">Draft this estimate with AI</span>
+            <span className="text-xs text-foreground/70">
+              Proposes line items from the linked measurement and your price book. Every line lands unreviewed — you verify each one before it counts.
+            </span>
+          </div>
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+            Draft with AI
+          </button>
+        </form>
+      )}
 
       {error && (
         <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
