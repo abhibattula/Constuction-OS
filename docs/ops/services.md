@@ -1,0 +1,65 @@
+# External services setup runbook
+
+Status legend: **PENDING — founder action** (nothing below has been provisioned yet; this repo
+contains no live accounts or keys). This is a runbook, not a status report of completed work —
+an agent cannot create third-party accounts, so every row below is work for the founder.
+
+**No secrets are committed anywhere in this repo.** Every variable listed below lives only in
+`.env.local` (git-ignored) locally, and in each hosting/CI provider's own secret store in
+deployed environments (Vercel project env vars, GitHub Actions repo/environment secrets). The
+canonical list of variable names — including which are required together — is
+`.env.example` at the repo root; `src/lib/env.ts` (`hasIntegration()`) is the single source of
+truth for what "configured" means for each integration, and the app boots fine with all of them
+absent.
+
+Use **test/sandbox mode** for every service during beta. Do not switch any service to live/
+production mode until the public-launch gate in `specs/001-estimate-to-cash/quickstart.md`
+("CI gates") is met.
+
+## How to fill `.env.local`
+
+```bash
+cp .env.example .env.local
+# then fill in only the groups you're actively working with — every group is optional
+```
+
+Never put real values in `.env.example` (it's committed). Real values go in `.env.local` only.
+
+---
+
+## Services
+
+| Service           | What to create                                                                                                                                                                                                                                                                                                               | Test vs live mode                                                                                                                                                                           | Env vars it fills                                                                                                                         | Dashboard                                         | Status                   |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------ |
+| **Neon**          | A Postgres 16 project for this app; enable the `pgvector` extension; note the pooled connection string. CI creates/destroys ephemeral branches per run once `NEON_API_KEY` + `NEON_PROJECT_ID` are set as repo secrets/vars (`.github/workflows/ci.yml` `migrations` job).                                                   | No separate test/live split — use branches (`main` for prod, ephemeral branches for CI/preview).                                                                                            | `DATABASE_URL` (app runtime); `NEON_API_KEY`, `NEON_PROJECT_ID` (CI/GitHub Actions secrets — not app runtime vars, not in `.env.example`) | https://console.neon.tech                         | PENDING — founder action |
+| **Vercel**        | A project linked to this repo; connect the GitHub repo for preview deployments per PR; set all env vars below as Vercel project environment variables (Preview + Production scoped separately, test-mode keys in Preview).                                                                                                   | Preview = test-mode integration keys; Production = live-mode, only after the public-launch gate.                                                                                            | None directly (it's the host — it consumes the same vars as `.env.local`, entered in the Vercel dashboard instead of a file)              | https://vercel.com/dashboard                      | PENDING — founder action |
+| **Cloudflare R2** | An R2 bucket for photos/documents/report PDFs; an API token scoped to that bucket (Account.R2). Enable public access or a custom domain per `R2_PUBLIC_URL` needs.                                                                                                                                                           | R2 has no test/live distinction — use a separate bucket per environment if isolation is wanted (e.g. `construction-os-dev`, `construction-os-prod`).                                        | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`, `R2_PUBLIC_URL`                                            | https://dash.cloudflare.com (R2 section)          | PENDING — founder action |
+| **Inngest**       | An Inngest app/account linked to `/api/inngest` (route lands in T017); run `pnpm inngest:dev` locally against the local dev server, no keys needed. Add production event/signing keys once deployed.                                                                                                                         | Local dev server needs no keys; cloud (staging/prod) needs the keys below.                                                                                                                  | `INNGEST_EVENT_KEY`, `INNGEST_SIGNING_KEY`                                                                                                | https://app.inngest.com                           | PENDING — founder action |
+| **Clerk**         | An application with **Organizations** enabled (company = org; roles Owner/Office, Sales mapped to org roles); invite-only — disable public sign-up per D3 (company creation is founder-provisioned, see `scripts/provision-company.ts` in T013).                                                                             | Clerk "Development" instance = test mode; "Production" instance = live mode, separate key pairs.                                                                                            | `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `CLERK_WEBHOOK_SECRET`                                                                       | https://dashboard.clerk.com                       | PENDING — founder action |
+| **Stripe**        | A Stripe account with **Connect** enabled, platform type "Standard" accounts (D5: contractors own their Stripe relationship; homeowner deposits are direct charges with a platform `application_fee`); a webhook endpoint for `/api/webhooks/stripe`; a separate Connect webhook endpoint/secret for Connect account events. | Use test-mode keys (`sk_test_...`) and the Stripe CLI (`stripe listen --forward-to localhost:3000/api/webhooks/stripe`) until public launch.                                                | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_CONNECT_CLIENT_ID`, `STRIPE_CONNECT_WEBHOOK_SECRET`                                 | https://dashboard.stripe.com                      | PENDING — founder action |
+| **Dropbox Sign**  | An API app for embedded signing (ESIGN/UETA audit trail); embedded signing enabled on the account/plan.                                                                                                                                                                                                                      | Dropbox Sign test mode flags requests so they don't count against paid quota/legal validity — use it until public launch.                                                                   | `DROPBOX_SIGN_API_KEY`, `DROPBOX_SIGN_CLIENT_ID`, `DROPBOX_SIGN_WEBHOOK_SECRET`                                                           | https://app.hellosign.com/home/myAccount#api      | PENDING — founder action |
+| **Twilio**        | A Twilio account, a Messaging Service, and A2P 10DLC brand + campaign registration (see `docs/ops/10dlc.md` — this is the long-lead-time item, start it in parallel with everything else, T009). Test credentials work for outbound to verified numbers before the campaign is approved.                                     | Use a Twilio trial/test number + verified-caller-ID restrictions until the A2P campaign is approved; do not send unregistered A2P traffic to real consumers.                                | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_MESSAGING_SERVICE_SID`                                                                 | https://console.twilio.com                        | PENDING — founder action |
+| **Anthropic**     | An Anthropic Console account + API key; note `claude-sonnet-5` (volume work) and `claude-opus-5` (estimate drafting reasoning) per D10 — no separate provisioning needed per model, one API key covers both.                                                                                                                 | No test/live split; API usage is billed from first call — use low-volume/dev workloads and the `evals/` golden set (T027) to control spend before default-enabling AI drafting per company. | `ANTHROPIC_API_KEY`                                                                                                                       | https://console.anthropic.com                     | PENDING — founder action |
+| **Google Maps**   | A Google Cloud project with the **Geocoding API** enabled; an API key restricted to that API (and to server IPs/referrers once deployed).                                                                                                                                                                                    | No test/live split; Google's free tier + budget alerts cover beta volume — set a budget alert.                                                                                              | `GOOGLE_MAPS_KEY`                                                                                                                         | https://console.cloud.google.com/google/maps-apis | PENDING — founder action |
+| **Sentry**        | A project (platform: Next.js) for error + trace capture; `src/lib/observability.ts` (T007) initializes it only when `SENTRY_DSN` is present, so it's safe to leave unset until this is provisioned.                                                                                                                          | Sentry has no test/live split — one DSN; keep a separate project per environment (dev/staging/prod) if isolation from noisy local errors is wanted.                                         | `SENTRY_DSN`                                                                                                                              | https://sentry.io                                 | PENDING — founder action |
+| **PostHog**       | A project for product analytics + the three named SC funnels (`sc001_address_to_proposal`, `sc003_homeowner_completion`, `sc008_payment_dead_end` — see `src/lib/observability.ts`); build the funnel definitions in the PostHog UI from the start/finish event names in `FUNNEL_EVENTS`.                                    | No test/live split; the free tier covers beta volume.                                                                                                                                       | `POSTHOG_API_KEY`, `POSTHOG_HOST` (defaults to `https://us.i.posthog.com` if unset — only override for EU-hosted or self-hosted PostHog)  | https://app.posthog.com                           | PENDING — founder action |
+
+---
+
+## Provisioning order (suggested)
+
+The app boots and every test/build/lint step passes with **zero** of these configured — nothing
+below is a blocker for continued development. Suggested order once the founder starts
+provisioning, driven by what unblocks the most work fastest:
+
+1. **Neon** + **Clerk** — unblock T011–T013 (data spine + auth), the foundational phase.
+2. **Twilio A2P 10DLC** — start immediately in parallel regardless of build order; it has a
+   multi-week external lead time (see `docs/ops/10dlc.md`).
+3. **Stripe**, **Dropbox Sign** — needed once the money-path stories (US1/US2) are built out.
+4. **R2**, **Google Maps**, **Anthropic** — needed for photo/document storage, address
+   geocoding, and AI estimate drafting respectively.
+5. **Inngest** — needed once background jobs (webhooks, AI pipeline, SMS) land (T017+).
+6. **Sentry**, **PostHog** — valuable from day one of a real deployment, but not blocking for
+   local development; wire up before the first Vercel preview goes to anyone outside the founder.
+7. **Vercel** — connect the repo whenever the founder is ready for a hosted preview; env vars
+   above get entered there, scoped Preview vs Production.

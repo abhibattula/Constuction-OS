@@ -44,6 +44,8 @@ describe("hasIntegration", () => {
     expect(hasIntegration("r2", empty)).toBe(false);
     expect(hasIntegration("googleMaps", empty)).toBe(false);
     expect(hasIntegration("inngest", empty)).toBe(false);
+    expect(hasIntegration("sentry", empty)).toBe(false);
+    expect(hasIntegration("posthog", empty)).toBe(false);
   });
 
   it("is true for database once DATABASE_URL is present", () => {
@@ -73,6 +75,17 @@ describe("hasIntegration", () => {
   it("is true for anthropic once the API key is present", () => {
     const complete = parseEnv({ ANTHROPIC_API_KEY: "sk-ant-x" });
     expect(hasIntegration("anthropic", complete)).toBe(true);
+  });
+
+  it("is true for sentry once SENTRY_DSN is present", () => {
+    const complete = parseEnv({ SENTRY_DSN: "https://key@o0.ingest.sentry.io/0" });
+    expect(hasIntegration("sentry", complete)).toBe(true);
+  });
+
+  it("is true for posthog once POSTHOG_API_KEY is present, and POSTHOG_HOST defaults", () => {
+    const complete = parseEnv({ POSTHOG_API_KEY: "phc_x" });
+    expect(hasIntegration("posthog", complete)).toBe(true);
+    expect(complete.POSTHOG_HOST).toBe("https://us.i.posthog.com");
   });
 
   it("defaults to checking the process-wide env singleton", () => {

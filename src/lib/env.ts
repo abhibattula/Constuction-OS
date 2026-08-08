@@ -60,6 +60,13 @@ export const envSchema = z.object({
   INNGEST_EVENT_KEY: z.string().optional(),
   INNGEST_SIGNING_KEY: z.string().optional(),
 
+  // --- Sentry (error + trace capture) ---------------------------------------
+  SENTRY_DSN: z.string().optional(),
+
+  // --- PostHog (product analytics + SC funnel measurement) ------------------
+  POSTHOG_API_KEY: z.string().optional(),
+  POSTHOG_HOST: z.string().default("https://us.i.posthog.com"),
+
   // --- Signing verification mode --------------------------------------------
   // "stub": OTP is always `0000`, flagged in the audit trail (beta default).
   // "live": real OTP delivery. Gate before public launch.
@@ -98,24 +105,25 @@ export type IntegrationName =
   | "anthropic"
   | "r2"
   | "googleMaps"
-  | "inngest";
+  | "inngest"
+  | "sentry"
+  | "posthog";
 
 const integrationChecks: Record<IntegrationName, (e: Env) => boolean> = {
   database: (e) => Boolean(e.DATABASE_URL),
   clerk: (e) => Boolean(e.CLERK_PUBLISHABLE_KEY && e.CLERK_SECRET_KEY),
   stripe: (e) => Boolean(e.STRIPE_SECRET_KEY && e.STRIPE_WEBHOOK_SECRET),
-  stripeConnect: (e) =>
-    Boolean(e.STRIPE_CONNECT_CLIENT_ID && e.STRIPE_CONNECT_WEBHOOK_SECRET),
+  stripeConnect: (e) => Boolean(e.STRIPE_CONNECT_CLIENT_ID && e.STRIPE_CONNECT_WEBHOOK_SECRET),
   twilio: (e) =>
     Boolean(e.TWILIO_ACCOUNT_SID && e.TWILIO_AUTH_TOKEN && e.TWILIO_MESSAGING_SERVICE_SID),
   dropboxSign: (e) => Boolean(e.DROPBOX_SIGN_API_KEY && e.DROPBOX_SIGN_CLIENT_ID),
   anthropic: (e) => Boolean(e.ANTHROPIC_API_KEY),
   r2: (e) =>
-    Boolean(
-      e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET_NAME,
-    ),
+    Boolean(e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET_NAME),
   googleMaps: (e) => Boolean(e.GOOGLE_MAPS_KEY),
   inngest: (e) => Boolean(e.INNGEST_EVENT_KEY && e.INNGEST_SIGNING_KEY),
+  sentry: (e) => Boolean(e.SENTRY_DSN),
+  posthog: (e) => Boolean(e.POSTHOG_API_KEY),
 };
 
 /**

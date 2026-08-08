@@ -1,0 +1,123 @@
+# Twilio A2P 10DLC registration runbook + status tracker
+
+**Status: PENDING — founder action.** A2P 10DLC (Application-to-Person, 10-Digit Long Code)
+brand + campaign registration is a compliance requirement to send SMS to US consumers at volume,
+and carrier review has a **weeks-long external lead time** (this is why T009 starts it during
+Phase 1 Setup, in parallel with everything else, rather than waiting until the SMS-sending code
+exists). Registration itself is founder business-development/compliance work — outside what an
+agent can do (it requires legal business identity, EIN, and carrier vetting) — so this document
+is the runbook + tracker, not a completed registration.
+
+Why this matters here: speed-to-lead SMS acknowledgment (FR-003) and homeowner reply threads
+(US3) both ride on SMS (research.md D6); unregistered/unverified A2P traffic gets filtered or
+blocked by carriers, and non-compliant messaging is a constitution-level release gate.
+
+## What "10DLC" means, in order
+
+1. **Brand registration** — register the company as a legal business entity with The Campaign
+   Registry (via Twilio). One brand per company (Construction OS as the platform operator).
+2. **Campaign registration** — register a _use case_ under that brand. Each campaign describes
+   what kind of messages will be sent and to whom.
+3. **Number assignment** — link Twilio phone number(s) / the Messaging Service to the approved
+   campaign. Only numbers linked to an approved campaign get standard A2P throughput; unlinked
+   numbers are heavily throttled/filtered by carriers.
+
+## Recommended campaign use case
+
+**Customer Care + Account Notifications** (a single platform-wide campaign covering the beta,
+per D6's "one platform campaign for the beta with per-company sender numbers"):
+
+- Lead acknowledgment texts ("Thanks for reaching out, [Company] will call you shortly")
+- Appointment/estimate status notifications
+- Homeowner reply threads (two-way conversation tied to a lead)
+- Proposal-ready / signature / payment status notifications
+
+This is **not** a marketing/promotional campaign — do not mix promotional blasts into this
+campaign; that requires separate registration and materially changes carrier review and
+throughput rules.
+
+## Steps (Twilio Console)
+
+1. Twilio Console → Messaging → Regulatory Compliance → **A2P 10DLC** → Register Brand.
+   - Requires: legal business name, EIN/Tax ID, business address, website, contact info.
+   - Twilio charges a one-time brand registration fee (billed to the Twilio account) plus a
+     recurring campaign vetting fee — see current Twilio pricing before starting.
+2. After brand approval → **Register Campaign** → use case "Customer Care" (or "Mixed" if
+   account notifications don't fit cleanly under Customer Care alone — pick the closest fit and
+   describe the notification use case explicitly in the campaign description).
+3. Provide **sample messages** for the campaign application, e.g.:
+   - `"Hi {name}, thanks for reaching out to {company} about your roof. We'll call you within
+15 minutes. Reply STOP to opt out."`
+   - `"{company}: your estimate is ready — view it here: {link}. Reply STOP to opt out."`
+4. Provide the **consent language** used on the lead capture form (below) as part of the
+   campaign application — carriers require proof of documented opt-in.
+5. Once the campaign is approved, link the Twilio Messaging Service (`TWILIO_MESSAGING_SERVICE_SID`)
+   used by the app to the approved campaign in the Twilio Console.
+6. Record the approved Brand ID, Campaign ID, and approval date in the status table below.
+
+## Expected timelines
+
+| Step               | Typical duration                                                                                         |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| Brand registration | Minutes to same-day (automated identity check against business registries)                               |
+| Campaign vetting   | **1–4 weeks** (manual carrier/aggregator review; can extend if the application is incomplete or flagged) |
+| Number linking     | Immediate once campaign is approved                                                                      |
+
+Total: budget **2–6 weeks** end to end. Start this the moment the company's legal entity
+details are finalized — do not wait for the SMS-sending code to exist first.
+
+## Consent language requirements for the lead capture form
+
+The lead form (and any other flow that collects a phone number for SMS) must show clear,
+unambiguous consent language **before or at the point of submission**, not buried in a separate
+terms page only. Required elements:
+
+- What the consumer is consenting to: receiving SMS from the company about their inquiry
+  (lead status, appointment, estimate, proposal, payment).
+- Message frequency disclosure (e.g., "message frequency varies").
+- **"Message and data rates may apply."**
+- **Opt-out instructions**: "Reply STOP to unsubscribe."
+- Link to a privacy policy and (recommended) terms of service.
+- Consent must **not** be a condition of purchase/service (a required unchecked checkbox that
+  blocks form submission if unchecked is fine; bundling consent into a single unrelated
+  "I agree to terms" checkbox without SMS-specific language is not).
+
+Suggested exact copy for the lead form (near the phone number field):
+
+> By submitting this form, you agree to receive SMS messages from {company} about your roofing
+> inquiry. Message and data rates may apply. Message frequency varies. Reply STOP to
+> unsubscribe, HELP for help. See our [Privacy Policy] and [Terms].
+
+This copy — or the copy actually shipped — must match what's submitted in the Twilio campaign
+application's consent/opt-in documentation; keep them in sync if either changes.
+
+## STOP / opt-out handling
+
+- Twilio's carrier-mandated keywords (STOP, STOPALL, UNSUBSCRIBE, CANCEL, END, QUIT) are handled
+  **natively by Twilio** at the carrier/platform level for a Messaging Service — Twilio
+  automatically suppresses future sends to a number that has replied STOP, independent of
+  application code.
+- The application must still: (a) reflect the opt-out status against the lead/conversation
+  record so office/sales users see it in the UI (don't silently keep trying other channels as a
+  workaround), (b) handle the carrier-mandated auto-reply for HELP, and (c) never re-subscribe a
+  number without fresh explicit consent (e.g. a new inbound message that isn't a START/UNSTOP
+  keyword does not itself constitute re-consent).
+- This becomes a concrete implementation task once the messaging module lands (see
+  `src/db/schema/{customer,property,lead,messaging,company}.ts`, T015, and the Twilio webhook
+  skeleton, T018) — this document is the compliance requirement it must satisfy, not the
+  implementation itself.
+
+## Status tracker
+
+| Item                                                                   | Status                   | Date | Notes                                                    |
+| ---------------------------------------------------------------------- | ------------------------ | ---- | -------------------------------------------------------- |
+| Legal business entity details finalized                                | PENDING — founder action | —    | Needed before brand registration can start               |
+| Brand registration submitted                                           | PENDING — founder action | —    |                                                          |
+| Brand registration approved                                            | PENDING — founder action | —    |                                                          |
+| Campaign application submitted (Customer Care + Account Notifications) | PENDING — founder action | —    | Include sample messages + consent language from this doc |
+| Campaign approved                                                      | PENDING — founder action | —    |                                                          |
+| `TWILIO_MESSAGING_SERVICE_SID` linked to approved campaign             | PENDING — founder action | —    |                                                          |
+| Lead form consent copy matches campaign application                    | PENDING — founder action | —    | Re-verify whenever either changes                        |
+
+Update this table as each step completes — this is the single source of truth for 10DLC
+progress; do not track it anywhere else.
