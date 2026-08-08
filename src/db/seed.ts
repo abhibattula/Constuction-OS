@@ -33,6 +33,7 @@
  * (system/provisioning) role, unscoped by tenant — the same sanctioned
  * system-context category as scripts/provision-company.ts.
  */
+import { randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
@@ -42,10 +43,12 @@ import * as schema from "./schema";
 import { company } from "./schema/company";
 import { conversation, message } from "./schema/messaging";
 import { customer } from "./schema/customer";
+import { estimate, estimateLine } from "./schema/estimate";
 import { lead } from "./schema/lead";
 import { measurementReport } from "./schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "./schema/pricebook";
 import { property } from "./schema/property";
+import { proposal, proposalOption } from "./schema/proposal";
 import { appUser } from "./schema/user";
 
 const DEMO_SLUG = "demo-roofing";
@@ -80,6 +83,14 @@ export async function seedInto(db: Database): Promise<SeedResult> {
       defaultMarkupBps: 3500, // 35.00%
       ackMessageTemplate: "Thanks for reaching out to {{company_name}}! We'll be in touch shortly.",
       assignmentRule: "round_robin",
+      // Set (T088/T042 UPL guardrail): a demo company with empty terms_text
+      // could never create/send a proposal — the seeded estimate/proposal
+      // fixture below (group-I-brief.md binding decision 7) needs this to
+      // exist from the start, same as any real onboarded company would
+      // configure in Settings > Company before their first proposal.
+      termsText:
+        "This is placeholder demo terms text for the Demo Roofing Co. sandbox company. " +
+        "Replace with your own attorney-approved contract terms before sending any real proposal.",
     })
     .returning({ id: company.id });
   const companyId = companyRow!.id;
@@ -377,23 +388,120 @@ export async function seedInto(db: Database): Promise<SeedResult> {
   // on property2 (Linda Nguyen — already at the "estimating" lead stage),
   // so there's a real formula-ready measurement to build a demo estimate
   // from via the Standard Asphalt Replacement assembly above.
-  await db.insert(measurementReport).values({
+  const [measurementReportRow] = await db
+    .insert(measurementReport)
+    .values({
+      companyId,
+      propertyId: property2!.id,
+      provenance: "manual",
+      status: "complete",
+      totalAreaSqft: 2200,
+      squares: 22,
+      predominantPitch: "6/12",
+      ridgeFt: 45,
+      hipFt: 12,
+      valleyFt: 8,
+      eaveFt: 140,
+      rakeFt: 50,
+      penetrationsCount: 4,
+      wasteSuggestedBps: 1000,
+      enteredBy: sales!.id,
+      verifiedBy: sales!.id,
+    })
+    .returning({ id: measurementReport.id });
+
+  // --- Approved estimate + draft proposal (T040/T042, group-I-brief.md
+  // binding decision 7): "one approved estimate + one draft proposal on the
+  // demo company (so the share page and builder have live fixtures)." This
+  // is a RAW insert, not a call through src/modules/estimate or
+  // src/modules/proposal (both server-only, forbidden here — see this
+  // file's docstring) — so the money math below is hand-computed with
+  // exact-integer inputs (no fractional-cent rounding to replicate) rather
+  // than calling src/modules/estimate/totals.ts. `review_state: "accepted"`
+  // and `source: "manual"` on every line keep this fixture clear of the
+  // FR-008 gate (no unreviewed/baseline lines) so it demonstrates a
+  // send-ready proposal, matching what an estimator would actually reach in
+  // the real flow. On property2/lead2 (Linda Nguyen — already "estimating,"
+  // and the same property the measurement report above belongs to), NOT
+  // property1 — an estimate's `property_id` must match its linked
+  // measurement report's.
+  const [estimateRow] = await db
+    .insert(estimate)
+    .values({
+      companyId,
+      propertyId: property2!.id,
+      leadId: lead2!.id,
+      createdBy: sales!.id,
+      jobType: "replacement",
+      measurementReportId: measurementReportRow!.id,
+      revision: 1,
+      status: "approved",
+      taxRateBps: 825,
+    })
+    .returning({ id: estimate.id });
+  const estimateId = estimateRow!.id;
+
+  const SEED_ESTIMATE_LINES = [
+    { description: "Architectural Shingles (bundle)", quantity: 70, unit: "bundle", unitCostCents: 3500, markupBps: 3500 }, // cost 245000, price 330750
+    { description: "Tear-Off Labor", quantity: 22, unit: "sq", unitCostCents: 6000, markupBps: 2000 }, // cost 132000, price 158400
+    { description: "Install Labor", quantity: 22, unit: "sq", unitCostCents: 7500, markupBps: 2000 }, // cost 165000, price 198000
+    { description: "Ridge Cap Shingles", quantity: 57, unit: "lf", unitCostCents: 250, markupBps: 3000 }, // cost 14250, price 18525
+  ] as const;
+  // subtotal 705675; tax 8.25% -> round(705675 * 825 / 10000) = 58218; total 763893.
+  const SEED_SUBTOTAL_CENTS = 705_675;
+  const SEED_TAX_CENTS = 58_218;
+  const SEED_TOTAL_CENTS = SEED_SUBTOTAL_CENTS + SEED_TAX_CENTS;
+
+  const estimateLineRows = await db
+    .insert(estimateLine)
+    .values(
+      SEED_ESTIMATE_LINES.map((line, i) => ({
+        companyId,
+        estimateId,
+        position: i + 1,
+        description: line.description,
+        quantity: line.quantity,
+        unit: line.unit,
+        unitCostCents: line.unitCostCents,
+        markupBps: line.markupBps,
+        source: "manual" as const,
+        reviewState: "accepted" as const,
+        updatedBy: sales!.id,
+      })),
+    )
+    .returning({ id: estimateLine.id });
+  const estimateLineIds = estimateLineRows.map((row) => row.id);
+
+  // `generateShareToken`'s exact shape (src/modules/proposal/index.ts: 32
+  // crypto-random bytes, base64url) duplicated here rather than imported —
+  // that module is server-only (see this file's docstring).
+  const shareToken = randomBytes(32).toString("base64url");
+  const [proposalRow] = await db
+    .insert(proposal)
+    .values({
+      companyId,
+      estimateId,
+      leadId: lead2!.id,
+      version: 1,
+      status: "draft",
+      shareToken,
+      termsSnapshot: "Standard demo terms — replace with attorney-approved contract terms before real use.",
+      paymentSchedule: [
+        { label: "Deposit", percentBps: 3000 },
+        { label: "Due on completion", percentBps: 7000 },
+      ],
+    })
+    .returning({ id: proposal.id });
+
+  await db.insert(proposalOption).values({
     companyId,
-    propertyId: property2!.id,
-    provenance: "manual",
-    status: "complete",
-    totalAreaSqft: 2200,
-    squares: 22,
-    predominantPitch: "6/12",
-    ridgeFt: 45,
-    hipFt: 12,
-    valleyFt: 8,
-    eaveFt: 140,
-    rakeFt: 50,
-    penetrationsCount: 4,
-    wasteSuggestedBps: 1000,
-    enteredBy: sales!.id,
-    verifiedBy: sales!.id,
+    proposalId: proposalRow!.id,
+    tier: "good",
+    title: "Good",
+    description: "Standard architectural shingle replacement.",
+    includedLineIds: estimateLineIds,
+    upgradeLineIds: [],
+    totalPriceCents: SEED_TOTAL_CENTS,
   });
 
   return { companyId, created: true };

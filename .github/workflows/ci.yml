@@ -88,6 +88,17 @@ jobs:
 
   # AI golden-set evals. Skipped until ANTHROPIC_API_KEY is configured.
   # T027 replaces the placeholder `evals` script with the real golden set.
+  #
+  # eval-gate (T043, group-I-brief.md): the DETERMINISTIC eval gate is
+  # ALREADY active on every push/PR without needing this job or any secret —
+  # it runs inside the always-on `checks` job above via `pnpm test`, which
+  # includes evals/runner.test.ts (a vitest wrapper around this same
+  # deterministic scoring, see evals/README.md). A regression there fails
+  # `checks` and blocks the build like any other unit test failure. THIS job
+  # is the additional, secret-gated `ai` mode — it runs the exact same
+  # `pnpm evals` command, which defaults to deterministic mode again when
+  # ANTHROPIC_API_KEY is absent (redundant with `checks` in that case) and
+  # exercises the real model call once a key is configured.
   evals:
     name: AI golden-set evals
     needs: checks

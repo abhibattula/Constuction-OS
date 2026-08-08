@@ -9,10 +9,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "./schema/company";
 import { conversation, message } from "./schema/messaging";
 import { customer } from "./schema/customer";
+import { estimate, estimateLine } from "./schema/estimate";
 import { lead } from "./schema/lead";
 import { measurementReport } from "./schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "./schema/pricebook";
 import { property } from "./schema/property";
+import { proposal, proposalOption } from "./schema/proposal";
 import { appUser } from "./schema/user";
 import { seedInto } from "./seed";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -40,6 +42,10 @@ async function counts(): Promise<Record<string, number>> {
     assemblyRows,
     assemblyItemRows,
     measurementReportRows,
+    estimateRows,
+    estimateLineRows,
+    proposalRows,
+    proposalOptionRows,
   ] = await Promise.all([
     testDb.db.select({ id: company.id }).from(company),
     testDb.db.select({ id: appUser.id }).from(appUser),
@@ -52,6 +58,10 @@ async function counts(): Promise<Record<string, number>> {
     testDb.db.select({ id: assembly.id }).from(assembly),
     testDb.db.select({ id: assemblyItem.id }).from(assemblyItem),
     testDb.db.select({ id: measurementReport.id }).from(measurementReport),
+    testDb.db.select({ id: estimate.id }).from(estimate),
+    testDb.db.select({ id: estimateLine.id }).from(estimateLine),
+    testDb.db.select({ id: proposal.id }).from(proposal),
+    testDb.db.select({ id: proposalOption.id }).from(proposalOption),
   ]);
   return {
     company: companyRows.length,
@@ -65,6 +75,10 @@ async function counts(): Promise<Record<string, number>> {
     assembly: assemblyRows.length,
     assemblyItem: assemblyItemRows.length,
     measurementReport: measurementReportRows.length,
+    estimate: estimateRows.length,
+    estimateLine: estimateLineRows.length,
+    proposal: proposalRows.length,
+    proposalOption: proposalOptionRows.length,
   };
 }
 
@@ -86,6 +100,10 @@ describe("seedInto", () => {
       assembly: 1,
       assemblyItem: 15,
       measurementReport: 1,
+      estimate: 1,
+      estimateLine: 4,
+      proposal: 1,
+      proposalOption: 1,
     });
   });
 
@@ -117,6 +135,11 @@ describe("seedInto", () => {
       signVerificationMode: "stub",
     });
     expect(row!.ackMessageTemplate).toContain("{{company_name}}");
+  });
+
+  it("configures non-empty company terms_text (UPL guardrail — a demo company must be able to create/send a proposal)", async () => {
+    const [row] = await testDb.db.select({ termsText: company.termsText }).from(company);
+    expect(row!.termsText?.trim().length).toBeGreaterThan(0);
   });
 
   it("creates one owner_office and one sales user", async () => {
@@ -216,5 +239,39 @@ describe("seedInto", () => {
       .from(measurementReport);
     expect(report).toMatchObject({ provenance: "manual", status: "complete", squares: 22, wasteSuggestedBps: 1000 });
     expect(report!.enteredBy).toBeTruthy();
+  });
+
+  it("seeds one approved estimate, linked to the seeded measurement report, with FR-008-clean lines (group-I-brief.md binding decision 7)", async () => {
+    const [estimateRow] = await testDb.db
+      .select({ status: estimate.status, jobType: estimate.jobType, measurementReportId: estimate.measurementReportId, propertyId: estimate.propertyId })
+      .from(estimate);
+    expect(estimateRow).toMatchObject({ status: "approved", jobType: "replacement" });
+    expect(estimateRow!.measurementReportId).toBeTruthy();
+
+    const [measurementRow] = await testDb.db.select({ propertyId: measurementReport.propertyId }).from(measurementReport);
+    expect(estimateRow!.propertyId).toBe(measurementRow!.propertyId); // estimate and its measurement agree on the property
+
+    const lines = await testDb.db.select({ source: estimateLine.source, reviewState: estimateLine.reviewState }).from(estimateLine);
+    expect(lines).toHaveLength(4);
+    for (const line of lines) {
+      expect(line.source).toBe("manual"); // never 'baseline:...' — FR-008 clean
+      expect(line.reviewState).toBe("accepted"); // never 'unreviewed' — FR-008 clean
+    }
+  });
+
+  it("seeds one draft proposal on that estimate, with a real share token and a priced Good option (FR-016: not sent — approved_by/sent_at are null)", async () => {
+    const [proposalRow] = await testDb.db
+      .select({ status: proposal.status, version: proposal.version, shareToken: proposal.shareToken, approvedBy: proposal.approvedBy, sentAt: proposal.sentAt, termsSnapshot: proposal.termsSnapshot })
+      .from(proposal);
+    expect(proposalRow).toMatchObject({ status: "draft", version: 1, approvedBy: null, sentAt: null });
+    expect(proposalRow!.shareToken.length).toBeGreaterThanOrEqual(40);
+    expect(proposalRow!.termsSnapshot.trim().length).toBeGreaterThan(0);
+
+    const [optionRow] = await testDb.db
+      .select({ tier: proposalOption.tier, totalPriceCents: proposalOption.totalPriceCents, includedLineIds: proposalOption.includedLineIds })
+      .from(proposalOption);
+    expect(optionRow).toMatchObject({ tier: "good" });
+    expect(optionRow!.totalPriceCents).toBeGreaterThan(0);
+    expect(optionRow!.includedLineIds).toHaveLength(4);
   });
 });

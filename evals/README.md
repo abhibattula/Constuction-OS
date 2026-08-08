@@ -4,6 +4,15 @@ Scores Construction OS's estimating pipeline against a golden set of
 realistic single-family asphalt shingle replacement scenarios. Golden case
 files live in `evals/golden/*.json`. The runner is `evals/runner.ts`.
 
+**Status (T043):** deterministic gate **ACTIVE in CI** — it runs on every
+push/PR with zero setup, inside the always-on `checks` job (`pnpm test`,
+which includes `evals/runner.test.ts`) AND again in the secret-gated `evals`
+job's `pnpm evals` (see `.github/workflows/ci.yml`'s `eval-gate` comment). A
+regression against the golden set fails the build either way. `ai` mode is
+**manual, pending an `ANTHROPIC_API_KEY`** — the secret-gated CI job runs it
+automatically once that secret is configured; until then, run it locally
+with `tsx evals/runner.ts --mode=ai`.
+
 ## Modes
 
 ### `deterministic` (default — no API key, no database, no network)
