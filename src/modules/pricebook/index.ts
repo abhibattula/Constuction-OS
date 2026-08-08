@@ -18,6 +18,22 @@ import {
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 
+/**
+ * Thrown for pricebook mutations that are rejected by a domain rule (as
+ * opposed to a generic not-found/programming error) — lets callers (server
+ * actions / UI) distinguish "this item doesn't exist" from "this item is
+ * soft-deleted and can't be edited" and show the right message.
+ */
+export class PriceBookDomainError extends Error {
+  constructor(
+    message: string,
+    readonly code: "not_found" | "soft_deleted",
+  ) {
+    super(message);
+    this.name = "PriceBookDomainError";
+  }
+}
+
 // --- price_book_item ---------------------------------------------------------
 
 export interface CreatePriceBookItemParams {
@@ -96,6 +112,19 @@ export interface UpdatePriceBookItemParams {
   sku?: string | null;
 }
 
+/**
+ * Update a price book item. Two domain rules (Group F deferred minors,
+ * in-scope for group-G):
+ *
+ *   1. Soft-deleted items are rejected with `PriceBookDomainError` — a
+ *      deleted catalog row is not editable (it must be un-deleted, or a
+ *      fresh item created, not silently revived-via-edit).
+ *   2. An all-undefined patch (nothing to change) is a no-op: it returns
+ *      without touching the DB or writing an audit row. Without this guard,
+ *      `tx.update(...).set({})` would build an `UPDATE` with no `SET`
+ *      clause — Drizzle throws on an empty `.set()` call — turning a
+ *      harmless "no changes" request into a hard crash.
+ */
 export async function updatePriceBookItem(
   session: Session,
   params: UpdatePriceBookItemParams,
@@ -110,7 +139,16 @@ export async function updatePriceBookItem(
         .where(eq(priceBookItem.id, params.priceBookItemId))
         .limit(1);
       if (!existing) {
-        throw new Error(`updatePriceBookItem: price book item ${params.priceBookItemId} not found`);
+        throw new PriceBookDomainError(
+          `updatePriceBookItem: price book item ${params.priceBookItemId} not found`,
+          "not_found",
+        );
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(
+          `updatePriceBookItem: price book item ${params.priceBookItemId} is soft-deleted and cannot be updated`,
+          "soft_deleted",
+        );
       }
 
       const changes: Partial<typeof priceBookItem.$inferInsert> = {};
@@ -118,6 +156,10 @@ export async function updatePriceBookItem(
       if (params.unitCostCents !== undefined) changes.unitCostCents = params.unitCostCents;
       if (params.defaultMarkupBps !== undefined) changes.defaultMarkupBps = params.defaultMarkupBps;
       if (params.sku !== undefined) changes.sku = params.sku;
+
+      if (Object.keys(changes).length === 0) {
+        return;
+      }
 
       await tx.update(priceBookItem).set(changes).where(eq(priceBookItem.id, params.priceBookItemId));
 

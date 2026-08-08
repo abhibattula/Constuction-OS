@@ -3,7 +3,8 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { eq } from "drizzle-orm";
+import { desc, eq, getTableColumns } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import {
@@ -11,6 +12,7 @@ import {
   type MeasurementProvenance,
   type MeasurementReportStatus,
 } from "@/db/schema/measurement";
+import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 
@@ -137,6 +139,44 @@ export async function listMeasurementReportsForProperty(
   );
 }
 
+export type MeasurementReportWithNames = typeof measurementReport.$inferSelect & {
+  enteredByName: string | null;
+  verifiedByName: string | null;
+};
+
+const enteredByUser = alias(appUser, "measurement_entered_by_user");
+const verifiedByUser = alias(appUser, "measurement_verified_by_user");
+
+/**
+ * Same rows as `listMeasurementReportsForProperty`, joined with the
+ * entered-by/verified-by users' names (T030: "shows existing reports
+ * (provenance, status, entered_by/verified_by names, quantities)") — a UI
+ * read convenience, kept here rather than duplicated in the page component.
+ * Newest first.
+ */
+export async function listMeasurementReportsForPropertyWithNames(
+  session: Session,
+  propertyId: string,
+  db?: Database,
+): Promise<MeasurementReportWithNames[]> {
+  return withCompany(
+    session.companyId,
+    (tx) =>
+      tx
+        .select({
+          ...getTableColumns(measurementReport),
+          enteredByName: enteredByUser.name,
+          verifiedByName: verifiedByUser.name,
+        })
+        .from(measurementReport)
+        .leftJoin(enteredByUser, eq(enteredByUser.id, measurementReport.enteredBy))
+        .leftJoin(verifiedByUser, eq(verifiedByUser.id, measurementReport.verifiedBy))
+        .where(eq(measurementReport.propertyId, propertyId))
+        .orderBy(desc(measurementReport.createdAt)),
+    db,
+  );
+}
+
 export interface UpdateMeasurementQuantitiesParams {
   measurementReportId: string;
   quantities: MeasurementQuantities;
@@ -161,6 +201,17 @@ export async function updateMeasurementQuantities(
   params: UpdateMeasurementQuantitiesParams,
   db?: Database,
 ): Promise<void> {
+  // Empty-patch no-op (Group F deferred minor, in-scope for group-G): a
+  // `quantities` patch with no keys means "nothing to change." Without this
+  // guard the code below would still unconditionally reset `entered_by` to
+  // the calling user (and, on a previously-verified report, clear
+  // `verified_by`) even though no quantity actually moved — misattributing
+  // entry and destroying verification for a no-op call. So an empty patch
+  // returns immediately: no DB write, no audit row, `entered_by`/
+  // `verified_by` untouched.
+  if (Object.keys(params.quantities).length === 0) {
+    return;
+  }
   await withCompany(
     session.companyId,
     async (tx) => {

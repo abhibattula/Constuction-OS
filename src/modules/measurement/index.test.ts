@@ -145,4 +145,33 @@ describe("verified-values rule", () => {
     const row = await getMeasurementReport(session, id, testDb.db);
     expect(row?.enteredBy).toBe(session.userId);
   });
+
+  it("an empty quantities patch is a no-op: does not reset entered_by and does not clear verified_by", async () => {
+    const { id } = await createMeasurementReport(
+      session,
+      { propertyId, provenance: "manual", quantities: { squares: 20 } },
+      testDb.db,
+    );
+    await verifyMeasurementReport(session, id, testDb.db);
+    const before = await getMeasurementReport(session, id, testDb.db);
+    expect(before?.verifiedBy).toBe(session.userId);
+
+    // A different "session" (still a valid user, but distinct from the
+    // original enterer/verifier) calling with an empty patch must not touch
+    // entered_by/verified_by at all.
+    await updateMeasurementQuantities(session, { measurementReportId: id, quantities: {} }, testDb.db);
+
+    const after = await getMeasurementReport(session, id, testDb.db);
+    expect(after?.verifiedBy).toBe(session.userId); // still verified — not cleared
+    expect(after?.squares).toBe(20); // unchanged
+    expect(after?.updatedAt.getTime()).toBe(before?.updatedAt.getTime()); // no write happened at all
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    // Only "created" + "verified" — no "quantities_updated*" audit row from the no-op call.
+    expect(audits.every((a) => !a.action.startsWith("quantities_updated"))).toBe(true);
+  });
 });

@@ -20,6 +20,7 @@ import {
   listAssemblyItems,
   listAssemblyItemsWithPricing,
   listPriceBookItems,
+  PriceBookDomainError,
   softDeletePriceBookItem,
   updatePriceBookItem,
 } from "./index";
@@ -97,6 +98,42 @@ describe("price_book_item CRUD", () => {
 
     const items = await listPriceBookItems(session, testDb.db);
     expect(items.some((i) => i.id === id)).toBe(false);
+  });
+
+  it("rejects updates to a soft-deleted item with PriceBookDomainError", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "Deleted Then Edited", unit: "ea", unitCostCents: 100, origin: "manual" },
+      testDb.db,
+    );
+    await softDeletePriceBookItem(session, id, testDb.db);
+
+    await expect(
+      updatePriceBookItem(session, { priceBookItemId: id, unitCostCents: 200 }, testDb.db),
+    ).rejects.toThrow(PriceBookDomainError);
+    await expect(
+      updatePriceBookItem(session, { priceBookItemId: id, unitCostCents: 200 }, testDb.db),
+    ).rejects.toMatchObject({ code: "soft_deleted" });
+  });
+
+  it("treats an all-undefined patch as a no-op (no crash, no audit row)", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "No-op Patch Target", unit: "ea", unitCostCents: 999, origin: "manual" },
+      testDb.db,
+    );
+
+    await expect(updatePriceBookItem(session, { priceBookItemId: id }, testDb.db)).resolves.toBeUndefined();
+
+    const items = await listPriceBookItems(session, testDb.db);
+    expect(items.find((i) => i.id === id)?.unitCostCents).toBe(999);
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.some((a) => a.action === "updated")).toBe(false);
   });
 
   it("labels a baseline item and defaults baselineLabeled to false otherwise", async () => {
