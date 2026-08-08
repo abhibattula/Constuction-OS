@@ -1,14 +1,16 @@
 /**
- * Demo seed fixtures (T022), on real Postgres (pglite, zero env vars):
- * `seedInto` creates the documented fixture set on a first run and is
- * idempotent — a second run against the same database inserts nothing more
- * (identical row counts).
+ * Demo seed fixtures (T022; extended by T028/T031 — Group F), on real
+ * Postgres (pglite, zero env vars): `seedInto` creates the documented
+ * fixture set on a first run and is idempotent — a second run against the
+ * same database inserts nothing more (identical row counts).
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "./schema/company";
 import { conversation, message } from "./schema/messaging";
 import { customer } from "./schema/customer";
 import { lead } from "./schema/lead";
+import { measurementReport } from "./schema/measurement";
+import { assembly, assemblyItem, priceBookItem } from "./schema/pricebook";
 import { property } from "./schema/property";
 import { appUser } from "./schema/user";
 import { seedInto } from "./seed";
@@ -25,16 +27,31 @@ afterAll(async () => {
 });
 
 async function counts(): Promise<Record<string, number>> {
-  const [companyRows, userRows, customerRows, propertyRows, leadRows, conversationRows, messageRows] =
-    await Promise.all([
-      testDb.db.select({ id: company.id }).from(company),
-      testDb.db.select({ id: appUser.id }).from(appUser),
-      testDb.db.select({ id: customer.id }).from(customer),
-      testDb.db.select({ id: property.id }).from(property),
-      testDb.db.select({ id: lead.id }).from(lead),
-      testDb.db.select({ id: conversation.id }).from(conversation),
-      testDb.db.select({ id: message.id }).from(message),
-    ]);
+  const [
+    companyRows,
+    userRows,
+    customerRows,
+    propertyRows,
+    leadRows,
+    conversationRows,
+    messageRows,
+    priceBookItemRows,
+    assemblyRows,
+    assemblyItemRows,
+    measurementReportRows,
+  ] = await Promise.all([
+    testDb.db.select({ id: company.id }).from(company),
+    testDb.db.select({ id: appUser.id }).from(appUser),
+    testDb.db.select({ id: customer.id }).from(customer),
+    testDb.db.select({ id: property.id }).from(property),
+    testDb.db.select({ id: lead.id }).from(lead),
+    testDb.db.select({ id: conversation.id }).from(conversation),
+    testDb.db.select({ id: message.id }).from(message),
+    testDb.db.select({ id: priceBookItem.id }).from(priceBookItem),
+    testDb.db.select({ id: assembly.id }).from(assembly),
+    testDb.db.select({ id: assemblyItem.id }).from(assemblyItem),
+    testDb.db.select({ id: measurementReport.id }).from(measurementReport),
+  ]);
   return {
     company: companyRows.length,
     appUser: userRows.length,
@@ -43,6 +60,10 @@ async function counts(): Promise<Record<string, number>> {
     lead: leadRows.length,
     conversation: conversationRows.length,
     message: messageRows.length,
+    priceBookItem: priceBookItemRows.length,
+    assembly: assemblyRows.length,
+    assemblyItem: assemblyItemRows.length,
+    measurementReport: measurementReportRows.length,
   };
 }
 
@@ -60,6 +81,10 @@ describe("seedInto", () => {
       lead: 2,
       conversation: 1,
       message: 3,
+      priceBookItem: 15,
+      assembly: 1,
+      assemblyItem: 15,
+      measurementReport: 1,
     });
   });
 
@@ -130,5 +155,45 @@ describe("seedInto", () => {
     expect(messages).toHaveLength(3);
     expect(messages.some((m) => m.direction === "in")).toBe(true);
     expect(messages.some((m) => m.direction === "out")).toBe(true);
+  });
+
+  it("seeds a labeled-baseline price book (~15 items, every one origin:baseline + baselineLabeled:true)", async () => {
+    const rows = await testDb.db
+      .select({ origin: priceBookItem.origin, baselineLabeled: priceBookItem.baselineLabeled })
+      .from(priceBookItem);
+    expect(rows).toHaveLength(15);
+    for (const row of rows) {
+      expect(row.origin).toBe("baseline");
+      expect(row.baselineLabeled).toBe(true);
+    }
+  });
+
+  it("wires the Standard Asphalt Replacement assembly to every price book item via a quantity formula", async () => {
+    const [assemblyRow] = await testDb.db
+      .select({ id: assembly.id, name: assembly.name, jobType: assembly.jobType })
+      .from(assembly);
+    expect(assemblyRow).toMatchObject({ name: "Standard Asphalt Replacement", jobType: "replacement" });
+
+    const items = await testDb.db
+      .select({ quantityFormula: assemblyItem.quantityFormula })
+      .from(assemblyItem);
+    expect(items).toHaveLength(15);
+    for (const item of items) {
+      expect(item.quantityFormula.length).toBeGreaterThan(0);
+    }
+  });
+
+  it("seeds one complete, manually-measured measurement report", async () => {
+    const [report] = await testDb.db
+      .select({
+        provenance: measurementReport.provenance,
+        status: measurementReport.status,
+        squares: measurementReport.squares,
+        wasteSuggestedBps: measurementReport.wasteSuggestedBps,
+        enteredBy: measurementReport.enteredBy,
+      })
+      .from(measurementReport);
+    expect(report).toMatchObject({ provenance: "manual", status: "complete", squares: 22, wasteSuggestedBps: 1000 });
+    expect(report!.enteredBy).toBeTruthy();
   });
 });
