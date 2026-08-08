@@ -21,6 +21,15 @@ export const DOMAIN_EVENTS = {
   lead: {
     created: "lead/created",
   },
+  /**
+   * `property/geocode.requested` (T023): async property geocode job
+   * (src/jobs/geocode.ts). Not its own row in contracts/events.md — it is
+   * the mechanism behind `lead/created`'s "1) geocode property" consumer
+   * step (a later task, T059, sends this event as part of that pipeline).
+   */
+  property: {
+    geocodeRequested: "property/geocode.requested",
+  },
   sms: {
     inboundReceived: "sms/inbound.received",
     outboundRequested: "sms/outbound.requested",

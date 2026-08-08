@@ -7,9 +7,10 @@
  */
 import { serve } from "inngest/next";
 import { inngest } from "@/jobs/client";
+import { geocodeProperty } from "@/jobs/geocode";
 import { healthCheck } from "@/jobs/health";
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
-  functions: [healthCheck],
+  functions: [healthCheck, geocodeProperty],
 });
