@@ -89,12 +89,12 @@ baseline-priced lines block proposal generation.
 - [X] T037 [US1] AI drafting pipeline (estimate/draft.requested): prompt-cached price book context, claude-opus-5 structured output, server-side pricing validation, ai_event write, lines land review_state=unreviewed, streaming — in src/jobs/estimate-draft.ts, src/modules/ai/prompts/estimate.ts
 - [X] T038 [US1] Streaming review UI: confidence chips, source labels, accept/edit/reject per line in src/app/(office)/estimates/[id]/review/page.tsx
 - [X] T039 [US1] Disposition engine: line dispositions update ai_event; baseline/unreviewed lines block proposal generation (FR-008) in src/modules/estimate/dispositions.ts
-- [ ] T040 [P] [US1] proposal + proposal_option schema (versions, share_token, terms snapshot) in src/db/schema/proposal.ts
-- [ ] T041 [US1] Proposal builder UI: G/B/B composition from lines + upgrades, payment schedule in src/app/(office)/proposals/[id]/page.tsx
-- [ ] T042 [US1] Proposal render + share-token issue + human approve/send gate (FR-016) in src/modules/proposal/{render.ts,send.ts}
-- [ ] T043 [US1] Eval gate wired into CI (pnpm evals; regression fails the build) and drafting scored against golden set
-- [ ] T088 [US1] Company settings surface: branding/logo, contractor-supplied terms_text (proposal send blocked while terms are empty or platform-default — UPL guardrail), deposit type/value, tax rate, share-link expiry, lead-assignment rules in src/app/(office)/settings/company/page.tsx
-- [ ] T091 [US1] Visibility-scope tests: sales user cannot query unassigned leads/estimates; AI gateway cannot return records outside the caller's scope in src/lib/auth.test.ts, src/modules/ai/scope.test.ts
+- [X] T040 [P] [US1] proposal + proposal_option schema (versions, share_token, terms snapshot) in src/db/schema/proposal.ts
+- [X] T041 [US1] Proposal builder UI: G/B/B composition from lines + upgrades, payment schedule in src/app/(office)/proposals/[id]/page.tsx
+- [X] T042 [US1] Proposal render + share-token issue + human approve/send gate (FR-016) in src/modules/proposal/{render.ts,send.ts}
+- [X] T043 [US1] Eval gate wired into CI (pnpm evals; regression fails the build) and drafting scored against golden set
+- [X] T088 [US1] Company settings surface: branding/logo, contractor-supplied terms_text (proposal send blocked while terms are empty or platform-default — UPL guardrail), deposit type/value, tax rate, share-link expiry, lead-assignment rules in src/app/(office)/settings/company/page.tsx
+- [X] T091 [US1] Visibility-scope tests: sales user cannot query unassigned leads/estimates; AI gateway cannot return records outside the caller's scope in src/lib/auth.test.ts, src/modules/ai/scope.test.ts
 - [ ] T087 [US1] BD-GATED (blocked on measurement-provider agreement; tracked in docs/ops/measurement-bd.md): provider ordering activation — order action + status UI, /api/webhooks/measurement/[provider] route, measurement/order.requested + report.completed job consumers honoring the never-overwrite-verified-values rule in src/integrations/measurement-providers/provider.ts, src/app/api/webhooks/measurement/[provider]/route.ts, src/jobs/measurement.ts
 
 **Checkpoint**: US1 fully functional — the outreach demo exists (manual/photo measurement path; T087 activates provider ordering when the partnership lands)
