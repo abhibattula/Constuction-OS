@@ -43,12 +43,12 @@ independently testable increment.
 - [X] T011 Drizzle ORM + migration framework in drizzle.config.ts, src/db/index.ts (raw client sealed in src/db/client.ts — internal)
 - [X] T012 Tenancy core: company table, RLS policy pattern, per-request tenancy context in src/db/tenancy.ts, with integration tests proving cross-tenant isolation in src/db/tenancy.test.ts
 - [X] T013 Clerk auth: middleware, organization↔company mapping, user mirror table, role guards (owner_office|sales), assignment-scoped visibility filter (sales users query only their assigned leads/estimates — FR-021) with tests, plus founder-side company provisioning script (invite-only beta) in src/lib/auth.ts, src/db/schema/user.ts, scripts/provision-company.ts
-- [ ] T014 [P] audit_log table + write helper in src/db/schema/audit.ts, src/modules/audit/index.ts
-- [ ] T015 [P] Spine schema (models only): customer, property, lead, conversation, message, company settings columns in src/db/schema/{customer,property,lead,messaging,company}.ts
-- [ ] T016 [P] AI governance layer: ai_event + job_actuals tables, AI gateway (all Claude calls route through it, ai_event written first, and every pipeline executes under the invoking user's company RLS context and role scope — constitution II) in src/db/schema/ai.ts, src/modules/ai/{client.ts,events.ts}
-- [ ] T017 Inngest client + /api/inngest route + first function + local dev script in src/jobs/client.ts, src/app/api/inngest/route.ts
-- [ ] T018 [P] Webhook skeletons (verify signature → persist raw → enqueue → 200) in src/app/api/webhooks/{stripe,twilio,sign}/route.ts, src/db/schema/webhook-events.ts
-- [ ] T019 [P] R2 media: presigned upload route + integration in src/app/api/uploads/route.ts, src/integrations/r2.ts
+- [X] T014 [P] audit_log table + write helper in src/db/schema/audit.ts, src/modules/audit/index.ts
+- [X] T015 [P] Spine schema (models only): customer, property, lead, conversation, message, company settings columns in src/db/schema/{customer,property,lead,messaging,company}.ts
+- [X] T016 [P] AI governance layer: ai_event + job_actuals tables, AI gateway (all Claude calls route through it, ai_event written first, and every pipeline executes under the invoking user's company RLS context and role scope — constitution II) in src/db/schema/ai.ts, src/modules/ai/{client.ts,events.ts}
+- [X] T017 Inngest client + /api/inngest route + first function + local dev script in src/jobs/client.ts, src/app/api/inngest/route.ts
+- [X] T018 [P] Webhook skeletons (verify signature → persist raw → enqueue → 200; enqueued_at marker, invalid-signature attempts never poison dedupe) in src/app/api/webhooks/{stripe,twilio,sign}/route.ts, src/db/schema/webhook-events.ts
+- [X] T019 [P] R2 media: presigned upload route + integration in src/app/api/uploads/route.ts, src/integrations/r2.ts
 - [ ] T020 Office app shell: authed layout, nav, dashboard placeholder in src/app/(office)/layout.tsx
 - [ ] T021 [P] Share-link shell: public tokenized layout scaffold in src/app/share/[token]/layout.tsx (stub in this phase — share-token resolution completes with T040's proposal schema)
 - [ ] T022 [P] Seed script phase 1: demo company + settings fixtures in src/db/seed.ts (price-book and measurement fixture seeding is appended by T031/T028 when those schemas exist — do not seed them here)
