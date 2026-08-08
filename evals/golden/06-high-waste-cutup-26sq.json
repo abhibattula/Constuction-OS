@@ -1,0 +1,307 @@
+{
+  "id": "high-waste-cutup-26sq",
+  "description": "Highly cut-up roof driving a high waste factor, 26 squares.",
+  "measurement": {
+    "provenance": "provider",
+    "status": "complete",
+    "total_area_sqft": 2600,
+    "squares": 26,
+    "predominant_pitch": "8/12",
+    "ridge_ft": 48,
+    "hip_ft": 30,
+    "valley_ft": 35,
+    "eave_ft": 175,
+    "rake_ft": 70,
+    "penetrations_count": 6,
+    "waste_suggested_bps": 2000,
+    "facets": null
+  },
+  "price_book": [
+    {
+      "id": "shingles",
+      "name": "Architectural Shingles (bundle)",
+      "kind": "material",
+      "unit": "bundle",
+      "unit_cost_cents": 3500,
+      "default_markup_bps": 3500
+    },
+    {
+      "id": "ridge_cap",
+      "name": "Ridge Cap Shingles",
+      "kind": "material",
+      "unit": "lf",
+      "unit_cost_cents": 250,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "underlayment",
+      "name": "Synthetic Underlayment (roll)",
+      "kind": "material",
+      "unit": "roll",
+      "unit_cost_cents": 8500,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "ice_water",
+      "name": "Ice & Water Shield (roll)",
+      "kind": "material",
+      "unit": "roll",
+      "unit_cost_cents": 9500,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "drip_edge",
+      "name": "Drip Edge",
+      "kind": "material",
+      "unit": "lf",
+      "unit_cost_cents": 180,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "starter",
+      "name": "Starter Strip",
+      "kind": "material",
+      "unit": "lf",
+      "unit_cost_cents": 150,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "nails",
+      "name": "Roofing Nails (box)",
+      "kind": "material",
+      "unit": "ea",
+      "unit_cost_cents": 4500,
+      "default_markup_bps": 2500
+    },
+    {
+      "id": "pipe_boot",
+      "name": "Pipe Boot",
+      "kind": "material",
+      "unit": "ea",
+      "unit_cost_cents": 1800,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "ridge_vent",
+      "name": "Ridge Vent",
+      "kind": "material",
+      "unit": "lf",
+      "unit_cost_cents": 900,
+      "default_markup_bps": 3000
+    },
+    {
+      "id": "tear_off_labor",
+      "name": "Tear-Off Labor",
+      "kind": "labor",
+      "unit": "sq",
+      "unit_cost_cents": 6000,
+      "default_markup_bps": 2000
+    },
+    {
+      "id": "install_labor",
+      "name": "Install Labor",
+      "kind": "labor",
+      "unit": "sq",
+      "unit_cost_cents": 7500,
+      "default_markup_bps": 2000
+    },
+    {
+      "id": "steep_slope_adder",
+      "name": "Steep-Slope Labor Adder",
+      "kind": "labor",
+      "unit": "sq",
+      "unit_cost_cents": 2500,
+      "default_markup_bps": 2000
+    },
+    {
+      "id": "disposal",
+      "name": "Tear-Off Disposal",
+      "kind": "disposal",
+      "unit": "sq",
+      "unit_cost_cents": 4000,
+      "default_markup_bps": 1500
+    },
+    {
+      "id": "permit",
+      "name": "Roofing Permit",
+      "kind": "other",
+      "unit": "ea",
+      "unit_cost_cents": 15000,
+      "default_markup_bps": 0
+    },
+    {
+      "id": "delivery",
+      "name": "Material Delivery",
+      "kind": "other",
+      "unit": "ea",
+      "unit_cost_cents": 5000,
+      "default_markup_bps": 0
+    }
+  ],
+  "assemblies": [
+    {
+      "id": "standard-asphalt-replacement",
+      "name": "Standard Asphalt Replacement",
+      "job_type": "replacement",
+      "items": [
+        {
+          "price_book_item_id": "shingles",
+          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) * 3)"
+        },
+        {
+          "price_book_item_id": "ridge_cap",
+          "quantity_formula": "ridge_ft + hip_ft"
+        },
+        {
+          "price_book_item_id": "underlayment",
+          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) / 4)"
+        },
+        {
+          "price_book_item_id": "ice_water",
+          "quantity_formula": "ceil((eave_ft + valley_ft) / 65)"
+        },
+        {
+          "price_book_item_id": "drip_edge",
+          "quantity_formula": "eave_ft + rake_ft"
+        },
+        {
+          "price_book_item_id": "starter",
+          "quantity_formula": "eave_ft"
+        },
+        {
+          "price_book_item_id": "nails",
+          "quantity_formula": "ceil(squares / 15)"
+        },
+        {
+          "price_book_item_id": "pipe_boot",
+          "quantity_formula": "penetrations_count"
+        },
+        {
+          "price_book_item_id": "ridge_vent",
+          "quantity_formula": "ridge_ft"
+        },
+        {
+          "price_book_item_id": "tear_off_labor",
+          "quantity_formula": "squares"
+        },
+        {
+          "price_book_item_id": "install_labor",
+          "quantity_formula": "squares"
+        },
+        {
+          "price_book_item_id": "steep_slope_adder",
+          "quantity_formula": "squares"
+        },
+        {
+          "price_book_item_id": "disposal",
+          "quantity_formula": "squares"
+        },
+        {
+          "price_book_item_id": "permit",
+          "quantity_formula": "1"
+        },
+        {
+          "price_book_item_id": "delivery",
+          "quantity_formula": "1"
+        }
+      ]
+    }
+  ],
+  "expected_estimate": {
+    "lines": [
+      {
+        "description": "Architectural Shingles (bundle)",
+        "price_book_item_ref": "shingles",
+        "quantity": 94,
+        "unit": "bundle"
+      },
+      {
+        "description": "Ridge Cap Shingles",
+        "price_book_item_ref": "ridge_cap",
+        "quantity": 78,
+        "unit": "lf"
+      },
+      {
+        "description": "Synthetic Underlayment (roll)",
+        "price_book_item_ref": "underlayment",
+        "quantity": 8,
+        "unit": "roll"
+      },
+      {
+        "description": "Ice & Water Shield (roll)",
+        "price_book_item_ref": "ice_water",
+        "quantity": 4,
+        "unit": "roll"
+      },
+      {
+        "description": "Drip Edge",
+        "price_book_item_ref": "drip_edge",
+        "quantity": 245,
+        "unit": "lf"
+      },
+      {
+        "description": "Starter Strip",
+        "price_book_item_ref": "starter",
+        "quantity": 175,
+        "unit": "lf"
+      },
+      {
+        "description": "Roofing Nails (box)",
+        "price_book_item_ref": "nails",
+        "quantity": 2,
+        "unit": "ea"
+      },
+      {
+        "description": "Pipe Boot",
+        "price_book_item_ref": "pipe_boot",
+        "quantity": 6,
+        "unit": "ea"
+      },
+      {
+        "description": "Ridge Vent",
+        "price_book_item_ref": "ridge_vent",
+        "quantity": 48,
+        "unit": "lf"
+      },
+      {
+        "description": "Tear-Off Labor",
+        "price_book_item_ref": "tear_off_labor",
+        "quantity": 26,
+        "unit": "sq"
+      },
+      {
+        "description": "Install Labor",
+        "price_book_item_ref": "install_labor",
+        "quantity": 26,
+        "unit": "sq"
+      },
+      {
+        "description": "Steep-Slope Labor Adder",
+        "price_book_item_ref": "steep_slope_adder",
+        "quantity": 26,
+        "unit": "sq"
+      },
+      {
+        "description": "Tear-Off Disposal",
+        "price_book_item_ref": "disposal",
+        "quantity": 26,
+        "unit": "sq"
+      },
+      {
+        "description": "Roofing Permit",
+        "price_book_item_ref": "permit",
+        "quantity": 1,
+        "unit": "ea"
+      },
+      {
+        "description": "Material Delivery",
+        "price_book_item_ref": "delivery",
+        "quantity": 1,
+        "unit": "ea"
+      }
+    ],
+    "tolerance": {
+      "quantity_pct": 5
+    }
+  }
+}

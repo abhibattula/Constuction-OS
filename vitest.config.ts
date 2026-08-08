@@ -17,7 +17,11 @@ export default defineConfig({
   test: {
     environment: "node",
     globals: false,
-    include: ["src/**/*.test.{ts,tsx}"],
+    // evals/runner.test.ts is a thin wrapper around the eval harness's
+    // deterministic mode (T027, group-F-brief.md binding decision 4) —
+    // included alongside src/**/*.test.ts so the golden set can't rot
+    // silently between the (ANTHROPIC_API_KEY-gated) CI evals job's runs.
+    include: ["src/**/*.test.{ts,tsx}", "evals/**/*.test.{ts,tsx}"],
     passWithNoTests: false,
   },
 });

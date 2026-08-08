@@ -21,7 +21,7 @@
     "provision": "tsx scripts/provision-company.ts",
     "inngest:dev": "npx inngest-cli@latest dev",
     "test:e2e": "playwright test --config=e2e/playwright.config.ts",
-    "evals": "echo \"evals: golden set not yet seeded\" && exit 0"
+    "evals": "tsx evals/runner.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.116.0",
