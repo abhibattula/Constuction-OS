@@ -237,6 +237,61 @@ describe("aiCall — event-first ordering, output validation, and disposition", 
     expect(pendingRow?.disposition).toBe("pending");
   });
 
+  it("contentBlocks (prompt caching): builds a text-block array, cache_control only on blocks that opt in", async () => {
+    mockEnv.ANTHROPIC_API_KEY = "sk-ant-test";
+    messagesCreate.mockResolvedValue({
+      content: [{ type: "text", text: JSON.stringify({ summary: "cached" }) }],
+      usage: { input_tokens: 5, output_tokens: 3 },
+    });
+
+    await aiCall({
+      session: sessionFor(),
+      kind: "estimate_draft",
+      input: { catalog: ["a"] },
+      schema: outputSchema,
+      model: "claude-opus-5",
+      contentBlocks: [
+        { text: "big stable catalog block", cacheControl: true },
+        { text: "small per-request instruction block" },
+      ],
+      db: testDb.db,
+    });
+
+    expect(messagesCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "big stable catalog block", cache_control: { type: "ephemeral" } },
+              { type: "text", text: "small per-request instruction block" },
+            ],
+          },
+        ],
+      }),
+    );
+  });
+
+  it("without contentBlocks, falls back to a single JSON-stringified string (backward compatible)", async () => {
+    mockEnv.ANTHROPIC_API_KEY = "sk-ant-test";
+    messagesCreate.mockResolvedValue({
+      content: [{ type: "text", text: JSON.stringify({ summary: "plain" }) }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+
+    await aiCall({
+      session: sessionFor(),
+      kind: "message_draft",
+      input: { x: 1 },
+      schema: outputSchema,
+      db: testDb.db,
+    });
+
+    expect(messagesCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ messages: [{ role: "user", content: JSON.stringify({ x: 1 }) }] }),
+    );
+  });
+
   it("recordDisposition updates disposition and dispositionBy", async () => {
     mockEnv.ANTHROPIC_API_KEY = "sk-ant-test";
     messagesCreate.mockResolvedValue({

@@ -4,7 +4,7 @@
 import "server-only";
 
 import { eq } from "drizzle-orm";
-import type { Database } from "@/db";
+import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent, type AiEventDisposition, type AiEventKind } from "@/db/schema/ai";
 import type { Session } from "@/lib/auth";
@@ -79,6 +79,28 @@ export async function completeAiEvent(params: CompleteAiEventParams, db?: Databa
 }
 
 /**
+ * Same write as `recordDisposition`, but against an ALREADY-OPEN
+ * transaction — the shape src/modules/estimate/dispositions.ts (T039)
+ * needs so a line's `review_state` and its linked `ai_event.disposition`
+ * update atomically, in the SAME transaction, rather than in two separate
+ * top-level transactions (a crash between them would otherwise leave the
+ * two out of sync — see that module for the full "atomically" rationale).
+ * Callers are responsible for already being inside a `withCompany`-scoped
+ * transaction (this function does no RLS setup of its own).
+ */
+export async function recordDispositionInTx(
+  tx: DatabaseTransaction,
+  session: Session,
+  aiEventId: string,
+  disposition: AiEventDisposition,
+): Promise<void> {
+  await tx
+    .update(aiEvent)
+    .set({ disposition, dispositionBy: session.userId })
+    .where(eq(aiEvent.id, aiEventId));
+}
+
+/**
  * Record a human's review outcome for an ai_event (constitution II: every
  * AI output stays labeled until a human verifies it). `session` supplies
  * both the tenant context (`withCompany`) and the reviewing user
@@ -90,13 +112,5 @@ export async function recordDisposition(
   disposition: AiEventDisposition,
   db?: Database,
 ): Promise<void> {
-  await withCompany(
-    session.companyId,
-    (tx) =>
-      tx
-        .update(aiEvent)
-        .set({ disposition, dispositionBy: session.userId })
-        .where(eq(aiEvent.id, aiEventId)),
-    db,
-  );
+  await withCompany(session.companyId, (tx) => recordDispositionInTx(tx, session, aiEventId, disposition), db);
 }

@@ -29,6 +29,19 @@ export class AiUnavailableError extends Error {
 /** Default model for high-volume work (classification, drafting, mapping). */
 const DEFAULT_MODEL = "claude-sonnet-5";
 
+/**
+ * One block of the user message's content, sent to the Anthropic API as its
+ * own `{type: "text", text, cache_control?}` entry. `cacheControl: true`
+ * marks the block as a prompt-caching breakpoint (Anthropic's
+ * `cache_control: {type: "ephemeral"}`) — pipelines with a large, stable
+ * prefix (e.g. estimate-draft.ts's price book catalog) put that content in
+ * its own cached block, ahead of the per-request instruction block.
+ */
+export interface AiCallContentBlock {
+  text: string;
+  cacheControl?: boolean;
+}
+
 export interface AiCallParams<TOutput> {
   /**
    * The invoking user's session — REQUIRED. Every AI call runs under the
@@ -42,9 +55,18 @@ export interface AiCallParams<TOutput> {
   /**
    * Domain input for the call (JSON-serializable). Hashed into
    * `ai_event.input_hash` and stored verbatim as `ai_event.input_refs`,
-   * then sent to the model as the user message content.
+   * then sent to the model as the user message content — UNLESS
+   * `contentBlocks` is given (below), in which case `input` is used only
+   * for the hash/refs and `contentBlocks` becomes the actual wire content.
    */
   input: unknown;
+  /**
+   * Optional structured content for the user message, in place of a single
+   * `JSON.stringify(input)` string — e.g. a stable, prompt-cached catalog
+   * block followed by a per-request instruction block. Omitted (the common
+   * case) falls back to the original single-string behavior.
+   */
+  contentBlocks?: AiCallContentBlock[];
   /** Validated against the model's parsed JSON output before it is trusted. */
   schema: z.ZodType<TOutput>;
   /** Defaults to `claude-sonnet-5`; callers pass `claude-opus-5` for estimate drafting. */
@@ -92,7 +114,7 @@ export interface AiCallResult<TOutput> {
  * didn't finish" signal for the disposition dashboard.
  */
 export async function aiCall<TOutput>(params: AiCallParams<TOutput>): Promise<AiCallResult<TOutput>> {
-  const { session, kind, input, schema, model = DEFAULT_MODEL, system, maxTokens = 4096, db } = params;
+  const { session, kind, input, contentBlocks, schema, model = DEFAULT_MODEL, system, maxTokens = 4096, db } = params;
 
   if (!session?.userId || !session.companyId || !session.role) {
     throw new Error("aiCall: a session with userId, companyId, and role is required.");
@@ -112,11 +134,22 @@ export async function aiCall<TOutput>(params: AiCallParams<TOutput>): Promise<Ai
   try {
     const client = new Anthropic({ apiKey: env.ANTHROPIC_API_KEY });
     const startedAt = Date.now();
+    // `contentBlocks` (when given) becomes the literal wire content — each
+    // block its own `{type: "text", ...}` entry, with `cache_control`
+    // attached only to blocks that opted in. Otherwise, fall back to the
+    // original single JSON-stringified string.
+    const content = contentBlocks
+      ? contentBlocks.map((block) => ({
+          type: "text" as const,
+          text: block.text,
+          ...(block.cacheControl ? { cache_control: { type: "ephemeral" as const } } : {}),
+        }))
+      : JSON.stringify(input);
     const message = await client.messages.create({
       model,
       max_tokens: maxTokens,
       ...(system ? { system } : {}),
-      messages: [{ role: "user", content: JSON.stringify(input) }],
+      messages: [{ role: "user", content }],
     });
     const latencyMs = Date.now() - startedAt;
 
@@ -149,4 +182,4 @@ export async function aiCall<TOutput>(params: AiCallParams<TOutput>): Promise<Ai
   }
 }
 
-export { recordDisposition } from "./events";
+export { recordDisposition, recordDispositionInTx } from "./events";
