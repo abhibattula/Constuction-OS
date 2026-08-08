@@ -42,7 +42,9 @@ export class AuthError extends Error {
  *   `app_user` mirror row (the app's source of truth), not from Clerk.
  * - Keys absent (dev/no-keys mode): a synthetic session from
  *   `DEV_COMPANY_ID`/`DEV_USER_EMAIL` (+ optional `DEV_USER_ROLE`,
- *   default "owner_office") if both are set, else null.
+ *   default "owner_office") if both are set, else null. NEVER in
+ *   production — with NODE_ENV=production the no-keys path is always null
+ *   (see the guard in `getDevSession`).
  *
  * `source` is injectable for tests; defaults to the process env singleton.
  */
@@ -84,6 +86,14 @@ async function getClerkSession(source: Env): Promise<Session | null> {
 }
 
 function getDevSession(source: Env): Session | null {
+  // PRODUCTION GUARD: dev sessions exist only for local/no-keys work. A
+  // production deploy that is missing Clerk keys but carrying
+  // DEV_COMPANY_ID/DEV_USER_EMAIL must NOT hand every anonymous visitor an
+  // owner_office session — in production this path always yields null
+  // (fail closed; Clerk configuration is the only way to a session there).
+  if (source.NODE_ENV === "production") {
+    return null;
+  }
   const companyId = source.DEV_COMPANY_ID;
   const email = source.DEV_USER_EMAIL;
   if (!companyId || !email) {

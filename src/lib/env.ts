@@ -19,6 +19,13 @@ import { z } from "zod";
  * (stub OTP `0000`, audit-flagged) per quickstart.md.
  */
 export const envSchema = z.object({
+  // --- Runtime ---------------------------------------------------------------
+  // Set by Next/Node ("development" | "test" | "production"). Kept as a
+  // plain optional string so an unusual host value can never fail env
+  // parsing; consumers compare against "production" (e.g. the dev-session
+  // guard in src/lib/auth.ts).
+  NODE_ENV: z.string().optional(),
+
   // --- Database -----------------------------------------------------------
   DATABASE_URL: z.string().url().optional(),
 
@@ -73,9 +80,12 @@ export const envSchema = z.object({
   SIGN_VERIFICATION_MODE: z.enum(["stub", "live"]).default("stub"),
 
   // --- Dev/no-keys session (see src/lib/auth.ts) -----------------------------
-  // When Clerk keys are absent, `getSession()` returns a synthetic session
-  // built from these two (or null when they're unset). Ignored entirely once
-  // Clerk is configured. DEV_USER_ROLE defaults to "owner_office" in auth.ts.
+  // When Clerk keys are absent AND NODE_ENV is not "production",
+  // `getSession()` returns a synthetic session built from these two (or
+  // null when they're unset). Ignored entirely once Clerk is configured,
+  // and NEVER honored in production — a prod deploy carrying these vars
+  // must not grant anonymous visitors a session. DEV_USER_ROLE defaults to
+  // "owner_office" in auth.ts.
   DEV_COMPANY_ID: z.string().uuid().optional(),
   DEV_USER_EMAIL: z.string().optional(),
   DEV_USER_ROLE: z.enum(["owner_office", "sales"]).optional(),

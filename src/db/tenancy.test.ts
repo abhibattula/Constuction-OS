@@ -311,6 +311,39 @@ describe("fail-closed behavior", () => {
   });
 });
 
+describe("public API surface (no owner-privileged path)", () => {
+  it("exports no raw database handle — only the two scoping wrappers", async () => {
+    // If this fails, someone re-exposed an unscoped query path: a bare
+    // owner-privileged query would silently read EVERY tenant's rows.
+    const publicApi = await import("./index");
+    expect(Object.keys(publicApi).sort()).toEqual(["withCompany", "withoutTenant"]);
+  });
+
+  it("keeps the tenancy module itself equally sealed", async () => {
+    const tenancyModule = await import("./tenancy");
+    expect(Object.keys(tenancyModule).sort()).toEqual(["withCompany", "withoutTenant"]);
+  });
+
+  it("fails loud (not silently unscoped) when the internal client is unconfigured", async () => {
+    // Zero env vars in tests: a forgotten wrapper that somehow reached the
+    // internal client would throw here, never return owner-privileged rows.
+    const { getDb } = await import("./client");
+    expect(() => getDb()).toThrow(/DATABASE_URL/);
+  });
+
+  it("returns zero foreign rows for every scoped read issued through the public API", async () => {
+    // Belt-and-braces restatement of the isolation suite in public-API
+    // terms: the only tenant-scoped entry point (withCompany) cannot see
+    // another tenant's rows even with no WHERE clause at all.
+    const rows = await withCompany(
+      companyB,
+      async (tx) => tx.select({ label: tenancyProbe.label }).from(tenancyProbe),
+      testDb.db,
+    );
+    expect(rows.map((r) => r.label)).toEqual(["b-1"]);
+  });
+});
+
 describe("withoutTenant (explicit escape hatch)", () => {
   it("sees every tenant's rows (system context, connection-owner role)", async () => {
     const rows = await withoutTenant(

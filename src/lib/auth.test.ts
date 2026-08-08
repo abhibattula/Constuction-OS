@@ -69,6 +69,39 @@ describe("getSession (dev/no-keys mode)", () => {
   it("rejects an invalid DEV_COMPANY_ID at env parse time", () => {
     expect(() => parseEnv({ DEV_COMPANY_ID: "not-a-uuid" })).toThrow();
   });
+
+  it("NEVER returns a dev session in production, even with dev vars set", async () => {
+    const prodEnv = parseEnv({
+      NODE_ENV: "production",
+      DEV_COMPANY_ID,
+      DEV_USER_EMAIL: "dev@example.test",
+      DEV_USER_ROLE: "owner_office",
+    });
+    await expect(getSession(prodEnv)).resolves.toBeNull();
+    await expect(requireSession(prodEnv)).rejects.toMatchObject({ reason: "unauthenticated" });
+  });
+
+  it("returns the dev session under non-production NODE_ENV values", async () => {
+    for (const nodeEnv of ["development", "test"]) {
+      const session = await getSession(
+        parseEnv({ NODE_ENV: nodeEnv, DEV_COMPANY_ID, DEV_USER_EMAIL: "dev@example.test" }),
+      );
+      expect(session?.companyId).toBe(DEV_COMPANY_ID);
+    }
+  });
+
+  it("gives Clerk precedence over dev vars — no dev-session fallback once keys exist", async () => {
+    // Clerk configured (but resolvable to nothing here: no database to map
+    // an org onto) + dev vars present: the result must be null, proving the
+    // dev session can never leak out of a keyed environment.
+    const mixed = parseEnv({
+      CLERK_PUBLISHABLE_KEY: "pk_test_x",
+      CLERK_SECRET_KEY: "sk_test_x",
+      DEV_COMPANY_ID,
+      DEV_USER_EMAIL: "dev@example.test",
+    });
+    await expect(getSession(mixed)).resolves.toBeNull();
+  });
 });
 
 describe("requireSession / requireRole", () => {

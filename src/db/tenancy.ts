@@ -4,7 +4,7 @@
 import "server-only";
 
 import { sql } from "drizzle-orm";
-import { getDb, type Database, type DatabaseTransaction } from "./index";
+import { getDb, type Database, type DatabaseTransaction } from "./client";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -22,13 +22,22 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  *      tenant's rows. With it, RLS applies no matter which user the
  *      connection was made as.
  *
- * PRODUCTION NOTE: the application must connect as a role that is NOT the
- * table owner for RLS to bite outside this helper too. Either connect
- * directly as a non-owner role, or (default topology) connect as the owner
- * and rely on this helper — which drops owner privileges for every
- * tenant-scoped statement. `SET ROLE app_user` requires membership in
- * `app_user`; migration 0000_app-role.sql grants that membership to the
- * migration-running user.
+ * TOPOLOGY (constitution posture — non-owner by default): tenant work is
+ * ALWAYS non-owner. This helper drops to `app_user` unconditionally, and
+ * the raw client (src/db/client.ts) is module-internal and lint-guarded,
+ * so the public API (`@/db`) offers NO owner-privileged query path — a
+ * forgotten wrapper is an import/lint error, not a silent cross-tenant
+ * read. The connection's own role — owner or not — is exercised only by:
+ *   - `withoutTenant` below: the single explicit, greppable privileged
+ *     path (`grep -rn "withoutTenant" src/` audits every call site), and
+ *   - the out-of-app migration/provisioning scripts (src/db/migrate.ts,
+ *     scripts/provision-company.ts), which build their own clients and can
+ *     be pointed at a separate privileged DATABASE_URL.
+ * The app's own DATABASE_URL may therefore be a lesser, non-owner role;
+ * everything tenant-scoped still works identically. `SET ROLE app_user`
+ * requires membership in `app_user`; migration 0000_app-role.sql grants
+ * that membership to the migration-running user, and it is a no-op when
+ * the connection user IS app_user.
  *
  * All tenant reads/writes MUST go through this helper. The only sanctioned
  * exception is `withoutTenant` below.
@@ -55,21 +64,23 @@ export async function withCompany<T>(
 }
 
 /**
- * ESCAPE HATCH — runs `fn` in a transaction WITHOUT tenant scoping, as the
- * connection's own role. When that role owns the tables (the default
- * topology: owner connection + migrations run as owner), RLS does not apply
- * and the callback sees EVERY tenant's rows.
+ * ESCAPE HATCH — the ONE privileged path through the public database API.
+ * Runs `fn` in a transaction WITHOUT tenant scoping, as the connection's
+ * own role. When that role owns the tables (owner-URL topology), RLS does
+ * not apply and the callback sees EVERY tenant's rows. Keep it greppable:
+ * every call site is auditable via `grep -rn "withoutTenant" src/`.
  *
  * Sanctioned uses only:
  *   - system/background jobs that genuinely span tenants,
  *   - login-time mapping (Clerk org -> company, before a tenant context
  *     exists — see src/lib/auth.ts),
- *   - provisioning (scripts/provision-company.ts).
+ *   - provisioning (scripts/provision-company.ts has its own client, but
+ *     runs in the same system context conceptually).
  *
- * Never call this on a request path with user-controlled input. If the
- * connection role is non-owner and non-privileged, this sees nothing
- * tenant-scoped at all (fail closed) — cross-tenant jobs then need a
- * privileged DATABASE_URL.
+ * Never call this on a request path with user-controlled input. Under a
+ * non-owner app connection this fails closed (RLS shows it nothing
+ * tenant-scoped, since no tenant context is set) — cross-tenant jobs in
+ * that topology must run out-of-app with a privileged DATABASE_URL.
  */
 export async function withoutTenant<T>(
   fn: (tx: DatabaseTransaction) => Promise<T>,
