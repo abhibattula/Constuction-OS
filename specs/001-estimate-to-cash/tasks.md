@@ -49,11 +49,11 @@ independently testable increment.
 - [X] T017 Inngest client + /api/inngest route + first function + local dev script in src/jobs/client.ts, src/app/api/inngest/route.ts
 - [X] T018 [P] Webhook skeletons (verify signature → persist raw → enqueue → 200; enqueued_at marker, invalid-signature attempts never poison dedupe) in src/app/api/webhooks/{stripe,twilio,sign}/route.ts, src/db/schema/webhook-events.ts
 - [X] T019 [P] R2 media: presigned upload route + integration in src/app/api/uploads/route.ts, src/integrations/r2.ts
-- [ ] T020 Office app shell: authed layout, nav, dashboard placeholder in src/app/(office)/layout.tsx
-- [ ] T021 [P] Share-link shell: public tokenized layout scaffold in src/app/share/[token]/layout.tsx (stub in this phase — share-token resolution completes with T040's proposal schema)
-- [ ] T022 [P] Seed script phase 1: demo company + settings fixtures in src/db/seed.ts (price-book and measurement fixture seeding is appended by T031/T028 when those schemas exist — do not seed them here)
-- [ ] T023 [P] Geocoding: Maps integration + async property geocode job in src/integrations/maps.ts, src/jobs/geocode.ts
-- [ ] T024 Notification primitive (in-app + email fallback) in src/modules/notifications/index.ts
+- [X] T020 Office app shell: authed layout, nav, dashboard placeholder in src/app/(office)/layout.tsx
+- [X] T021 [P] Share-link shell: public tokenized layout scaffold in src/app/share/[token]/layout.tsx (stub in this phase — share-token resolution completes with T040's proposal schema)
+- [X] T022 [P] Seed script phase 1: demo company + settings fixtures in src/db/seed.ts (price-book and measurement fixture seeding is appended by T031/T028 when those schemas exist — do not seed them here)
+- [X] T023 [P] Geocoding: Maps integration + async property geocode job in src/integrations/maps.ts, src/jobs/geocode.ts
+- [X] T024 Notification primitive (in-app + email fallback) in src/modules/notifications/index.ts
 
 **Checkpoint**: Foundation ready — user stories can begin
 
