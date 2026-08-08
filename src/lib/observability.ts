@@ -20,12 +20,22 @@ let sentryInitialized = false;
 let posthogClient: PostHog | null = null;
 
 /**
- * Initialize observability providers (Sentry error/trace capture, PostHog
- * server-side event capture) if — and only if — their required env vars are
- * present. Safe to call multiple times and safe to call with zero env vars
- * configured: it simply no-ops for whichever provider isn't configured.
+ * Idempotently initialize whichever observability providers have their
+ * required env vars present. Safe to call any number of times; each
+ * provider is only ever initialized once (guarded by the module-level
+ * `sentryInitialized`/`posthogClient` state above).
+ *
+ * This is invoked two ways, deliberately, so "nobody remembered to call
+ * init" is not a failure mode:
+ *  1. Explicitly, once, at server startup — see `src/instrumentation.ts`'s
+ *     `register()`, which calls `initObservability()` below.
+ *  2. Lazily, internally, by `captureError()`/`track()` themselves — so
+ *     tracking/error-reporting still work correctly even in contexts where
+ *     `register()` never ran (standalone scripts, background jobs, tests
+ *     that import this module directly) instead of silently no-op-ing
+ *     forever because `posthogClient` was never constructed.
  */
-export function initObservability(): void {
+function ensureInit(): void {
   if (hasIntegration("sentry") && !sentryInitialized) {
     Sentry.init({
       dsn: env.SENTRY_DSN,
@@ -42,12 +52,26 @@ export function initObservability(): void {
 }
 
 /**
+ * Explicit initialization entry point — wired up from
+ * `src/instrumentation.ts` so init happens deterministically at server
+ * startup. Not required for correctness (`captureError`/`track` below
+ * self-initialize lazily on first use via `ensureInit`), but calling it
+ * early avoids paying the client-construction cost on the first real
+ * tracking call. Safe to call multiple times; no-ops with zero env vars.
+ */
+export function initObservability(): void {
+  ensureInit();
+}
+
+/**
  * Report an error to Sentry. No-ops (does not throw, does not queue, does
  * not buffer) when SENTRY_DSN is absent — callers can call this
- * unconditionally from anywhere in the server-side codebase.
+ * unconditionally from anywhere in the server-side codebase. Lazily
+ * initializes Sentry on first use if `initObservability()` hasn't run yet.
  */
 export function captureError(error: unknown, context?: Record<string, unknown>): void {
   if (!hasIntegration("sentry")) return;
+  ensureInit();
 
   Sentry.captureException(error, context ? { extra: context } : undefined);
 }
@@ -56,10 +80,13 @@ export function captureError(error: unknown, context?: Record<string, unknown>):
  * Record a product-analytics event in PostHog. No-ops when POSTHOG_API_KEY
  * is absent. `distinctId` defaults to a generic system actor for
  * server-triggered events (webhooks, jobs) — pass the real user/company id
- * when tracking on behalf of an identifiable actor.
+ * when tracking on behalf of an identifiable actor. Lazily initializes the
+ * PostHog client on first use if `initObservability()` hasn't run yet.
  */
 export function track(event: string, props?: Record<string, unknown>, distinctId = "system"): void {
-  if (!hasIntegration("posthog") || !posthogClient) return;
+  if (!hasIntegration("posthog")) return;
+  ensureInit();
+  if (!posthogClient) return;
 
   posthogClient.capture({ distinctId, event, properties: props });
 }
