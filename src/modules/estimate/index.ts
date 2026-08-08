@@ -11,6 +11,7 @@ import { company } from "@/db/schema/company";
 import {
   estimate,
   estimateLine,
+  type EstimateDraftStatus,
   type EstimateJobType,
   type EstimateLineConfidence,
   type EstimateLineReviewState,
@@ -57,14 +58,17 @@ export class EstimateDomainError extends Error {
       | "already_approved"
       | "invalid_formula"
       | "empty_assembly"
-      | "invalid_transition",
+      | "invalid_transition"
+      | "wrong_job_type"
+      | "draft_in_progress",
   ) {
     super(message);
     this.name = "EstimateDomainError";
   }
 }
 
-function assertEditable(status: string, estimateId: string): void {
+/** Exported (group-H-brief.md: "estimate domain module with assertAccessible/requireEstimate pattern") so src/modules/estimate/dispositions.ts and src/jobs/estimate-draft.ts reuse the SAME lock/access rules rather than re-implementing them. */
+export function assertEditable(status: string, estimateId: string): void {
   if (status === "approved") {
     throw new EstimateDomainError(
       `Estimate ${estimateId} is approved — create a new revision to edit its lines.`,
@@ -86,17 +90,17 @@ function assertEditable(status: string, estimateId: string): void {
  * exists (RLS only scopes by company, not by creator, so this check is the
  * ONLY thing standing between a sales session and another rep's estimate).
  */
-function isAccessible(session: Session, estimateRow: { createdBy: string }): boolean {
+export function isAccessible(session: Session, estimateRow: { createdBy: string }): boolean {
   return session.role === "owner_office" || estimateRow.createdBy === session.userId;
 }
 
-function assertAccessible(session: Session, estimateRow: typeof estimate.$inferSelect): void {
+export function assertAccessible(session: Session, estimateRow: typeof estimate.$inferSelect): void {
   if (!isAccessible(session, estimateRow)) {
     throw new EstimateDomainError(`Estimate ${estimateRow.id} not found`, "not_found");
   }
 }
 
-async function requireEstimate(
+export async function requireEstimate(
   tx: DatabaseTransaction,
   session: Session,
   estimateId: string,
@@ -109,7 +113,7 @@ async function requireEstimate(
   return row;
 }
 
-async function nextPosition(tx: DatabaseTransaction, estimateId: string): Promise<number> {
+export async function nextPosition(tx: DatabaseTransaction, estimateId: string): Promise<number> {
   const [row] = await tx
     .select({ maxPosition: sql<number | null>`max(${estimateLine.position})` })
     .from(estimateLine)
@@ -404,6 +408,68 @@ export interface LineMutationResult {
   totals: RecomputeEstimateTotalsResult;
 }
 
+export interface UpdateLineInTxResult extends LineMutationResult {
+  /** The line's row BEFORE this update — callers (dispositions.ts's `editLine`) need `aiEventId`/`estimateId` off of it without a second query. */
+  existing: typeof estimateLine.$inferSelect;
+}
+
+/**
+ * Core of `updateLine`, on an ALREADY-OPEN transaction — split out
+ * (mirroring totals.ts's `recomputeEstimateTotals`/`InTx` split) so
+ * src/modules/estimate/dispositions.ts's `editLine` (T039) can update a
+ * line AND its linked `ai_event.disposition` in ONE atomic transaction,
+ * reusing this exact patch/validation logic rather than duplicating it.
+ * Callers are responsible for already being inside a `withCompany`-scoped
+ * transaction.
+ */
+export async function updateLineInTx(
+  tx: DatabaseTransaction,
+  session: Session,
+  params: UpdateLineParams,
+): Promise<UpdateLineInTxResult> {
+  const parsedPatch = estimateLinePatchSchema.parse(params.patch);
+
+  const [existing] = await tx
+    .select()
+    .from(estimateLine)
+    .where(eq(estimateLine.id, params.estimateLineId))
+    .limit(1);
+  if (!existing) {
+    throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
+  }
+  const estRow = await requireEstimate(tx, session, existing.estimateId);
+  assertEditable(estRow.status, existing.estimateId);
+
+  const changes: Partial<typeof estimateLine.$inferInsert> = {};
+  if (parsedPatch.description !== undefined) changes.description = parsedPatch.description;
+  if (parsedPatch.quantity !== undefined) changes.quantity = parsedPatch.quantity;
+  if (parsedPatch.unit !== undefined) changes.unit = parsedPatch.unit;
+  if (parsedPatch.unitCostCents !== undefined) changes.unitCostCents = parsedPatch.unitCostCents;
+  if (parsedPatch.markupBps !== undefined) changes.markupBps = parsedPatch.markupBps;
+  if (parsedPatch.source !== undefined) changes.source = parsedPatch.source;
+  if (parsedPatch.confidence !== undefined) changes.confidence = parsedPatch.confidence;
+  if (parsedPatch.reviewState !== undefined) changes.reviewState = parsedPatch.reviewState;
+  if (parsedPatch.costBreakdown !== undefined) changes.costBreakdown = parsedPatch.costBreakdown;
+
+  if (Object.keys(changes).length > 0) {
+    changes.updatedBy = session.userId;
+    await tx.update(estimateLine).set(changes).where(eq(estimateLine.id, params.estimateLineId));
+
+    await writeAudit(tx, {
+      companyId: session.companyId,
+      entityType: "estimate_line",
+      entityId: params.estimateLineId,
+      action: "updated",
+      actorUserId: session.userId,
+      previousValue: existing,
+      newValue: changes,
+    });
+  }
+
+  const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
+  return { existing, totals };
+}
+
 /**
  * Update a line. Last-write-wins (data-model.md: "concurrent edits:
  * last-write-wins per line with `updated_by` attribution") — no version
@@ -417,48 +483,10 @@ export async function updateLine(
   params: UpdateLineParams,
   db?: Database,
 ): Promise<LineMutationResult> {
-  const parsedPatch = estimateLinePatchSchema.parse(params.patch);
   return withCompany(
     session.companyId,
     async (tx) => {
-      const [existing] = await tx
-        .select()
-        .from(estimateLine)
-        .where(eq(estimateLine.id, params.estimateLineId))
-        .limit(1);
-      if (!existing) {
-        throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
-      }
-      const estRow = await requireEstimate(tx, session, existing.estimateId);
-      assertEditable(estRow.status, existing.estimateId);
-
-      const changes: Partial<typeof estimateLine.$inferInsert> = {};
-      if (parsedPatch.description !== undefined) changes.description = parsedPatch.description;
-      if (parsedPatch.quantity !== undefined) changes.quantity = parsedPatch.quantity;
-      if (parsedPatch.unit !== undefined) changes.unit = parsedPatch.unit;
-      if (parsedPatch.unitCostCents !== undefined) changes.unitCostCents = parsedPatch.unitCostCents;
-      if (parsedPatch.markupBps !== undefined) changes.markupBps = parsedPatch.markupBps;
-      if (parsedPatch.source !== undefined) changes.source = parsedPatch.source;
-      if (parsedPatch.confidence !== undefined) changes.confidence = parsedPatch.confidence;
-      if (parsedPatch.reviewState !== undefined) changes.reviewState = parsedPatch.reviewState;
-      if (parsedPatch.costBreakdown !== undefined) changes.costBreakdown = parsedPatch.costBreakdown;
-
-      if (Object.keys(changes).length > 0) {
-        changes.updatedBy = session.userId;
-        await tx.update(estimateLine).set(changes).where(eq(estimateLine.id, params.estimateLineId));
-
-        await writeAudit(tx, {
-          companyId: session.companyId,
-          entityType: "estimate_line",
-          entityId: params.estimateLineId,
-          action: "updated",
-          actorUserId: session.userId,
-          previousValue: existing,
-          newValue: changes,
-        });
-      }
-
-      const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
+      const { totals } = await updateLineInTx(tx, session, params);
       return { totals };
     },
     db,
@@ -782,4 +810,62 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
   );
 }
 
-export type { EstimateLineConfidence, EstimateLineReviewState };
+// --- AI drafting request (T037) ---------------------------------------------------
+
+/**
+ * "Draft with AI" (T037, group-H-brief.md binding decision 1): the ONLY
+ * thing this function does is validate the estimate is eligible and flip
+ * `draft_status` to `queued` — it never calls AI itself (FR-009: nothing in
+ * this module touches AI) and never enqueues the Inngest event (that stays
+ * the caller's job — the server action — so this module stays decoupled
+ * from src/jobs/*, matching the rest of the codebase's convention of
+ * enqueueing from route/action handlers, not domain modules). Guards
+ * (verbatim group-H-brief.md binding decision 1):
+ *   - `job_type` must be `replacement` (FR-007: AI drafting is
+ *     replacement-only);
+ *   - a measurement report must be linked (nothing to draft quantities
+ *     from otherwise);
+ *   - the estimate must not be `approved` (locked, same as every other
+ *     mutation — see `assertEditable`);
+ *   - a draft must not already be `queued`/`drafting` (no double-enqueue).
+ */
+export async function requestAiDraft(session: Session, estimateId: string, db?: Database): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const row = await requireEstimate(tx, session, estimateId);
+
+      if (row.jobType !== "replacement") {
+        throw new EstimateDomainError(
+          `Estimate ${estimateId} is a ${row.jobType} job — AI drafting is only available for replacement jobs (FR-007).`,
+          "wrong_job_type",
+        );
+      }
+      if (!row.measurementReportId) {
+        throw new EstimateDomainError(
+          "This estimate has no measurement linked — link a measurement report before drafting with AI.",
+          "no_measurement_linked",
+        );
+      }
+      assertEditable(row.status, estimateId);
+      if (row.draftStatus === "queued" || row.draftStatus === "drafting") {
+        throw new EstimateDomainError(`Estimate ${estimateId} already has an AI draft in progress.`, "draft_in_progress");
+      }
+
+      await tx.update(estimate).set({ draftStatus: "queued", draftError: null }).where(eq(estimate.id, estimateId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "estimate",
+        entityId: estimateId,
+        action: "ai_draft_requested",
+        actorUserId: session.userId,
+        previousValue: { draftStatus: row.draftStatus },
+        newValue: { draftStatus: "queued" },
+      });
+    },
+    db,
+  );
+}
+
+export type { EstimateDraftStatus, EstimateLineConfidence, EstimateLineReviewState };

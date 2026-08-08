@@ -14,7 +14,7 @@
  */
 import "server-only";
 
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -200,6 +200,13 @@ export async function recomputeEstimateTotalsInTx(
     throw new Error(`recomputeEstimateTotalsInTx: estimate ${estimateId} not found`);
   }
 
+  // Rejected lines are EXCLUDED from totals (group-H-brief.md binding
+  // decision 5 — a deliberate, documented semantic): a rejected line stays
+  // in the table (soft — `review_state = 'rejected'`, never deleted, so the
+  // builder UI can still render it struck-through and the audit trail is
+  // preserved), but contributes zero to every total below, same as if it
+  // did not exist. `lineCount` therefore also reflects only the
+  // NON-rejected lines actually priced into this estimate.
   const lineRows = await tx
     .select({
       quantity: estimateLine.quantity,
@@ -207,7 +214,7 @@ export async function recomputeEstimateTotalsInTx(
       markupBps: estimateLine.markupBps,
     })
     .from(estimateLine)
-    .where(eq(estimateLine.estimateId, estimateId));
+    .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
 
   const lineAmounts = lineRows.map((row) =>
     computeLineAmounts({

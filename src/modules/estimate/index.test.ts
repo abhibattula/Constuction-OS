@@ -25,6 +25,7 @@ import {
   insertAssembly,
   listEstimates,
   newRevision,
+  requestAiDraft,
   submitForReview,
   updateLine,
 } from "./index";
@@ -509,6 +510,52 @@ describe("submitForReview (draft -> review, an optional workflow stage)", () => 
     await expect(submitForReview(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({
       code: "invalid_transition",
     });
+  });
+});
+
+describe("requestAiDraft (T037 binding decision 1: guarded queue transition)", () => {
+  it("marks draft_status=queued and audits it, for an eligible replacement estimate with a measurement linked", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+
+    await requestAiDraft(ownerSession, estimateId, testDb.db);
+
+    const result = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(result?.estimate.draftStatus).toBe("queued");
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, estimateId)),
+      testDb.db,
+    );
+    expect(audits.some((a) => a.action === "ai_draft_requested")).toBe(true);
+  });
+
+  it("rejects a repair job with code 'wrong_job_type' (FR-007: AI drafting is replacement-only)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "repair", measurementReportId }, testDb.db);
+    await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "wrong_job_type" });
+  });
+
+  it("rejects an estimate with no measurement linked with code 'no_measurement_linked'", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "no_measurement_linked" });
+  });
+
+  it("rejects an approved estimate with code 'locked'", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+    await approve(ownerSession, estimateId, testDb.db);
+    await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "locked" });
+  });
+
+  it("rejects a second request while one is already queued/drafting with code 'draft_in_progress'", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+    await requestAiDraft(ownerSession, estimateId, testDb.db);
+    await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "draft_in_progress" });
+  });
+
+  it("rejects a non-owning sales user with 'not_found'; the creator can still request it", async () => {
+    const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+    await expect(requestAiDraft(otherSalesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "not_found" });
+    await expect(requestAiDraft(salesSession, estimateId, testDb.db)).resolves.toBeUndefined();
   });
 });
 

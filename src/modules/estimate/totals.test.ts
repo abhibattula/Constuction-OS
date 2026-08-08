@@ -318,6 +318,32 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
     expect(result.lineCount).toBe(2);
   });
 
+  it(
+    "excludes rejected lines from every total (group-H-brief.md binding decision 5 — a deliberate, " +
+      "documented semantic), while a non-rejected line's totals are unaffected",
+    async () => {
+      await withCompany(
+        session.companyId,
+        (tx) => tx.update(estimateLine).set({ reviewState: "rejected" }).where(eq(estimateLine.id, lineBId)),
+        testDb.db,
+      );
+
+      const result = await recomputeEstimateTotals(session, estimateId, testDb.db);
+      const expected = computeEstimateTotals([computeLineAmounts({ quantity: 10, unitCostCents: 10000, markupBps: 0 })], 0);
+
+      expect(result.subtotalCents).toBe(expected.subtotalCents);
+      expect(result.totalCostCents).toBe(expected.totalCostCents);
+      expect(result.lineCount).toBe(1); // line B excluded, not just zeroed
+
+      // Restore for later tests in this describe block.
+      await withCompany(
+        session.companyId,
+        (tx) => tx.update(estimateLine).set({ reviewState: "accepted" }).where(eq(estimateLine.id, lineBId)),
+        testDb.db,
+      );
+    },
+  );
+
   it("throws for an estimate id that does not exist", async () => {
     await expect(
       recomputeEstimateTotals(session, "00000000-0000-4000-8000-000000000000", testDb.db),
