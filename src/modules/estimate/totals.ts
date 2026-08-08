@@ -16,7 +16,7 @@ import "server-only";
 
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import type { Database } from "@/db";
+import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import type { Session } from "@/lib/auth";
@@ -174,38 +174,49 @@ export async function recomputeEstimateTotals(
   estimateId: string,
   db?: Database,
 ): Promise<RecomputeEstimateTotalsResult> {
-  return withCompany(
-    session.companyId,
-    async (tx) => {
-      const [estimateRow] = await tx
-        .select({ taxRateBps: estimate.taxRateBps })
-        .from(estimate)
-        .where(eq(estimate.id, estimateId))
-        .limit(1);
-      if (!estimateRow) {
-        throw new Error(`recomputeEstimateTotals: estimate ${estimateId} not found`);
-      }
+  return withCompany(session.companyId, (tx) => recomputeEstimateTotalsInTx(tx, estimateId), db);
+}
 
-      const lineRows = await tx
-        .select({
-          quantity: estimateLine.quantity,
-          unitCostCents: estimateLine.unitCostCents,
-          markupBps: estimateLine.markupBps,
-        })
-        .from(estimateLine)
-        .where(eq(estimateLine.estimateId, estimateId));
+/**
+ * Same math as `recomputeEstimateTotals`, but runs directly on an
+ * already-open transaction handle instead of opening (and RLS-scoping) its
+ * own — the shape src/modules/estimate/index.ts's line-mutation functions
+ * need so every add/update/delete/insert-assembly recomputes totals in the
+ * SAME transaction as the write it just made (group-G-brief.md binding
+ * decision 6), rather than in a separate nested transaction. Callers are
+ * responsible for already being inside a `withCompany`-scoped transaction
+ * (this function does no RLS setup of its own).
+ */
+export async function recomputeEstimateTotalsInTx(
+  tx: DatabaseTransaction,
+  estimateId: string,
+): Promise<RecomputeEstimateTotalsResult> {
+  const [estimateRow] = await tx
+    .select({ taxRateBps: estimate.taxRateBps })
+    .from(estimate)
+    .where(eq(estimate.id, estimateId))
+    .limit(1);
+  if (!estimateRow) {
+    throw new Error(`recomputeEstimateTotalsInTx: estimate ${estimateId} not found`);
+  }
 
-      const lineAmounts = lineRows.map((row) =>
-        computeLineAmounts({
-          quantity: row.quantity,
-          unitCostCents: row.unitCostCents,
-          markupBps: row.markupBps,
-        }),
-      );
-      const totals = computeEstimateTotals(lineAmounts, estimateRow.taxRateBps);
+  const lineRows = await tx
+    .select({
+      quantity: estimateLine.quantity,
+      unitCostCents: estimateLine.unitCostCents,
+      markupBps: estimateLine.markupBps,
+    })
+    .from(estimateLine)
+    .where(eq(estimateLine.estimateId, estimateId));
 
-      return { ...totals, lineCount: lineRows.length };
-    },
-    db,
+  const lineAmounts = lineRows.map((row) =>
+    computeLineAmounts({
+      quantity: row.quantity,
+      unitCostCents: row.unitCostCents,
+      markupBps: row.markupBps,
+    }),
   );
+  const totals = computeEstimateTotals(lineAmounts, estimateRow.taxRateBps);
+
+  return { ...totals, lineCount: lineRows.length };
 }
