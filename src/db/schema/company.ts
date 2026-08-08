@@ -1,6 +1,14 @@
 import { sql } from "drizzle-orm";
-import { pgPolicy, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { appUserRole } from "./roles";
+
+/** `company.deposit_type` — flat cents amount or a percentage of contract price. */
+export const COMPANY_DEPOSIT_TYPES = ["flat", "percent"] as const;
+export type CompanyDepositType = (typeof COMPANY_DEPOSIT_TYPES)[number];
+
+/** `company.assignment_rule` — how new leads are assigned to sales users. */
+export const COMPANY_ASSIGNMENT_RULES = ["round_robin", "fixed"] as const;
+export type CompanyAssignmentRule = (typeof COMPANY_ASSIGNMENT_RULES)[number];
 
 /**
  * The tenant root. Every tenant table references `company.id` via the
@@ -13,7 +21,12 @@ import { appUserRole } from "./roles";
  * mapping, provisioning, system jobs) run outside `withCompany(...)` as the
  * connection's own role and are therefore not subject to this policy.
  *
- * Settings columns arrive with later tasks — keep this minimal for now.
+ * Settings columns (data-model.md "company: Settings"): all nullable except
+ * where a spec default is given, so a freshly provisioned company (before
+ * the owner visits Settings) has sane fallbacks applied in application code
+ * rather than a required onboarding step. Money fields are integer cents
+ * (`deposit_value`); rate fields are basis points (`tax_rate_bps`,
+ * `default_markup_bps`) per the project-wide money convention.
  */
 export const company = pgTable(
   "company",
@@ -32,13 +45,27 @@ export const company = pgTable(
      * SIGN_VERIFICATION_MODE env default in src/lib/env.ts.
      */
     signVerificationMode: text("sign_verification_mode").notNull().default("stub"),
+
+    // --- Settings (T015) ---------------------------------------------------
+    depositType: text("deposit_type", { enum: COMPANY_DEPOSIT_TYPES }),
+    depositValue: integer("deposit_value"),
+    taxRateBps: integer("tax_rate_bps"),
+    defaultMarkupBps: integer("default_markup_bps"),
+    proposalExpiryDays: integer("proposal_expiry_days").notNull().default(30),
+    ackMessageTemplate: text("ack_message_template"),
+    financingEnabled: boolean("financing_enabled").notNull().default(false),
+    termsText: text("terms_text"),
+    assignmentRule: text("assignment_rule", { enum: COMPANY_ASSIGNMENT_RULES }),
+    logoUrl: text("logo_url"),
+    brandColor: text("brand_color"),
+
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()
       .notNull()
       .$onUpdate(() => new Date()),
   },
-  () => [
+  (t) => [
     pgPolicy("company_tenant_isolation", {
       as: "permissive",
       for: "all",
@@ -48,5 +75,10 @@ export const company = pgTable(
       using: sql`id = nullif(current_setting('app.company_id', true), '')::uuid`,
       withCheck: sql`id = nullif(current_setting('app.company_id', true), '')::uuid`,
     }),
+    check("company_deposit_type_check", sql`${t.depositType} in ('flat', 'percent')`),
+    check(
+      "company_assignment_rule_check",
+      sql`${t.assignmentRule} in ('round_robin', 'fixed')`,
+    ),
   ],
 ).enableRLS();

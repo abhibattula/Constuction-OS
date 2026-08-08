@@ -8,3 +8,7 @@ export * from "./company";
 export * from "./tenant";
 export * from "./user";
 export * from "./audit";
+export * from "./customer";
+export * from "./property";
+export * from "./lead";
+export * from "./messaging";

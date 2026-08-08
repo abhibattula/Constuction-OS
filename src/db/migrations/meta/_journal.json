@@ -36,6 +36,13 @@
       "when": 1786207930000,
       "tag": "0004_audit-log-append-only",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1786208147115,
+      "tag": "0005_spine-schema",
+      "breakpoints": true
     }
   ]
 }

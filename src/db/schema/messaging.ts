@@ -1,0 +1,61 @@
+import { sql } from "drizzle-orm";
+import { check, text, uuid } from "drizzle-orm/pg-core";
+import { lead } from "./lead";
+import { tenantTable } from "./tenant";
+
+/**
+ * The thread shell for a lead's messages (data-model.md "conversation /
+ * message"). One row groups every inbound/outbound message tied to a lead.
+ */
+export const conversation = tenantTable("conversation", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  leadId: uuid("lead_id")
+    .notNull()
+    .references(() => lead.id),
+});
+
+/** `message.direction` — inbound (homeowner -> company) or outbound. */
+export const MESSAGE_DIRECTIONS = ["in", "out"] as const;
+export type MessageDirection = (typeof MESSAGE_DIRECTIONS)[number];
+
+/**
+ * `message.status` — delivery lifecycle. `queued`/`sent` are outbound-only;
+ * `received` is inbound-only; `delivered`/`failed` come from provider
+ * status callbacks.
+ */
+export const MESSAGE_STATUSES = ["queued", "sent", "delivered", "failed", "received"] as const;
+export type MessageStatus = (typeof MESSAGE_STATUSES)[number];
+
+/**
+ * A single SMS message within a conversation. `channel` is `sms` only for
+ * now (the only channel this slice sends/receives) — kept as a plain
+ * column, not a hard CHECK, since it is a capability flag expected to grow
+ * (email/voice channels later) rather than a closed state machine.
+ *
+ * Rules enforced elsewhere (src/modules/messaging, a later task): STOP/
+ * opt-out sets `customer.sms_opt_out = true` and blocks further automated
+ * sends; all automated messages use company templates.
+ */
+export const message = tenantTable(
+  "message",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => conversation.id),
+    direction: text("direction", { enum: MESSAGE_DIRECTIONS }).notNull(),
+    channel: text("channel").notNull().default("sms"),
+    body: text("body"),
+    mediaUrls: text("media_urls").array(),
+    twilioSid: text("twilio_sid"),
+    status: text("status", { enum: MESSAGE_STATUSES }).notNull().default("queued"),
+    consentBasis: text("consent_basis"),
+  },
+  (t) => [
+    check("message_direction_check", sql`${t.direction} in ('in', 'out')`),
+    check(
+      "message_status_check",
+      sql`${t.status} in ('queued', 'sent', 'delivered', 'failed', 'received')`,
+    ),
+  ],
+);
