@@ -8,7 +8,9 @@ import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getProposalReadiness } from "@/modules/estimate/dispositions";
 import { listAssemblies } from "@/modules/pricebook";
+import { createProposalFromEstimateAction } from "../../proposals/actions";
 import {
   addLineAction,
   approveAction,
@@ -121,6 +123,13 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
     (estimate.draftStatus === "queued" || estimate.draftStatus === "drafting") && !isAiDraftStale(estimate.updatedAt);
   const canRequestAiDraft = estimate.jobType === "replacement" && Boolean(estimate.measurementReportId) && !isLocked && !draftInFlight;
 
+  // "Create proposal" (group-I-brief.md binding decision 3): visible only
+  // once the estimate is approved AND FR-008-ready — mirrors the SAME gate
+  // src/modules/proposal's `createProposal` enforces server-side; this is
+  // only the UI's "should I show the button" reflection of it.
+  const readiness = isLocked ? await getProposalReadiness(session, estimate.id) : null;
+  const canCreateProposal = isLocked && (readiness?.ready ?? false);
+
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-1">
@@ -170,7 +179,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
       {taxNotConfigured && (
         <p role="alert" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
           No tax rate configured — this estimate is untaxed.{" "}
-          <Link href="/settings" className="underline underline-offset-2">
+          <Link href="/settings/company" className="underline underline-offset-2">
             Configure it in Settings
           </Link>
           .
@@ -187,6 +196,28 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
             </button>
           </form>
         </div>
+      )}
+
+      {isLocked && !canCreateProposal && readiness && readiness.blockers.length > 0 && (
+        <p role="alert" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+          {readiness.blockers.length} line{readiness.blockers.length === 1 ? "" : "s"} still need review (unreviewed or
+          industry-baseline) before a proposal can be created.
+        </p>
+      )}
+
+      {canCreateProposal && (
+        <form action={createProposalFromEstimateAction} className="flex flex-wrap items-center gap-3 rounded-default border border-accent/40 bg-accent/5 p-4">
+          <div className="flex flex-col gap-0.5">
+            <span className="text-sm font-medium">Ready for a proposal</span>
+            <span className="text-xs text-foreground/70">
+              Creates a starter Good option from every line here — refine tiers, upgrades, and pricing in the builder.
+            </span>
+          </div>
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+            Create proposal
+          </button>
+        </form>
       )}
 
       <section className="flex flex-col gap-3">
