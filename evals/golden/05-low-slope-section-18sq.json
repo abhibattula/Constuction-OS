@@ -1,6 +1,6 @@
 {
   "id": "low-slope-section-18sq",
-  "description": "Low-slope 3/12 section, 18 squares.",
+  "description": "Low-slope 3/12 roof section, 18 squares. Below standard-slope minimums, manufacturer spec calls for full ice & water shield deck coverage in place of standard synthetic underlayment (not a doubled-up combination of both), and no steep-slope labor adder applies.",
   "measurement": {
     "provenance": "manual",
     "status": "complete",
@@ -31,14 +31,6 @@
       "kind": "material",
       "unit": "lf",
       "unit_cost_cents": 250,
-      "default_markup_bps": 3000
-    },
-    {
-      "id": "underlayment",
-      "name": "Synthetic Underlayment (roll)",
-      "kind": "material",
-      "unit": "roll",
-      "unit_cost_cents": 8500,
       "default_markup_bps": 3000
     },
     {
@@ -106,14 +98,6 @@
       "default_markup_bps": 2000
     },
     {
-      "id": "steep_slope_adder",
-      "name": "Steep-Slope Labor Adder",
-      "kind": "labor",
-      "unit": "sq",
-      "unit_cost_cents": 2500,
-      "default_markup_bps": 2000
-    },
-    {
       "id": "disposal",
       "name": "Tear-Off Disposal",
       "kind": "disposal",
@@ -140,9 +124,10 @@
   ],
   "assemblies": [
     {
-      "id": "standard-asphalt-replacement",
-      "name": "Standard Asphalt Replacement",
+      "id": "low-slope-asphalt-replacement",
+      "name": "Low-Slope Asphalt Replacement (Full Ice & Water Deck)",
       "job_type": "replacement",
+      "composition_note": "3/12 low-slope: no steep adder, no separate underlayment (ice & water covers full deck)",
       "items": [
         {
           "price_book_item_id": "shingles",
@@ -153,12 +138,8 @@
           "quantity_formula": "ridge_ft + hip_ft"
         },
         {
-          "price_book_item_id": "underlayment",
-          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) / 4)"
-        },
-        {
           "price_book_item_id": "ice_water",
-          "quantity_formula": "ceil((eave_ft + valley_ft) / 65)"
+          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) / 4)"
         },
         {
           "price_book_item_id": "drip_edge",
@@ -186,10 +167,6 @@
         },
         {
           "price_book_item_id": "install_labor",
-          "quantity_formula": "squares"
-        },
-        {
-          "price_book_item_id": "steep_slope_adder",
           "quantity_formula": "squares"
         },
         {
@@ -222,15 +199,9 @@
         "unit": "lf"
       },
       {
-        "description": "Synthetic Underlayment (roll)",
-        "price_book_item_ref": "underlayment",
-        "quantity": 5,
-        "unit": "roll"
-      },
-      {
         "description": "Ice & Water Shield (roll)",
         "price_book_item_ref": "ice_water",
-        "quantity": 3,
+        "quantity": 5,
         "unit": "roll"
       },
       {
@@ -272,12 +243,6 @@
       {
         "description": "Install Labor",
         "price_book_item_ref": "install_labor",
-        "quantity": 18,
-        "unit": "sq"
-      },
-      {
-        "description": "Steep-Slope Labor Adder",
-        "price_book_item_ref": "steep_slope_adder",
         "quantity": 18,
         "unit": "sq"
       },

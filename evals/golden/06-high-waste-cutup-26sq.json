@@ -1,6 +1,6 @@
 {
   "id": "high-waste-cutup-26sq",
-  "description": "Highly cut-up roof driving a high waste factor, 26 squares.",
+  "description": "Highly cut-up roof driving a high waste factor, 26 squares, 8/12 pitch — steep-slope labor adder applies (>= 8/12).",
   "measurement": {
     "provenance": "provider",
     "status": "complete",
@@ -140,9 +140,10 @@
   ],
   "assemblies": [
     {
-      "id": "standard-asphalt-replacement",
-      "name": "Standard Asphalt Replacement",
+      "id": "steep-asphalt-replacement",
+      "name": "Steep-Slope Asphalt Replacement",
       "job_type": "replacement",
+      "composition_note": "8/12 pitch (at threshold): steep-slope labor adder included",
       "items": [
         {
           "price_book_item_id": "shingles",

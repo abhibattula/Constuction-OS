@@ -1,6 +1,6 @@
 {
   "id": "steep-10-12-40sq",
-  "description": "Steep 10/12 pitch roof, 40 squares.",
+  "description": "Steep 10/12 pitch roof, 40 squares — steep-slope labor adder applies (>= 8/12).",
   "measurement": {
     "provenance": "photo_assisted",
     "status": "complete",
@@ -140,9 +140,10 @@
   ],
   "assemblies": [
     {
-      "id": "standard-asphalt-replacement",
-      "name": "Standard Asphalt Replacement",
+      "id": "steep-asphalt-replacement",
+      "name": "Steep-Slope Asphalt Replacement",
       "job_type": "replacement",
+      "composition_note": "10/12 pitch: steep-slope labor adder included",
       "items": [
         {
           "price_book_item_id": "shingles",

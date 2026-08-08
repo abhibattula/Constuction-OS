@@ -106,14 +106,6 @@
       "default_markup_bps": 2000
     },
     {
-      "id": "steep_slope_adder",
-      "name": "Steep-Slope Labor Adder",
-      "kind": "labor",
-      "unit": "sq",
-      "unit_cost_cents": 2500,
-      "default_markup_bps": 2000
-    },
-    {
       "id": "disposal",
       "name": "Tear-Off Disposal",
       "kind": "disposal",
@@ -143,6 +135,7 @@
       "id": "standard-asphalt-replacement",
       "name": "Standard Asphalt Replacement",
       "job_type": "replacement",
+      "composition_note": "standard 7/12 cut-up roof: no steep-slope adder",
       "items": [
         {
           "price_book_item_id": "shingles",
@@ -186,10 +179,6 @@
         },
         {
           "price_book_item_id": "install_labor",
-          "quantity_formula": "squares"
-        },
-        {
-          "price_book_item_id": "steep_slope_adder",
           "quantity_formula": "squares"
         },
         {
@@ -272,12 +261,6 @@
       {
         "description": "Install Labor",
         "price_book_item_ref": "install_labor",
-        "quantity": 24,
-        "unit": "sq"
-      },
-      {
-        "description": "Steep-Slope Labor Adder",
-        "price_book_item_ref": "steep_slope_adder",
         "quantity": 24,
         "unit": "sq"
       },
