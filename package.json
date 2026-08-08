@@ -17,6 +17,7 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
+    "db:seed": "tsx src/db/seed.ts",
     "provision": "tsx scripts/provision-company.ts",
     "inngest:dev": "npx inngest-cli@latest dev",
     "test:e2e": "playwright test --config=e2e/playwright.config.ts",
