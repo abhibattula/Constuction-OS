@@ -1,0 +1,299 @@
+// SERVER-ONLY MODULE: writes to the database via withCompany. Under plain
+// Vitest/Node the `server-only` specifier is aliased to an empty stub —
+// see vitest.config.ts.
+import "server-only";
+
+import { and, eq, isNull } from "drizzle-orm";
+import type { Database } from "@/db";
+import { withCompany } from "@/db";
+import {
+  assembly,
+  assemblyItem,
+  priceBookItem,
+  type AssemblyJobType,
+  type PriceBookItemKind,
+  type PriceBookItemOrigin,
+  type PriceBookItemUnit,
+} from "@/db/schema/pricebook";
+import type { Session } from "@/lib/auth";
+import { writeAudit } from "@/modules/audit";
+
+// --- price_book_item ---------------------------------------------------------
+
+export interface CreatePriceBookItemParams {
+  kind: PriceBookItemKind;
+  name: string;
+  unit: PriceBookItemUnit;
+  unitCostCents: number;
+  defaultMarkupBps?: number | null;
+  sku?: string | null;
+  origin: PriceBookItemOrigin;
+  baselineLabeled?: boolean;
+}
+
+export interface PriceBookItemResult {
+  id: string;
+}
+
+export async function createPriceBookItem(
+  session: Session,
+  params: CreatePriceBookItemParams,
+  db?: Database,
+): Promise<PriceBookItemResult> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(priceBookItem)
+        .values({
+          companyId: session.companyId,
+          kind: params.kind,
+          name: params.name,
+          unit: params.unit,
+          unitCostCents: params.unitCostCents,
+          defaultMarkupBps: params.defaultMarkupBps ?? null,
+          sku: params.sku ?? null,
+          origin: params.origin,
+          baselineLabeled: params.baselineLabeled ?? false,
+        })
+        .returning({ id: priceBookItem.id });
+      if (!row) {
+        throw new Error("createPriceBookItem: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "price_book_item",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: params,
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+/** Non-deleted price book items, newest first. */
+export async function listPriceBookItems(
+  session: Session,
+  db?: Database,
+): Promise<(typeof priceBookItem.$inferSelect)[]> {
+  return withCompany(
+    session.companyId,
+    (tx) => tx.select().from(priceBookItem).where(isNull(priceBookItem.deletedAt)),
+    db,
+  );
+}
+
+export interface UpdatePriceBookItemParams {
+  priceBookItemId: string;
+  name?: string;
+  unitCostCents?: number;
+  defaultMarkupBps?: number | null;
+  sku?: string | null;
+}
+
+export async function updatePriceBookItem(
+  session: Session,
+  params: UpdatePriceBookItemParams,
+  db?: Database,
+): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(priceBookItem)
+        .where(eq(priceBookItem.id, params.priceBookItemId))
+        .limit(1);
+      if (!existing) {
+        throw new Error(`updatePriceBookItem: price book item ${params.priceBookItemId} not found`);
+      }
+
+      const changes: Partial<typeof priceBookItem.$inferInsert> = {};
+      if (params.name !== undefined) changes.name = params.name;
+      if (params.unitCostCents !== undefined) changes.unitCostCents = params.unitCostCents;
+      if (params.defaultMarkupBps !== undefined) changes.defaultMarkupBps = params.defaultMarkupBps;
+      if (params.sku !== undefined) changes.sku = params.sku;
+
+      await tx.update(priceBookItem).set(changes).where(eq(priceBookItem.id, params.priceBookItemId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "price_book_item",
+        entityId: params.priceBookItemId,
+        action: "updated",
+        actorUserId: session.userId,
+        previousValue: existing,
+        newValue: changes,
+      });
+    },
+    db,
+  );
+}
+
+export async function softDeletePriceBookItem(session: Session, priceBookItemId: string, db?: Database): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const result = await tx
+        .update(priceBookItem)
+        .set({ deletedAt: new Date() })
+        .where(eq(priceBookItem.id, priceBookItemId))
+        .returning({ id: priceBookItem.id });
+      if (result.length === 0) {
+        throw new Error(`softDeletePriceBookItem: price book item ${priceBookItemId} not found`);
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "price_book_item",
+        entityId: priceBookItemId,
+        action: "deleted",
+        actorUserId: session.userId,
+      });
+    },
+    db,
+  );
+}
+
+// --- assembly / assembly_item --------------------------------------------------
+
+export interface CreateAssemblyParams {
+  name: string;
+  jobType: AssemblyJobType;
+  description?: string | null;
+}
+
+export async function createAssembly(
+  session: Session,
+  params: CreateAssemblyParams,
+  db?: Database,
+): Promise<PriceBookItemResult> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(assembly)
+        .values({
+          companyId: session.companyId,
+          name: params.name,
+          jobType: params.jobType,
+          description: params.description ?? null,
+        })
+        .returning({ id: assembly.id });
+      if (!row) {
+        throw new Error("createAssembly: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "assembly",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: params,
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+export async function listAssemblies(session: Session, db?: Database): Promise<(typeof assembly.$inferSelect)[]> {
+  return withCompany(session.companyId, (tx) => tx.select().from(assembly), db);
+}
+
+export interface AddAssemblyItemParams {
+  assemblyId: string;
+  priceBookItemId: string;
+  quantityFormula: string;
+  note?: string | null;
+}
+
+export async function addAssemblyItem(
+  session: Session,
+  params: AddAssemblyItemParams,
+  db?: Database,
+): Promise<PriceBookItemResult> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(assemblyItem)
+        .values({
+          companyId: session.companyId,
+          assemblyId: params.assemblyId,
+          priceBookItemId: params.priceBookItemId,
+          quantityFormula: params.quantityFormula,
+          note: params.note ?? null,
+        })
+        .returning({ id: assemblyItem.id });
+      if (!row) {
+        throw new Error("addAssemblyItem: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "assembly_item",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: params,
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+export async function listAssemblyItems(
+  session: Session,
+  assemblyId: string,
+  db?: Database,
+): Promise<(typeof assemblyItem.$inferSelect)[]> {
+  return withCompany(
+    session.companyId,
+    (tx) => tx.select().from(assemblyItem).where(eq(assemblyItem.assemblyId, assemblyId)),
+    db,
+  );
+}
+
+export interface AssemblyItemWithPricing {
+  assemblyItemId: string;
+  priceBookItemId: string;
+  quantityFormula: string;
+  note: string | null;
+  priceBookItem: typeof priceBookItem.$inferSelect;
+}
+
+/** Assembly items joined with their (non-deleted) price book item, for building estimate lines from an assembly. */
+export async function listAssemblyItemsWithPricing(
+  session: Session,
+  assemblyId: string,
+  db?: Database,
+): Promise<AssemblyItemWithPricing[]> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const rows = await tx
+        .select({ item: assemblyItem, priced: priceBookItem })
+        .from(assemblyItem)
+        .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
+        .where(and(eq(assemblyItem.assemblyId, assemblyId), isNull(priceBookItem.deletedAt)));
+      return rows.map((row) => ({
+        assemblyItemId: row.item.id,
+        priceBookItemId: row.item.priceBookItemId,
+        quantityFormula: row.item.quantityFormula,
+        note: row.item.note,
+        priceBookItem: row.priced,
+      }));
+    },
+    db,
+  );
+}
