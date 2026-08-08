@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
-import { proposal } from "@/db/schema/proposal";
+import { proposal, proposalOption } from "@/db/schema/proposal";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db/tenancy";
@@ -183,4 +183,65 @@ describe("resolveShareToken", () => {
     const unrelatedToken = generateShareToken();
     await expect(resolveShareToken(unrelatedToken, testDb.db)).resolves.toEqual({ state: "not_found" });
   });
+
+  it(
+    "code review fix round 1, Finding 1: a smuggled cross-tenant line id in included_line_ids renders " +
+      "as removed, never the other tenant's real line data",
+    async () => {
+      // A second, unrelated tenant with a real line carrying distinctive
+      // content that must NEVER appear in the first company's document.
+      const otherCompanyId = await withoutTenant(async (tx) => {
+        const [row] = await tx.insert(company).values({ name: "Other Tenant Co", slug: "other-tenant-co-share-test" }).returning({ id: company.id });
+        return row!.id;
+      }, testDb.db);
+      const otherLineId = await withCompany(
+        otherCompanyId,
+        async (tx) => {
+          const [owner] = await tx.insert(appUser).values({ companyId: otherCompanyId, email: "owner@other-tenant.test", name: "Other Owner", role: "owner_office" }).returning({ id: appUser.id });
+          const [cust] = await tx.insert(customer).values({ companyId: otherCompanyId, primaryName: "Other Tenant Customer" }).returning({ id: customer.id });
+          const [prop] = await tx.insert(property).values({ companyId: otherCompanyId, customerId: cust!.id, addressLine1: "1 Other Ln", city: "Otherville", state: "TX", zip: "78700" }).returning({ id: property.id });
+          const [est] = await tx.insert(estimate).values({ companyId: otherCompanyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
+          const [line] = await tx
+            .insert(estimateLine)
+            .values({
+              companyId: otherCompanyId,
+              estimateId: est!.id,
+              position: 1,
+              description: "OTHER TENANT SECRET LINE — must never leak",
+              quantity: 1,
+              unit: "ea",
+              unitCostCents: 99_999,
+              markupBps: 0,
+              source: "manual",
+              reviewState: "accepted",
+              updatedBy: owner!.id,
+            })
+            .returning({ id: estimateLine.id });
+          return line!.id;
+        },
+        testDb.db,
+      );
+
+      const { shareToken, proposalId } = await createSentProposal();
+      // Simulate a smuggled/corrupted id (never possible via the validated
+      // write path — validateOptionLines rejects any id outside the
+      // estimate's own lines) by appending it directly at the DB layer, to
+      // exercise the READ-time defense in depth (Finding 1) in isolation.
+      await withoutTenant(async (tx) => {
+        const [optionRow] = await tx.select({ id: proposalOption.id, includedLineIds: proposalOption.includedLineIds }).from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
+        await tx
+          .update(proposalOption)
+          .set({ includedLineIds: [...optionRow!.includedLineIds, otherLineId] })
+          .where(eq(proposalOption.id, optionRow!.id));
+      }, testDb.db);
+
+      const resolved = await resolveShareToken(shareToken, testDb.db);
+      expect(resolved.state).toBe("active");
+      if (resolved.state !== "active") throw new Error("expected active");
+
+      const includedDescriptions = resolved.document.options[0]!.includedLines.map((l) => l.description);
+      expect(includedDescriptions).not.toContain("OTHER TENANT SECRET LINE — must never leak");
+      expect(includedDescriptions).toContain("(line removed)");
+    },
+  );
 });

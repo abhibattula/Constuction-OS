@@ -294,6 +294,39 @@ describe("createProposal", () => {
     expect(secondRow).toMatchObject({ status: "draft", version: 2 });
   });
 
+  it(
+    "code review fix round 1, Finding 2: concurrent createProposal calls for the SAME estimate never leave " +
+      "two live proposals — the loser's retry recovers cleanly",
+    async () => {
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+      const optionsParam = {
+        options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      };
+
+      // Fired together (not awaited sequentially) so both attempts' "is
+      // there a live proposal yet?" read is genuinely in flight at once —
+      // whichever ordering the driver actually interleaves at, this proves
+      // the OUTCOME the partial unique index + retry loop guarantee: no
+      // unhandled rejection, and never two live rows.
+      const [a, b] = await Promise.all([
+        createProposal(session, estimateId, optionsParam, testDb.db),
+        createProposal(session, estimateId, optionsParam, testDb.db),
+      ]);
+
+      const rows = await withCompany(companyId, (tx) => tx.select().from(proposal).where(eq(proposal.estimateId, estimateId)), testDb.db);
+      expect(rows).toHaveLength(2);
+      const liveRows = rows.filter((r) => r.status !== "superseded");
+      const supersededRows = rows.filter((r) => r.status === "superseded");
+      expect(liveRows).toHaveLength(1); // never two live proposals for one estimate
+      expect(supersededRows).toHaveLength(1);
+      expect(supersededRows[0]!.supersededBy).toBe(liveRows[0]!.id);
+      expect(new Set(rows.map((r) => r.version))).toEqual(new Set([1, 2])); // distinct, sequential versions
+      expect(new Set([a.id, b.id])).toEqual(new Set(rows.map((r) => r.id)));
+    },
+  );
+
   it("a sales session cannot create a proposal on an estimate they did not create (FR-021, same 'not found' shape as a missing id)", async () => {
     const { estimateId, lineIds } = await makeEstimate(await ownerSession(), [{}]);
 
@@ -344,6 +377,46 @@ describe("updateProposalOptions", () => {
       { label: "Balance", percentBps: 5000 },
     ]);
   });
+
+  it(
+    "code review fix round 1, Finding 3: saving the exact schedule read back from storage (what the fixed " +
+      "builder page now does by pre-filling the editor) round-trips to an identical schedule — a mixed " +
+      "percent/amount-across-rows-forbidden schedule stays intact, order and all",
+    async () => {
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [{ quantity: 5 }, { quantity: 3 }, { quantity: 1 }]);
+      const originalSchedule = [
+        { label: "Deposit", percentBps: 3000 },
+        { label: "Progress", percentBps: 3000 },
+        { label: "Final", percentBps: 4000 },
+      ];
+      const created = await createProposal(
+        session,
+        estimateId,
+        { options: [{ tier: "good", title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: originalSchedule },
+        testDb.db,
+      );
+
+      // Read back exactly what's stored (the same jsonb round-trip the
+      // builder page's `parseStoredSchedule` performs from `proposal.
+      // payment_schedule`), then feed it straight back in unchanged — this
+      // is what "Save" now does when a human edits the option matrix but
+      // never touches the payment schedule fields at all.
+      const [storedRow] = await withCompany(companyId, (tx) => tx.select({ paymentSchedule: proposal.paymentSchedule }).from(proposal).where(eq(proposal.id, created.id)), testDb.db);
+      const readBackSchedule = storedRow!.paymentSchedule as typeof originalSchedule;
+      expect(readBackSchedule).toEqual(originalSchedule); // sanity: nothing mutated it between create and read
+
+      await updateProposalOptions(
+        session,
+        created.id,
+        { options: [{ tier: "good", title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: readBackSchedule },
+        testDb.db,
+      );
+
+      const [afterRow] = await withCompany(companyId, (tx) => tx.select({ paymentSchedule: proposal.paymentSchedule }).from(proposal).where(eq(proposal.id, created.id)), testDb.db);
+      expect(afterRow!.paymentSchedule).toEqual(originalSchedule);
+    },
+  );
 
   it("blocks editing once the proposal has been sent (not_draft)", async () => {
     const session = await ownerSession();

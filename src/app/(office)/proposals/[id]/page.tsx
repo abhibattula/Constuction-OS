@@ -27,6 +27,32 @@ function formatCents(cents: number): string {
   return currency.format(cents / 100);
 }
 
+interface DisplayScheduleRow {
+  label: string;
+  percentBps?: number;
+  amountCents?: number;
+}
+
+/**
+ * `proposal.payment_schedule` is stored as `jsonb` (typed `unknown` by
+ * drizzle) — safely coerce it back into the shape the editor renders.
+ * Code review fix round 1, Finding 3: this is what was MISSING before —
+ * the builder read the stored schedule but never passed it down to
+ * `PaymentScheduleEditor`, so saved rows were invisible and any save
+ * without re-typing every row from scratch silently wiped them.
+ */
+function parseStoredSchedule(raw: unknown): DisplayScheduleRow[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
+    .map((row) => ({
+      label: typeof row.label === "string" ? row.label : "",
+      percentBps: typeof row.percentBps === "number" ? row.percentBps : undefined,
+      amountCents: typeof row.amountCents === "number" ? row.amountCents : undefined,
+    }))
+    .filter((row) => row.label.length > 0);
+}
+
 /**
  * Proposal builder (T041): three-column G/B/B composer over the estimate's
  * eligible lines while `status === 'draft'`; a read-only summary + share
@@ -119,7 +145,7 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
 
       {isDraft && (
         <>
-          <BuilderForm proposalId={proposal.id} lines={lines} options={options} />
+          <BuilderForm proposalId={proposal.id} lines={lines} options={options} paymentSchedule={parseStoredSchedule(proposal.paymentSchedule)} />
           <SendConfirmation proposalId={proposal.id} confirming={confirmSend === "1"} />
         </>
       )}
@@ -131,17 +157,22 @@ function BuilderForm({
   proposalId,
   lines,
   options,
+  paymentSchedule,
 }: {
   proposalId: string;
   lines: { id: string; description: string; quantity: number; unit: string; customerPriceCents: number }[];
   options: { tier: ProposalOptionTier; title: string; description: string | null; includedLineIds: string[]; upgradeLineIds: string[] }[];
+  paymentSchedule: DisplayScheduleRow[];
 }) {
   const optionByTier = new Map(options.map((o) => [o.tier, o]));
+  const scheduleRowCount = Math.max(MIN_PAYMENT_SCHEDULE_ROW_SLOTS, paymentSchedule.length);
 
   return (
     <form action={saveOptionsAction} className="flex flex-col gap-6 rounded-default border border-muted p-4">
       <input type="hidden" name="proposalId" value={proposalId} />
       <input type="hidden" name="lineIds" value={lines.map((l) => l.id).join(",")} />
+      {/* Tells the action how many row slots this render actually has (code review fix round 1, Finding 3) — a schedule longer than the usual 6 rows still round-trips completely rather than being silently truncated on save. */}
+      <input type="hidden" name="scheduleRowCount" value={scheduleRowCount} />
 
       <div className="grid gap-4 md:grid-cols-3">
         {PROPOSAL_OPTION_TIERS.map((tier) => {
@@ -210,7 +241,7 @@ function BuilderForm({
         </table>
       </div>
 
-      <PaymentScheduleEditor />
+      <PaymentScheduleEditor schedule={paymentSchedule} />
 
       <button type="submit" className={PRIMARY_BUTTON_CLASS}>
         Save
@@ -219,29 +250,54 @@ function BuilderForm({
   );
 }
 
-function PaymentScheduleEditor() {
-  const rows = [0, 1, 2, 3, 4, 5];
+/** At least 6 slots (the usual case), or one per existing row if a schedule somehow has more — every already-saved row always gets a slot to render into, so re-saving without touching this section never silently drops one. */
+const MIN_PAYMENT_SCHEDULE_ROW_SLOTS = 6;
+
+function PaymentScheduleEditor({ schedule }: { schedule: DisplayScheduleRow[] }) {
+  const rowCount = Math.max(MIN_PAYMENT_SCHEDULE_ROW_SLOTS, schedule.length);
+  const rows = Array.from({ length: rowCount }, (_, i) => i);
   return (
     <fieldset className="flex flex-col gap-2 rounded-default border border-muted p-3">
       <legend className="px-1 text-sm font-medium">Payment schedule</legend>
       <p className="text-xs text-foreground/60">Fill in either a percent or a dollar amount per row. Percent rows must total 100%.</p>
-      {rows.map((i) => (
-        <div key={i} className="flex flex-wrap items-end gap-2">
-          <label className={LABEL_CLASS}>
-            Label
-            <input type="text" name={`schedule-label-${i}`} className={`${FIELD_CLASS} w-40`} placeholder={i === 0 ? "Deposit" : ""} />
-          </label>
-          <label className={LABEL_CLASS}>
-            Percent
-            <input type="number" step="0.01" name={`schedule-percent-${i}`} className={`${FIELD_CLASS} w-24`} />
-          </label>
-          <span className="pb-1.5 text-xs text-foreground/50">or</span>
-          <label className={LABEL_CLASS}>
-            Amount ($)
-            <input type="number" step="0.01" name={`schedule-amount-${i}`} className={`${FIELD_CLASS} w-28`} />
-          </label>
-        </div>
-      ))}
+      {rows.map((i) => {
+        const existing = schedule[i];
+        return (
+          <div key={i} className="flex flex-wrap items-end gap-2">
+            <label className={LABEL_CLASS}>
+              Label
+              <input
+                type="text"
+                name={`schedule-label-${i}`}
+                defaultValue={existing?.label ?? ""}
+                className={`${FIELD_CLASS} w-40`}
+                placeholder={i === 0 && !existing ? "Deposit" : ""}
+              />
+            </label>
+            <label className={LABEL_CLASS}>
+              Percent
+              <input
+                type="number"
+                step="0.01"
+                name={`schedule-percent-${i}`}
+                defaultValue={existing?.percentBps != null ? (existing.percentBps / 100).toFixed(2) : ""}
+                className={`${FIELD_CLASS} w-24`}
+              />
+            </label>
+            <span className="pb-1.5 text-xs text-foreground/50">or</span>
+            <label className={LABEL_CLASS}>
+              Amount ($)
+              <input
+                type="number"
+                step="0.01"
+                name={`schedule-amount-${i}`}
+                defaultValue={existing?.amountCents != null ? (existing.amountCents / 100).toFixed(2) : ""}
+                className={`${FIELD_CLASS} w-28`}
+              />
+            </label>
+          </div>
+        );
+      })}
     </fieldset>
   );
 }

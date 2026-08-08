@@ -53,6 +53,19 @@ import { appUser } from "./schema/user";
 
 const DEMO_SLUG = "demo-roofing";
 
+/**
+ * Shared by `company.terms_text` and the seeded proposal's `terms_snapshot`
+ * below — a real `createProposal` call always copies the company's CURRENT
+ * `terms_text` into `terms_snapshot` at creation time (src/modules/proposal),
+ * so this raw-insert fixture uses the identical string for both rather than
+ * two independently-drifting copies (code review fix round 1, deferred
+ * minor: seed terms_snapshot mismatch vs terms_text — fixed as a trivial
+ * one-line correction while already in this file for Finding 2/3).
+ */
+const DEMO_TERMS_TEXT =
+  "This is placeholder demo terms text for the Demo Roofing Co. sandbox company. " +
+  "Replace with your own attorney-approved contract terms before sending any real proposal.";
+
 export interface SeedResult {
   companyId: string;
   /** False when the demo company already existed — nothing else was inserted. */
@@ -88,9 +101,7 @@ export async function seedInto(db: Database): Promise<SeedResult> {
       // fixture below (group-I-brief.md binding decision 7) needs this to
       // exist from the start, same as any real onboarded company would
       // configure in Settings > Company before their first proposal.
-      termsText:
-        "This is placeholder demo terms text for the Demo Roofing Co. sandbox company. " +
-        "Replace with your own attorney-approved contract terms before sending any real proposal.",
+      termsText: DEMO_TERMS_TEXT,
     })
     .returning({ id: company.id });
   const companyId = companyRow!.id;
@@ -485,7 +496,7 @@ export async function seedInto(db: Database): Promise<SeedResult> {
       version: 1,
       status: "draft",
       shareToken,
-      termsSnapshot: "Standard demo terms — replace with attorney-approved contract terms before real use.",
+      termsSnapshot: DEMO_TERMS_TEXT,
       paymentSchedule: [
         { label: "Deposit", percentBps: 3000 },
         { label: "Due on completion", percentBps: 7000 },

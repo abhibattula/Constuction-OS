@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, integer, jsonb, text, timestamp, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { boolean, check, integer, jsonb, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { estimate } from "./estimate";
 import { lead } from "./lead";
 import { tenantTable } from "./tenant";
@@ -65,6 +65,18 @@ export type ProposalEventType = (typeof PROPOSAL_EVENT_TYPES)[number];
  * `terms_snapshot` is copied from `company.terms_text` at CREATION time (not
  * re-read later) — the exact contract terms this proposal version was built
  * under stay fixed even if the company edits its terms afterward.
+ *
+ * DB-ENFORCED single-live-proposal invariant (code review fix round 1,
+ * Finding 2): the partial unique index below closes a real race the
+ * application-level supersede logic alone could not — two concurrent
+ * `createProposal` calls for the SAME estimate could otherwise both read
+ * "no existing live proposal" before either commits, each insert a `draft`
+ * row, and leave TWO live proposals with duplicate version numbers. The
+ * index makes that impossible at the database layer: at most one row per
+ * `estimate_id` may have `status <> 'superseded'` at any time. A losing
+ * concurrent `createProposal` gets a unique-violation Postgres error, which
+ * `src/modules/proposal/index.ts` catches and turns into a clean
+ * `ProposalDomainError("concurrent_creation")` after one retry.
  */
 export const proposal = tenantTable(
   "proposal",
@@ -92,6 +104,10 @@ export const proposal = tenantTable(
       "proposal_status_check",
       sql`${t.status} in ('draft', 'sent', 'viewed', 'option_selected', 'signed', 'deposit_paid', 'expired', 'declined', 'superseded')`,
     ),
+    // Partial unique index: at most one non-superseded proposal per
+    // estimate, enforced by Postgres regardless of transaction interleaving
+    // (see the docstring above).
+    uniqueIndex("proposal_estimate_id_live_unique").on(t.estimateId).where(sql`${t.status} <> 'superseded'`),
   ],
 );
 

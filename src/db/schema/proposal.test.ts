@@ -128,3 +128,87 @@ describe("proposal_event append-only enforcement", () => {
     expect(stillThere).toMatchObject({ type: "sent" }); // unchanged — neither UPDATE nor DELETE took effect
   });
 });
+
+/**
+ * Code review fix round 1, Finding 2: "exactly one live proposal per
+ * estimate" is now a DATABASE guarantee (migration
+ * 0016_proposal-live-unique-index.sql — a partial unique index on
+ * `estimate_id` `WHERE status <> 'superseded'`), not just application-level
+ * supersede logic. This proves the index itself blocks a raw duplicate
+ * insert directly — the mechanism src/modules/proposal/index.ts's
+ * `createProposal` relies on to make its retry-on-conflict logic
+ * meaningful (see src/modules/proposal/index.test.ts's "concurrent
+ * createProposal" case for the higher-level behavior).
+ */
+describe("proposal_estimate_id_live_unique partial index", () => {
+  it("blocks a second non-superseded proposal row for the same estimate_id", async () => {
+    const estimateId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [owner] = await tx.insert(appUser).values({ companyId, email: "owner2@hotel-roofing.test", name: "Owner Two", role: "owner_office" }).returning({ id: appUser.id });
+        const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Index Test Customer" }).returning({ id: customer.id });
+        const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "1 Index Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
+        const [est] = await tx
+          .insert(estimate)
+          .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 })
+          .returning({ id: estimate.id });
+        await tx.insert(proposal).values({ companyId, estimateId: est!.id, version: 1, status: "draft", shareToken: "index-test-token-1", termsSnapshot: "t", paymentSchedule: [] });
+        return est!.id;
+      },
+      testDb.db,
+    );
+
+    let thrown: unknown;
+    try {
+      await withCompany(
+        companyId,
+        (tx) => tx.insert(proposal).values({ companyId, estimateId, version: 2, status: "draft", shareToken: "index-test-token-2", termsSnapshot: "t", paymentSchedule: [] }),
+        testDb.db,
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    // Drizzle wraps the driver's raw error ("Failed query: ...") with the
+    // real Postgres error attached as `.cause` — flatten the chain (same
+    // helper the append-only tests above use) rather than asserting on the
+    // wrapper's own message.
+    expect(errorChain(thrown)).toMatch(/duplicate key value violates unique constraint/i);
+    expect(errorChain(thrown)).toContain("proposal_estimate_id_live_unique");
+    const cause = (thrown as Error).cause;
+    expect((cause as { code?: unknown } | undefined)?.code).toBe("23505");
+    expect((cause as { constraint?: unknown } | undefined)?.constraint).toBe("proposal_estimate_id_live_unique");
+  });
+
+  it("allows any number of SUPERSEDED rows for the same estimate_id — the index only constrains live ones", async () => {
+    const estimateId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [owner] = await tx.insert(appUser).values({ companyId, email: "owner3@hotel-roofing.test", name: "Owner Three", role: "owner_office" }).returning({ id: appUser.id });
+        const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Index Test Customer 2" }).returning({ id: customer.id });
+        const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "2 Index Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
+        const [est] = await tx
+          .insert(estimate)
+          .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 })
+          .returning({ id: estimate.id });
+        return est!.id;
+      },
+      testDb.db,
+    );
+
+    await withCompany(
+      companyId,
+      async (tx) => {
+        await tx.insert(proposal).values([
+          { companyId, estimateId, version: 1, status: "superseded", shareToken: "index-test-token-3", termsSnapshot: "t", paymentSchedule: [] },
+          { companyId, estimateId, version: 2, status: "superseded", shareToken: "index-test-token-4", termsSnapshot: "t", paymentSchedule: [] },
+          { companyId, estimateId, version: 3, status: "draft", shareToken: "index-test-token-5", termsSnapshot: "t", paymentSchedule: [] },
+        ]);
+      },
+      testDb.db,
+    );
+
+    const rows = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.estimateId, estimateId)), testDb.db);
+    expect(rows).toHaveLength(3);
+  });
+});

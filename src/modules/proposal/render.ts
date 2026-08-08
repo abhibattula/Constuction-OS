@@ -3,7 +3,7 @@
 // aliased to an empty stub — see vitest.config.ts.
 import "server-only";
 
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
@@ -93,7 +93,25 @@ export async function assembleProposalDocument(
   const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalRow.id));
 
   const allLineIds = [...new Set(optionRows.flatMap((o) => [...o.includedLineIds, ...o.upgradeLineIds]))];
-  const lineRows = allLineIds.length > 0 ? await tx.select().from(estimateLine).where(inArray(estimateLine.id, allLineIds)) : [];
+  // Explicit company scoping (defense in depth — code review fix round 1,
+  // Finding 1): this function runs on BOTH a session-scoped `tx`
+  // (renderProposalDocument, already RLS-filtered to the caller's company)
+  // AND the PRIVILEGED `withoutTenant` tx the public share path uses
+  // (share.ts's `resolveShareToken`), where no RLS applies at all. On that
+  // privileged path, `included_line_ids`/`upgrade_line_ids` are
+  // company-scoped at WRITE time (validateOptionLines checks every id
+  // against the estimate's own lines), but reading them back by id ALONE
+  // would trust that invariant blindly — a defense-in-depth bug (data
+  // corruption, a future write path that skips validation, ...) could
+  // otherwise render another tenant's line description/quantity/unit into
+  // this proposal's document. Scoping the read by `proposalRow.companyId`
+  // (never anything caller-supplied) closes that gap: a smuggled
+  // cross-tenant id simply resolves to no row, falling back to
+  // `toDocumentLine`'s "(line removed)" placeholder instead of leaking data.
+  const lineRows =
+    allLineIds.length > 0
+      ? await tx.select().from(estimateLine).where(and(inArray(estimateLine.id, allLineIds), eq(estimateLine.companyId, proposalRow.companyId)))
+      : [];
   const lineById = new Map(lineRows.map((l) => [l.id, l]));
 
   const options: ProposalDocumentOption[] = optionRows

@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { and, desc, eq, ne } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
@@ -45,7 +45,8 @@ export class ProposalDomainError extends Error {
       | "invalid_options"
       | "invalid_payment_schedule"
       | "not_draft"
-      | "already_sent",
+      | "already_sent"
+      | "concurrent_creation",
     readonly blockers?: ProposalBlocker[],
   ) {
     super(message);
@@ -56,6 +57,40 @@ export class ProposalDomainError extends Error {
 /** 32 bytes of crypto-random entropy, base64url-encoded (data-model.md: "share_token (unguessable, unique)") — the public share page's ONLY access control (no session exists there; see share.ts). */
 export function generateShareToken(): string {
   return randomBytes(32).toString("base64url");
+}
+
+/** Name of the partial unique index (src/db/schema/proposal.ts) that makes "at most one live proposal per estimate" a DATABASE guarantee, not just application-level supersede logic. */
+const LIVE_PROPOSAL_UNIQUE_INDEX = "proposal_estimate_id_live_unique";
+
+/**
+ * True when `error` is a Postgres unique-violation (SQLSTATE 23505) against
+ * `LIVE_PROPOSAL_UNIQUE_INDEX` specifically — the signature of a genuine
+ * concurrent `createProposal` race (code review fix round 1, Finding 2):
+ * two transactions both read "no existing live proposal for this estimate"
+ * before either committed, and the SECOND one to insert loses to the
+ * partial unique index. Checks both the raw driver error shape (pglite:
+ * `error.code`) and a possible `cause` wrapper (postgres-js/drizzle
+ * sometimes wraps the driver error) — whichever the running driver uses.
+ * When a `constraint` name IS exposed, it must match exactly, so an
+ * unrelated unique violation (e.g. the astronomically unlikely
+ * `share_token` collision) is never mishandled as this race.
+ */
+function isLiveProposalUniqueViolation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const direct = error as { code?: unknown; constraint?: unknown };
+  const cause = error.cause instanceof Error ? (error.cause as { code?: unknown; constraint?: unknown }) : undefined;
+
+  const isUniqueViolation = direct.code === "23505" || cause?.code === "23505";
+  if (!isUniqueViolation) return false;
+
+  const constraint = direct.constraint ?? cause?.constraint;
+  if (typeof constraint === "string") {
+    return constraint === LIVE_PROPOSAL_UNIQUE_INDEX;
+  }
+  // Constraint name not exposed by this driver — fall back to the
+  // SQLSTATE-only signal (still specific: 23505 is unique-violation, not a
+  // generic error class).
+  return true;
 }
 
 // --- Access -----------------------------------------------------------------------
@@ -231,30 +266,21 @@ export interface CreateProposalResult {
 }
 
 /**
- * Create a draft proposal from an approved, ready estimate (T042, binding
- * decision 2). Guards, in order:
- *   1. estimate must be `approved` (`estimate_not_approved` otherwise);
- *   2. `getProposalReadinessInTx` (FR-008) must report `ready` — checked
- *      atomically in THIS transaction, not as a separate pre-check;
- *   3. `company.terms_text` must be configured (non-empty after trim) — the
- *      UPL guardrail (T088): "proposals cannot be sent without them," and a
- *      proposal that could never legally be sent should never be creatable
- *      either. `terms_snapshot` is copied from it HERE, immutably.
- * Every referenced line must belong to this estimate's own non-rejected
- * lines; every option's price is computed server-side. Creating a new
- * proposal for an estimate that already has a live (non-superseded) one
- * supersedes it in the SAME transaction (data-model.md: "exactly one
- * signable version per estimate at a time").
+ * One attempt at creating the proposal, in its own fresh transaction.
+ * Split out from `createProposal` (below) so a losing concurrent attempt —
+ * caught by the partial unique index `proposal_estimate_id_live_unique`,
+ * code review fix round 1 Finding 2 — can be retried in a BRAND NEW
+ * transaction (the failed one is unusable; Postgres aborts a transaction
+ * on any statement error) rather than needing a nested-transaction
+ * mechanism this codebase doesn't otherwise use.
  */
-export async function createProposal(
+async function attemptCreateProposal(
   session: Session,
   estimateId: string,
-  params: CreateProposalParams,
-  db?: Database,
+  parsedOptions: z.infer<typeof proposalOptionInputSchema>[],
+  parsedPaymentSchedule: PaymentScheduleRow[],
+  db: Database | undefined,
 ): Promise<CreateProposalResult> {
-  const parsedOptions = params.options.map((o) => proposalOptionInputSchema.parse(o));
-  const parsedPaymentSchedule = params.paymentSchedule.map((r) => paymentScheduleRowSchema.parse(r));
-
   return withCompany(
     session.companyId,
     async (tx) => {
@@ -295,17 +321,38 @@ export async function createProposal(
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
       // Exactly one signable/live version per estimate: supersede every
-      // existing non-superseded proposal for this estimate.
+      // existing non-superseded proposal for this estimate BEFORE inserting
+      // the new one. Order matters now that `proposal_estimate_id_live_
+      // unique` (a partial unique index on estimate_id WHERE status <>
+      // 'superseded') exists: inserting the new `draft` row first, then
+      // superseding the old one, would momentarily have TWO live rows for
+      // the same estimate_id and violate the index even in this intended,
+      // non-racing case.
+      //
+      // The new row's id is generated CLIENT-SIDE (`randomUUID()`,
+      // overriding the column's `defaultRandom()`) so `superseded_by` can
+      // target it — but `superseded_by` also carries a real FK to
+      // `proposal.id`, which the new row doesn't exist to satisfy YET. So
+      // this is two passes over `existing`, not one: first drop every old
+      // row's status to 'superseded' (satisfies the partial index, leaves
+      // `superseded_by` untouched/null), THEN insert the new row, THEN a
+      // second pass fills in `superseded_by` now that the FK target exists.
       const existing = await tx
         .select({ id: proposal.id, version: proposal.version })
         .from(proposal)
         .where(and(eq(proposal.estimateId, estimateId), ne(proposal.status, "superseded")));
       const nextVersion = existing.reduce((max, row) => Math.max(max, row.version), 0) + 1;
+      const newProposalId = randomUUID();
+
+      for (const old of existing) {
+        await tx.update(proposal).set({ status: "superseded" }).where(eq(proposal.id, old.id));
+      }
 
       const shareToken = generateShareToken();
       const [row] = await tx
         .insert(proposal)
         .values({
+          id: newProposalId,
           companyId: session.companyId,
           estimateId,
           leadId: estRow.leadId,
@@ -318,6 +365,10 @@ export async function createProposal(
         .returning({ id: proposal.id });
       if (!row) {
         throw new Error("createProposal: insert returned no row");
+      }
+
+      for (const old of existing) {
+        await tx.update(proposal).set({ supersededBy: row.id }).where(eq(proposal.id, old.id));
       }
 
       await tx.insert(proposalOption).values(
@@ -333,10 +384,6 @@ export async function createProposal(
         })),
       );
 
-      for (const old of existing) {
-        await tx.update(proposal).set({ status: "superseded", supersededBy: row.id }).where(eq(proposal.id, old.id));
-      }
-
       await writeAudit(tx, {
         companyId: session.companyId,
         entityType: "proposal",
@@ -351,6 +398,60 @@ export async function createProposal(
     },
     db,
   );
+}
+
+/**
+ * Create a draft proposal from an approved, ready estimate (T042, binding
+ * decision 2). Guards, in order:
+ *   1. estimate must be `approved` (`estimate_not_approved` otherwise);
+ *   2. `getProposalReadinessInTx` (FR-008) must report `ready` — checked
+ *      atomically in THIS transaction, not as a separate pre-check;
+ *   3. `company.terms_text` must be configured (non-empty after trim) — the
+ *      UPL guardrail (T088): "proposals cannot be sent without them," and a
+ *      proposal that could never legally be sent should never be creatable
+ *      either. `terms_snapshot` is copied from it HERE, immutably.
+ * Every referenced line must belong to this estimate's own non-rejected
+ * lines; every option's price is computed server-side. Creating a new
+ * proposal for an estimate that already has a live (non-superseded) one
+ * supersedes it in the SAME transaction (data-model.md: "exactly one
+ * signable version per estimate at a time") — and the database's own
+ * partial unique index (`proposal_estimate_id_live_unique`) makes that
+ * invariant hold even under concurrent `createProposal` calls for the SAME
+ * estimate (code review fix round 1, Finding 2): the loser of that race is
+ * retried ONCE, in a fresh transaction, where its own "read existing ->
+ * supersede -> insert" now sees the winner's row and supersedes it instead
+ * of colliding with it. A second collision (vanishingly unlikely — it would
+ * require a THIRD concurrent attempt to land in the same narrow window)
+ * surfaces as `ProposalDomainError("concurrent_creation")` rather than a
+ * raw database error.
+ */
+export async function createProposal(
+  session: Session,
+  estimateId: string,
+  params: CreateProposalParams,
+  db?: Database,
+): Promise<CreateProposalResult> {
+  const parsedOptions = params.options.map((o) => proposalOptionInputSchema.parse(o));
+  const parsedPaymentSchedule = params.paymentSchedule.map((r) => paymentScheduleRowSchema.parse(r));
+
+  try {
+    return await attemptCreateProposal(session, estimateId, parsedOptions, parsedPaymentSchedule, db);
+  } catch (error) {
+    if (!isLiveProposalUniqueViolation(error)) {
+      throw error;
+    }
+    try {
+      return await attemptCreateProposal(session, estimateId, parsedOptions, parsedPaymentSchedule, db);
+    } catch (retryError) {
+      if (isLiveProposalUniqueViolation(retryError)) {
+        throw new ProposalDomainError(
+          `Another proposal was created for estimate ${estimateId} at the same moment — try again.`,
+          "concurrent_creation",
+        );
+      }
+      throw retryError;
+    }
+  }
 }
 
 export interface UpdateProposalOptionsParams {

@@ -41,8 +41,8 @@ function redirectWithError(proposalId: string, message: string): never {
   redirect(`${path(proposalId)}?error=${encodeURIComponent(message)}`);
 }
 
-/** Fixed number of payment-schedule row slots the builder form renders — blank rows (no label) are simply dropped, so this is a UI ceiling, not a domain limit. */
-const PAYMENT_SCHEDULE_ROW_SLOTS = 6;
+/** Floor matching the builder's `MIN_PAYMENT_SCHEDULE_ROW_SLOTS` — used only when the form's own `scheduleRowCount` hidden field is missing/invalid (defensive; JS-disabled/malformed submissions still parse the first 6 slots rather than none). */
+const DEFAULT_PAYMENT_SCHEDULE_ROW_SLOTS = 6;
 
 function isChecked(formData: FormData, name: string): boolean {
   return formData.get(name) === "on";
@@ -68,10 +68,21 @@ function parseOptionsFromForm(formData: FormData, lineIds: string[]): ProposalOp
   return options;
 }
 
-/** Each row slot accepts EITHER a percent OR a dollar amount (never both — percent wins if somehow both are filled in); a slot with no label is dropped. */
+/**
+ * Each row slot accepts EITHER a percent OR a dollar amount (never both —
+ * percent wins if somehow both are filled in); a slot with no label is
+ * dropped. Reads the ACTUAL number of slots this render produced from the
+ * `scheduleRowCount` hidden field (code review fix round 1, Finding 3) —
+ * the builder renders more than the default 6 when an existing schedule is
+ * longer, and a hardcoded slot count here would silently truncate it back
+ * down to 6 on save.
+ */
 function parsePaymentScheduleFromForm(formData: FormData): PaymentScheduleRow[] {
+  const rowCountRaw = Number(formData.get("scheduleRowCount"));
+  const rowCount = Number.isInteger(rowCountRaw) && rowCountRaw > 0 ? rowCountRaw : DEFAULT_PAYMENT_SCHEDULE_ROW_SLOTS;
+
   const rows: PaymentScheduleRow[] = [];
-  for (let i = 0; i < PAYMENT_SCHEDULE_ROW_SLOTS; i++) {
+  for (let i = 0; i < rowCount; i++) {
     const label = String(formData.get(`schedule-label-${i}`) ?? "").trim();
     if (!label) continue;
     const percentRaw = String(formData.get(`schedule-percent-${i}`) ?? "").trim();

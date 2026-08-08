@@ -267,6 +267,12 @@ describe("seedInto", () => {
     expect(proposalRow!.shareToken.length).toBeGreaterThanOrEqual(40);
     expect(proposalRow!.termsSnapshot.trim().length).toBeGreaterThan(0);
 
+    // terms_snapshot must match the company's OWN terms_text (a real
+    // createProposal call always copies it verbatim at creation time) — a
+    // fixture drift here would misrepresent what production actually does.
+    const [companyRow] = await testDb.db.select({ termsText: company.termsText }).from(company);
+    expect(proposalRow!.termsSnapshot).toBe(companyRow!.termsText);
+
     const [optionRow] = await testDb.db
       .select({ tier: proposalOption.tier, totalPriceCents: proposalOption.totalPriceCents, includedLineIds: proposalOption.includedLineIds })
       .from(proposalOption);
