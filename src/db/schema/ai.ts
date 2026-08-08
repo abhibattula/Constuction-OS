@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { check, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
+import { estimate, estimateLine } from "./estimate";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -69,22 +70,26 @@ export type JobActualsSource = (typeof JOB_ACTUALS_SOURCES)[number];
  * Constitution VI ("Construction Memory From Day One"): this table exists
  * from day one so the estimate -> actual-cost feedback loop needs no later
  * migration, even though it stays empty until the Money slice (QBO sync)
- * lands. `estimate_id`/`estimate_line_id` are plain uuid columns with NO
- * foreign key — the `estimate`/`estimate_line` tables don't exist yet
- * (User Story 1, a later task).
+ * lands.
  *
- * TODO-FK: once src/db/schema/estimate.ts lands, add
- * `.references(() => estimate.id)` / `.references(() => estimateLine.id)`
- * to these two columns in a follow-up migration.
+ * FK closure (Group F, per group-F-brief.md binding decision 1): now that
+ * src/db/schema/estimate.ts exists, `estimate_id`/`estimate_line_id` carry
+ * real foreign keys with `ON DELETE SET NULL` — an estimate/line being
+ * removed drops the linkage rather than orphaning or blocking the delete;
+ * the actual-cost row itself is never destroyed by that (constitution VI
+ * data is never silently lost). This closes the TODO-FK left by Group D.
+ * `estimate.ts` importing `aiEvent` from this file (for
+ * `estimate_line.ai_event_id`) while this file imports `estimate`/
+ * `estimateLine` from there is a deliberate circular module reference —
+ * safe under ESM because `.references(() => ...)` callbacks are resolved
+ * lazily, never at module-evaluation time (see also estimate.ts).
  */
 export const jobActuals = tenantTable(
   "job_actuals",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    // TODO-FK: references estimate.id once the estimate table exists.
-    estimateId: uuid("estimate_id"),
-    // TODO-FK: references estimate_line.id once the estimate_line table exists.
-    estimateLineId: uuid("estimate_line_id"),
+    estimateId: uuid("estimate_id").references(() => estimate.id, { onDelete: "set null" }),
+    estimateLineId: uuid("estimate_line_id").references(() => estimateLine.id, { onDelete: "set null" }),
     actualCostCents: integer("actual_cost_cents").notNull(),
     source: text("source", { enum: JOB_ACTUALS_SOURCES }).notNull(),
     period: text("period").notNull(),
