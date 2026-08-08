@@ -1,0 +1,2551 @@
+# CONSTRUCTION OS
+
+## Product Requirements & Master Feature Specification
+
+**Product Type:** AI-Native Construction Operating System
+**Primary Customers:** Roofing Contractors and Small/Mid-Size General Contractors
+**Initial Market:** United States
+**Primary Users:** Owners, estimators, salespeople, project managers, superintendents, foremen, field workers, accountants, subcontractors, customers
+
+---
+
+# 1. PRODUCT VISION
+
+Construction OS is an AI-powered operating system designed to replace the disconnected collection of:
+
+* Paper
+* Excel
+* Text messages
+* Email
+* Phone calls
+* Google Drive
+* Dropbox
+* Separate estimating software
+* Separate scheduling software
+* Separate CRM
+* Separate accounting workflows
+* Manual photo documentation
+* Manual material tracking
+* Manual customer updates
+
+with one connected platform.
+
+The system should manage a construction company's complete lifecycle:
+
+**Lead → Estimate → Proposal → Contract → Preconstruction → Scheduling → Procurement → Construction → Documentation → Billing → Payment → Closeout → Warranty**
+
+The core principle is:
+
+> **Enter information once. Use it everywhere.**
+
+AI should operate throughout the platform rather than being an isolated chatbot.
+
+---
+
+# 2. PRIMARY PRODUCT GOALS
+
+The platform should help contractors:
+
+1. Estimate jobs faster.
+2. Win more profitable work.
+3. Reduce administrative work.
+4. Reduce missed tasks.
+5. Reduce material waste.
+6. Reduce schedule delays.
+7. Improve field communication.
+8. Improve project documentation.
+9. Improve cash flow.
+10. Improve project profitability.
+11. Improve customer communication.
+12. Reduce duplicate data entry.
+13. Identify problems before they become expensive.
+14. Preserve the company's historical knowledge.
+15. Make construction software usable for non-technical field workers.
+
+---
+
+# 3. CORE PRODUCT ARCHITECTURE
+
+The system should consist of a shared Construction OS platform with specialized workflows.
+
+## Shared Core
+
+* CRM
+* Leads
+* Customers
+* Contacts
+* Properties
+* Estimating
+* Proposals
+* Contracts
+* Projects
+* Scheduling
+* Tasks
+* Documents
+* Photos
+* Communication
+* Materials
+* Procurement
+* Employees
+* Subcontractors
+* Equipment
+* Financials
+* Invoices
+* Payments
+* Reporting
+* AI
+* Customer portal
+* Mobile application
+* Notifications
+* Integrations
+
+## Roofing Module
+
+* Roof measurement
+* Satellite/property analysis
+* Roof inspection
+* Storm damage
+* Hail/wind documentation
+* Insurance workflow
+* Roofing estimating
+* Roofing materials
+* Roofing production
+* Crew management
+* Roofing quality control
+* Roofing warranty
+
+## General Contractor Module
+
+* Plan management
+* Takeoffs
+* Bid management
+* Subcontractor bidding
+* RFIs
+* Submittals
+* Change orders
+* Project scheduling
+* Inspections
+* Punch lists
+* Safety
+* Cost management
+* Closeout
+
+---
+
+# 4. USER ROLES
+
+The platform should support granular permissions.
+
+## Company Owner
+
+Full access.
+
+Can view:
+
+* Company financials
+* Projects
+* Employees
+* Leads
+* Estimates
+* Profitability
+* Reports
+* AI insights
+* Settings
+
+## Administrator
+
+Administrative access without necessarily seeing sensitive financial information.
+
+## Estimator
+
+* Leads
+* Plans
+* Takeoffs
+* Estimates
+* Proposals
+* Pricing
+* Supplier pricing
+
+## Salesperson
+
+* Leads
+* Customers
+* Inspections
+* Photos
+* Estimates
+* Proposals
+* Contracts
+* Customer communication
+
+## Project Manager
+
+* Projects
+* Schedule
+* Budget
+* RFIs
+* Change orders
+* Documents
+* Subcontractors
+* Procurement
+
+## Superintendent
+
+* Projects
+* Schedule
+* Tasks
+* Daily logs
+* Photos
+* Inspections
+* Safety
+
+## Foreman
+
+* Assigned jobs
+* Crew
+* Daily logs
+* Tasks
+* Materials
+* Photos
+* Voice commands
+
+## Field Worker
+
+Very simplified interface:
+
+* Clock in/out
+* Assigned tasks
+* Photos
+* Voice notes
+* Safety
+* Daily activities
+
+## Accountant
+
+* Budgets
+* Job costing
+* AP
+* AR
+* Invoices
+* Payments
+* Financial reports
+
+## Subcontractor
+
+Limited portal access.
+
+## Customer
+
+Customer portal only.
+
+---
+
+# 5. MODULE 1 — CRM & LEAD MANAGEMENT
+
+The system should provide a complete construction CRM.
+
+### Lead Sources
+
+* Website
+* Phone
+* Email
+* Facebook
+* Google
+* Referrals
+* Door knocking
+* Advertising
+* Insurance referral
+* Existing customer
+* Manual entry
+
+### Lead Information
+
+* Name
+* Phone
+* Email
+* Address
+* Property
+* Project type
+* Lead source
+* Estimated value
+* Notes
+* Photos
+* Assigned salesperson
+* Lead status
+
+### Pipeline
+
+New Lead
+→ Contacted
+→ Appointment
+→ Inspection
+→ Estimate
+→ Proposal
+→ Follow-up
+→ Won/Lost
+
+### AI Features
+
+AI should:
+
+* Prioritize leads
+* Recommend follow-up timing
+* Summarize customer conversations
+* Generate follow-up messages
+* Identify inactive leads
+* Predict likelihood of closing
+* Identify high-value opportunities
+
+---
+
+# 6. MODULE 2 — CUSTOMER & PROPERTY MANAGEMENT
+
+Every customer should have a complete profile.
+
+### Customer Record
+
+* Personal information
+* Contacts
+* Properties
+* Projects
+* Estimates
+* Contracts
+* Invoices
+* Payments
+* Communication
+* Documents
+* Warranty
+* Photos
+
+### Property Record
+
+* Address
+* GPS
+* Property type
+* Building information
+* Roof information
+* Previous projects
+* Historical photos
+* Inspection history
+* Warranty history
+
+The property should remain permanently connected to the customer's history.
+
+---
+
+# 7. MODULE 3 — AI ESTIMATING ENGINE
+
+This is one of the flagship features.
+
+## Inputs
+
+AI should accept:
+
+* PDF plans
+* Drawings
+* Photos
+* Videos
+* Satellite/property imagery
+* Inspection reports
+* Existing estimates
+* Specifications
+* Contracts
+* Scope documents
+* Address
+
+## AI Output
+
+The system should identify:
+
+* Quantities
+* Dimensions
+* Materials
+* Labor
+* Equipment
+* Waste
+* Subcontractor costs
+* Permits
+* Disposal
+* Overhead
+* Contingency
+* Markup
+* Profit
+
+### Estimate Builder
+
+Users should be able to modify every AI-generated quantity.
+
+AI must never lock the estimator out of manual control.
+
+---
+
+# 8. MODULE 4 — ROOFING AI MEASUREMENT
+
+For roofing projects:
+
+Input:
+
+**Property address**
+
+System generates a preliminary roof analysis.
+
+Potential outputs:
+
+* Roof area
+* Roof planes
+* Roof pitch
+* Ridge
+* Hip
+* Valley
+* Eave
+* Rake
+* Penetrations
+* Skylights
+* Chimneys
+* Estimated squares
+* Waste factor
+
+The system should clearly identify measurements as:
+
+**AI/estimated measurement**
+
+until verified by a human.
+
+---
+
+# 9. MODULE 5 — ROOF INSPECTION AI
+
+Users should be able to upload inspection photos.
+
+AI should assist in identifying:
+
+* Missing shingles
+* Damaged shingles
+* Curling
+* Cracking
+* Granule loss
+* Flashing problems
+* Vent issues
+* Gutter problems
+* Potential water damage
+* Moss/algae
+* Visible deterioration
+
+AI generates an inspection report.
+
+### Important
+
+AI findings should be presented as:
+
+**Potential issue / Requires human verification**
+
+rather than definitive engineering, insurance, or legal conclusions.
+
+---
+
+# 10. MODULE 6 — STORM & INSURANCE WORKFLOW
+
+Roofing contractors should have a dedicated storm workflow.
+
+Track:
+
+* Storm date
+* Property
+* Inspection
+* Photos
+* Damage observations
+* Claim information
+* Documents
+* Estimate
+* Scope
+* Supplements
+* Customer communication
+
+AI can compare:
+
+**Inspection documentation ↔ Estimate ↔ Claim/scope documents**
+
+and identify potential discrepancies for human review.
+
+---
+
+# 11. MODULE 7 — ESTIMATE & PROPOSAL BUILDER
+
+The system should turn estimates into professional proposals.
+
+Proposal should contain:
+
+* Company branding
+* Customer
+* Property
+* Scope
+* Materials
+* Labor
+* Price
+* Options
+* Warranty
+* Exclusions
+* Payment schedule
+* Timeline
+* Photos
+* Terms
+
+### Good / Better / Best
+
+Contractors should be able to create:
+
+**Option A — Basic**
+
+**Option B — Recommended**
+
+**Option C — Premium**
+
+---
+
+# 12. MODULE 8 — SALES AUTOMATION
+
+The system should help salespeople move leads toward contracts.
+
+Features:
+
+* Follow-up reminders
+* Automated emails
+* SMS
+* Proposal tracking
+* Open tracking
+* Customer questions
+* Appointment scheduling
+* Sales notes
+
+AI can generate:
+
+* Follow-up messages
+* Proposal explanations
+* Customer summaries
+* Objection responses
+
+---
+
+# 13. MODULE 9 — DIGITAL CONTRACTS & E-SIGNATURE
+
+Customers should be able to:
+
+1. Review proposal.
+2. Select options.
+3. Sign contract.
+4. Pay deposit.
+5. Receive confirmation.
+
+Once signed:
+
+**Lead → Customer → Project**
+
+should happen automatically.
+
+---
+
+# 14. MODULE 10 — PROJECT MANAGEMENT
+
+Every sold job becomes a project.
+
+Project dashboard:
+
+* Contract value
+* Budget
+* Actual cost
+* Projected cost
+* Profit
+* Schedule
+* Tasks
+* Photos
+* Documents
+* Materials
+* Employees
+* Subcontractors
+* Change orders
+* Invoices
+* Payments
+* Customer communication
+
+---
+
+# 15. MODULE 11 — CONSTRUCTION SCHEDULING
+
+Support:
+
+* Calendar
+* Gantt
+* Milestones
+* Dependencies
+* Crew schedules
+* Subcontractor schedules
+* Material delivery dates
+* Inspections
+* Customer appointments
+
+### AI Scheduling
+
+AI should generate a preliminary schedule based on:
+
+* Project scope
+* Crew availability
+* Materials
+* Dependencies
+* Weather
+* Historical productivity
+
+AI should identify:
+
+* Schedule risks
+* Delays
+* Conflicts
+* Overallocated crews
+
+---
+
+# 16. MODULE 12 — WEATHER INTELLIGENCE
+
+Weather should connect directly to projects.
+
+Monitor:
+
+* Rain
+* Wind
+* Temperature
+* Storms
+* Extreme weather
+
+AI can recommend:
+
+> Move exterior work from Tuesday to Thursday.
+
+Automatically notify affected people after human approval.
+
+---
+
+# 17. MODULE 13 — DAILY LOGS
+
+Field workers should not have to fill complicated forms.
+
+Daily log should capture:
+
+* Date
+* Project
+* Location
+* Crew
+* Workers
+* Hours
+* Work completed
+* Production
+* Materials
+* Equipment
+* Delays
+* Safety
+* Photos
+* Notes
+* Weather
+
+---
+
+# 18. MODULE 14 — VOICE-FIRST FIELD OPERATIONS
+
+This should be a major differentiator.
+
+Worker can say:
+
+> "We installed 240 feet of siding today."
+
+AI converts it into a structured daily production entry.
+
+Other examples:
+
+> "Create a task for John to finish framing tomorrow."
+
+> "We are missing 10 sheets of plywood."
+
+> "Create an issue for the electrical room."
+
+> "Add these photos to today's job log."
+
+Voice should work through the mobile app.
+
+---
+
+# 19. MODULE 15 — PHOTO & VIDEO DOCUMENTATION
+
+Every project should have a chronological media timeline.
+
+Photos should support:
+
+* Before
+* During
+* After
+* Inspection
+* Quality
+* Safety
+* Damage
+* Customer
+* Warranty
+
+AI should automatically classify photos.
+
+Each photo can be connected to:
+
+* Project
+* Task
+* Room
+* Drawing
+* Issue
+* RFI
+* Change order
+* Date
+* Worker
+
+---
+
+# 20. MODULE 16 — AI PHOTO INTELLIGENCE
+
+AI should assist with:
+
+* Progress detection
+* Defect identification
+* Safety observations
+* Missing work
+* Material identification
+* Quality checks
+
+AI could flag:
+
+> "Potential flashing issue detected."
+
+or:
+
+> "This area appears incomplete compared with the expected project stage."
+
+All AI findings require human review before being treated as official project records.
+
+---
+
+# 21. MODULE 17 — DRAWINGS & PLAN MANAGEMENT
+
+For GCs:
+
+* Upload plans
+* Version control
+* Sheet management
+* Search
+* Markups
+* Measurements
+* Pins
+* Revision comparison
+* Drawing history
+
+Users should be able to attach:
+
+* RFIs
+* Issues
+* Photos
+* Tasks
+* Submittals
+
+to specific drawing locations.
+
+---
+
+# 22. MODULE 18 — AI PLAN ANALYSIS
+
+AI should understand construction drawings.
+
+Users could ask:
+
+> "Where is the electrical panel?"
+
+> "Which sheet shows the foundation?"
+
+> "What changed between these two drawing versions?"
+
+> "Find all doors on Level 2."
+
+> "What materials are specified for this wall?"
+
+AI should cite the relevant drawing/sheet rather than simply hallucinating an answer.
+
+---
+
+# 23. MODULE 19 — MATERIAL MANAGEMENT
+
+Track:
+
+* Material
+* Quantity
+* Required
+* Ordered
+* Delivered
+* Used
+* Remaining
+* Cost
+* Supplier
+* Job
+
+Automatic material requirements should be generated from estimates.
+
+---
+
+# 24. MODULE 20 — PURCHASE ORDERS & PROCUREMENT
+
+Users should be able to create:
+
+* Purchase orders
+* Material requests
+* Supplier requests
+* Delivery schedules
+
+Workflow:
+
+**Estimate → Material requirement → PO → Supplier → Delivery → Project**
+
+---
+
+# 25. MODULE 21 — SUPPLIER MANAGEMENT
+
+Supplier database:
+
+* Company
+* Contact
+* Pricing
+* Products
+* Delivery
+* Payment terms
+* Performance
+* Locations
+
+Track supplier performance:
+
+* Price
+* Reliability
+* Delivery time
+* Quality
+* Problems
+
+Eventually support supplier quote comparison.
+
+---
+
+# 26. MODULE 22 — SUBCONTRACTOR MANAGEMENT
+
+Track:
+
+* Company
+* Contact
+* Trade
+* License
+* Insurance
+* W-9
+* Contract
+* Scope
+* Pricing
+* Performance
+* Documents
+
+Automatic alerts:
+
+> Insurance expires in 15 days.
+
+> License requires renewal.
+
+---
+
+# 27. MODULE 23 — RFI MANAGEMENT
+
+RFIs should support:
+
+* Number
+* Subject
+* Description
+* Project
+* Drawing
+* Photo
+* Responsible party
+* Due date
+* Response
+* Status
+
+AI should be able to create an RFI from:
+
+**Voice + photo + drawing**
+
+---
+
+# 28. MODULE 24 — SUBMITTALS
+
+Track:
+
+* Product
+* Manufacturer
+* Specification
+* Subcontractor
+* Submission
+* Review
+* Approval
+* Revision
+* Due date
+
+Statuses:
+
+Draft
+→ Submitted
+→ Under Review
+→ Approved
+→ Approved as Noted
+→ Rejected
+→ Resubmit
+
+---
+
+# 29. MODULE 25 — CHANGE ORDERS
+
+Users should create change orders from:
+
+* Customer request
+* Field condition
+* RFI
+* Design change
+* Material change
+* Contractor change
+
+System calculates:
+
+* Labor
+* Material
+* Subcontractor
+* Equipment
+* Overhead
+* Markup
+* Schedule impact
+
+Customer can approve digitally.
+
+Approved change order automatically updates:
+
+* Contract
+* Budget
+* Schedule
+* Invoice
+
+---
+
+# 30. MODULE 26 — TASK & ISSUE MANAGEMENT
+
+Tasks should have:
+
+* Title
+* Project
+* Location
+* Assignee
+* Priority
+* Due date
+* Photos
+* Documents
+* Dependencies
+* Status
+
+Issues can originate from:
+
+* Photo
+* Voice
+* Drawing
+* Inspection
+* RFI
+* Customer
+* AI detection
+
+---
+
+# 31. MODULE 27 — INSPECTIONS & QUALITY CONTROL
+
+Inspection templates should be customizable.
+
+Examples:
+
+### Roofing Final Inspection
+
+* Roof installed
+* Flashing checked
+* Ventilation checked
+* Ridge completed
+* Cleanup
+* Magnet sweep
+* Photos
+* Customer walkthrough
+
+### GC Inspection
+
+* Work complete
+* Code requirements
+* Quality
+* Materials
+* Safety
+* Documentation
+
+Failed inspections create tasks automatically.
+
+---
+
+# 32. MODULE 28 — SAFETY MANAGEMENT
+
+Features:
+
+* Safety inspections
+* Toolbox talks
+* JHAs
+* Incident reports
+* Near misses
+* PPE checks
+* Training
+* Certifications
+* Emergency information
+
+Workers should be able to report incidents using voice and photos.
+
+---
+
+# 33. MODULE 29 — EQUIPMENT MANAGEMENT
+
+Track:
+
+* Equipment
+* Ownership
+* Rental
+* Location
+* Operator
+* Hours
+* Fuel
+* Maintenance
+* Repairs
+* Cost
+
+AI can identify underutilized equipment.
+
+---
+
+# 34. MODULE 30 — LABOR & CREW MANAGEMENT
+
+Track:
+
+* Employees
+* Crews
+* Skills
+* Availability
+* Hours
+* Overtime
+* Cost
+* Productivity
+* Projects
+
+Support:
+
+* Clock in/out
+* GPS/location controls where appropriate
+* Job assignment
+* Cost codes
+* Time approvals
+
+---
+
+# 35. MODULE 31 — JOB COSTING
+
+Every project should have real-time financial visibility.
+
+Track:
+
+**Estimated → Committed → Actual → Projected**
+
+Categories:
+
+* Labor
+* Materials
+* Subcontractors
+* Equipment
+* Permits
+* Disposal
+* Overhead
+
+AI should identify unusual variances.
+
+---
+
+# 36. MODULE 32 — FINANCIAL MANAGEMENT
+
+Project financial dashboard:
+
+* Contract value
+* Approved changes
+* Revised contract
+* Cost to date
+* Remaining budget
+* Projected final cost
+* Gross profit
+* Margin
+* Billed
+* Collected
+* Outstanding
+
+---
+
+# 37. MODULE 33 — INVOICING & ACCOUNTS RECEIVABLE
+
+Support:
+
+* Deposits
+* Progress billing
+* Milestone billing
+* Final invoices
+* Retainage where applicable
+* Payment tracking
+* Automated reminders
+
+AI should identify:
+
+* Overdue invoices
+* At-risk receivables
+* Customers requiring follow-up
+
+---
+
+# 38. MODULE 34 — ACCOUNTS PAYABLE
+
+Invoices should be captured from:
+
+* Email
+* Upload
+* Mobile photo
+
+AI extracts:
+
+* Vendor
+* Invoice number
+* Amount
+* Project
+* PO
+* Line items
+* Tax
+
+System compares:
+
+**PO ↔ Invoice ↔ Delivery**
+
+and flags discrepancies.
+
+---
+
+# 39. MODULE 35 — CUSTOMER PORTAL
+
+Customer dashboard:
+
+* Project progress
+* Schedule
+* Photos
+* Documents
+* Change orders
+* Decisions
+* Messages
+* Invoices
+* Payments
+* Warranty
+
+Customer should not need the full contractor interface.
+
+---
+
+# 40. MODULE 36 — CUSTOMER COMMUNICATION
+
+Automated project updates should include:
+
+* Completed work
+* Photos
+* Next steps
+* Upcoming appointments
+* Delays
+* Decisions required
+
+AI generates the message.
+
+Manager reviews and approves.
+
+---
+
+# 41. MODULE 37 — MEETING & COMMUNICATION INTELLIGENCE
+
+Meetings can be recorded/transcribed.
+
+AI creates:
+
+### Summary
+
+### Decisions
+
+### Action Items
+
+### Responsible Person
+
+### Due Date
+
+### Risks
+
+Action items automatically enter the task system.
+
+---
+
+# 42. MODULE 38 — CONTRACT & DOCUMENT INTELLIGENCE
+
+Upload contracts and documents.
+
+AI extracts:
+
+* Payment terms
+* Deadlines
+* Notice requirements
+* Insurance requirements
+* Warranty requirements
+* Retainage
+* Change-order requirements
+* Schedule obligations
+* Closeout requirements
+
+Users can ask questions about their documents.
+
+---
+
+# 43. MODULE 39 — CLOSEOUT MANAGEMENT
+
+Closeout dashboard:
+
+* Punch list
+* Inspections
+* Warranties
+* Manuals
+* As-builts
+* Certificates
+* Final photos
+* Final invoices
+* Lien waivers
+* Customer signoff
+
+AI calculates:
+
+**Closeout readiness percentage**
+
+and identifies missing items.
+
+---
+
+# 44. MODULE 40 — WARRANTY MANAGEMENT
+
+Every completed project creates a permanent warranty record.
+
+Track:
+
+* Warranty type
+* Start
+* End
+* Manufacturer
+* Contractor
+* Materials
+* Installation
+* Claims
+* Repairs
+* Photos
+
+Customer can submit a warranty request through the portal.
+
+---
+
+# 45. MODULE 41 — AI CONSTRUCTION ASSISTANT
+
+The AI assistant should have access to authorized company/project data.
+
+Examples:
+
+> "Which projects are over budget?"
+
+> "What needs attention today?"
+
+> "What materials do we need next week?"
+
+> "Which invoices are overdue?"
+
+> "Why is Project 182 behind?"
+
+> "Show me unresolved RFIs."
+
+> "Create a change order."
+
+> "Send the customer an update."
+
+> "Find the warranty for this roof."
+
+AI should be able to **take actions**, subject to permissions and approval.
+
+---
+
+# 46. MODULE 42 — AI PROJECT RISK ENGINE
+
+Every active project receives a risk score.
+
+Analyze:
+
+* Schedule
+* Budget
+* Labor
+* Materials
+* RFIs
+* Change orders
+* Weather
+* Inspections
+* Productivity
+* Customer actions
+* Subcontractor performance
+
+Example:
+
+**Project Health: 76/100**
+
+🔴 Schedule risk
+🟠 Material risk
+🟢 Budget
+
+AI explains why.
+
+---
+
+# 47. MODULE 43 — AI PROFITABILITY ENGINE
+
+AI monitors project profitability continuously.
+
+It should identify:
+
+* Margin erosion
+* Labor overruns
+* Material overruns
+* Underpriced work
+* Excessive waste
+* Change orders not billed
+* Unbilled work
+
+Example:
+
+> "Project 182 is currently projected to finish at 11.2% margin versus the original 18.5%."
+
+---
+
+# 48. MODULE 44 — CONSTRUCTION MEMORY
+
+The system should learn from completed projects.
+
+Store historical:
+
+* Estimates
+* Actual costs
+* Labor
+* Material usage
+* Production rates
+* Suppliers
+* Subcontractors
+* Delays
+* Change orders
+* Profitability
+* Customer behavior
+
+AI can use this history when estimating future projects.
+
+Example:
+
+> "Your last 27 comparable roofing projects averaged 3.4 labor hours per square."
+
+This becomes one of the company's most valuable assets.
+
+---
+
+# 49. MODULE 45 — OWNER EXECUTIVE DASHBOARD
+
+The owner should have one screen showing:
+
+### Revenue
+
+### Profit
+
+### Pipeline
+
+### Active Projects
+
+### Cash
+
+### Outstanding Invoices
+
+### Projects at Risk
+
+### Crew Utilization
+
+### Upcoming Payments
+
+### Material Commitments
+
+### Sales Conversion
+
+### AI Recommendations
+
+The owner should be able to ask:
+
+> **"What should I worry about today?"**
+
+and receive a concise answer.
+
+---
+
+# 50. MODULE 46 — MOBILE APPLICATION
+
+Mobile is critical.
+
+The field application should prioritize:
+
+* Camera
+* Voice
+* Tasks
+* Schedule
+* Daily log
+* Photos
+* Materials
+* Safety
+* Time
+* Messages
+
+The field worker should not be presented with the complexity of the entire platform.
+
+---
+
+# 51. OFFLINE MODE
+
+Construction sites frequently have poor connectivity.
+
+Mobile application should support:
+
+* Offline photos
+* Offline notes
+* Offline daily logs
+* Offline checklists
+* Offline task updates
+
+Data synchronizes automatically when connectivity returns.
+
+---
+
+# 52. MODULE 47 — NOTIFICATION ENGINE
+
+Notifications should be intelligent rather than noisy.
+
+Examples:
+
+* Material delivery
+* Schedule change
+* RFI due
+* Change order approval
+* Inspection
+* Invoice overdue
+* Warranty request
+* Safety issue
+* Weather warning
+
+Users should control notification preferences.
+
+---
+
+# 53. MODULE 48 — SEARCH & UNIVERSAL KNOWLEDGE
+
+Global search should search:
+
+* Projects
+* Customers
+* Photos
+* Documents
+* Drawings
+* RFIs
+* Invoices
+* Employees
+* Materials
+* Contracts
+* Messages
+
+AI-powered search should understand natural language.
+
+Example:
+
+> "Find the photos from the Johnson roof before replacement."
+
+---
+
+# 54. MODULE 49 — REPORTING & ANALYTICS
+
+Reports:
+
+### Sales
+
+* Leads
+* Conversion
+* Revenue
+* Average job size
+
+### Production
+
+* Jobs completed
+* Productivity
+* Cycle time
+
+### Financial
+
+* Revenue
+* Gross profit
+* Margin
+* AR
+* AP
+
+### Project
+
+* Schedule performance
+* Budget performance
+* Change orders
+
+### Roofing
+
+* Squares installed
+* Crew production
+* Average roof duration
+* Material usage
+
+---
+
+# 55. MODULE 50 — INTEGRATIONS
+
+The platform should eventually integrate with:
+
+### Accounting
+
+* QuickBooks
+* Other accounting systems
+
+### Payments
+
+* ACH
+* Cards
+* Bank payments
+
+### Communication
+
+* Email
+* SMS
+* Phone
+
+### Maps
+
+* Address/geocoding
+* Mapping
+* Routing
+
+### Weather
+
+* Forecast
+* Historical weather
+
+### Storage
+
+* Cloud storage providers
+
+### E-signature
+
+* Digital signing
+
+### Calendar
+
+* Google Calendar
+* Microsoft calendar systems
+
+### Payroll
+
+Payroll providers as required.
+
+### Banking
+
+Eventually financial integrations.
+
+---
+
+# 56. MODULE 51 — PERMITS
+
+Project permit dashboard:
+
+* Permit type
+* Application
+* Status
+* Fees
+* Documents
+* Inspection
+* Expiration
+* Responsible person
+
+Automated reminders should be generated.
+
+Where jurisdictional integrations are available, the platform should eventually connect to permit systems.
+
+---
+
+# 57. MODULE 52 — AI DOCUMENT GENERATION
+
+AI should generate:
+
+* Daily reports
+* Proposals
+* Estimates
+* Inspection reports
+* RFIs
+* Change orders
+* Meeting summaries
+* Customer updates
+* Safety reports
+* Closeout reports
+
+Every generated document should be editable before sending.
+
+---
+
+# 58. MODULE 53 — AI WORKFLOW AUTOMATION
+
+Users should be able to create rules.
+
+Example:
+
+**WHEN**
+
+A project is sold
+
+**THEN**
+
+* Create project
+* Create schedule
+* Create material list
+* Notify PM
+* Notify estimator
+* Create customer portal
+* Create kickoff checklist
+
+Another:
+
+**WHEN**
+
+Invoice becomes overdue
+
+**THEN**
+
+Notify accounting.
+
+After X days:
+
+Generate reminder.
+
+---
+
+# 59. MODULE 54 — AUTOMATED PROJECT KICKOFF
+
+When a contract is signed:
+
+AI should automatically create:
+
+* Project
+* Project folder
+* Budget
+* Schedule
+* Tasks
+* Material requirements
+* Customer portal
+* Communication channel
+* Required documents
+* Required inspections
+* Closeout checklist
+
+---
+
+# 60. MODULE 55 — CONSTRUCTION PLAYBOOKS
+
+Companies should be able to create templates.
+
+Example:
+
+### Standard Roof Replacement
+
+Automatically creates:
+
+* Inspection
+* Estimate
+* Contract
+* Material list
+* Production checklist
+* Quality checklist
+* Final inspection
+* Customer walkthrough
+* Warranty
+* Closeout
+
+### Standard Commercial Renovation
+
+Creates:
+
+* Preconstruction
+* Sub bids
+* RFIs
+* Submittals
+* Schedule
+* Inspections
+* Punch
+* Closeout
+
+This dramatically reduces setup time.
+
+---
+
+# 61. MODULE 56 — AI SALES & MARKETING INTELLIGENCE
+
+Eventually analyze:
+
+* Lead source
+* Close rate
+* Job size
+* Profitability
+* Customer acquisition cost
+
+AI can tell the owner:
+
+> "Referral leads have a 42% close rate and 21% higher average margin than paid leads."
+
+---
+
+# 62. MODULE 57 — CUSTOMER REVIEW & REFERRAL ENGINE
+
+After successful completion:
+
+System can request:
+
+* Review
+* Testimonial
+* Referral
+
+Customer can approve project photos for marketing.
+
+---
+
+# 63. MODULE 58 — EQUIPMENT & VEHICLE FLEET
+
+For larger contractors:
+
+Track:
+
+* Trucks
+* Trailers
+* Equipment
+* Mileage
+* Fuel
+* Maintenance
+* Registration
+* Insurance
+* Assignment
+
+---
+
+# 64. MODULE 59 — COMPANY KNOWLEDGE BASE
+
+Companies can store:
+
+* SOPs
+* Pricing rules
+* Installation procedures
+* Safety policies
+* Templates
+* Employee manuals
+* Warranty policies
+
+AI can answer company-specific questions.
+
+Example:
+
+> "What is our standard markup for roofing materials?"
+
+---
+
+# 65. MODULE 60 — AI COMMAND CENTER
+
+This should eventually become the heart of the OS.
+
+Instead of navigating through menus:
+
+### User says:
+
+> "Show me everything that needs attention today."
+
+AI returns:
+
+**5 items**
+
+1. Job 182 — rain risk
+2. Job 190 — material shortage
+3. Job 201 — overdue change order
+4. Invoice #882 — overdue
+5. RFI #44 — response due
+
+User can then say:
+
+> "Handle number 2."
+
+AI asks for approval if required and executes the appropriate workflow.
+
+---
+
+# 66. ROOFING-SPECIFIC FEATURE PACK
+
+The roofing version should additionally include:
+
+* Roof measurement
+* Roof geometry
+* Pitch
+* Squares
+* Waste calculations
+* Roofing material database
+* Shingle catalog
+* Underlayment
+* Flashing
+* Ridge
+* Hip
+* Valley
+* Gutters
+* Downspouts
+* Skylights
+* Vents
+* Chimneys
+* Satellite imagery
+* Inspection photos
+* Storm documentation
+* Hail/wind workflow
+* Insurance claim documentation
+* Supplement workflow
+* Crew production
+* Roofing production rates
+* Roofing-specific QC
+* Roofing warranty
+* Customer roof history
+
+---
+
+# 67. GENERAL CONTRACTOR FEATURE PACK
+
+GC version should additionally include:
+
+* Plan rooms
+* Drawing sets
+* Drawing revisions
+* Takeoffs
+* Bid packages
+* Sub bids
+* Bid leveling
+* RFIs
+* Submittals
+* Meeting minutes
+* Schedule
+* Lookahead planning
+* Inspections
+* Safety
+* Change orders
+* Cost codes
+* Commitments
+* Pay applications
+* Punch lists
+* Closeout
+* O&M
+* As-builts
+
+---
+
+# 68. AI ESTIMATING — ADVANCED VERSION
+
+The long-term estimating engine should contain several layers.
+
+## Layer 1
+
+Manual estimate.
+
+## Layer 2
+
+AI-assisted estimate.
+
+## Layer 3
+
+Plan-based takeoff.
+
+## Layer 4
+
+Property/roof analysis.
+
+## Layer 5
+
+Historical company data.
+
+## Layer 6
+
+Market/supplier pricing.
+
+## Layer 7
+
+AI risk adjustment.
+
+## Layer 8
+
+Actual-vs-estimate learning.
+
+The ultimate system becomes:
+
+**Estimate → Build → Measure actual → Learn → Improve next estimate.**
+
+---
+
+# 69. DATA MODEL
+
+Core entities should include:
+
+* Company
+* User
+* Employee
+* Customer
+* Contact
+* Property
+* Lead
+* Opportunity
+* Estimate
+* Estimate Line
+* Proposal
+* Contract
+* Project
+* Project Phase
+* Task
+* Issue
+* Schedule Activity
+* Crew
+* Time Entry
+* Daily Log
+* Photo
+* Video
+* Document
+* Drawing
+* Drawing Revision
+* RFI
+* Submittal
+* Change Order
+* Purchase Order
+* Material
+* Supplier
+* Delivery
+* Equipment
+* Subcontractor
+* Inspection
+* Safety Incident
+* Invoice
+* Payment
+* Expense
+* Budget
+* Cost
+* Warranty
+* Permit
+* Customer Message
+* Meeting
+* AI Event
+* AI Recommendation
+
+Everything should be relationally connected.
+
+---
+
+# 70. CORE DATA PRINCIPLE
+
+For example:
+
+**Customer**
+
+connects to:
+
+Customer
+→ Property
+→ Lead
+→ Estimate
+→ Contract
+→ Project
+→ Photos
+→ Change Orders
+→ Invoices
+→ Payments
+→ Warranty
+
+No duplicate records should be created unnecessarily.
+
+---
+
+# 71. AI GOVERNANCE
+
+AI must not silently make high-impact decisions.
+
+AI should distinguish:
+
+### AI Generated
+
+### AI Suggested
+
+### Human Verified
+
+### Approved
+
+### Official Record
+
+Examples:
+
+AI estimate:
+
+**Suggested**
+
+Estimator approves:
+
+**Approved**
+
+AI inspection finding:
+
+**Potential issue**
+
+Human confirms:
+
+**Verified issue**
+
+This distinction is important for trust, disputes, insurance, financial records, and legal documentation.
+
+---
+
+# 72. SECURITY
+
+The platform should support:
+
+* Encryption
+* Role-based permissions
+* Audit logs
+* Secure authentication
+* MFA
+* Session controls
+* Data backups
+* Tenant isolation
+* Document access controls
+* Permission-based AI access
+
+Every important action should be auditable.
+
+---
+
+# 73. AUDIT TRAIL
+
+Track:
+
+* Who changed what
+* Previous value
+* New value
+* Date
+* Time
+* User
+* Device where appropriate
+
+Especially for:
+
+* Estimates
+* Contracts
+* Change orders
+* Invoices
+* Payments
+* Drawings
+* RFIs
+* Submittals
+* Project costs
+
+---
+
+# 74. MULTI-COMPANY / MULTI-BRANCH
+
+Future versions should support:
+
+**Company**
+
+→ Branch A
+→ Branch B
+→ Branch C
+
+with consolidated reporting.
+
+---
+
+# 75. MULTI-PROJECT MANAGEMENT
+
+Owners should see every active project simultaneously.
+
+Dashboard:
+
+| Project   | Budget | Actual | Margin | Schedule | Risk |
+| --------- | -----: | -----: | -----: | -------- | ---- |
+| Project A |  $500K |  $310K |    18% | On track | Low  |
+| Project B |  $800K |  $590K |     9% | Behind   | High |
+| Project C |  $250K |  $120K |    22% | On track | Low  |
+
+---
+
+# 76. MOBILE UX PRINCIPLE
+
+The field interface must be radically simpler than the office interface.
+
+## Field Home
+
+**Today's Jobs**
+
+**Today's Tasks**
+
+**Take Photo**
+
+**Record Voice**
+
+**Daily Log**
+
+**Clock In**
+
+**Materials**
+
+**Report Issue**
+
+Nothing else unless needed.
+
+---
+
+# 77. OFFICE UX PRINCIPLE
+
+Office users need:
+
+* Financials
+* Projects
+* CRM
+* Estimating
+* Scheduling
+* Procurement
+* Documents
+* Reporting
+* AI
+
+The system should adapt to each role.
+
+---
+
+# 78. AI CHAT + ACTIONS
+
+AI should not only answer.
+
+It should eventually perform actions.
+
+Example:
+
+> "Create an estimate for the Johnson roof."
+
+AI:
+
+> "I've created a draft based on the inspection and roof measurement. Estimated cost is $12,840 and recommended customer price is $17,900. Review?"
+
+User:
+
+> "Yes."
+
+AI:
+
+**Estimate created.**
+
+---
+
+# 79. CONSTRUCTION AI MEMORY
+
+The AI should understand company context.
+
+For example:
+
+> "Our standard roofing markup?"
+
+AI should answer based on company settings and approved historical data.
+
+It should understand:
+
+* Company rules
+* Pricing
+* Employees
+* Projects
+* Templates
+* SOPs
+* Historical jobs
+
+---
+
+# 80. FUTURE CONSTRUCTION NETWORK
+
+Long-term possibilities:
+
+### Supplier marketplace
+
+Contractor ↔ Supplier
+
+### Subcontractor marketplace
+
+GC ↔ Subcontractor
+
+### Financing
+
+Contractor/customer financing
+
+### Insurance
+
+Construction insurance services
+
+### Equipment rental
+
+Contractor ↔ Equipment supplier
+
+### Payments
+
+Contractor ↔ Customer
+
+These should come much later, after the core OS has significant adoption.
+
+---
+
+# 81. PRODUCT PHILOSOPHY
+
+The product should follow five rules:
+
+### Rule 1
+
+**Field workers should not need training manuals.**
+
+### Rule 2
+
+**Voice and camera should replace typing whenever possible.**
+
+### Rule 3
+
+**Information should only be entered once.**
+
+### Rule 4
+
+**AI should reduce work, not create more work.**
+
+### Rule 5
+
+**The owner should always know where the company stands financially.**
+
+---
+
+# 82. MVP RECOMMENDATION
+
+Do NOT attempt to launch all 80+ modules simultaneously.
+
+The first production release should focus on the strongest workflow.
+
+## MVP
+
+### Core
+
+1. Company
+2. Users
+3. Customers
+4. Properties
+5. Leads
+6. Projects
+
+### Sales
+
+7. CRM
+8. Inspections
+9. AI estimating
+10. Proposals
+11. Contracts
+12. E-signature
+
+### Production
+
+13. Scheduling
+14. Tasks
+15. Daily logs
+16. Voice
+17. Photos
+18. Materials
+
+### Financial
+
+19. Job costing
+20. Change orders
+21. Invoices
+
+### AI
+
+22. AI assistant
+23. AI estimating
+24. AI photo analysis
+25. AI project summaries
+
+### Customer
+
+26. Customer portal
+
+---
+
+# 83. PHASE 2
+
+Add:
+
+* RFIs
+* Submittals
+* Drawing management
+* Procurement
+* Purchase orders
+* Subcontractors
+* Inspections
+* Safety
+* Equipment
+* Advanced accounting
+* Weather intelligence
+* Warranty
+
+---
+
+# 84. PHASE 3
+
+Add:
+
+* AI plan analysis
+* AI risk prediction
+* AI profitability prediction
+* AI schedule optimization
+* Historical estimating
+* Advanced roof measurement
+* Storm intelligence
+* Contract intelligence
+* Advanced automation
+
+---
+
+# 85. PHASE 4
+
+Build the larger ecosystem:
+
+* Supplier marketplace
+* Subcontractor network
+* Financing
+* Payments
+* Insurance
+* Equipment marketplace
+* Payroll ecosystem
+* Construction data intelligence
+
+---
+
+# 86. THE NORTH STAR EXPERIENCE
+
+The ultimate user experience should look like this:
+
+## Morning
+
+Owner opens Construction OS.
+
+AI says:
+
+> **Good morning. Here's what needs your attention.**
+
+### 3 urgent items
+
+**Job 182**
+Rain may delay tomorrow's work.
+
+**Job 194**
+Projected profit dropped from 19% to 13%.
+
+**Job 201**
+Customer change order has not been approved.
+
+### 4 recommendations
+
+* Move Crew A to Job 182.
+* Order materials for Job 194.
+* Follow up on Job 201.
+* Approve invoice #832.
+
+Owner says:
+
+> **"Handle the first two."**
+
+AI executes the appropriate workflows subject to permissions.
+
+That is the vision.
+
+---
+
+# 87. THE CORE DIFFERENTIATOR
+
+The company should NOT position itself as:
+
+> "Another construction management platform."
+
+Instead:
+
+# "The AI Operating System for Construction Contractors."
+
+The product promise:
+
+### ESTIMATE FASTER
+
+AI turns plans, photos, property information and historical company data into estimates.
+
+### RUN JOBS EASIER
+
+One system handles scheduling, crews, materials, photos, documents, customers and project management.
+
+### PROTECT YOUR PROFIT
+
+AI watches costs, delays, productivity and margins.
+
+### GET PAID FASTER
+
+Quotes, contracts, change orders, invoices and payments stay connected.
+
+### NEVER LOSE PROJECT KNOWLEDGE
+
+Every project becomes part of the company's permanent construction memory.
+
+---
+
+# 88. FINAL PRODUCT STRUCTURE
+
+The final navigation could be:
+
+**HOME**
+
+**CRM**
+
+**ESTIMATES**
+
+**SALES**
+
+**PROJECTS**
+
+**SCHEDULE**
+
+**FIELD**
+
+**PHOTOS**
+
+**DRAWINGS**
+
+**TASKS**
+
+**RFIs**
+
+**SUBMITTALS**
+
+**MATERIALS**
+
+**PURCHASING**
+
+**SUBCONTRACTORS**
+
+**EMPLOYEES**
+
+**EQUIPMENT**
+
+**SAFETY**
+
+**INSPECTIONS**
+
+**CHANGE ORDERS**
+
+**FINANCIALS**
+
+**INVOICES**
+
+**PAYMENTS**
+
+**CUSTOMERS**
+
+**DOCUMENTS**
+
+**WARRANTIES**
+
+**REPORTS**
+
+**AI**
+
+**SETTINGS**
+
+---
+
+# 89. THE BIGGEST STRATEGIC IDEA
+
+The most important thing about this product is not having the largest feature list.
+
+It is creating a **single connected construction data system**.
+
+For example:
+
+A salesperson takes a roof photo.
+
+That photo becomes part of the inspection.
+
+The inspection creates an estimate.
+
+The estimate creates the material list.
+
+The material list creates the purchase order.
+
+The signed proposal creates the project.
+
+The project creates the schedule.
+
+The schedule assigns the crew.
+
+The crew takes progress photos.
+
+Those photos update the project record.
+
+The completed work generates the invoice.
+
+The invoice is connected to the project profitability.
+
+The finished project creates a warranty record.
+
+The entire project becomes historical data.
+
+Then the next estimate becomes smarter.
+
+That is the real Construction OS.
+
+---
+
+# 90. NORTH STAR
+
+The ultimate product should allow a contractor to say:
+
+> **"I run my entire construction company from this application."**
+
+Not:
+
+> "I use this application to manage my construction projects."
+
+The first statement describes an **Operating System**.
+
+The second describes a **project-management tool**.
+
+The goal should be the first.
