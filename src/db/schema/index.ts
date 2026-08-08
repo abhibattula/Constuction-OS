@@ -10,6 +10,7 @@ export * from "./user";
 export * from "./audit";
 export * from "./customer";
 export * from "./property";
+export * from "./property-photo";
 export * from "./lead";
 export * from "./messaging";
 export * from "./measurement";
