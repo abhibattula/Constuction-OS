@@ -86,9 +86,9 @@ baseline-priced lines block proposal generation.
 - [X] T034 [P] [US1] estimate + estimate_line schema (trust fields: confidence, source, review_state, ai_event_id) in src/db/schema/estimate.ts
 - [X] T035 [US1] Estimate totals engine (makes T025 pass; totals always derived from lines; transactional recompute proven intact under concurrent per-line writes, with test) in src/modules/estimate/totals.ts
 - [X] T036 [US1] Manual estimate builder UI (lines CRUD, assembly insert, markup/tax/waste; complete without AI per FR-009; per-line last-write-wins with visible updated_by/updated_at attribution for concurrent editors) in src/app/(office)/estimates/[id]/page.tsx
-- [ ] T037 [US1] AI drafting pipeline (estimate/draft.requested): prompt-cached price book context, claude-opus-5 structured output, server-side pricing validation, ai_event write, lines land review_state=unreviewed, streaming — in src/jobs/estimate-draft.ts, src/modules/ai/prompts/estimate.ts
-- [ ] T038 [US1] Streaming review UI: confidence chips, source labels, accept/edit/reject per line in src/app/(office)/estimates/[id]/review/page.tsx
-- [ ] T039 [US1] Disposition engine: line dispositions update ai_event; baseline/unreviewed lines block proposal generation (FR-008) in src/modules/estimate/dispositions.ts
+- [X] T037 [US1] AI drafting pipeline (estimate/draft.requested): prompt-cached price book context, claude-opus-5 structured output, server-side pricing validation, ai_event write, lines land review_state=unreviewed, streaming — in src/jobs/estimate-draft.ts, src/modules/ai/prompts/estimate.ts
+- [X] T038 [US1] Streaming review UI: confidence chips, source labels, accept/edit/reject per line in src/app/(office)/estimates/[id]/review/page.tsx
+- [X] T039 [US1] Disposition engine: line dispositions update ai_event; baseline/unreviewed lines block proposal generation (FR-008) in src/modules/estimate/dispositions.ts
 - [ ] T040 [P] [US1] proposal + proposal_option schema (versions, share_token, terms snapshot) in src/db/schema/proposal.ts
 - [ ] T041 [US1] Proposal builder UI: G/B/B composition from lines + upgrades, payment schedule in src/app/(office)/proposals/[id]/page.tsx
 - [ ] T042 [US1] Proposal render + share-token issue + human approve/send gate (FR-016) in src/modules/proposal/{render.ts,send.ts}
