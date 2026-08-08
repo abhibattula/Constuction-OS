@@ -6,11 +6,12 @@
  * via this app's Clerk session.
  */
 import { serve } from "inngest/next";
+import { estimateDraft } from "@/jobs/estimate-draft";
 import { inngest } from "@/jobs/client";
 import { geocodeProperty } from "@/jobs/geocode";
 import { healthCheck } from "@/jobs/health";
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
-  functions: [healthCheck, geocodeProperty],
+  functions: [healthCheck, geocodeProperty, estimateDraft],
 });
