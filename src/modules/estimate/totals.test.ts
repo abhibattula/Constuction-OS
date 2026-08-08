@@ -8,10 +8,23 @@
  * (binding decision 2 in the brief). `computeLineAmounts`/
  * `computeEstimateTotals` are pure functions — no DB dependency — so this
  * file needs zero env vars and no database.
+ *
+ * The final describe block (added alongside the T035 implementation, per
+ * that task's "with test" requirement) proves `recomputeEstimateTotals` —
+ * the persistence layer wrapping this math — on real Postgres (pglite).
  */
-import { describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
-import { computeEstimateTotals, computeLineAmounts, type LineAmounts } from "./totals";
+import { withCompany, withoutTenant } from "@/db";
+import { company } from "@/db/schema/company";
+import { customer } from "@/db/schema/customer";
+import { estimate, estimateLine } from "@/db/schema/estimate";
+import { property } from "@/db/schema/property";
+import { appUser } from "@/db/schema/user";
+import type { Session } from "@/lib/auth";
+import { createTestDb, type TestDb } from "@/test/db";
+import { computeEstimateTotals, computeLineAmounts, recomputeEstimateTotals, type LineAmounts } from "./totals";
 
 describe("computeLineAmounts", () => {
   it("computes cost and customer price for a simple whole-unit line", () => {
@@ -186,4 +199,188 @@ describe("property test: no float drift vs an independent BigInt reference", () 
       expect(actual).toEqual(expected);
     }
   });
+});
+
+describe("recomputeEstimateTotals (pglite integration)", () => {
+  let testDb: TestDb;
+  let session: Session;
+  let ownerId: string;
+  let salesId: string;
+  let estimateId: string;
+  let lineAId: string;
+  let lineBId: string;
+
+  beforeAll(async () => {
+    testDb = await createTestDb();
+
+    const companyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "India Roofing", slug: "india-roofing" })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const setup = await withCompany(
+      companyId,
+      async (tx) => {
+        const [owner] = await tx
+          .insert(appUser)
+          .values({ companyId, email: "owner@india-roofing.test", name: "Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        const [sales] = await tx
+          .insert(appUser)
+          .values({ companyId, email: "sales@india-roofing.test", name: "Sales", role: "sales" })
+          .returning({ id: appUser.id });
+        const [cust] = await tx
+          .insert(customer)
+          .values({ companyId, primaryName: "Concurrency Test Customer" })
+          .returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({
+            companyId,
+            customerId: cust!.id,
+            addressLine1: "1 Test Way",
+            city: "Testville",
+            state: "TX",
+            zip: "78700",
+          })
+          .returning({ id: property.id });
+        const [est] = await tx
+          .insert(estimate)
+          .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement", taxRateBps: 0 })
+          .returning({ id: estimate.id });
+        const [lineA] = await tx
+          .insert(estimateLine)
+          .values({
+            companyId,
+            estimateId: est!.id,
+            position: 1,
+            description: "Line A",
+            quantity: 10,
+            unit: "sq",
+            unitCostCents: 10000,
+            markupBps: 0,
+            source: "manual",
+            updatedBy: owner!.id,
+          })
+          .returning({ id: estimateLine.id });
+        const [lineB] = await tx
+          .insert(estimateLine)
+          .values({
+            companyId,
+            estimateId: est!.id,
+            position: 2,
+            description: "Line B",
+            quantity: 5,
+            unit: "sq",
+            unitCostCents: 20000,
+            markupBps: 0,
+            source: "manual",
+            updatedBy: owner!.id,
+          })
+          .returning({ id: estimateLine.id });
+        return {
+          ownerId: owner!.id,
+          salesId: sales!.id,
+          estimateId: est!.id,
+          lineAId: lineA!.id,
+          lineBId: lineB!.id,
+        };
+      },
+      testDb.db,
+    );
+
+    ownerId = setup.ownerId;
+    salesId = setup.salesId;
+    estimateId = setup.estimateId;
+    lineAId = setup.lineAId;
+    lineBId = setup.lineBId;
+    session = { userId: ownerId, companyId, role: "owner_office" };
+  }, 60_000);
+
+  afterAll(async () => {
+    await testDb.close();
+  });
+
+  it("computes totals matching the pure function for the seeded lines", async () => {
+    const result = await recomputeEstimateTotals(session, estimateId, testDb.db);
+    const expected = computeEstimateTotals(
+      [
+        computeLineAmounts({ quantity: 10, unitCostCents: 10000, markupBps: 0 }),
+        computeLineAmounts({ quantity: 5, unitCostCents: 20000, markupBps: 0 }),
+      ],
+      0,
+    );
+    expect(result.subtotalCents).toBe(expected.subtotalCents);
+    expect(result.totalCostCents).toBe(expected.totalCostCents);
+    expect(result.lineCount).toBe(2);
+  });
+
+  it("throws for an estimate id that does not exist", async () => {
+    await expect(
+      recomputeEstimateTotals(session, "00000000-0000-4000-8000-000000000000", testDb.db),
+    ).rejects.toThrow(/not found/);
+  });
+
+  it(
+    "stays consistent under application-level interleaved per-line writes — pglite is a single " +
+      "connection, so true concurrent transactions cannot be exercised here; this simulates the " +
+      "interleaving SEQUENCE an app server would observe under real concurrency (two independent " +
+      "read-modify-write cycles racing on different lines, applied out of session order) and " +
+      "asserts the property that matters: recompute reflects both final writes, and neither " +
+      "line's updated_by is clobbered by the other line's writer",
+    async () => {
+      // "Session 1" (owner) begins editing line A: reads current state first.
+      const lineABefore = await withCompany(
+        session.companyId,
+        (tx) => tx.select().from(estimateLine).where(eq(estimateLine.id, lineAId)),
+        testDb.db,
+      );
+      expect(lineABefore).toHaveLength(1);
+
+      // "Session 2" (sales) fully completes its edit to line B in between.
+      await withCompany(
+        session.companyId,
+        (tx) => tx.update(estimateLine).set({ quantity: 8, updatedBy: salesId }).where(eq(estimateLine.id, lineBId)),
+        testDb.db,
+      );
+
+      // "Session 1" now completes its edit to line A, based on the state it read earlier —
+      // interleaved with (not overwritten by) session 2's line B write.
+      await withCompany(
+        session.companyId,
+        (tx) => tx.update(estimateLine).set({ quantity: 15, updatedBy: ownerId }).where(eq(estimateLine.id, lineAId)),
+        testDb.db,
+      );
+
+      const result = await recomputeEstimateTotals(session, estimateId, testDb.db);
+      const expected = computeEstimateTotals(
+        [
+          computeLineAmounts({ quantity: 15, unitCostCents: 10000, markupBps: 0 }),
+          computeLineAmounts({ quantity: 8, unitCostCents: 20000, markupBps: 0 }),
+        ],
+        0,
+      );
+      expect(result.subtotalCents).toBe(expected.subtotalCents);
+      expect(result.totalCostCents).toBe(expected.totalCostCents);
+
+      const finalLines = await withCompany(
+        session.companyId,
+        (tx) =>
+          tx
+            .select({ id: estimateLine.id, updatedBy: estimateLine.updatedBy, quantity: estimateLine.quantity })
+            .from(estimateLine)
+            .where(eq(estimateLine.estimateId, estimateId)),
+        testDb.db,
+      );
+      const finalLineA = finalLines.find((l) => l.id === lineAId);
+      const finalLineB = finalLines.find((l) => l.id === lineBId);
+      expect(finalLineA?.updatedBy).toBe(ownerId);
+      expect(finalLineB?.updatedBy).toBe(salesId);
+      expect(finalLineA?.quantity).toBe(15);
+      expect(finalLineB?.quantity).toBe(8);
+    },
+  );
 });
