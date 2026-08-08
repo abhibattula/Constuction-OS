@@ -8,12 +8,13 @@ import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { estimateLine } from "@/db/schema/estimate";
-import { priceBookItem } from "@/db/schema/pricebook";
+import { assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { recomputeEstimateTotalsInTx } from "./totals";
 import {
   assertEditable,
+  EstimateDomainError,
   requireEstimate,
   updateLineInTx,
   type EstimateLinePatch,
@@ -43,6 +44,16 @@ import {
  * `estimate_line.review_state`.
  */
 
+/**
+ * `EstimateDomainError` (not a plain `Error`, per Finding 5, group-H
+ * fix-round-1) so the review UI's existing `catch (err instanceof
+ * EstimateDomainError)` redirect handles a legitimate race cleanly (a line
+ * a concurrent re-draft already deleted — src/jobs/estimate-draft.ts only
+ * ever deletes `unreviewed` AI lines, exactly the ones a person might be
+ * mid-click on) instead of surfacing an uncaught 500. `code: "not_found"`
+ * matches every other "this id doesn't resolve to something you can act
+ * on" case in this domain (see estimate/index.ts's `requireEstimate`).
+ */
 async function requireEditableLine(
   tx: DatabaseTransaction,
   session: Session,
@@ -50,24 +61,40 @@ async function requireEditableLine(
 ): Promise<typeof estimateLine.$inferSelect> {
   const [line] = await tx.select().from(estimateLine).where(eq(estimateLine.id, estimateLineId)).limit(1);
   if (!line) {
-    throw new Error(`Estimate line ${estimateLineId} not found`);
+    throw new EstimateDomainError(`Estimate line ${estimateLineId} not found`, "not_found");
   }
   const estRow = await requireEstimate(tx, session, line.estimateId);
   assertEditable(estRow.status, line.estimateId);
   return line;
 }
 
-async function setLineReviewState(
+/**
+ * Returns `false` (Finding 5) when the UPDATE affected zero rows — the
+ * narrower half of the same race `requireEditableLine` guards against: the
+ * line existed at SELECT time but a concurrent transaction (most plausibly
+ * the same re-draft-replace above) deleted it before THIS statement ran.
+ * Bails without writing an `ai_event` disposition or an audit row for a
+ * line that, by the time this runs, no longer exists — a phantom
+ * disposition on a real (still-existing) `ai_event` row for a line that's
+ * gone would misrepresent what was actually reviewed.
+ */
+/** Exported for direct testing of the affected-rows guard (Finding 5) — not part of this module's intended public surface otherwise; every real caller goes through acceptLine/rejectLine/acceptAllHighConfidence. */
+export async function setLineReviewState(
   tx: DatabaseTransaction,
   session: Session,
   line: typeof estimateLine.$inferSelect,
   reviewState: "accepted" | "rejected",
   auditAction: "line_accepted" | "line_rejected",
-): Promise<void> {
-  await tx
+): Promise<boolean> {
+  const updated = await tx
     .update(estimateLine)
     .set({ reviewState, updatedBy: session.userId })
-    .where(eq(estimateLine.id, line.id));
+    .where(eq(estimateLine.id, line.id))
+    .returning({ id: estimateLine.id });
+
+  if (updated.length === 0) {
+    return false;
+  }
 
   if (line.aiEventId) {
     await recordDispositionInTx(tx, session, line.aiEventId, reviewState);
@@ -82,19 +109,33 @@ async function setLineReviewState(
     previousValue: { reviewState: line.reviewState },
     newValue: { reviewState },
   });
+
+  return true;
 }
 
 export interface AcceptLineParams {
   estimateLineId: string;
 }
 
-/** Accept a line: `review_state -> accepted`, `ai_event.disposition -> accepted` (when AI-drafted). */
+/**
+ * Accept a line: `review_state -> accepted`, `ai_event.disposition ->
+ * accepted` (when AI-drafted). Throws `EstimateDomainError("not_found")`
+ * (Finding 5) if a concurrent re-draft deleted this line between the
+ * lookup and the write — the review UI's existing error-redirect handles
+ * it ("this line was replaced by a newer AI draft").
+ */
 export async function acceptLine(session: Session, params: AcceptLineParams, db?: Database): Promise<LineMutationResult> {
   return withCompany(
     session.companyId,
     async (tx) => {
       const line = await requireEditableLine(tx, session, params.estimateLineId);
-      await setLineReviewState(tx, session, line, "accepted", "line_accepted");
+      const applied = await setLineReviewState(tx, session, line, "accepted", "line_accepted");
+      if (!applied) {
+        throw new EstimateDomainError(
+          `Estimate line ${params.estimateLineId} was replaced by a newer AI draft.`,
+          "not_found",
+        );
+      }
       const totals = await recomputeEstimateTotalsInTx(tx, line.estimateId);
       return { totals };
     },
@@ -111,14 +152,21 @@ export interface RejectLineParams {
  * deleted; totals.ts's `recomputeEstimateTotalsInTx` excludes
  * `rejected` lines from every total, and the builder/review UI renders
  * them struck-through), `ai_event.disposition -> rejected` (when
- * AI-drafted).
+ * AI-drafted). Throws `EstimateDomainError("not_found")` (Finding 5) on
+ * the same concurrent-re-draft race `acceptLine` guards against.
  */
 export async function rejectLine(session: Session, params: RejectLineParams, db?: Database): Promise<LineMutationResult> {
   return withCompany(
     session.companyId,
     async (tx) => {
       const line = await requireEditableLine(tx, session, params.estimateLineId);
-      await setLineReviewState(tx, session, line, "rejected", "line_rejected");
+      const applied = await setLineReviewState(tx, session, line, "rejected", "line_rejected");
+      if (!applied) {
+        throw new EstimateDomainError(
+          `Estimate line ${params.estimateLineId} was replaced by a newer AI draft.`,
+          "not_found",
+        );
+      }
       const totals = await recomputeEstimateTotalsInTx(tx, line.estimateId);
       return { totals };
     },
@@ -174,7 +222,11 @@ export interface AcceptAllHighConfidenceResult extends LineMutationResult {
  * with `review_state = 'unreviewed'` AND `confidence = 'high'` -> accepted,
  * each with its own `ai_event.disposition` update and audit row, all in
  * ONE transaction. A no-op (empty result, no error) when there are no
- * matching lines.
+ * matching lines. A candidate that vanishes between the SELECT and its own
+ * UPDATE (the same race `acceptLine`/`rejectLine` guard against, Finding
+ * 5) is silently excluded from `acceptedLineIds` rather than failing the
+ * whole batch — a best-effort bulk action skipping one stale row is more
+ * useful than aborting every other line in it.
  */
 export async function acceptAllHighConfidence(
   session: Session,
@@ -198,12 +250,14 @@ export async function acceptAllHighConfidence(
           ),
         );
 
+      const acceptedLineIds: string[] = [];
       for (const line of candidates) {
-        await setLineReviewState(tx, session, line, "accepted", "line_accepted");
+        const applied = await setLineReviewState(tx, session, line, "accepted", "line_accepted");
+        if (applied) acceptedLineIds.push(line.id);
       }
 
       const totals = await recomputeEstimateTotalsInTx(tx, params.estimateId);
-      return { acceptedLineIds: candidates.map((line) => line.id), totals };
+      return { acceptedLineIds, totals };
     },
     db,
   );
@@ -223,7 +277,7 @@ export interface ProposalReadiness {
   blockers: ProposalBlocker[];
 }
 
-const BASELINE_OR_PRICE_BOOK_SOURCE = /^(baseline|price_book):(.+)$/;
+const SOURCE_PATTERN = /^(baseline|price_book|assembly):(.+)$/;
 
 /**
  * FR-008: "The system MUST label any line priced from non-company data as
@@ -235,16 +289,32 @@ const BASELINE_OR_PRICE_BOOK_SOURCE = /^(baseline|price_book):(.+)$/;
  *   - `reason: 'unreviewed'` — any line still `review_state = 'unreviewed'`
  *     (only ever true for AI-drafted lines — see estimate_line's DB
  *     default of `accepted` for manual lines).
- *   - `reason: 'baseline'` — a line sourced `baseline:<id>` (the DB check
- *     constraint's literal prefix), OR sourced `price_book:<id>` where that
- *     price_book_item's `baseline_labeled` is true (the estimate-draft
- *     pipeline writes `price_book:<id>` per binding decision 2 — this is
- *     what actually makes an AI-drafted line industry-baseline-sourced in
- *     practice today). Applies REGARDLESS of `review_state` — an accepted
- *     or edited line sourced from an un-replaced baseline catalog row still
- *     blocks, matching price_book_item.ts's "require review before
- *     proposal" (review of the CATALOG row, not just the line, is what
- *     clears this — out of scope for this function).
+ *   - `reason: 'baseline'` — resolved through the line's UNDERLYING
+ *     price_book_item, regardless of which of the three id-bearing source
+ *     prefixes points at it (Finding 3, group-H fix-round-1 — the earlier
+ *     version only ever resolved `baseline:<id>`/`price_book:<id>`, so a
+ *     baseline-labeled item that entered an estimate via `insertAssembly`
+ *     — source `assembly:<assemblyId>`, referencing the ASSEMBLY, not the
+ *     item — was invisible to this check entirely):
+ *       - `baseline:<id>` — the DB check constraint's literal prefix,
+ *         unconditionally baseline;
+ *       - `price_book:<id>` — baseline iff that price_book_item's
+ *         `baseline_labeled` is true (what the estimate-draft pipeline
+ *         writes per binding decision 2);
+ *       - `assembly:<assemblyId>` — baseline iff ANY price_book_item
+ *         belonging to that assembly is `baseline_labeled`. This is a
+ *         deliberate over-approximation for a mixed assembly (some
+ *         baseline items, some not): `assembly:<id>` alone cannot identify
+ *         WHICH of the assembly's items a given line represents (the
+ *         schema has no line-level item reference for this source form),
+ *         and for an FR-008 safety gate, over-blocking (a human double-
+ *         checks a line that turns out fine) is the correct failure
+ *         direction — under-blocking (a baseline-priced line silently
+ *         reaching a proposal) is the one the constitution forbids.
+ *     Applies REGARDLESS of `review_state` — an accepted or edited line
+ *     sourced from an un-replaced baseline catalog row still blocks
+ *     (review of the CATALOG row, not just the line, is what clears this —
+ *     out of scope for this function).
  *
  * `rejected` lines are never blockers — they are already excluded from the
  * estimate's totals (totals.ts) and are not a candidate for inclusion in a
@@ -268,19 +338,35 @@ export async function getProposalReadiness(
         .from(estimateLine)
         .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
 
-      const referencedItemIds = new Set<string>();
+      const directItemIds = new Set<string>(); // ids referenced via price_book:<id> or baseline:<id>
+      const assemblyIds = new Set<string>(); // ids referenced via assembly:<id>
       for (const line of lines) {
-        const match = BASELINE_OR_PRICE_BOOK_SOURCE.exec(line.source);
-        if (match) referencedItemIds.add(match[2]!);
+        const match = SOURCE_PATTERN.exec(line.source);
+        if (!match) continue;
+        const [, prefix, id] = match;
+        if (prefix === "assembly") assemblyIds.add(id!);
+        else directItemIds.add(id!);
       }
 
       const baselineItemIds = new Set<string>();
-      if (referencedItemIds.size > 0) {
+      if (directItemIds.size > 0) {
         const items = await tx
           .select({ id: priceBookItem.id })
           .from(priceBookItem)
-          .where(and(inArray(priceBookItem.id, [...referencedItemIds]), eq(priceBookItem.baselineLabeled, true)));
+          .where(and(inArray(priceBookItem.id, [...directItemIds]), eq(priceBookItem.baselineLabeled, true)));
         for (const item of items) baselineItemIds.add(item.id);
+      }
+
+      // Assembly -> "does ANY of its items resolve to a baseline_labeled
+      // price_book_item" (see the over-approximation note above).
+      const baselineAssemblyIds = new Set<string>();
+      if (assemblyIds.size > 0) {
+        const rows = await tx
+          .select({ assemblyId: assemblyItem.assemblyId })
+          .from(assemblyItem)
+          .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
+          .where(and(inArray(assemblyItem.assemblyId, [...assemblyIds]), eq(priceBookItem.baselineLabeled, true)));
+        for (const row of rows) baselineAssemblyIds.add(row.assemblyId);
       }
 
       const blockers: ProposalBlocker[] = [];
@@ -289,8 +375,14 @@ export async function getProposalReadiness(
           blockers.push({ lineId: line.id, reason: "unreviewed" });
           continue;
         }
-        const match = BASELINE_OR_PRICE_BOOK_SOURCE.exec(line.source);
-        if (match && (match[1] === "baseline" || baselineItemIds.has(match[2]!))) {
+        const match = SOURCE_PATTERN.exec(line.source);
+        if (!match) continue;
+        const [, prefix, id] = match;
+        const isBaseline =
+          prefix === "baseline" ||
+          (prefix === "price_book" && baselineItemIds.has(id!)) ||
+          (prefix === "assembly" && baselineAssemblyIds.has(id!));
+        if (isBaseline) {
           blockers.push({ lineId: line.id, reason: "baseline" });
         }
       }

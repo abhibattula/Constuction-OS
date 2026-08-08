@@ -11,7 +11,32 @@
  * transitively. src/modules/ai/draft-estimate.ts is the (server-only)
  * orchestration layer that wraps this prompt with the governed `aiCall`
  * gateway for the real product pipeline; this file only builds the prompt
- * and validates the shape of what comes back.
+ * and validates the shape of what comes back — the schema below intentionally
+ * validates SHAPE only (a string rationale, a number quantity, an enum
+ * confidence); it enforces none of the safety rules below, because none of
+ * them can be expressed as "is this JSON well-formed."
+ *
+ * This module does NOT, by itself, bound how large a `quantity` this
+ * schema accepts (`z.number()`, no `.max()`) or force confidence down for
+ * quantities it cannot verify — those are runtime, per-estimate decisions
+ * (they depend on THIS estimate's assemblies/measurement, which this pure
+ * module never sees) and belong to the caller. src/jobs/estimate-draft.ts's
+ * `priceProposedLines` (group-H fix-round-1, Finding 4) is where they are
+ * actually enforced, server-side, after this prompt's output comes back:
+ *   - an ABSOLUTE hard cap on quantity (currently 1000) — beyond it, the
+ *     line is dropped outright (reason `quantity_exceeds_cap`), same as an
+ *     unknown item. This is the backstop for the case the softer 10x
+ *     assembly-formula clamp (binding decision 2d) cannot catch: an item
+ *     with NO matching assembly formula had no ceiling at all before this.
+ *   - confidence forced to at most `medium` for any item with no
+ *     formula-derived quantity to check it against — never `high`,
+ *     regardless of what the model itself returned — specifically so
+ *     "Accept all high-confidence" (src/modules/estimate/dispositions.ts)
+ *     can never bulk-admit a quantity nothing has actually verified.
+ * The system prompt's rule 5 below asks the model to behave consistently
+ * with the second rule already (an item the assemblies don't cover should
+ * self-report at most "medium"); the server enforces it regardless of
+ * whether the model complies.
  */
 import { z } from "zod";
 import type { MeasurementFormulaInput } from "@/modules/pricebook/formula";

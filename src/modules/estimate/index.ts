@@ -22,6 +22,7 @@ import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
+import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
 import {
   computeLineAmounts,
   recomputeEstimateTotalsInTx,
@@ -827,7 +828,16 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
  *     from otherwise);
  *   - the estimate must not be `approved` (locked, same as every other
  *     mutation — see `assertEditable`);
- *   - a draft must not already be `queued`/`drafting` (no double-enqueue).
+ *   - a draft must not already be `queued`/`drafting` — UNLESS it has been
+ *     sitting in that state for at least `AI_DRAFT_STALE_THRESHOLD_MS`
+ *     (group-H fix-round-1 Finding 1b): a stuck draft (the Inngest event
+ *     never arrived, or the worker crashed without ever reaching a
+ *     terminal `ready`/`failed` status) must be recoverable by simply
+ *     asking again, not permanently unrequestable. `updated_at` is the
+ *     staleness clock — the same column every mutation in this module
+ *     already bumps, so no new column is needed; the (rare) false-fresh
+ *     case where something ELSE touched this row during the window is an
+ *     accepted tradeoff for not adding dedicated tracking.
  */
 export async function requestAiDraft(session: Session, estimateId: string, db?: Database): Promise<void> {
   await withCompany(
@@ -848,7 +858,10 @@ export async function requestAiDraft(session: Session, estimateId: string, db?: 
         );
       }
       assertEditable(row.status, estimateId);
-      if (row.draftStatus === "queued" || row.draftStatus === "drafting") {
+      if (
+        (row.draftStatus === "queued" || row.draftStatus === "drafting") &&
+        !isAiDraftStale(row.updatedAt)
+      ) {
         throw new EstimateDomainError(`Estimate ${estimateId} already has an AI draft in progress.`, "draft_in_progress");
       }
 
@@ -868,4 +881,44 @@ export async function requestAiDraft(session: Session, estimateId: string, db?: 
   );
 }
 
+/**
+ * Mark an AI draft `failed` with a human-readable reason, outside the
+ * normal pipeline (group-H fix-round-1 Finding 1a): the ONE other caller
+ * besides src/jobs/estimate-draft.ts is
+ * src/jobs/estimate-draft.ts's `requestAndEnqueueEstimateDraft`, when
+ * `inngest.send` itself throws AFTER `requestAiDraft` already committed
+ * `queued` — that failure must never be allowed to leave the estimate
+ * silently stuck `queued` (the same discipline the domain write itself
+ * gets). No eligibility guard here (unlike `requestAiDraft`): recovering
+ * from a bad state is always allowed, regardless of what `draft_status`
+ * currently is.
+ */
+export async function markAiDraftFailed(
+  session: Session,
+  estimateId: string,
+  message: string,
+  db?: Database,
+): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const row = await requireEstimate(tx, session, estimateId);
+
+      await tx.update(estimate).set({ draftStatus: "failed", draftError: message }).where(eq(estimate.id, estimateId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "estimate",
+        entityId: estimateId,
+        action: "ai_draft_failed",
+        actorUserId: session.userId,
+        previousValue: { draftStatus: row.draftStatus },
+        newValue: { draftStatus: "failed", draftError: message },
+      });
+    },
+    db,
+  );
+}
+
+export { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale };
 export type { EstimateDraftStatus, EstimateLineConfidence, EstimateLineReviewState };

@@ -7,7 +7,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { listAssemblies } from "@/modules/pricebook";
 import {
   addLineAction,
@@ -112,10 +112,13 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
   const taxNotConfigured = companyRow?.taxRateBps == null;
 
-  // Mirrors requestAiDraft's own guard (group-H-brief.md binding decision 1)
-  // — this is only the UI's "should I show the button" reflection of that
-  // rule; requestAiDraft enforces it server-side regardless.
-  const draftInFlight = estimate.draftStatus === "queued" || estimate.draftStatus === "drafting";
+  // Mirrors requestAiDraft's own guard (group-H-brief.md binding decision 1;
+  // group-H fix-round-1 Finding 1b: a stale queued/drafting draft no longer
+  // counts as "in flight") — this is only the UI's "should I show the
+  // button" reflection of that rule; requestAiDraft enforces it server-side
+  // regardless.
+  const draftInFlight =
+    (estimate.draftStatus === "queued" || estimate.draftStatus === "drafting") && !isAiDraftStale(estimate.updatedAt);
   const canRequestAiDraft = estimate.jobType === "replacement" && Boolean(estimate.measurementReportId) && !isLocked && !draftInFlight;
 
   return (

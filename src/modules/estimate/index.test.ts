@@ -9,12 +9,14 @@ import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
+import { estimate } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { AI_DRAFT_STALE_THRESHOLD_MS } from "./draft-staleness";
 import {
   addLine,
   approve,
@@ -24,6 +26,7 @@ import {
   getWithLines,
   insertAssembly,
   listEstimates,
+  markAiDraftFailed,
   newRevision,
   requestAiDraft,
   submitForReview,
@@ -556,6 +559,53 @@ describe("requestAiDraft (T037 binding decision 1: guarded queue transition)", (
     const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
     await expect(requestAiDraft(otherSalesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "not_found" });
     await expect(requestAiDraft(salesSession, estimateId, testDb.db)).resolves.toBeUndefined();
+  });
+
+  it(
+    "Finding 1b (group-H fix-round-1): allows a re-request once a queued/drafting draft is stale " +
+      "(updated_at older than AI_DRAFT_STALE_THRESHOLD_MS) — recovers a stuck draft instead of " +
+      "rejecting forever",
+    async () => {
+      const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+      await requestAiDraft(ownerSession, estimateId, testDb.db);
+
+      // Still fresh: a second request is rejected.
+      await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "draft_in_progress" });
+
+      // Simulate the draft having sat `queued` past the staleness window
+      // (a stuck job: the Inngest event never arrived, or the worker
+      // crashed without reaching a terminal status).
+      const staleUpdatedAt = new Date(Date.now() - AI_DRAFT_STALE_THRESHOLD_MS - 1000);
+      await withCompany(
+        ownerSession.companyId,
+        (tx) => tx.update(estimate).set({ updatedAt: staleUpdatedAt }).where(eq(estimate.id, estimateId)),
+        testDb.db,
+      );
+
+      await expect(requestAiDraft(ownerSession, estimateId, testDb.db)).resolves.toBeUndefined();
+      const result = await getWithLines(ownerSession, estimateId, testDb.db);
+      expect(result?.estimate.draftStatus).toBe("queued"); // re-queued successfully
+    },
+  );
+});
+
+describe("markAiDraftFailed (Finding 1a: an inngest.send failure must never leave a draft silently 'queued')", () => {
+  it("marks draft_status=failed with draft_error and audits it, regardless of the estimate's current draft_status", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+    await requestAiDraft(ownerSession, estimateId, testDb.db); // -> queued
+
+    await markAiDraftFailed(ownerSession, estimateId, "Could not start the AI draft.", testDb.db);
+
+    const result = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(result?.estimate.draftStatus).toBe("failed");
+    expect(result?.estimate.draftError).toBe("Could not start the AI draft.");
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, estimateId)),
+      testDb.db,
+    );
+    expect(audits.some((a) => a.action === "ai_draft_failed")).toBe(true);
   });
 });
 

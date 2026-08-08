@@ -3,8 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { DOMAIN_EVENTS } from "@/jobs/events";
-import { inngest } from "@/jobs/client";
+import { requestAndEnqueueEstimateDraft } from "@/jobs/estimate-draft";
 import { AuthError, requireSession } from "@/lib/auth";
 import {
   addLine,
@@ -13,7 +12,6 @@ import {
   EstimateDomainError,
   insertAssembly,
   newRevision,
-  requestAiDraft,
   submitForReview,
   updateLine,
 } from "@/modules/estimate";
@@ -220,33 +218,27 @@ export async function approveAction(formData: FormData): Promise<void> {
 }
 
 /**
- * "Draft with AI" (T037, group-H-brief.md binding decision 1): mark the
- * estimate `draft_status = 'queued'` (a fully-guarded domain call — see
- * `requestAiDraft`), THEN enqueue `estimate/draft.requested`. Sending the
- * event only AFTER the domain write commits means a crash/error before the
- * `inngest.send` call leaves the estimate visibly `queued` rather than
- * silently un-queued — an honest (if stuck) state a person can retry,
- * matching the ordering discipline src/modules/webhooks/index.ts documents
- * for the same reason. Redirects to the review page, where draft_status is
- * polled live.
+ * "Draft with AI" (T037, group-H-brief.md binding decision 1;
+ * group-H fix-round-1 Finding 1a): `requestAndEnqueueEstimateDraft`
+ * (src/jobs/estimate-draft.ts) marks the estimate `draft_status = 'queued'`
+ * THEN enqueues `estimate/draft.requested` — and, critically, marks the
+ * draft `failed` itself if the enqueue fails, so this action never has to
+ * (and never leaves the estimate silently stuck `queued`). Redirects to the
+ * review page either way, where draft_status is polled live and a `failed`
+ * outcome shows its own banner.
  */
 export async function requestAiDraftAction(formData: FormData): Promise<void> {
   const session = await requireSessionOrRedirectToSignIn();
   const estimateId = String(formData.get("estimateId") ?? "");
 
   try {
-    await requestAiDraft(session, estimateId);
+    await requestAndEnqueueEstimateDraft(session, estimateId);
   } catch (err) {
     if (err instanceof EstimateDomainError) {
       redirectWithError(estimateId, err.message);
     }
     throw err;
   }
-
-  await inngest.send({
-    name: DOMAIN_EVENTS.estimate.draftRequested,
-    data: { companyId: session.companyId, estimateId, requestedBy: { userId: session.userId, role: session.role } },
-  });
 
   revalidatePath(path(estimateId));
   redirect(`${path(estimateId)}/review`);

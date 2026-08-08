@@ -12,18 +12,20 @@ import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimateLine } from "@/db/schema/estimate";
-import { priceBookItem } from "@/db/schema/pricebook";
+import { measurementReport } from "@/db/schema/measurement";
+import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { approve, createEstimate, EstimateDomainError, getWithLines } from "./index";
+import { approve, createEstimate, EstimateDomainError, getWithLines, insertAssembly } from "./index";
 import {
   acceptAllHighConfidence,
   acceptLine,
   editLine,
   getProposalReadiness,
   rejectLine,
+  setLineReviewState,
 } from "./dispositions";
 
 let testDb: TestDb;
@@ -31,8 +33,11 @@ let ownerSession: Session;
 let salesSession: Session;
 let otherSalesSession: Session;
 let propertyId: string;
+let measurementReportId: string;
 let regularItemId: string;
 let baselineItemId: string;
+let baselineAssemblyId: string;
+let regularAssemblyId: string;
 
 beforeAll(async () => {
   testDb = await createTestDb();
@@ -76,14 +81,35 @@ beforeAll(async () => {
         .insert(priceBookItem)
         .values({ companyId, kind: "material", name: "Baseline Shingle", unit: "bundle", unitCostCents: 3000, origin: "baseline", baselineLabeled: true })
         .returning({ id: priceBookItem.id });
+      const [mr] = await tx
+        .insert(measurementReport)
+        .values({ companyId, propertyId: prop!.id, provenance: "manual", status: "complete", squares: 20, enteredBy: owner!.id })
+        .returning({ id: measurementReport.id });
+      // Finding 3 fixtures: an assembly whose one item IS baseline_labeled,
+      // and one whose one item is NOT — insertAssembly writes source
+      // `assembly:<id>` (referencing the assembly, not the item), which is
+      // exactly the case getProposalReadiness previously could not resolve.
+      const [baselineAsm] = await tx
+        .insert(assembly)
+        .values({ companyId, name: "Baseline Assembly", jobType: "replacement" })
+        .returning({ id: assembly.id });
+      await tx.insert(assemblyItem).values({ companyId, assemblyId: baselineAsm!.id, priceBookItemId: baselineItem!.id, quantityFormula: "squares" });
+      const [regularAsm] = await tx
+        .insert(assembly)
+        .values({ companyId, name: "Regular Assembly", jobType: "replacement" })
+        .returning({ id: assembly.id });
+      await tx.insert(assemblyItem).values({ companyId, assemblyId: regularAsm!.id, priceBookItemId: regularItem!.id, quantityFormula: "squares" });
 
       return {
         ownerId: owner!.id,
         salesId: sales!.id,
         otherSalesId: otherSales!.id,
         propertyId: prop!.id,
+        measurementReportId: mr!.id,
         regularItemId: regularItem!.id,
         baselineItemId: baselineItem!.id,
+        baselineAssemblyId: baselineAsm!.id,
+        regularAssemblyId: regularAsm!.id,
       };
     },
     testDb.db,
@@ -92,6 +118,9 @@ beforeAll(async () => {
   ownerSession = { userId: setup.ownerId, companyId, role: "owner_office" };
   salesSession = { userId: setup.salesId, companyId, role: "sales" };
   otherSalesSession = { userId: setup.otherSalesId, companyId, role: "sales" };
+  measurementReportId = setup.measurementReportId;
+  baselineAssemblyId = setup.baselineAssemblyId;
+  regularAssemblyId = setup.regularAssemblyId;
   propertyId = setup.propertyId;
   regularItemId = setup.regularItemId;
   baselineItemId = setup.baselineItemId;
@@ -373,5 +402,98 @@ describe("getProposalReadiness (FR-008)", () => {
   it("rejects a non-owning sales user with 'not_found'", async () => {
     const { id: estimateId } = await createEstimate(salesSession, { propertyId, jobType: "replacement" }, testDb.db);
     await expect(getProposalReadiness(otherSalesSession, estimateId, testDb.db)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it(
+    "Finding 3 (group-H fix-round-1): blocks a baseline_labeled item that entered via insertAssembly " +
+      "(source assembly:<id>, not price_book:<id> — insertAssembly always sets review_state=accepted, " +
+      "so only the source-resolution fix makes this block at all)",
+    async () => {
+      const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+      const inserted = await insertAssembly(ownerSession, { estimateId, assemblyId: baselineAssemblyId }, testDb.db);
+      const lineId = inserted.insertedLineIds[0]!;
+
+      const line = await withCompany(ownerSession.companyId, (tx) => tx.select().from(estimateLine).where(eq(estimateLine.id, lineId)), testDb.db);
+      expect(line[0]?.source).toBe(`assembly:${baselineAssemblyId}`);
+      expect(line[0]?.reviewState).toBe("accepted");
+
+      const readiness = await getProposalReadiness(ownerSession, estimateId, testDb.db);
+      expect(readiness.ready).toBe(false);
+      expect(readiness.blockers).toContainEqual({ lineId, reason: "baseline" });
+    },
+  );
+
+  it("does not block a non-baseline item that entered via insertAssembly", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
+    await insertAssembly(ownerSession, { estimateId, assemblyId: regularAssemblyId }, testDb.db);
+
+    const readiness = await getProposalReadiness(ownerSession, estimateId, testDb.db);
+    expect(readiness).toEqual({ ready: true, blockers: [] });
+  });
+});
+
+describe("race safety (Finding 5, group-H fix-round-1): accept/reject vs. a concurrent re-draft deleting the line", () => {
+  it("acceptLine throws EstimateDomainError('not_found') — never a plain Error — for a line a concurrent re-draft already deleted", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const lineId = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: "manual", reviewState: "accepted" });
+
+    await withCompany(ownerSession.companyId, (tx) => tx.delete(estimateLine).where(eq(estimateLine.id, lineId)), testDb.db);
+
+    await expect(acceptLine(ownerSession, { estimateLineId: lineId }, testDb.db)).rejects.toBeInstanceOf(EstimateDomainError);
+    await expect(acceptLine(ownerSession, { estimateLineId: lineId }, testDb.db)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("rejectLine throws EstimateDomainError('not_found') for the same race", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const lineId = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: "manual", reviewState: "accepted" });
+
+    await withCompany(ownerSession.companyId, (tx) => tx.delete(estimateLine).where(eq(estimateLine.id, lineId)), testDb.db);
+
+    await expect(rejectLine(ownerSession, { estimateLineId: lineId }, testDb.db)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("setLineReviewState: bails (returns false) without writing a phantom ai_event disposition or audit row when the row vanishes between read and write", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 10, rationale: "x", confidence: "high" }]);
+    const lineId = await insertLine({
+      estimateId,
+      session: ownerSession,
+      priceBookItemId: regularItemId,
+      source: `price_book:${regularItemId}`,
+      reviewState: "unreviewed",
+      confidence: "high",
+      aiEventId,
+    });
+    const line = await getLine(lineId); // the row a caller would have read BEFORE the race
+
+    // Simulate a concurrent re-draft's delete landing between that read and
+    // the write below.
+    await withCompany(ownerSession.companyId, (tx) => tx.delete(estimateLine).where(eq(estimateLine.id, lineId)), testDb.db);
+
+    const applied = await withCompany(
+      ownerSession.companyId,
+      (tx) => setLineReviewState(tx, ownerSession, line, "accepted", "line_accepted"),
+      testDb.db,
+    );
+    expect(applied).toBe(false);
+
+    // No phantom writes: the ai_event stays exactly as it was (still pending).
+    expect((await getAiEvent(aiEventId)).disposition).toBe("pending");
+    const audits = await withCompany(ownerSession.companyId, (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)), testDb.db);
+    expect(audits.some((a) => a.action === "line_accepted")).toBe(false);
+  });
+
+  it("acceptAllHighConfidence silently excludes (rather than fails on) a candidate that vanishes mid-batch", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 10, rationale: "x", confidence: "high" }]);
+    const survivingLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "high", aiEventId });
+    const vanishingLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "high", aiEventId });
+
+    // Delete one candidate before the bulk call runs at all — acceptAllHighConfidence's
+    // own SELECT will simply never see it, which is the common-case shape of this race.
+    await withCompany(ownerSession.companyId, (tx) => tx.delete(estimateLine).where(eq(estimateLine.id, vanishingLine)), testDb.db);
+
+    const result = await acceptAllHighConfidence(ownerSession, { estimateId }, testDb.db);
+    expect(result.acceptedLineIds).toEqual([survivingLine]);
   });
 });

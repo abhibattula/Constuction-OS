@@ -123,12 +123,14 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
       )}
 
       {(estimate.draftStatus === "queued" || estimate.draftStatus === "drafting") && (
-        <div className="flex items-center gap-3 rounded-default border border-muted bg-muted p-4 text-sm">
-          <DraftStatusPoller />
-          <span aria-hidden className="inline-block h-3 w-3 animate-pulse rounded-full bg-accent" />
-          <span>
-            {estimate.draftStatus === "queued" ? "Your AI draft is queued…" : "Drafting line items from the linked measurement and price book…"}
-          </span>
+        <div className="flex flex-col gap-2 rounded-default border border-muted bg-muted p-4 text-sm">
+          <div className="flex items-center gap-3">
+            <span aria-hidden className="inline-block h-3 w-3 animate-pulse rounded-full bg-accent" />
+            <span>
+              {estimate.draftStatus === "queued" ? "Your AI draft is queued…" : "Drafting line items from the linked measurement and price book…"}
+            </span>
+          </div>
+          <DraftStatusPoller estimateId={estimate.id} updatedAt={estimate.updatedAt.toISOString()} />
         </div>
       )}
 

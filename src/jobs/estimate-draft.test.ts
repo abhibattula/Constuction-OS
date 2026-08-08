@@ -29,7 +29,8 @@ import { AiUnavailableError } from "@/modules/ai/client";
 import { createEstimate } from "@/modules/estimate";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { runEstimateDraft } from "./estimate-draft";
+import { inngest } from "./client";
+import { requestAndEnqueueEstimateDraft, runEstimateDraft } from "./estimate-draft";
 
 let testDb: TestDb;
 let companyId: string;
@@ -258,15 +259,46 @@ describe("runEstimateDraft — happy path", () => {
     expect(lines[0]).toMatchObject({ quantity: 700, confidence: "low" });
   });
 
-  it("does NOT clamp a large quantity for an item with no matching assembly formula", async () => {
+  it("does NOT clamp a large quantity for an item with no matching assembly formula, but caps its confidence at 'medium' (Finding 4b)", async () => {
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 700, rationale: "no formula to compare against", confidence: "high" }]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
-    expect(result.clampedLineCount).toBe(0);
+    expect(result.clampedLineCount).toBe(0); // not clamped (no formula to clamp against)
     const lines = await getLines(estimateId);
-    expect(lines[0]).toMatchObject({ confidence: "high" });
+    expect(lines[0]).toMatchObject({ confidence: "medium" }); // but never 'high' either
+  });
+
+  it("leaves a formula-less item's 'medium'/'low' confidence untouched (the cap only ever pulls 'high' down)", async () => {
+    const estimateId = await createDraftableEstimate();
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 5, rationale: "no formula", confidence: "low" }]);
+
+    await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+
+    const lines = await getLines(estimateId);
+    expect(lines[0]).toMatchObject({ confidence: "low" });
+  });
+
+  it("drops a line whose quantity exceeds the absolute hard cap (Finding 4a), even for an item WITH a matching formula", async () => {
+    const estimateId = await createDraftableEstimate();
+    await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 1001, rationale: "way too many", confidence: "high" }]);
+
+    const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+
+    expect(result.status).toBe("ready");
+    expect(result.insertedLineIds).toEqual([]);
+    expect(result.droppedItems).toEqual([{ priceBookItemId: itemAId, reason: "quantity_exceeds_cap" }]);
+  });
+
+  it("keeps a quantity exactly AT the hard cap", async () => {
+    const estimateId = await createDraftableEstimate();
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 1000, rationale: "at the cap", confidence: "medium" }]);
+
+    const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+
+    expect(result.insertedLineIds).toHaveLength(1);
+    expect(result.droppedItems).toEqual([]);
   });
 });
 
@@ -315,6 +347,74 @@ describe("runEstimateDraft — unreviewed-only replacement", () => {
     expect(finalLines.find((l) => l.source === `price_book:${itemBId}`)).toBeDefined(); // new unreviewed line landed
     expect(finalLines.find((l) => l.source === `price_book:${itemAId}` && l.id !== firstLineId)).toBeUndefined();
     void firstAiEventId;
+  });
+
+  it(
+    "Finding 2 (group-H fix-round-1): a MANUAL line explicitly carrying review_state='unreviewed' " +
+      "(ai_event_id null) survives a re-draft — only ai_event_id IS NOT NULL lines are ever replaced",
+    async () => {
+      const estimateId = await createDraftableEstimate();
+      const [manualUnreviewedLine] = await withCompany(
+        companyId,
+        (tx) =>
+          tx
+            .insert(estimateLine)
+            .values({
+              companyId,
+              estimateId,
+              position: 1,
+              description: "Manual, not-yet-reviewed line",
+              quantity: 2,
+              unit: "ea",
+              unitCostCents: 500,
+              markupBps: 0,
+              source: "manual",
+              reviewState: "unreviewed",
+              aiEventId: null,
+              updatedBy: ownerId,
+            })
+            .returning({ id: estimateLine.id }),
+        testDb.db,
+      );
+
+      await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 60, rationale: "draft", confidence: "high" }]);
+      const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+
+      expect(result.status).toBe("ready");
+      const finalLines = await getLines(estimateId);
+      expect(finalLines.map((l) => l.id)).toContain(manualUnreviewedLine!.id);
+      expect(finalLines.find((l) => l.id === manualUnreviewedLine!.id)?.reviewState).toBe("unreviewed");
+    },
+  );
+});
+
+describe("requestAndEnqueueEstimateDraft (Finding 1a: an enqueue failure must never leave the estimate silently 'queued')", () => {
+  it("marks the estimate failed (with a draft_error) when inngest.send throws, and does not itself throw", async () => {
+    const estimateId = await createDraftableEstimate();
+    const sendSpy = vi.spyOn(inngest, "send").mockRejectedValueOnce(new Error("network blip"));
+
+    await expect(
+      requestAndEnqueueEstimateDraft({ userId: ownerId, companyId, role: "owner_office" }, estimateId, testDb.db),
+    ).resolves.toBeUndefined();
+
+    const row = await getEstimateRow(estimateId);
+    expect(row.draftStatus).toBe("failed");
+    expect(row.draftError).toBeTruthy();
+
+    sendSpy.mockRestore();
+  });
+
+  it("marks the estimate queued (and calls inngest.send) when the send succeeds", async () => {
+    const estimateId = await createDraftableEstimate();
+    const sendSpy = vi.spyOn(inngest, "send").mockResolvedValueOnce({ ids: ["evt_1"] });
+
+    await requestAndEnqueueEstimateDraft({ userId: ownerId, companyId, role: "owner_office" }, estimateId, testDb.db);
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const row = await getEstimateRow(estimateId);
+    expect(row.draftStatus).toBe("queued");
+
+    sendSpy.mockRestore();
   });
 });
 

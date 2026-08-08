@@ -14,7 +14,7 @@
  * can drive it end to end. `estimateDraft` below is the thin Inngest
  * function wrapper real event delivery uses.
  */
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
@@ -28,7 +28,7 @@ import { AiUnavailableError } from "@/modules/ai/client";
 import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/draft-estimate";
 import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
-import { assertAccessible, nextPosition } from "@/modules/estimate";
+import { assertAccessible, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
@@ -44,7 +44,19 @@ export interface EstimateDraftRequestedData {
 /** Quantity may not exceed this multiple of the matching assembly's formula-derived value before confidence is forced down (group-H-brief.md binding decision 2d). */
 const QUANTITY_CLAMP_MULTIPLE = 10;
 
-export type DroppedLineReason = "unknown_item" | "invalid_quantity";
+/**
+ * Absolute hard ceiling on ANY AI-proposed line quantity (group-H
+ * fix-round-1 Finding 4a): the 10x formula clamp above only fires when a
+ * matching assembly formula exists — an item with no matching formula had
+ * NO ceiling at all before this. Beyond this cap the line is dropped
+ * outright (same as an unknown item), regardless of whether a formula
+ * matched. Deliberately generous (no legitimate single roofing line item
+ * — bundles, linear feet, squares, ea — plausibly needs a quantity this
+ * large) so it only ever catches a genuinely runaway value.
+ */
+const ABSOLUTE_QUANTITY_CAP = 1000;
+
+export type DroppedLineReason = "unknown_item" | "invalid_quantity" | "quantity_exceeds_cap";
 
 export interface DroppedLine {
   priceBookItemId: string;
@@ -313,6 +325,15 @@ function priceProposedLines(
       continue;
     }
 
+    // Hard ceiling (Finding 4a) — applies REGARDLESS of whether a matching
+    // assembly formula exists, since the 10x clamp below is a no-op
+    // without one. Dropped, not just downgraded: a quantity this large is
+    // never a legitimate single line, formula or not.
+    if (line.quantity > ABSOLUTE_QUANTITY_CAP) {
+      dropped.push({ priceBookItemId: line.price_book_item_id, reason: "quantity_exceeds_cap" });
+      continue;
+    }
+
     const item = itemById.get(line.price_book_item_id);
     if (!item) {
       dropped.push({ priceBookItemId: line.price_book_item_id, reason: "unknown_item" });
@@ -320,22 +341,44 @@ function priceProposedLines(
     }
 
     let confidence = line.confidence;
+    // Whether THIS quantity was actually checked against a real
+    // formula-derived value — false whenever the item has no matching
+    // assembly item, its formula fails to evaluate against this
+    // estimate's measurement, or the formula evaluates to zero (nothing to
+    // usefully compare against).
+    let hasFormulaBaseline = false;
     const formula = context.formulaByItemId.get(item.id);
     if (formula) {
       try {
         const formulaQuantity = evaluateFormula(formula, formulaValues);
-        if (formulaQuantity > 0 && line.quantity > formulaQuantity * QUANTITY_CLAMP_MULTIPLE) {
-          confidence = "low";
-          clampedLineCount += 1;
+        if (formulaQuantity > 0) {
+          hasFormulaBaseline = true;
+          if (line.quantity > formulaQuantity * QUANTITY_CLAMP_MULTIPLE) {
+            confidence = "low";
+            clampedLineCount += 1;
+          }
         }
       } catch (error) {
         // A broken/incomplete formula for THIS estimate's measurement is
         // inconclusive for the sanity check, not a reason to drop an
-        // otherwise-valid AI-proposed line — skip the clamp silently.
+        // otherwise-valid AI-proposed line — skip the clamp silently
+        // (hasFormulaBaseline stays false, so the confidence cap below
+        // still applies).
         if (!(error instanceof FormulaError)) {
           captureError(error, { stage: "estimate-draft-clamp", priceBookItemId: item.id });
         }
       }
+    }
+
+    // Finding 4b: an item with no formula-derived baseline to sanity-check
+    // against can NEVER be marked 'high' — the 10x clamp above is the only
+    // thing standing between an unbounded model-proposed quantity (up to
+    // the hard cap) and silent acceptance, and it never fires for these
+    // items. Capping confidence at 'medium' means "Accept all
+    // high-confidence" (dispositions.ts) can never bulk-admit one; a human
+    // must look at it individually.
+    if (!hasFormulaBaseline && confidence === "high") {
+      confidence = "medium";
     }
 
     priced.push({
@@ -369,9 +412,22 @@ async function applyPricedLines(
   return withCompany(
     session.companyId,
     async (tx) => {
+      // AI-only (Finding 2): `review_state = 'unreviewed'` alone is not a
+      // safe delete predicate — a manual line can in principle carry that
+      // same review_state (estimate_line's DB default is 'accepted' for
+      // manual lines, but nothing stops a caller from setting 'unreviewed'
+      // explicitly). `ai_event_id IS NOT NULL` is what actually means
+      // "this line came from an AI draft run" — only THOSE lines are ever
+      // replaced by a fresh draft.
       await tx
         .delete(estimateLine)
-        .where(and(eq(estimateLine.estimateId, estimateId), eq(estimateLine.reviewState, "unreviewed")));
+        .where(
+          and(
+            eq(estimateLine.estimateId, estimateId),
+            eq(estimateLine.reviewState, "unreviewed"),
+            isNotNull(estimateLine.aiEventId),
+          ),
+        );
 
       const insertedLineIds: string[] = [];
       for (const line of priced) {
@@ -501,6 +557,38 @@ export async function runEstimateDraft(data: EstimateDraftRequestedData, db?: Da
     await markFailedBestEffort(data.companyId, data.estimateId, message, db);
     await notifyBestEffort(session, data.estimateId, "estimate_draft_failed", "AI draft failed", message, db);
     return { status: "failed", error: message };
+  }
+}
+
+/**
+ * "Draft with AI" trigger (group-H fix-round-1 Finding 1a): `requestAiDraft`
+ * (mark `queued`) THEN `inngest.send`, both in ONE place so a send failure
+ * can never leave the estimate silently stuck `queued` — the same
+ * discipline the domain write itself already gets. `requestAiDraft`'s own
+ * `EstimateDomainError`s (ineligible, locked, already in flight) propagate
+ * to the caller unchanged (the builder's existing `?error=` redirect
+ * handles them); ONLY an `inngest.send` failure is caught here, and it
+ * immediately marks the draft `failed` + `draft_error` (never lets the
+ * caller see a raw 500 for what is, from the estimate's point of view, a
+ * recoverable state — the review page's `failed` banner + "Build
+ * manually"/re-request path takes it from there).
+ */
+export async function requestAndEnqueueEstimateDraft(session: Session, estimateId: string, db?: Database): Promise<void> {
+  await requestAiDraft(session, estimateId, db);
+
+  try {
+    await inngest.send({
+      name: DOMAIN_EVENTS.estimate.draftRequested,
+      data: { companyId: session.companyId, estimateId, requestedBy: { userId: session.userId, role: session.role } },
+    });
+  } catch (error) {
+    captureError(error, { companyId: session.companyId, estimateId, stage: "estimate-draft-enqueue" });
+    await markAiDraftFailed(
+      session,
+      estimateId,
+      "Could not start the AI draft (the background job could not be queued) — try again.",
+      db,
+    );
   }
 }
 
