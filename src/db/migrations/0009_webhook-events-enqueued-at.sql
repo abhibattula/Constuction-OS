@@ -1,0 +1,1 @@
+ALTER TABLE "webhook_events" ADD COLUMN "enqueued_at" timestamp with time zone;
