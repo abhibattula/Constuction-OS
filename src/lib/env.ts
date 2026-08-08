@@ -1,0 +1,126 @@
+// SERVER-ONLY MODULE: this file reads process.env (including secrets) and
+// must never be imported from a Client Component or any code shipped to the
+// browser bundle. (We intentionally avoid the `server-only` package here —
+// its guard only resolves correctly under Next.js's `react-server` webpack
+// condition and throws unconditionally under plain Node/Vitest, which would
+// break this module's own unit tests.)
+
+import { z } from "zod";
+
+/**
+ * Environment schema for Construction OS.
+ *
+ * Every external-service variable group is OPTIONAL. The app must boot with
+ * zero secrets configured — integrations feature-flag themselves off when
+ * their required variables are absent (see `hasIntegration` below). Only
+ * `SIGN_VERIFICATION_MODE` has a default, matching beta behavior
+ * (stub OTP `0000`, audit-flagged) per quickstart.md.
+ */
+export const envSchema = z.object({
+  // --- Database -----------------------------------------------------------
+  DATABASE_URL: z.string().url().optional(),
+
+  // --- Clerk (auth + organizations) ---------------------------------------
+  CLERK_PUBLISHABLE_KEY: z.string().optional(),
+  CLERK_SECRET_KEY: z.string().optional(),
+  CLERK_WEBHOOK_SECRET: z.string().optional(),
+
+  // --- Stripe (payments) + Stripe Connect (marketplace payouts) -----------
+  STRIPE_SECRET_KEY: z.string().optional(),
+  STRIPE_WEBHOOK_SECRET: z.string().optional(),
+  STRIPE_CONNECT_CLIENT_ID: z.string().optional(),
+  STRIPE_CONNECT_WEBHOOK_SECRET: z.string().optional(),
+
+  // --- Twilio (SMS / A2P 10DLC) --------------------------------------------
+  TWILIO_ACCOUNT_SID: z.string().optional(),
+  TWILIO_AUTH_TOKEN: z.string().optional(),
+  TWILIO_MESSAGING_SERVICE_SID: z.string().optional(),
+
+  // --- Dropbox Sign (embedded e-sign) --------------------------------------
+  DROPBOX_SIGN_API_KEY: z.string().optional(),
+  DROPBOX_SIGN_CLIENT_ID: z.string().optional(),
+  DROPBOX_SIGN_WEBHOOK_SECRET: z.string().optional(),
+
+  // --- Anthropic (Claude API) ----------------------------------------------
+  ANTHROPIC_API_KEY: z.string().optional(),
+
+  // --- Cloudflare R2 (photos/documents/report PDFs) ------------------------
+  R2_ACCOUNT_ID: z.string().optional(),
+  R2_ACCESS_KEY_ID: z.string().optional(),
+  R2_SECRET_ACCESS_KEY: z.string().optional(),
+  R2_BUCKET_NAME: z.string().optional(),
+  R2_PUBLIC_URL: z.string().optional(),
+
+  // --- Google Maps (geocoding) ---------------------------------------------
+  GOOGLE_MAPS_KEY: z.string().optional(),
+
+  // --- Inngest (background jobs) -------------------------------------------
+  INNGEST_EVENT_KEY: z.string().optional(),
+  INNGEST_SIGNING_KEY: z.string().optional(),
+
+  // --- Signing verification mode --------------------------------------------
+  // "stub": OTP is always `0000`, flagged in the audit trail (beta default).
+  // "live": real OTP delivery. Gate before public launch.
+  SIGN_VERIFICATION_MODE: z.enum(["stub", "live"]).default("stub"),
+});
+
+export type Env = z.infer<typeof envSchema>;
+
+/** A plain string-keyed env source, e.g. `process.env` or a test fixture. */
+export type EnvSource = Record<string, string | undefined>;
+
+/**
+ * Parse an environment source (defaults to `process.env`) against the
+ * schema. Exposed separately from the `env` singleton so tests can parse
+ * arbitrary env shapes without mutating `process.env` or reaching for
+ * module-registry tricks.
+ */
+export function parseEnv(source: EnvSource = process.env): Env {
+  return envSchema.parse(source);
+}
+
+/** The parsed, typed environment for this process. */
+export const env: Env = parseEnv();
+
+/**
+ * Names of optional external integrations whose availability can be
+ * feature-flagged based on which variables are present.
+ */
+export type IntegrationName =
+  | "database"
+  | "clerk"
+  | "stripe"
+  | "stripeConnect"
+  | "twilio"
+  | "dropboxSign"
+  | "anthropic"
+  | "r2"
+  | "googleMaps"
+  | "inngest";
+
+const integrationChecks: Record<IntegrationName, (e: Env) => boolean> = {
+  database: (e) => Boolean(e.DATABASE_URL),
+  clerk: (e) => Boolean(e.CLERK_PUBLISHABLE_KEY && e.CLERK_SECRET_KEY),
+  stripe: (e) => Boolean(e.STRIPE_SECRET_KEY && e.STRIPE_WEBHOOK_SECRET),
+  stripeConnect: (e) =>
+    Boolean(e.STRIPE_CONNECT_CLIENT_ID && e.STRIPE_CONNECT_WEBHOOK_SECRET),
+  twilio: (e) =>
+    Boolean(e.TWILIO_ACCOUNT_SID && e.TWILIO_AUTH_TOKEN && e.TWILIO_MESSAGING_SERVICE_SID),
+  dropboxSign: (e) => Boolean(e.DROPBOX_SIGN_API_KEY && e.DROPBOX_SIGN_CLIENT_ID),
+  anthropic: (e) => Boolean(e.ANTHROPIC_API_KEY),
+  r2: (e) =>
+    Boolean(
+      e.R2_ACCOUNT_ID && e.R2_ACCESS_KEY_ID && e.R2_SECRET_ACCESS_KEY && e.R2_BUCKET_NAME,
+    ),
+  googleMaps: (e) => Boolean(e.GOOGLE_MAPS_KEY),
+  inngest: (e) => Boolean(e.INNGEST_EVENT_KEY && e.INNGEST_SIGNING_KEY),
+};
+
+/**
+ * Whether a given integration's required variables are present. Defaults to
+ * checking the process-wide `env` singleton; pass an explicit `Env` (e.g.
+ * from `parseEnv`) in tests.
+ */
+export function hasIntegration(name: IntegrationName, source: Env = env): boolean {
+  return integrationChecks[name](source);
+}
