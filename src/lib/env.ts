@@ -1,9 +1,11 @@
 // SERVER-ONLY MODULE: this file reads process.env (including secrets) and
 // must never be imported from a Client Component or any code shipped to the
-// browser bundle. (We intentionally avoid the `server-only` package here —
-// its guard only resolves correctly under Next.js's `react-server` webpack
-// condition and throws unconditionally under plain Node/Vitest, which would
-// break this module's own unit tests.)
+// browser bundle. `server-only` enforces this at build time — importing this
+// module from client-bundled code throws. (Under plain Vitest/Node, the
+// `server-only` specifier is aliased to an empty stub — see
+// vitest.config.ts and src/test/stubs/server-only.ts — so unit tests keep
+// working.)
+import "server-only";
 
 import { z } from "zod";
 
