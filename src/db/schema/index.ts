@@ -7,3 +7,4 @@ export * from "./roles";
 export * from "./company";
 export * from "./tenant";
 export * from "./user";
+export * from "./audit";

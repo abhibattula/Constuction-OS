@@ -103,8 +103,13 @@ describe("migrations", () => {
       { relname: "app_user", relrowsecurity: true },
       { relname: "company", relrowsecurity: true },
     ]);
+    // Scoped to this test's own three tables, not `pg_policy` in full —
+    // later tasks add their own tenant tables (each contributing a
+    // `<table>_tenant_isolation` policy), which must not make this
+    // assertion stale. See src/db/schema/spine.test.ts for the analogous
+    // "loop the catalog for a specific table list" pattern used there.
     const policies = await testDb.db.execute(
-      sql`select polname from pg_policy order by polname`,
+      sql`select polname from pg_policy where polname in ('app_user_tenant_isolation', 'company_tenant_isolation', 'tenancy_probe_tenant_isolation') order by polname`,
     );
     expect(policies.rows.map((r) => (r as { polname: string }).polname)).toEqual([
       "app_user_tenant_isolation",

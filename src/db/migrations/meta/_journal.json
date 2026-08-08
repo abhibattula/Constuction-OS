@@ -22,6 +22,20 @@
       "when": 1786178415440,
       "tag": "0002_app-role-grants",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1786207928831,
+      "tag": "0003_audit-log",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1786207930000,
+      "tag": "0004_audit-log-append-only",
+      "breakpoints": true
     }
   ]
 }
