@@ -3,9 +3,22 @@
  * requires middleware.ts alongside app/).
  *
  * - Clerk keys present: clerkMiddleware protects everything except the
- *   public surface — `/`, `/share/*`, `/forms/*`, `/api/webhooks/*`,
- *   `/api/inngest` (office UI will live under /(office) and is covered by
- *   the catch-all protection).
+ *   public surface — `/`, `/sign-in`, `/share/*`, `/forms/*`,
+ *   `/api/webhooks/*`, `/api/inngest`. `/` is listed DELIBERATELY (it is
+ *   now the office dashboard, src/app/(office)/page.tsx): this app
+ *   implements its own sign-in UX (src/app/sign-in — dual Clerk/dev-mode
+ *   rendering) rather than Clerk's default hosted redirect, so `/`'s auth
+ *   gate is the (office) layout's own `requireSession()` +
+ *   `redirect("/sign-in")` (src/app/(office)/layout.tsx), not
+ *   `auth.protect()` here. `/sign-in` itself must be public so Clerk's
+ *   middleware never intercepts it before our page can render. FUTURE
+ *   office routes (src/app/(office)/leads, /customers, ...) are NOT yet
+ *   listed here — they don't exist yet, so today they simply 404 under the
+ *   catch-all `auth.protect()` for an unauthenticated Clerk-configured
+ *   visitor. Whoever adds a route there should add it to PUBLIC_ROUTES too
+ *   (matching `/`'s treatment) if it should use the same
+ *   layout-level-redirect pattern instead of Clerk's default hosted
+ *   sign-in.
  * - Keys absent (dev/no-keys mode): transparent pass-through, so the app
  *   runs with zero env vars.
  *
@@ -17,7 +30,7 @@
 import { NextResponse } from "next/server";
 import type { NextFetchEvent, NextRequest } from "next/server";
 
-const PUBLIC_ROUTES = ["/", "/share(.*)", "/forms(.*)", "/api/webhooks(.*)", "/api/inngest(.*)"];
+const PUBLIC_ROUTES = ["/", "/sign-in(.*)", "/share(.*)", "/forms(.*)", "/api/webhooks(.*)", "/api/inngest(.*)"];
 
 function clerkConfigured(): boolean {
   return Boolean(process.env.CLERK_PUBLISHABLE_KEY && process.env.CLERK_SECRET_KEY);
