@@ -114,25 +114,46 @@ describe("verifyTwilioSignature", () => {
 });
 
 describe("verifySignSignature", () => {
-  const secret = "dropbox-sign-webhook-secret";
-  const rawBody = JSON.stringify({ event: { event_type: "signature_request_signed" } });
+  // Dropbox Sign's real scheme (T085 — see the function's own docstring for
+  // the scheme source): event_hash = HMAC-SHA256(api_key, event_time +
+  // event_type), carried inside the payload — there is no signature header.
+  // Full fixture-shaped contract coverage (signed/declined payloads, the
+  // intake module's dedupe behavior) lives in src/integrations/
+  // sign.contract.test.ts; this block is the narrow unit-level proof of the
+  // verifier itself.
+  const apiKey = "dropbox-sign-api-key";
+  const eventTime = "1700000000";
+  const eventType = "signature_request_signed";
 
-  it("accepts a validly computed HMAC-SHA256 hex signature", () => {
-    const signature = createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
-    expect(verifySignSignature({ rawBody, signature, secret })).toBe(true);
+  function sign(time = eventTime, type = eventType, key = apiKey): string {
+    return createHmac("sha256", key).update(time + type, "utf8").digest("hex");
+  }
+
+  it("accepts a validly computed event_hash", () => {
+    const eventHash = sign();
+    expect(verifySignSignature({ eventHash, eventTime, eventType, apiKey })).toBe(true);
   });
 
-  it("rejects a tampered body", () => {
-    const signature = createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
-    expect(verifySignSignature({ rawBody: rawBody + "x", signature, secret })).toBe(false);
+  it("rejects a tampered event_time", () => {
+    const eventHash = sign();
+    expect(verifySignSignature({ eventHash, eventTime: "1700000001", eventType, apiKey })).toBe(false);
   });
 
-  it("rejects the wrong secret", () => {
-    const signature = createHmac("sha256", "other-secret").update(rawBody, "utf8").digest("hex");
-    expect(verifySignSignature({ rawBody, signature, secret })).toBe(false);
+  it("rejects a tampered event_type", () => {
+    const eventHash = sign();
+    expect(verifySignSignature({ eventHash, eventTime, eventType: "signature_request_declined", apiKey })).toBe(
+      false,
+    );
   });
 
-  it("rejects a missing signature", () => {
-    expect(verifySignSignature({ rawBody, signature: null, secret })).toBe(false);
+  it("rejects the wrong api key", () => {
+    const eventHash = sign(eventTime, eventType, "other-api-key");
+    expect(verifySignSignature({ eventHash, eventTime, eventType, apiKey })).toBe(false);
+  });
+
+  it("rejects a missing event_hash/event_time/event_type", () => {
+    expect(verifySignSignature({ eventHash: null, eventTime, eventType, apiKey })).toBe(false);
+    expect(verifySignSignature({ eventHash: sign(), eventTime: null, eventType, apiKey })).toBe(false);
+    expect(verifySignSignature({ eventHash: sign(), eventTime, eventType: null, apiKey })).toBe(false);
   });
 });

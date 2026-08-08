@@ -84,24 +84,41 @@ export function verifyTwilioSignature(params: VerifyTwilioSignatureParams): bool
 }
 
 export interface VerifySignSignatureParams {
-  /** The exact raw request body bytes/string. */
-  rawBody: string;
-  signature: string | null;
-  secret: string;
+  /** `event.event_hash` from the callback payload — the value being verified, not a header. */
+  eventHash: string | null | undefined;
+  /** `event.event_time` from the callback payload (Dropbox Sign sends this as a numeric-string Unix timestamp). */
+  eventTime: string | null | undefined;
+  /** `event.event_type` from the callback payload, e.g. `signature_request_signed`. */
+  eventType: string | null | undefined;
+  /** The company/account's Dropbox Sign API key (`DROPBOX_SIGN_API_KEY`) — the HMAC key for this scheme. */
+  apiKey: string;
 }
 
 /**
- * Dropbox Sign webhook verification: hex HMAC-SHA256 of the raw request
- * body, keyed by `DROPBOX_SIGN_WEBHOOK_SECRET`, compared against the
- * `X-Dropbox-Sign-Signature` header. This is a skeleton-stage convention
- * (a standard raw-body HMAC, the same shape Stripe/most webhook providers
- * use) — confirm against Dropbox Sign's actual event-callback signing
- * scheme when the live integration lands (BD-gated, contracts/api.md).
+ * Dropbox Sign (formerly HelloSign) event-callback verification — the REAL
+ * scheme (closes the parked Group D minor: T018's skeleton originally
+ * implemented a generic raw-body HMAC compared against an
+ * `X-Dropbox-Sign-Signature` header, which is NOT how Dropbox Sign actually
+ * signs callbacks).
+ *
+ * Scheme source: Dropbox Sign's API docs, "Event Callback" / callback
+ * authenticity verification (developers.hellosign.com — Dropbox Sign kept
+ * the HelloSign API surface after the rebrand). There is NO signature
+ * header at all: the callback payload carries its own proof inline, as
+ * `event.event_hash` — a hex HMAC-SHA256 digest of `event_time + event_type`
+ * (the two fields concatenated as strings, no delimiter), keyed by the
+ * account's own Dropbox Sign **API key** (not a separate "webhook secret" —
+ * Dropbox Sign has no such thing; verifying a callback and calling the API
+ * both use the same `DROPBOX_SIGN_API_KEY`). Verifying means recomputing
+ * that same HMAC from the payload's own `event_time`/`event_type` and
+ * comparing to the payload's own `event_hash` — this function does exactly
+ * that; the caller (src/app/api/webhooks/sign/route.ts) is responsible for
+ * extracting those three fields from the parsed JSON body first.
  */
 export function verifySignSignature(params: VerifySignSignatureParams): boolean {
-  const { rawBody, signature, secret } = params;
-  if (!signature) return false;
+  const { eventHash, eventTime, eventType, apiKey } = params;
+  if (!eventHash || !eventTime || !eventType) return false;
 
-  const expected = createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
-  return safeEqual(signature, expected);
+  const expected = createHmac("sha256", apiKey).update(eventTime + eventType, "utf8").digest("hex");
+  return safeEqual(eventHash, expected);
 }

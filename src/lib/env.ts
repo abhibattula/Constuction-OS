@@ -46,9 +46,12 @@ export const envSchema = z.object({
   TWILIO_MESSAGING_SERVICE_SID: z.string().optional(),
 
   // --- Dropbox Sign (embedded e-sign) --------------------------------------
+  // No separate "webhook secret" — Dropbox Sign's callback verification
+  // scheme (src/integrations/webhook-verify.ts's `verifySignSignature`) uses
+  // the API key itself as the HMAC key, so DROPBOX_SIGN_API_KEY covers both
+  // calling the API and verifying its callbacks (T085, group-J-brief.md).
   DROPBOX_SIGN_API_KEY: z.string().optional(),
   DROPBOX_SIGN_CLIENT_ID: z.string().optional(),
-  DROPBOX_SIGN_WEBHOOK_SECRET: z.string().optional(),
 
   // --- Anthropic (Claude API) ----------------------------------------------
   ANTHROPIC_API_KEY: z.string().optional(),
