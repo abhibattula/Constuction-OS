@@ -71,6 +71,14 @@ export const envSchema = z.object({
   // "stub": OTP is always `0000`, flagged in the audit trail (beta default).
   // "live": real OTP delivery. Gate before public launch.
   SIGN_VERIFICATION_MODE: z.enum(["stub", "live"]).default("stub"),
+
+  // --- Dev/no-keys session (see src/lib/auth.ts) -----------------------------
+  // When Clerk keys are absent, `getSession()` returns a synthetic session
+  // built from these two (or null when they're unset). Ignored entirely once
+  // Clerk is configured. DEV_USER_ROLE defaults to "owner_office" in auth.ts.
+  DEV_COMPANY_ID: z.string().uuid().optional(),
+  DEV_USER_EMAIL: z.string().optional(),
+  DEV_USER_ROLE: z.enum(["owner_office", "sales"]).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

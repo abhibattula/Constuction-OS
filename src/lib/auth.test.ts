@@ -1,0 +1,266 @@
+/**
+ * Auth helpers in no-keys mode + pure functions (per plan: no live Clerk
+ * account is ever required), plus a pglite integration proof that
+ * `scopedToAssignments` composes with RLS for FR-021.
+ */
+import { and, sql } from "drizzle-orm";
+import { text, uuid } from "drizzle-orm/pg-core";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { company } from "@/db/schema/company";
+import { tenantTable } from "@/db/schema/tenant";
+import { appUser } from "@/db/schema/user";
+import { withCompany, withoutTenant } from "@/db/tenancy";
+import { createTestDb, type TestDb } from "@/test/db";
+import {
+  AuthError,
+  getSession,
+  requireRole,
+  requireSession,
+  scopedToAssignments,
+  type Session,
+} from "./auth";
+import { parseEnv } from "./env";
+
+const DEV_COMPANY_ID = "11111111-2222-4333-8444-555555555555";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const emptyEnv = parseEnv({});
+const devEnv = parseEnv({
+  DEV_COMPANY_ID,
+  DEV_USER_EMAIL: "dev@example.test",
+});
+
+describe("getSession (dev/no-keys mode)", () => {
+  it("returns null with zero env vars", async () => {
+    await expect(getSession(emptyEnv)).resolves.toBeNull();
+  });
+
+  it("returns null when only one of DEV_COMPANY_ID/DEV_USER_EMAIL is set", async () => {
+    await expect(getSession(parseEnv({ DEV_COMPANY_ID }))).resolves.toBeNull();
+    await expect(getSession(parseEnv({ DEV_USER_EMAIL: "dev@example.test" }))).resolves.toBeNull();
+  });
+
+  it("builds a dev session from DEV_COMPANY_ID + DEV_USER_EMAIL, defaulting to owner_office", async () => {
+    const session = await getSession(devEnv);
+    expect(session).not.toBeNull();
+    expect(session?.companyId).toBe(DEV_COMPANY_ID);
+    expect(session?.role).toBe("owner_office");
+    expect(session?.userId).toMatch(UUID_RE);
+  });
+
+  it("derives a deterministic userId from the email", async () => {
+    const first = await getSession(devEnv);
+    const second = await getSession(devEnv);
+    expect(first?.userId).toBe(second?.userId);
+
+    const other = await getSession(
+      parseEnv({ DEV_COMPANY_ID, DEV_USER_EMAIL: "someone-else@example.test" }),
+    );
+    expect(other?.userId).not.toBe(first?.userId);
+  });
+
+  it("respects DEV_USER_ROLE=sales", async () => {
+    const session = await getSession(
+      parseEnv({ DEV_COMPANY_ID, DEV_USER_EMAIL: "rep@example.test", DEV_USER_ROLE: "sales" }),
+    );
+    expect(session?.role).toBe("sales");
+  });
+
+  it("rejects an invalid DEV_COMPANY_ID at env parse time", () => {
+    expect(() => parseEnv({ DEV_COMPANY_ID: "not-a-uuid" })).toThrow();
+  });
+});
+
+describe("requireSession / requireRole", () => {
+  it("requireSession throws AuthError(unauthenticated) with no session", async () => {
+    await expect(requireSession(emptyEnv)).rejects.toMatchObject({
+      name: "AuthError",
+      reason: "unauthenticated",
+    });
+  });
+
+  it("requireSession resolves the dev session", async () => {
+    await expect(requireSession(devEnv)).resolves.toMatchObject({ companyId: DEV_COMPANY_ID });
+  });
+
+  it("requireRole passes on an exact role match", async () => {
+    await expect(requireRole("owner_office", devEnv)).resolves.toMatchObject({
+      role: "owner_office",
+    });
+  });
+
+  it("requireRole throws AuthError(forbidden) on a role mismatch", async () => {
+    await expect(requireRole("sales", devEnv)).rejects.toMatchObject({
+      name: "AuthError",
+      reason: "forbidden",
+    });
+    await expect(requireRole("sales", devEnv)).rejects.toBeInstanceOf(AuthError);
+  });
+
+  it("requireRole throws unauthenticated before forbidden when there is no session", async () => {
+    await expect(requireRole("owner_office", emptyEnv)).rejects.toMatchObject({
+      reason: "unauthenticated",
+    });
+  });
+});
+
+/**
+ * Probe tenant table with the FR-021 assignment columns. Leads/estimates
+ * will satisfy the same structural contract when they land.
+ */
+const assignmentProbe = tenantTable("assignment_probe", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  title: text("title").notNull(),
+  assignedUserId: uuid("assigned_user_id"),
+  createdBy: uuid("created_by"),
+});
+
+function sessionFor(role: Session["role"], userId: string, companyId: string): Session {
+  return { userId, companyId, role };
+}
+
+describe("scopedToAssignments (pure)", () => {
+  const owner = sessionFor("owner_office", "5f0d1f64-0000-4000-8000-000000000001", DEV_COMPANY_ID);
+  const sales = sessionFor("sales", "5f0d1f64-0000-4000-8000-000000000002", DEV_COMPANY_ID);
+
+  it("returns undefined (no extra filter) for owner_office", () => {
+    expect(scopedToAssignments(owner, assignmentProbe)).toBeUndefined();
+  });
+
+  it("returns a filter fragment for sales", () => {
+    expect(scopedToAssignments(sales, assignmentProbe)).toBeDefined();
+  });
+
+  it("works with a table exposing only assigned_user_id", () => {
+    expect(
+      scopedToAssignments(sales, { assignedUserId: assignmentProbe.assignedUserId }),
+    ).toBeDefined();
+  });
+
+  it("works with a table exposing only created_by", () => {
+    expect(scopedToAssignments(sales, { createdBy: assignmentProbe.createdBy })).toBeDefined();
+  });
+
+  it("fails closed: throws for a sales session when no assignment column exists", () => {
+    expect(() => scopedToAssignments(sales, {})).toThrow(/refusing to return an unscoped filter/);
+  });
+});
+
+describe("scopedToAssignments (against pglite, composed with RLS)", () => {
+  let testDb: TestDb;
+  let companyId: string;
+  let repOne: string;
+  let repTwo: string;
+
+  beforeAll(async () => {
+    testDb = await createTestDb();
+    const { db } = testDb;
+
+    // Same canonical tenant-table DDL as tenancy.test.ts (see there).
+    await db.execute(sql`
+      CREATE TABLE "assignment_probe" (
+        "company_id" uuid NOT NULL,
+        "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+        "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+        "title" text NOT NULL,
+        "assigned_user_id" uuid,
+        "created_by" uuid,
+        CONSTRAINT "assignment_probe_company_id_company_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."company"("id")
+      )
+    `);
+    await db.execute(sql`ALTER TABLE "assignment_probe" ENABLE ROW LEVEL SECURITY`);
+    await db.execute(sql`
+      CREATE POLICY "assignment_probe_tenant_isolation" ON "assignment_probe"
+        AS PERMISSIVE FOR ALL TO "app_user"
+        USING (company_id = nullif(current_setting('app.company_id', true), '')::uuid)
+        WITH CHECK (company_id = nullif(current_setting('app.company_id', true), '')::uuid)
+    `);
+
+    ({ companyId, repOne, repTwo } = await withoutTenant(async (tx) => {
+      const [c] = await tx
+        .insert(company)
+        .values({ name: "Charlie Roofing", slug: "charlie-roofing" })
+        .returning({ id: company.id });
+      const reps = await tx
+        .insert(appUser)
+        .values([
+          { companyId: c!.id, email: "rep1@charlie.test", name: "Rep One", role: "sales" },
+          { companyId: c!.id, email: "rep2@charlie.test", name: "Rep Two", role: "sales" },
+        ])
+        .returning({ id: appUser.id });
+      return { companyId: c!.id, repOne: reps[0]!.id, repTwo: reps[1]!.id };
+    }, testDb.db));
+
+    await withCompany(
+      companyId,
+      async (tx) => {
+        await tx.insert(assignmentProbe).values([
+          { companyId, title: "assigned-to-rep1", assignedUserId: repOne },
+          { companyId, title: "assigned-to-rep2", assignedUserId: repTwo },
+          { companyId, title: "created-by-rep1", assignedUserId: null, createdBy: repOne },
+          { companyId, title: "unassigned", assignedUserId: null, createdBy: null },
+        ]);
+      },
+      testDb.db,
+    );
+  }, 60_000);
+
+  afterAll(async () => {
+    await testDb.close();
+  });
+
+  it("sales sees only rows assigned to them or created by them (FR-021)", async () => {
+    const session = sessionFor("sales", repOne, companyId);
+    const rows = await withCompany(
+      companyId,
+      async (tx) =>
+        tx
+          .select({ title: assignmentProbe.title })
+          .from(assignmentProbe)
+          .where(scopedToAssignments(session, assignmentProbe))
+          .orderBy(assignmentProbe.title),
+      testDb.db,
+    );
+    expect(rows.map((r) => r.title)).toEqual(["assigned-to-rep1", "created-by-rep1"]);
+  });
+
+  it("owner_office sees every row in the tenant (no extra filter)", async () => {
+    const session = sessionFor("owner_office", repOne, companyId);
+    const rows = await withCompany(
+      companyId,
+      async (tx) =>
+        tx
+          .select({ title: assignmentProbe.title })
+          .from(assignmentProbe)
+          .where(scopedToAssignments(session, assignmentProbe))
+          .orderBy(assignmentProbe.title),
+      testDb.db,
+    );
+    expect(rows.map((r) => r.title)).toEqual([
+      "assigned-to-rep1",
+      "assigned-to-rep2",
+      "created-by-rep1",
+      "unassigned",
+    ]);
+  });
+
+  it("composes with other where conditions via and(...)", async () => {
+    const session = sessionFor("sales", repTwo, companyId);
+    const rows = await withCompany(
+      companyId,
+      async (tx) =>
+        tx
+          .select({ title: assignmentProbe.title })
+          .from(assignmentProbe)
+          .where(
+            and(
+              scopedToAssignments(session, assignmentProbe),
+              sql`${assignmentProbe.title} like 'assigned-%'`,
+            ),
+          ),
+      testDb.db,
+    );
+    expect(rows.map((r) => r.title)).toEqual(["assigned-to-rep2"]);
+  });
+});
