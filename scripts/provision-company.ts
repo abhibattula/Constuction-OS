@@ -59,15 +59,32 @@ if (!databaseUrl) fail("DATABASE_URL is not set — provisioning writes to the d
 const client = postgres(databaseUrl, { max: 1, prepare: false, onnotice: () => {} });
 const db = drizzle(client);
 
+// Polish audit C3: seed `sign_verification_mode` from SIGN_VERIFICATION_MODE
+// when set (same vocabulary as the column — stub / otp_sms / otp_email), so
+// a production provisioning run can land companies on a REAL verification
+// mode instead of the stub default. Unset -> the column default ("stub")
+// applies; an unknown value is a hard failure, never silently ignored.
+const SIGN_VERIFICATION_MODES = ["stub", "otp_sms", "otp_email"] as const;
+type SignVerificationMode = (typeof SIGN_VERIFICATION_MODES)[number];
+const signVerificationModeRaw = process.env.SIGN_VERIFICATION_MODE?.trim();
+if (signVerificationModeRaw && !(SIGN_VERIFICATION_MODES as readonly string[]).includes(signVerificationModeRaw)) {
+  fail(`invalid SIGN_VERIFICATION_MODE ${JSON.stringify(signVerificationModeRaw)} — expected one of ${SIGN_VERIFICATION_MODES.join(", ")}`);
+}
+const signVerificationMode = (signVerificationModeRaw as SignVerificationMode | undefined) ?? undefined;
+
 try {
   // 1. Company — idempotent on slug.
   let companyRow = (await db.select().from(company).where(eq(company.slug, slug)).limit(1))[0];
   if (companyRow) {
     console.log(`company "${slug}" already exists (${companyRow.id}) — reusing`);
+    if (signVerificationMode && companyRow.signVerificationMode !== signVerificationMode) {
+      await db.update(company).set({ signVerificationMode }).where(eq(company.id, companyRow.id));
+      console.log(`updated sign_verification_mode ${companyRow.signVerificationMode} -> ${signVerificationMode}`);
+    }
   } else {
-    companyRow = (await db.insert(company).values({ name, slug }).returning())[0];
+    companyRow = (await db.insert(company).values({ name, slug, ...(signVerificationMode ? { signVerificationMode } : {}) }).returning())[0];
     if (!companyRow) fail("company insert returned no row");
-    console.log(`created company "${slug}" (${companyRow.id})`);
+    console.log(`created company "${slug}" (${companyRow.id}) with sign_verification_mode ${companyRow.signVerificationMode}`);
   }
 
   // 2. Owner mirror row — idempotent on (company_id, email).

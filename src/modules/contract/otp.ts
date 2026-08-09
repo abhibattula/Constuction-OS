@@ -241,6 +241,31 @@ export function extractCookieValue(cookieHeader: string | null | undefined, name
   return undefined;
 }
 
+/**
+ * PRODUCTION GUARD for stub mode (polish audit C3 — same fail-closed shape
+ * as `signingSecret()` above and src/lib/auth.ts's `getDevSession`): in
+ * stub mode `verifyOtp` accepts exactly `"0000"` and issues the 15-minute
+ * signing grant that `POST /api/share/[token]/sign` treats as proof of
+ * identity — anyone holding a forwarded share link could produce a
+ * signature_record on a money-bearing contract. Every company sits on the
+ * column default `"stub"` unless an owner changes it (Settings > Company),
+ * so a production deploy MUST NOT silently run stub verification: it is
+ * refused loudly unless the operator EXPLICITLY opts in by setting
+ * `SIGN_VERIFICATION_MODE=stub` (src/lib/env.ts — deliberately no default,
+ * so only a real, explicit env var counts). Both `requestOtp` and
+ * `verifyOtp` call this before doing any stub-mode work.
+ */
+function assertStubModePermitted(): void {
+  if (env.NODE_ENV === "production" && env.SIGN_VERIFICATION_MODE !== "stub") {
+    throw new Error(
+      "src/modules/contract/otp.ts: this company's sign_verification_mode is 'stub' (OTP is always 0000), which is " +
+        "refused in production unless SIGN_VERIFICATION_MODE=stub is set explicitly. Either configure the company for " +
+        "a real mode (Settings > Company: otp_sms / otp_email) or set SIGN_VERIFICATION_MODE=stub to accept " +
+        "stub-mode signatures in this deploy.",
+    );
+  }
+}
+
 // --- Code generation / hashing -------------------------------------------------------
 
 function hashCode(code: string): string {
@@ -367,6 +392,7 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
     const mode: SignatureVerificationMode = companyRow?.signVerificationMode ?? "stub";
 
     if (mode === "stub") {
+      assertStubModePermitted();
       await tx.insert(proposalEvent).values({
         companyId: row.companyId,
         proposalId: row.id,
@@ -454,6 +480,7 @@ export async function verifyOtp(token: string, code: string, db?: Database): Pro
     const mode: SignatureVerificationMode = companyRow?.signVerificationMode ?? "stub";
 
     if (mode === "stub") {
+      assertStubModePermitted();
       if (code !== "0000") {
         return { kind: "error", code: "invalid_code", message: "Incorrect verification code." };
       }

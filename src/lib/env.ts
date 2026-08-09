@@ -14,9 +14,7 @@ import { z } from "zod";
  *
  * Every external-service variable group is OPTIONAL. The app must boot with
  * zero secrets configured — integrations feature-flag themselves off when
- * their required variables are absent (see `hasIntegration` below). Only
- * `SIGN_VERIFICATION_MODE` has a default, matching beta behavior
- * (stub OTP `0000`, audit-flagged) per quickstart.md.
+ * their required variables are absent (see `hasIntegration` below).
  */
 export const envSchema = z.object({
   // --- Runtime ---------------------------------------------------------------
@@ -97,9 +95,19 @@ export const envSchema = z.object({
   POSTHOG_HOST: z.string().default("https://us.i.posthog.com"),
 
   // --- Signing verification mode --------------------------------------------
-  // "stub": OTP is always `0000`, flagged in the audit trail (beta default).
-  // "live": real OTP delivery. Gate before public launch.
-  SIGN_VERIFICATION_MODE: z.enum(["stub", "live"]).default("stub"),
+  // Polish audit C3 — two jobs, both real now (previously declared but never
+  // read anywhere):
+  //   1. PRODUCTION OPT-IN: `company.sign_verification_mode` defaults to
+  //      "stub" (OTP always `0000`). In production, stub-mode OTP is
+  //      REFUSED (src/modules/contract/otp.ts fails closed) unless this var
+  //      is EXPLICITLY set to "stub" — deliberately no z.default() here,
+  //      because a defaulted value is indistinguishable from an explicit
+  //      operator decision, and this gate exists precisely to force one.
+  //   2. PROVISIONING DEFAULT: scripts/provision-company.ts seeds new
+  //      companies' sign_verification_mode from it when set.
+  // Vocabulary matches company.sign_verification_mode exactly (the old
+  // "live" value mapped to no real mode and was never read).
+  SIGN_VERIFICATION_MODE: z.enum(["stub", "otp_sms", "otp_email"]).optional(),
 
   // --- App secret (HMAC signing key for short-lived capability grants) ------
   // Used by src/modules/contract/otp.ts to sign the post-OTP-verify

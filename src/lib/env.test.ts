@@ -7,9 +7,9 @@ describe("envSchema", () => {
     expect(result.success).toBe(true);
   });
 
-  it("applies the SIGN_VERIFICATION_MODE default of 'stub'", () => {
+  it("leaves SIGN_VERIFICATION_MODE undefined when absent (polish audit C3: only an EXPLICIT value can opt a production deploy into stub-mode signatures — a default would defeat the fail-closed gate in src/modules/contract/otp.ts)", () => {
     const parsed = parseEnv({});
-    expect(parsed.SIGN_VERIFICATION_MODE).toBe("stub");
+    expect(parsed.SIGN_VERIFICATION_MODE).toBeUndefined();
   });
 
   it("leaves all external-service variables optional/undefined when absent", () => {
@@ -25,9 +25,10 @@ describe("envSchema", () => {
     expect(result.success).toBe(false);
   });
 
-  it("accepts explicit SIGN_VERIFICATION_MODE=live", () => {
-    const parsed = parseEnv({ SIGN_VERIFICATION_MODE: "live" });
-    expect(parsed.SIGN_VERIFICATION_MODE).toBe("live");
+  it("accepts the company-column vocabulary: stub / otp_sms / otp_email", () => {
+    expect(parseEnv({ SIGN_VERIFICATION_MODE: "stub" }).SIGN_VERIFICATION_MODE).toBe("stub");
+    expect(parseEnv({ SIGN_VERIFICATION_MODE: "otp_sms" }).SIGN_VERIFICATION_MODE).toBe("otp_sms");
+    expect(parseEnv({ SIGN_VERIFICATION_MODE: "otp_email" }).SIGN_VERIFICATION_MODE).toBe("otp_email");
   });
 });
 

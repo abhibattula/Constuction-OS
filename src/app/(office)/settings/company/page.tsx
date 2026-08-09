@@ -1,4 +1,4 @@
-import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES } from "@/db/schema/company";
+import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES, COMPANY_SIGN_VERIFICATION_MODES } from "@/db/schema/company";
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { getCompanySettings } from "@/modules/company";
@@ -152,6 +152,25 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
               {COMPANY_ASSIGNMENT_RULES.map((r) => (
                 <option key={r} value={r}>
                   {r.replace("_", " ")}
+                </option>
+              ))}
+            </select>
+          </label>
+        </section>
+
+        <section className="flex flex-col gap-2">
+          <h2 className="text-lg font-medium">Signature verification</h2>
+          <p className="text-xs text-foreground/70">
+            How a homeowner proves their identity before e-signing. &ldquo;stub&rdquo; accepts the fixed code 0000 (beta
+            only — refused in production unless the deploy explicitly opts in); otp_sms / otp_email send a real
+            one-time code to the customer contact on file.
+          </p>
+          <label className={LABEL_CLASS}>
+            Verification mode
+            <select name="signVerificationMode" defaultValue={settings.signVerificationMode} className={FIELD_CLASS}>
+              {COMPANY_SIGN_VERIFICATION_MODES.map((m) => (
+                <option key={m} value={m}>
+                  {m}
                 </option>
               ))}
             </select>

@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES } from "@/db/schema/company";
+import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES, COMPANY_SIGN_VERIFICATION_MODES } from "@/db/schema/company";
 import { AuthError, requireRole } from "@/lib/auth";
 import { env } from "@/lib/env";
 import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
@@ -38,6 +38,8 @@ const settingsFormSchema = z.object({
   proposalExpiryDays: z.coerce.number().int().min(1),
   ackMessageTemplate: z.string().optional(),
   assignmentRule: z.enum(COMPANY_ASSIGNMENT_RULES).optional(),
+  /** Polish audit C3: the previously-missing write path for `company.sign_verification_mode` — owner_office only (this whole action is). */
+  signVerificationMode: z.enum(COMPANY_SIGN_VERIFICATION_MODES).optional(),
 });
 
 /**
@@ -67,6 +69,7 @@ export async function updateSettingsAction(formData: FormData): Promise<void> {
     proposalExpiryDays: formData.get("proposalExpiryDays"),
     ackMessageTemplate: formData.get("ackMessageTemplate"),
     assignmentRule: formData.get("assignmentRule") || undefined,
+    signVerificationMode: formData.get("signVerificationMode") || undefined,
   });
   if (!parsed.success) {
     redirect(`${PATH}?error=${encodeURIComponent("Check the highlighted fields and try again.")}`);
@@ -92,6 +95,7 @@ export async function updateSettingsAction(formData: FormData): Promise<void> {
     ackMessageTemplate:
       parsed.data.ackMessageTemplate && parsed.data.ackMessageTemplate.trim().length > 0 ? parsed.data.ackMessageTemplate : null,
     assignmentRule: parsed.data.assignmentRule ?? null,
+    signVerificationMode: parsed.data.signVerificationMode,
   });
 
   revalidatePath(PATH);

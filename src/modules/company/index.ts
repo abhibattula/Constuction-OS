@@ -11,8 +11,10 @@ import {
   company,
   COMPANY_ASSIGNMENT_RULES,
   COMPANY_DEPOSIT_TYPES,
+  COMPANY_SIGN_VERIFICATION_MODES,
   type CompanyAssignmentRule,
   type CompanyDepositType,
+  type CompanySignVerificationMode,
 } from "@/db/schema/company";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -46,6 +48,8 @@ export interface CompanySettings {
   proposalExpiryDays: number;
   ackMessageTemplate: string | null;
   assignmentRule: CompanyAssignmentRule | null;
+  /** Signature identity verification mode (polish audit C3): stub (0000, beta default) / otp_sms / otp_email. Written ONLY here (Settings > Company) and by scripts/provision-company.ts. */
+  signVerificationMode: CompanySignVerificationMode;
   /** T061 (Settings > Messaging) — see src/db/schema/company.ts. */
   twilioNumber: string | null;
   quietHoursStart: string;
@@ -73,6 +77,7 @@ export async function getCompanySettings(session: Session, db?: Database): Promi
         proposalExpiryDays: row.proposalExpiryDays,
         ackMessageTemplate: row.ackMessageTemplate,
         assignmentRule: row.assignmentRule,
+        signVerificationMode: row.signVerificationMode,
         twilioNumber: row.twilioNumber,
         quietHoursStart: row.quietHoursStart,
         quietHoursEnd: row.quietHoursEnd,
@@ -117,6 +122,7 @@ const updateCompanySettingsSchema = z.object({
   proposalExpiryDays: z.number().int().min(1).optional(),
   ackMessageTemplate: z.string().nullable().optional(),
   assignmentRule: z.enum(COMPANY_ASSIGNMENT_RULES).nullable().optional(),
+  signVerificationMode: z.enum(COMPANY_SIGN_VERIFICATION_MODES).optional(),
   twilioNumber: z.string().trim().regex(E164_PATTERN, "must be an E.164 phone number (+15125550142)").nullable().optional(),
   quietHoursStart: hhmm.optional(),
   quietHoursEnd: hhmm.optional(),
@@ -147,6 +153,7 @@ export async function updateCompanySettings(session: Session, patch: UpdateCompa
       if (parsed.proposalExpiryDays !== undefined) changes.proposalExpiryDays = parsed.proposalExpiryDays;
       if (parsed.ackMessageTemplate !== undefined) changes.ackMessageTemplate = parsed.ackMessageTemplate;
       if (parsed.assignmentRule !== undefined) changes.assignmentRule = parsed.assignmentRule;
+      if (parsed.signVerificationMode !== undefined) changes.signVerificationMode = parsed.signVerificationMode;
       if (parsed.twilioNumber !== undefined) changes.twilioNumber = parsed.twilioNumber;
       if (parsed.quietHoursStart !== undefined) changes.quietHoursStart = parsed.quietHoursStart;
       if (parsed.quietHoursEnd !== undefined) changes.quietHoursEnd = parsed.quietHoursEnd;
