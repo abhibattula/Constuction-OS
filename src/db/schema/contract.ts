@@ -67,9 +67,47 @@ export const contract = tenantTable(
     documentUrl: text("document_url"),
     /** Dropbox Sign's own reference for the signature request (T049) — e.g. `signature_request_id`. */
     signProviderRef: text("sign_provider_ref"),
+    /**
+     * The verification mode the OTP grant this contract was created under
+     * carried (T048/T049, group-K-brief.md binding decision 2) — set ONCE,
+     * at sign-start (`POST /api/share/[token]/sign`, when this row is first
+     * inserted), from the signed signing-grant cookie
+     * (src/modules/contract/otp.ts), never from anything else. This is the
+     * durable link between "which OTP mode did the homeowner actually pass"
+     * and the eventual `signature_record.verification_mode` the finalize
+     * function (src/modules/contract/sign.ts, src/jobs/signing.ts) writes —
+     * webhook callback bodies are never trusted for this (see
+     * src/integrations/webhook-verify.ts's `verifySignSignature` docstring),
+     * so the finalize step reads it from HERE, not from the provider event.
+     * Nullable because a contract exists briefly before signing starts in
+     * some code paths are not expected, but the column stays nullable rather
+     * than NOT NULL so a future non-OTP-gated signing path (should one ever
+     * exist) is not blocked by a schema constraint it has no value for.
+     */
+    pendingVerificationMode: text("pending_verification_mode"),
+    /**
+     * The sha256 hash of the rendered proposal document, snapshotted at
+     * sign-start (the same moment `pending_verification_mode` above is
+     * set) — bridges the SAME async gap that column exists for: the
+     * embedded Dropbox Sign path finalizes later, asynchronously, via
+     * webhook (src/jobs/signing.ts), by which point the LIVE proposal
+     * document could in principle have drifted (e.g. a re-selected
+     * option) if read fresh at finalize time. Snapshotting it here instead
+     * means `signature_record.document_hash` (data-model.md: "binds this
+     * record to the EXACT document version that was signed") always
+     * reflects what the homeowner actually saw when they started signing,
+     * not whatever the proposal happens to look like when the webhook
+     * lands. Copied verbatim into `signature_record.document_hash` at
+     * finalize (src/modules/contract/sign.ts's `finalizeSignature`).
+     */
+    pendingDocumentHash: text("pending_document_hash"),
   },
   (t) => [
     check("contract_selected_option_tier_check", sql`${t.selectedOptionTier} in ('good', 'better', 'best')`),
+    check(
+      "contract_pending_verification_mode_check",
+      sql`${t.pendingVerificationMode} is null or ${t.pendingVerificationMode} in ('stub', 'otp_sms', 'otp_email')`,
+    ),
   ],
 );
 

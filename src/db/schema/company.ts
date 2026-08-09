@@ -11,6 +11,20 @@ export const COMPANY_ASSIGNMENT_RULES = ["round_robin", "fixed"] as const;
 export type CompanyAssignmentRule = (typeof COMPANY_ASSIGNMENT_RULES)[number];
 
 /**
+ * `company.sign_verification_mode` — mirrors `signature_record.
+ * verification_mode`'s vocabulary (src/db/schema/contract.ts's
+ * `SIGNATURE_VERIFICATION_MODES`), declared independently here rather than
+ * imported from contract.ts to keep `company` (foundational, referenced by
+ * nearly everything) from depending on a downstream domain table. Hardened
+ * with an explicit enum + CHECK (group-K-brief.md, T048) — previously a
+ * bare `text` column with no DB-level validation, even though
+ * src/modules/contract/otp.ts's mode dispatch (`stub` vs `otp_sms` vs
+ * `otp_email`) depends on it never holding any other value.
+ */
+export const COMPANY_SIGN_VERIFICATION_MODES = ["stub", "otp_sms", "otp_email"] as const;
+export type CompanySignVerificationMode = (typeof COMPANY_SIGN_VERIFICATION_MODES)[number];
+
+/**
  * The tenant root. Every tenant table references `company.id` via the
  * `company_id` column added by `tenantTable(...)` (see `tenant.ts`).
  *
@@ -44,7 +58,9 @@ export const company = pgTable(
      * (beta default). "live": real OTP delivery. Mirrors the
      * SIGN_VERIFICATION_MODE env default in src/lib/env.ts.
      */
-    signVerificationMode: text("sign_verification_mode").notNull().default("stub"),
+    signVerificationMode: text("sign_verification_mode", { enum: COMPANY_SIGN_VERIFICATION_MODES })
+      .notNull()
+      .default("stub"),
 
     // --- Settings (T015) ---------------------------------------------------
     depositType: text("deposit_type", { enum: COMPANY_DEPOSIT_TYPES }),
@@ -79,6 +95,10 @@ export const company = pgTable(
     check(
       "company_assignment_rule_check",
       sql`${t.assignmentRule} in ('round_robin', 'fixed')`,
+    ),
+    check(
+      "company_sign_verification_mode_check",
+      sql`${t.signVerificationMode} in ('stub', 'otp_sms', 'otp_email')`,
     ),
   ],
 ).enableRLS();

@@ -85,6 +85,21 @@ export const envSchema = z.object({
   // "live": real OTP delivery. Gate before public launch.
   SIGN_VERIFICATION_MODE: z.enum(["stub", "live"]).default("stub"),
 
+  // --- App secret (HMAC signing key for short-lived capability grants) ------
+  // Used by src/modules/contract/otp.ts to sign the post-OTP-verify
+  // "signing grant" cookie (proves a homeowner passed the OTP step before
+  // POST /api/share/[token]/sign will proceed). Optional so the app boots
+  // with zero env vars (constitution: zero-env boot) — when absent, otp.ts
+  // falls back to a fixed DEV-ONLY constant.
+  //
+  // LOUD WARNING: that fallback constant ships in this repo's source and is
+  // therefore PUBLIC — it is fine for local dev/tests (where OTP is always
+  // stub mode `0000` anyway) but must NEVER be relied on in a production
+  // deploy: anyone who read this file could forge a valid signing grant
+  // without ever passing OTP. Set a real random APP_SECRET before public
+  // launch (T082 launch-gate scope).
+  APP_SECRET: z.string().optional(),
+
   // --- Dev/no-keys session (see src/lib/auth.ts) -----------------------------
   // When Clerk keys are absent AND NODE_ENV is not "production",
   // `getSession()` returns a synthetic session built from these two (or

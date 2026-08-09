@@ -1,0 +1,3 @@
+ALTER TABLE "proposal_event" DROP CONSTRAINT "proposal_event_type_check";--> statement-breakpoint
+ALTER TABLE "contract" ADD COLUMN "pending_document_hash" text;--> statement-breakpoint
+ALTER TABLE "proposal_event" ADD CONSTRAINT "proposal_event_type_check" CHECK ("proposal_event"."type" in ('sent', 'viewed', 'option_selected', 'question_asked', 'otp_requested', 'otp_verified', 'signed', 'sign_failed', 'payment_started', 'payment_succeeded', 'payment_failed', 'expired', 'declined', 'refresh_requested'));

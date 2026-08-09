@@ -1,0 +1,1 @@
+ALTER TABLE "company" ADD CONSTRAINT "company_sign_verification_mode_check" CHECK ("company"."sign_verification_mode" in ('stub', 'otp_sms', 'otp_email'));

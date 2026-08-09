@@ -141,6 +141,34 @@
       "when": 1786231592000,
       "tag": "0019_signature-record-insert-lock",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1786236702359,
+      "tag": "0020_contract-otp-schema-refresh-event",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1786236880835,
+      "tag": "0021_company-sign-verification-mode-check",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1786237221860,
+      "tag": "0022_sign-failed-event-pending-document-hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1786238010554,
+      "tag": "0023_proposal-expiring-soon-notified-flag",
+      "breakpoints": true
     }
   ]
 }

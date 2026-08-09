@@ -30,7 +30,22 @@ export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 export const PROPOSAL_OPTION_TIERS = ["good", "better", "best"] as const;
 export type ProposalOptionTier = (typeof PROPOSAL_OPTION_TIERS)[number];
 
-/** `proposal_event.type` — data-model.md's homeowner/system event vocabulary (US2 scope populates most of these; this slice only ever writes none directly — see src/modules/proposal/share.ts). */
+/**
+ * `proposal_event.type` — data-model.md's homeowner/system event vocabulary
+ * (US2 scope populates most of these; this slice only ever writes none
+ * directly — see src/modules/proposal/share.ts). `refresh_requested`
+ * (group-K-brief.md binding decision 4, T090) extends the CHECK via
+ * migration rather than overloading `question_asked`'s metadata shape — "a
+ * fresh link was requested on an expired proposal" is a distinct,
+ * honestly-labeled event, not a disguised homeowner question. `sign_failed`
+ * (group-K-brief.md binding decision 2, T049) is the signing-flow's
+ * visible-failure event, parallel to `payment_failed` and extended via the
+ * same honest-CHECK-migration approach rather than overloading
+ * `payment_failed` for a non-payment failure — written when the signing job
+ * exhausts retries or a Dropbox Sign API re-fetch reports an unsigned/error
+ * state after a `signature_request_signed` callback (events.md's
+ * failure-mode contract).
+ */
 export const PROPOSAL_EVENT_TYPES = [
   "sent",
   "viewed",
@@ -39,11 +54,13 @@ export const PROPOSAL_EVENT_TYPES = [
   "otp_requested",
   "otp_verified",
   "signed",
+  "sign_failed",
   "payment_started",
   "payment_succeeded",
   "payment_failed",
   "expired",
   "declined",
+  "refresh_requested",
 ] as const;
 export type ProposalEventType = (typeof PROPOSAL_EVENT_TYPES)[number];
 
@@ -98,6 +115,15 @@ export const proposal = tenantTable(
     termsSnapshot: text("terms_snapshot").notNull(),
     /** JSON array of `{ label, percentBps? | amountCents? }` rows (src/modules/proposal — validated to total 100%/contract price at creation). */
     paymentSchedule: jsonb("payment_schedule").notNull(),
+    /**
+     * Set once by src/jobs/proposal-expiry.ts's `proposal/expiring.soon`
+     * daily sweep (T090, group-K-brief.md binding decision 4) the first
+     * time a still-live (`sent|viewed|option_selected`) proposal is found
+     * within 3 days of `expires_at` — the dedupe flag that keeps the
+     * assigned user's notification a one-time nudge, not a daily repeat,
+     * for the same proposal's same approaching deadline.
+     */
+    expiringSoonNotifiedAt: timestamp("expiring_soon_notified_at", { withTimezone: true }),
   },
   (t) => [
     check(
@@ -165,7 +191,7 @@ export const proposalEvent = tenantTable(
   (t) => [
     check(
       "proposal_event_type_check",
-      sql`${t.type} in ('sent', 'viewed', 'option_selected', 'question_asked', 'otp_requested', 'otp_verified', 'signed', 'payment_started', 'payment_succeeded', 'payment_failed', 'expired', 'declined')`,
+      sql`${t.type} in ('sent', 'viewed', 'option_selected', 'question_asked', 'otp_requested', 'otp_verified', 'signed', 'sign_failed', 'payment_started', 'payment_succeeded', 'payment_failed', 'expired', 'declined', 'refresh_requested')`,
     ),
     check("proposal_event_actor_check", sql`${t.actor} ~ '^(homeowner|system|user:.+)$'`),
   ],

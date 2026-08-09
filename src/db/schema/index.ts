@@ -19,6 +19,7 @@ export * from "./estimate";
 export * from "./proposal";
 export * from "./contract";
 export * from "./payment";
+export * from "./otp";
 export * from "./ai";
 export * from "./webhook-events";
 export * from "./notification";
