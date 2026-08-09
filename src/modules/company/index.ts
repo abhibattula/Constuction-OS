@@ -87,6 +87,18 @@ const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 const hhmm = z.string().regex(HHMM_PATTERN, "must be HH:MM (24h)");
 
 /**
+ * E.164 (polish audit C1): the sender number is a cross-tenant routing key
+ * (src/jobs/sms.ts routes inbound SMS by exact match on it), so free-text
+ * is never acceptable here — enforced at the DOMAIN layer, not just the
+ * settings form, so no caller can store a malformed value. Ownership
+ * verification against the platform Twilio account happens in the action
+ * layer (src/app/(office)/settings/messaging/actions.ts), where the
+ * integration boundary lives; uniqueness across tenants is the database's
+ * own `company_twilio_number_unique` index.
+ */
+export const E164_PATTERN = /^\+[1-9]\d{1,14}$/;
+
+/**
  * `quietHoursStart`/`quietHoursEnd` store TRUE quiet hours (code review
  * fix round 1, IMPORTANT 5 — see src/db/schema/company.ts's docstring):
  * the BLOCKED window for non-transactional sends, not the allowed one.
@@ -105,7 +117,7 @@ const updateCompanySettingsSchema = z.object({
   proposalExpiryDays: z.number().int().min(1).optional(),
   ackMessageTemplate: z.string().nullable().optional(),
   assignmentRule: z.enum(COMPANY_ASSIGNMENT_RULES).nullable().optional(),
-  twilioNumber: z.string().trim().nullable().optional(),
+  twilioNumber: z.string().trim().regex(E164_PATTERN, "must be an E.164 phone number (+15125550142)").nullable().optional(),
   quietHoursStart: hhmm.optional(),
   quietHoursEnd: hhmm.optional(),
   defaultAssigneeUserId: z.string().uuid().nullable().optional(),

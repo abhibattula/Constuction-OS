@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "company_twilio_number_unique" ON "company" USING btree ("twilio_number") WHERE "company"."twilio_number" is not null;

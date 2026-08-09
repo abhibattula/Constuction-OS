@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { appUserRole } from "./roles";
 
 /** `company.deposit_type` — flat cents amount or a percentage of contract price. */
@@ -76,7 +76,22 @@ export const company = pgTable(
     brandColor: text("brand_color"),
 
     // --- Messaging (T059/T060/T061, data-model.md "Integration refs: twilio_number?") ---
-    /** Per-company Twilio sender number (E.164), set once by Settings > Messaging (T061) — research.md D6 / docs/ops/10dlc.md: "one platform campaign for the beta with per-company sender numbers." `sendOutboundMessage` (src/jobs/sms.ts) refuses to send without this set. */
+    /**
+     * Per-company Twilio sender number (E.164), set once by Settings >
+     * Messaging (T061) — research.md D6 / docs/ops/10dlc.md: "one platform
+     * campaign for the beta with per-company sender numbers."
+     * `sendOutboundMessage` (src/jobs/sms.ts) refuses to send without this
+     * set.
+     *
+     * Polish audit C1: `company_twilio_number_unique` (partial unique index
+     * below) makes it PHYSICALLY impossible for a second tenant to claim
+     * another tenant's sender number — inbound SMS is routed cross-tenant by
+     * this column (src/jobs/sms.ts `handleInboundMessage`), so a duplicate
+     * claim would thread another company's homeowner replies (and STOP
+     * opt-outs) into the wrong tenant. The settings action additionally
+     * validates E.164 shape and, when Twilio is configured, verifies the
+     * number is actually provisioned on the platform account.
+     */
     twilioNumber: text("twilio_number"),
     /**
      * TRUE quiet hours — the window during which NON-transactional sends
@@ -165,6 +180,10 @@ export const company = pgTable(
       .$onUpdate(() => new Date()),
   },
   (t) => [
+    // Polish audit C1: one sender number belongs to at most ONE company —
+    // see the `twilioNumber` column docstring. Partial (NULLs excluded) so
+    // companies without SMS configured don't collide on NULL.
+    uniqueIndex("company_twilio_number_unique").on(t.twilioNumber).where(sql`${t.twilioNumber} is not null`),
     pgPolicy("company_tenant_isolation", {
       as: "permissive",
       for: "all",

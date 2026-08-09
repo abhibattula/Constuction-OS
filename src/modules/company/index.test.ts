@@ -93,6 +93,37 @@ describe("updateCompanySettings", () => {
     expect(settings).toMatchObject({ depositType: "percent", depositValue: 1000, assignmentRule: "round_robin" });
   });
 
+  it("rejects a non-E.164 sender number at the domain layer (polish audit C1)", async () => {
+    await expect(updateCompanySettings(session, { twilioNumber: "512-555-0142" }, testDb.db)).rejects.toThrow(/E\.164/);
+    await expect(updateCompanySettings(session, { twilioNumber: "not a number" }, testDb.db)).rejects.toThrow(/E\.164/);
+    // A valid E.164 number is accepted; explicit null clears it.
+    await updateCompanySettings(session, { twilioNumber: "+15125550142" }, testDb.db);
+    expect((await getCompanySettings(session, testDb.db)).twilioNumber).toBe("+15125550142");
+  });
+
+  it("a second company physically cannot claim an already-claimed sender number (company_twilio_number_unique, polish audit C1)", async () => {
+    const rivalCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx.insert(company).values({ name: "Rival Roofing", slug: "rival-roofing-c1" }).returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+    const rivalUserId = await withCompany(
+      rivalCompanyId,
+      async (tx) => {
+        const [user] = await tx.insert(appUser).values({ companyId: rivalCompanyId, email: "owner@rival-c1.test", name: "Rival Owner", role: "owner_office" }).returning({ id: appUser.id });
+        return user!.id;
+      },
+      testDb.db,
+    );
+    const rivalSession: Session = { userId: rivalUserId, companyId: rivalCompanyId, role: "owner_office" };
+
+    // The previous test left +15125550142 claimed by the original company.
+    await expect(updateCompanySettings(rivalSession, { twilioNumber: "+15125550142" }, testDb.db)).rejects.toThrow();
+
+    // A different number is fine — the index is per-number, not per-table.
+    await updateCompanySettings(rivalSession, { twilioNumber: "+15125550143" }, testDb.db);
+    expect((await getCompanySettings(rivalSession, testDb.db)).twilioNumber).toBe("+15125550143");
+  });
+
   it("is tenant-isolated like every other company row (RLS)", async () => {
     const otherCompanyId = await withoutTenant(async (tx) => {
       const [row] = await tx.insert(company).values({ name: "Kilo Two Roofing", slug: "kilo-two-roofing-company-test" }).returning({ id: company.id });

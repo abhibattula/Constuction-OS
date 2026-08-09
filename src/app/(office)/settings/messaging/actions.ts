@@ -4,7 +4,10 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { AuthError, requireRole } from "@/lib/auth";
-import { updateCompanySettings } from "@/modules/company";
+import { hasIntegration } from "@/lib/env";
+import { captureError } from "@/lib/observability";
+import { listIncomingPhoneNumbers } from "@/integrations/twilio";
+import { E164_PATTERN, updateCompanySettings } from "@/modules/company";
 
 const PATH = "/settings/messaging";
 
@@ -39,6 +42,20 @@ const messagingFormSchema = z.object({
   defaultAssigneeUserId: z.string().optional(),
 });
 
+/** Postgres unique-violation (23505) against `company_twilio_number_unique` specifically — the signature of a second tenant trying to claim an already-claimed sender number (polish audit C1). Same error-shape handling as src/modules/proposal/index.ts's `isLiveProposalUniqueViolation`. */
+function isTwilioNumberUniqueViolation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const direct = error as { code?: unknown; constraint?: unknown };
+  const cause = error.cause instanceof Error ? (error.cause as { code?: unknown; constraint?: unknown }) : undefined;
+  const isUniqueViolation = direct.code === "23505" || cause?.code === "23505";
+  if (!isUniqueViolation) return false;
+  const constraint = direct.constraint ?? cause?.constraint;
+  if (typeof constraint === "string") {
+    return constraint === "company_twilio_number_unique";
+  }
+  return true;
+}
+
 /**
  * "Save messaging settings" (T061): ack template, sender number, quiet
  * hours window, and the "fixed" assignment rule's default assignee — one
@@ -47,6 +64,19 @@ const messagingFormSchema = z.object({
  * `updateCompanySettings` (src/modules/company) rather than a parallel
  * write path, so this page and Settings > Company never disagree about
  * what's actually stored.
+ *
+ * Sender-number hardening (polish audit C1) — three independent layers:
+ *   1. E.164 shape (rejected here with a friendly message; enforced again
+ *      by the domain layer's schema so no other caller can bypass it);
+ *   2. ownership: when Twilio is configured, the number must be one the
+ *      PLATFORM account actually owns (`listIncomingPhoneNumbers`) — a
+ *      verification failure REJECTS the save (fail closed), never shrugs;
+ *   3. uniqueness: the `company_twilio_number_unique` partial unique index
+ *      makes a second tenant's claim of an already-claimed number a
+ *      database error, translated to a friendly message below.
+ * With Twilio unconfigured (zero-env dev), layer 2 is skipped — no account
+ * exists to verify against, and no SMS can be sent in that state anyway
+ * (`queueOutboundMessageTx` gates on `hasIntegration("twilio")`).
  */
 export async function updateMessagingSettingsAction(formData: FormData): Promise<void> {
   const session = await requireOwnerOrRedirect();
@@ -62,15 +92,45 @@ export async function updateMessagingSettingsAction(formData: FormData): Promise
     redirect(`${PATH}?error=${encodeURIComponent("Check the highlighted fields and try again.")}`);
   }
 
-  await updateCompanySettings(session, {
-    ackMessageTemplate:
-      parsed.data.ackMessageTemplate && parsed.data.ackMessageTemplate.trim().length > 0 ? parsed.data.ackMessageTemplate : null,
-    twilioNumber: parsed.data.twilioNumber && parsed.data.twilioNumber.trim().length > 0 ? parsed.data.twilioNumber.trim() : null,
-    quietHoursStart: parsed.data.quietHoursStart,
-    quietHoursEnd: parsed.data.quietHoursEnd,
-    defaultAssigneeUserId:
-      parsed.data.defaultAssigneeUserId && parsed.data.defaultAssigneeUserId.trim().length > 0 ? parsed.data.defaultAssigneeUserId : null,
-  });
+  const twilioNumber =
+    parsed.data.twilioNumber && parsed.data.twilioNumber.trim().length > 0 ? parsed.data.twilioNumber.trim() : null;
+
+  if (twilioNumber !== null) {
+    if (!E164_PATTERN.test(twilioNumber)) {
+      redirect(`${PATH}?error=${encodeURIComponent("Sender number must be in E.164 format, e.g. +15125550142.")}`);
+    }
+    if (hasIntegration("twilio")) {
+      let ownedNumbers: string[];
+      try {
+        ownedNumbers = await listIncomingPhoneNumbers();
+      } catch (error) {
+        captureError(error, { stage: "messaging-settings-verify-number" });
+        redirect(`${PATH}?error=${encodeURIComponent("Could not verify this number against the SMS provider — try again.")}`);
+      }
+      if (!ownedNumbers.includes(twilioNumber)) {
+        redirect(
+          `${PATH}?error=${encodeURIComponent("That number is not provisioned for your company — contact support to get a sender number assigned.")}`,
+        );
+      }
+    }
+  }
+
+  try {
+    await updateCompanySettings(session, {
+      ackMessageTemplate:
+        parsed.data.ackMessageTemplate && parsed.data.ackMessageTemplate.trim().length > 0 ? parsed.data.ackMessageTemplate : null,
+      twilioNumber,
+      quietHoursStart: parsed.data.quietHoursStart,
+      quietHoursEnd: parsed.data.quietHoursEnd,
+      defaultAssigneeUserId:
+        parsed.data.defaultAssigneeUserId && parsed.data.defaultAssigneeUserId.trim().length > 0 ? parsed.data.defaultAssigneeUserId : null,
+    });
+  } catch (error) {
+    if (isTwilioNumberUniqueViolation(error)) {
+      redirect(`${PATH}?error=${encodeURIComponent("That sender number is already in use by another company.")}`);
+    }
+    throw error;
+  }
 
   revalidatePath(PATH);
   redirect(PATH);

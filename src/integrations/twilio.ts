@@ -93,6 +93,43 @@ export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
 }
 
 /**
+ * `GET /IncomingPhoneNumbers.json` — every phone number provisioned on the
+ * PLATFORM Twilio account (research.md D6: one shared platform account,
+ * per-company sender numbers). Polish audit C1: Settings > Messaging uses
+ * this to verify a submitted sender number is actually one of ours before
+ * accepting it — a tenant must never be able to claim an arbitrary string
+ * (least of all another tenant's number) as its `From`. Follows pagination
+ * (`next_page_uri`) so an account with more numbers than one page is still
+ * fully verified. Throws when unconfigured or on any non-2xx — callers
+ * treat a thrown error as "cannot verify -> reject" (fail closed).
+ */
+export async function listIncomingPhoneNumbers(): Promise<string[]> {
+  assertConfigured();
+
+  const numbers: string[] = [];
+  // `next_page_uri` comes back with the `/2010-04-01` version prefix
+  // already included, so subsequent pages join against the bare host.
+  let url: string | null = `${API_BASE}/Accounts/${env.TWILIO_ACCOUNT_SID}/IncomingPhoneNumbers.json?PageSize=400`;
+  while (url) {
+    const response: Response = await fetch(url, {
+      headers: { Authorization: authHeader() },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    const payload = (await response.json().catch(() => null)) as
+      | { incoming_phone_numbers?: { phone_number?: string }[]; next_page_uri?: string | null; message?: string }
+      | null;
+    if (!response.ok) {
+      throw new Error(`twilio listIncomingPhoneNumbers: ${payload?.message ?? `Twilio responded ${response.status}`}`);
+    }
+    for (const entry of payload?.incoming_phone_numbers ?? []) {
+      if (typeof entry.phone_number === "string") numbers.push(entry.phone_number);
+    }
+    url = payload?.next_page_uri ? `https://api.twilio.com${payload.next_page_uri}` : null;
+  }
+  return numbers;
+}
+
+/**
  * Carrier-mandated opt-out keywords Twilio itself already auto-handles at
  * the number/Messaging-Service level (docs/ops/10dlc.md: "Twilio handles
  * standard STOP automatically ... our flag mirrors it") — this app still

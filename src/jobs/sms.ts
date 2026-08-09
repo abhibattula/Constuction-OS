@@ -370,8 +370,25 @@ async function handleInboundMessage(payload: Record<string, unknown>, db?: Datab
   // cross-tenant lookup pattern src/modules/proposal/share.ts documents for
   // token-capability routes, applied here to a phone number instead of a
   // share token.
-  const [companyRow] = await withoutTenant((tx) => tx.select({ id: company.id }).from(company).where(eq(company.twilioNumber, to)).limit(1), db);
-  if (!companyRow) return { status: "skipped-not-actionable" };
+  //
+  // FAIL CLOSED on ambiguity (polish audit C1): `company_twilio_number_
+  // unique` makes two companies claiming one number impossible going
+  // forward, but this consumer must never depend on that alone — a
+  // pre-index duplicate, or a future migration mistake, would otherwise
+  // route a homeowner's reply (or STOP) to an ARBITRARY tenant via
+  // `.limit(1)` with no ORDER BY. More than one match -> log loudly and
+  // refuse to route, never guess.
+  const companyRows = await withoutTenant((tx) => tx.select({ id: company.id }).from(company).where(eq(company.twilioNumber, to)), db);
+  if (companyRows.length !== 1) {
+    if (companyRows.length > 1) {
+      captureError(new Error(`handleInboundMessage: ${companyRows.length} companies claim sender number — refusing to route`), {
+        stage: "sms-inbound-ambiguous-number",
+        matchCount: companyRows.length,
+      });
+    }
+    return { status: "skipped-not-actionable" };
+  }
+  const companyRow = companyRows[0]!;
 
   const normalizedFrom = normalizePhoneDigits(from);
   const fingerprint = normalizedFrom ? `phone:${normalizedFrom}` : null;
