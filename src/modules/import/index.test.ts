@@ -1,0 +1,427 @@
+/**
+ * Import engine (T067), on real Postgres (pglite, zero env vars). Covers
+ * the parse/mapping heuristics as pure functions, then the full batch
+ * state machine (uploaded -> mapping -> review -> applied) against the
+ * price-book applier, with `fetchText` injected so no real R2 call is ever
+ * made (zero-env: the deterministic heuristic path is fully sufficient —
+ * ANTHROPIC_API_KEY is never set here either).
+ */
+import { and, eq, isNull } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { withCompany, withoutTenant } from "@/db";
+import { company } from "@/db/schema/company";
+import { priceBookItem } from "@/db/schema/pricebook";
+import { appUser } from "@/db/schema/user";
+import type { Session } from "@/lib/auth";
+import { createTestDb, type TestDb } from "@/test/db";
+import {
+  applyPriceBookImportBatch,
+  confirmPriceBookMapping,
+  createImportBatch,
+  getImportBatch,
+  getLastApplyAudit,
+  ImportDomainError,
+  matchHeaders,
+  parseCsv,
+  PRICE_BOOK_IMPORT_FIELDS,
+  runPriceBookMapping,
+  type ImportMappingRecord,
+  type ImportTargetField,
+} from "./index";
+
+describe("parseCsv", () => {
+  it("parses a simple header + rows", () => {
+    const result = parseCsv("name,unit,cost\nShingle Bundle,bundle,35.00\nFelt Roll,roll,20\n");
+    expect(result.headers).toEqual(["name", "unit", "cost"]);
+    expect(result.rows).toEqual([
+      ["Shingle Bundle", "bundle", "35.00"],
+      ["Felt Roll", "roll", "20"],
+    ]);
+  });
+
+  it("handles quoted fields with embedded commas and escaped quotes", () => {
+    const result = parseCsv('name,note\n"Smith, John","says ""hi"""\n');
+    expect(result.rows).toEqual([["Smith, John", 'says "hi"']]);
+  });
+
+  it("handles quoted fields with embedded newlines", () => {
+    const result = parseCsv('name,note\n"Multi","line one\nline two"\n');
+    expect(result.rows).toEqual([["Multi", "line one\nline two"]]);
+  });
+
+  it("handles CRLF line endings", () => {
+    const result = parseCsv("a,b\r\n1,2\r\n3,4\r\n");
+    expect(result.headers).toEqual(["a", "b"]);
+    expect(result.rows).toEqual([
+      ["1", "2"],
+      ["3", "4"],
+    ]);
+  });
+
+  it("drops a trailing blank line rather than returning a spurious empty row", () => {
+    const result = parseCsv("a,b\n1,2\n");
+    expect(result.rows).toEqual([["1", "2"]]);
+  });
+
+  it("handles a file with no trailing newline", () => {
+    const result = parseCsv("a,b\n1,2");
+    expect(result.rows).toEqual([["1", "2"]]);
+  });
+
+  it("returns empty headers/rows for an empty string", () => {
+    expect(parseCsv("")).toEqual({ headers: [], rows: [] });
+  });
+
+  it("returns headers with zero rows for a header-only file", () => {
+    expect(parseCsv("a,b,c\n")).toEqual({ headers: ["a", "b", "c"], rows: [] });
+  });
+
+  it("trims header whitespace", () => {
+    const result = parseCsv(" name , unit \nShingle,bundle\n");
+    expect(result.headers).toEqual(["name", "unit"]);
+  });
+});
+
+describe("matchHeaders", () => {
+  it("matches headers to target fields via exact normalized match", () => {
+    const result = matchHeaders(["Name", "Unit Cost ($)", "SKU"], PRICE_BOOK_IMPORT_FIELDS);
+    expect(result.mapping.name).toBe("Name");
+    expect(result.mapping.unitCost).toBe("Unit Cost ($)");
+    expect(result.mapping.sku).toBe("SKU");
+    expect(result.missingRequiredFields).toEqual(["unit"]);
+  });
+
+  it("matches via alias and fuzzy substring fallback", () => {
+    const result = matchHeaders(["Item Name", "UOM", "Rate"], PRICE_BOOK_IMPORT_FIELDS);
+    expect(result.mapping.name).toBe("Item Name");
+    expect(result.mapping.unit).toBe("UOM");
+    expect(result.mapping.unitCost).toBe("Rate");
+  });
+
+  it("never double-claims a header for two fields", () => {
+    const fields: ImportTargetField[] = [
+      { key: "a", label: "A", required: false, aliases: ["cost"] },
+      { key: "b", label: "B", required: false, aliases: ["cost"] },
+    ];
+    const result = matchHeaders(["cost"], fields);
+    const claimants = [result.mapping.a, result.mapping.b].filter((v) => v === "cost");
+    expect(claimants).toHaveLength(1);
+  });
+
+  it("lists unmatched headers and missing required fields", () => {
+    const result = matchHeaders(["Some Random Column"], PRICE_BOOK_IMPORT_FIELDS);
+    expect(result.unmatchedHeaders).toEqual(["Some Random Column"]);
+    expect(result.missingRequiredFields.sort()).toEqual(["name", "unit", "unitCost"].sort());
+  });
+});
+
+let testDb: TestDb;
+let session: Session;
+
+async function fetchTextFor(csv: string): Promise<(fileUrl: string) => Promise<string>> {
+  return async () => csv;
+}
+
+beforeAll(async () => {
+  testDb = await createTestDb();
+
+  const companyId = await withoutTenant(async (tx) => {
+    const [row] = await tx.insert(company).values({ name: "Lima Roofing", slug: "lima-roofing-import" }).returning({ id: company.id });
+    return row!.id;
+  }, testDb.db);
+
+  const userId = await withCompany(
+    companyId,
+    async (tx) => {
+      const [user] = await tx
+        .insert(appUser)
+        .values({ companyId, email: "owner@lima-roofing.test", name: "Owner", role: "owner_office" })
+        .returning({ id: appUser.id });
+      return user!.id;
+    },
+    testDb.db,
+  );
+
+  session = { userId, companyId, role: "owner_office" };
+}, 60_000);
+
+afterAll(async () => {
+  await testDb.close();
+});
+
+describe("createImportBatch", () => {
+  it("rejects a non-CSV content type with an honest message (XLSX out of scope)", async () => {
+    await expect(
+      createImportBatch(
+        session,
+        {
+          type: "price_book",
+          fileUrl: "k",
+          contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        },
+        testDb.db,
+      ),
+    ).rejects.toThrow(/only CSV import is supported/);
+  });
+
+  it("creates a batch in 'uploaded' status", async () => {
+    const { batchId } = await createImportBatch(
+      session,
+      { type: "price_book", fileUrl: "company/import/x.csv", contentType: "text/csv" },
+      testDb.db,
+    );
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("uploaded");
+    expect(row?.type).toBe("price_book");
+  });
+});
+
+describe("runMapping (uploaded -> mapping | failed)", () => {
+  it("parses the CSV, proposes a heuristic mapping, and records row_count (fetchText injected)", async () => {
+    const { batchId } = await createImportBatch(
+      session,
+      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      testDb.db,
+    );
+
+    const csv = "Name,Unit,Cost\nA,ea,1\nB,ea,2\n";
+    const result = await runPriceBookMapping(session, batchId, testDb.db, async () => csv);
+    expect(result.status).toBe("mapping");
+
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("mapping");
+    expect(row?.rowCount).toBe(2);
+  });
+
+  it("fails the batch with a readable message when the file can't be fetched (e.g. R2 not configured)", async () => {
+    const { batchId } = await createImportBatch(
+      session,
+      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      testDb.db,
+    );
+    // Default fetchText (getObjectText) throws because R2 is not configured (zero env vars).
+    await runPriceBookMapping(session, batchId, testDb.db);
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("failed");
+    expect(row?.error).toMatch(/Could not read the uploaded file/);
+  });
+
+  it("fails with an honest message for a zip/xlsx-shaped payload sneaking past the content-type check", async () => {
+    const { batchId } = await createImportBatch(
+      session,
+      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      testDb.db,
+    );
+    const { runMapping } = await import("./index");
+    const result = await runMapping({
+      session,
+      batchId,
+      targetFields: PRICE_BOOK_IMPORT_FIELDS,
+      fetchText: await fetchTextFor("PKbinarycontent"),
+      db: testDb.db,
+    });
+    expect(result.status).toBe("failed");
+    expect(result.error).toMatch(/Excel/);
+  });
+
+  it("proposes a heuristic mapping from an injected fetchText", async () => {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(
+      session,
+      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      testDb.db,
+    );
+    const csv = "Name,Kind,Unit,Unit Cost,SKU\nShingle Bundle,material,bundle,35.00,SH-1\n";
+    const result = await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
+    expect(result.status).toBe("mapping");
+
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.rowCount).toBe(1);
+    const mapping = row?.mapping as ImportMappingRecord;
+    expect(mapping.fieldMapping.name).toBe("Name");
+    expect(mapping.fieldMapping.unit).toBe("Unit");
+    expect(mapping.source).toBe("heuristic"); // no AI configured (zero env)
+  });
+});
+
+describe("confirmMapping (mapping -> review)", () => {
+  it("refuses when a required field is left unmapped", async () => {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name\nShingle\n", db: testDb.db });
+
+    await expect(confirmPriceBookMapping(session, batchId, { name: "Name" }, testDb.db)).rejects.toThrow(/Map every required field/);
+  });
+
+  it("refuses when the batch is not in 'mapping' status", async () => {
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    // Still "uploaded" — runMapping never ran.
+    await expect(confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db)).rejects.toThrow(
+      /must be in "mapping" status/,
+    );
+  });
+
+  it("advances to 'review' with a valid mapping", async () => {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    await runMapping({
+      session,
+      batchId,
+      targetFields: PRICE_BOOK_IMPORT_FIELDS,
+      fetchText: async () => "Name,Unit,Cost\nShingle,bundle,35\n",
+      db: testDb.db,
+    });
+    await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("review");
+  });
+});
+
+describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing applies unreviewed", () => {
+  /** Builds a batch through uploaded->mapping->review with `csv`'s Name/Unit/Cost (and, if present, Kind) columns mapped. Returns the batch id AND an equivalent fetchText, since `applyPriceBookImportBatch` re-fetches+re-parses the same file at apply time (src/modules/import/index.ts's docstring). */
+  async function makeReviewBatch(csv: string, includeKind = false): Promise<{ batchId: string; fetchText: () => Promise<string> }> {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const fetchText = async () => csv;
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText, db: testDb.db });
+    const mapping: Record<string, string | null> = { name: "Name", unit: "Unit", unitCost: "Cost" };
+    if (includeKind) mapping.kind = "Kind";
+    await confirmPriceBookMapping(session, batchId, mapping, testDb.db);
+    return { batchId, fetchText };
+  }
+
+  it("refuses to apply a batch still in 'mapping' status (never applies unreviewed)", async () => {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name,Unit,Cost\nA,ea,1\n", db: testDb.db });
+
+    const { applyImportBatch, applyPriceBookImportRow } = await import("./index");
+    await expect(
+      applyImportBatch({
+        session,
+        batchId,
+        targetFields: PRICE_BOOK_IMPORT_FIELDS,
+        applyRow: applyPriceBookImportRow,
+        options: { duplicateStrategy: "skip" },
+        fetchText: async () => "Name,Unit,Cost\nA,ea,1\n",
+        db: testDb.db,
+      }),
+    ).rejects.toThrow(/must be in "review" status/);
+  });
+
+  it("refuses for a non-owner_office session", async () => {
+    const salesUserId = await withCompany(
+      session.companyId,
+      async (tx) => {
+        const [u] = await tx
+          .insert(appUser)
+          .values({ companyId: session.companyId, email: "sales@lima-roofing.test", name: "Sales", role: "sales" })
+          .returning({ id: appUser.id });
+        return u!.id;
+      },
+      testDb.db,
+    );
+    const salesSession: Session = { userId: salesUserId, companyId: session.companyId, role: "sales" };
+
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nA,ea,1\n");
+    await expect(
+      applyPriceBookImportBatch(salesSession, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText),
+    ).rejects.toThrow(/owner\/office/);
+  });
+
+  it("applies valid rows, creates price_book_item rows with origin 'imported' and baseline_labeled false", async () => {
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nTest Shingle XYZ,bundle,35.00\n");
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(1);
+    expect(result.unmatchedCount).toBe(0);
+
+    const [item] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(priceBookItem).where(and(eq(priceBookItem.name, "Test Shingle XYZ"), isNull(priceBookItem.deletedAt))),
+      testDb.db,
+    );
+    expect(item?.origin).toBe("imported");
+    expect(item?.baselineLabeled).toBe(false);
+    expect(item?.unitCostCents).toBe(3500);
+    expect(item?.kind).toBe("material"); // kind column wasn't mapped -> blank -> defaults to "material" (not a failure)
+
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("applied");
+  });
+
+  it("marks unknown kind/unit rows unmatched instead of guessing", async () => {
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nBad Unit Item,parsecs,10\n");
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(0);
+    expect(result.unmatchedCount).toBe(1);
+    expect(result.issues[0]?.reason).toMatch(/unrecognized unit/);
+
+    const audit = await getLastApplyAudit(session, batchId, testDb.db);
+    expect(audit?.unmatchedCount).toBe(1);
+    expect(audit?.issues[0]?.reason).toMatch(/unrecognized unit/);
+  });
+
+  it("normalizes common unit/kind aliases (e.g. 'square feet' -> sqft, 'materials' -> material)", async () => {
+    const { batchId, fetchText } = await makeReviewBatch("Name,Kind,Unit,Cost\nAlias Item,materials,square feet,12\n", true);
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(1);
+
+    const [item] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Alias Item")),
+      testDb.db,
+    );
+    expect(item?.kind).toBe("material");
+    expect(item?.unit).toBe("sqft");
+  });
+
+  it("rejects a non-blank, unrecognized kind rather than silently defaulting it", async () => {
+    const { batchId, fetchText } = await makeReviewBatch("Name,Kind,Unit,Cost\nBad Kind Item,spaceship,ea,5\n", true);
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.unmatchedCount).toBe(1);
+    expect(result.issues[0]?.reason).toMatch(/unrecognized kind/);
+  });
+
+  it("duplicate names default to 'skip'", async () => {
+    const csv = "Name,Unit,Cost\nDup Shingle,ea,10\nDup Shingle,ea,20\n";
+    const { batchId, fetchText } = await makeReviewBatch(csv);
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(1);
+    expect(result.unmatchedCount).toBe(1);
+    expect(result.issues[0]?.reason).toMatch(/duplicate/);
+  });
+
+  it("with duplicateStrategy 'update', updates the existing item in place and audits it", async () => {
+    const first = await makeReviewBatch("Name,Unit,Cost\nUpdatable Item,ea,10\n");
+    await applyPriceBookImportBatch(session, first.batchId, { duplicateStrategy: "skip" }, testDb.db, first.fetchText);
+
+    const second = await makeReviewBatch("Name,Unit,Cost\nUpdatable Item,ea,15\n");
+    const result = await applyPriceBookImportBatch(session, second.batchId, { duplicateStrategy: "update" }, testDb.db, second.fetchText);
+    expect(result.appliedCount).toBe(1);
+    expect(result.unmatchedCount).toBe(0);
+
+    const items = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(priceBookItem).where(and(eq(priceBookItem.name, "Updatable Item"), isNull(priceBookItem.deletedAt))),
+      testDb.db,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]?.unitCostCents).toBe(1500);
+  });
+
+  it("rejects re-applying an already-applied batch (status is no longer 'review')", async () => {
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nOnce Only,ea,1\n");
+    await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    await expect(
+      applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText),
+    ).rejects.toThrow(/must be in "review" status/);
+  });
+});
+
+describe("ImportDomainError", () => {
+  it("carries a stable machine-readable code", () => {
+    const err = new ImportDomainError("x", "invalid_status");
+    expect(err.code).toBe("invalid_status");
+    expect(err.name).toBe("ImportDomainError");
+  });
+});
