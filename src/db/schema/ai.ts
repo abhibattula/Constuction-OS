@@ -26,13 +26,17 @@ export type AiEventDisposition = (typeof AI_EVENT_DISPOSITIONS)[number];
  * (src/modules/ai/{client,events}.ts), never called directly by pipelines.
  *
  * "Append-only" in data-model.md describes intent (a permanent history of
- * every generation), not a database-enforced invariant like audit_log's:
- * legitimate application flow updates a row twice after the initial
- * `pending` insert — once to fill `output`/`latency_ms`/`token_usage` when
- * the model call completes, and again to record `disposition` once a human
- * reviews it (`recordDisposition`). A hard append-only trigger (like
- * audit_log's) would break that flow, so this table only gets the standard
- * tenant RLS, not the extra REVOKE+trigger layer.
+ * every generation), not a FULL database-enforced invariant like
+ * audit_log's: legitimate application flow updates a row twice after the
+ * initial `pending` insert — once to fill `output`/`latency_ms`/
+ * `token_usage` when the model call completes, and again to record
+ * `disposition` once a human reviews it (`recordDisposition`). A hard
+ * append-only trigger (like audit_log's) would break that flow — which
+ * justifies allowing UPDATE, not DELETE (polish audit I7): migration 0034
+ * adds REVOKE DELETE + a BEFORE DELETE trigger, so a stray
+ * `tx.delete(aiEvent)` can never erase the constitution-VI governance
+ * record while the two-phase UPDATE flow keeps working. Proven in
+ * ai.test.ts.
  */
 export const aiEvent = tenantTable(
   "ai_event",

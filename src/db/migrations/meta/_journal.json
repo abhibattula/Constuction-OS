@@ -239,6 +239,13 @@
       "when": 1786266736952,
       "tag": "0033_audit-actor-column",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1786266737952,
+      "tag": "0034_governance-delete-guards",
+      "breakpoints": true
     }
   ]
 }
