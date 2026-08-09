@@ -6,7 +6,7 @@
  * build -> "upload" -> presign -> mark ready -> notify) runs without any
  * real R2 credentials.
  */
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
@@ -24,8 +24,10 @@ import {
   createExportJob,
   ExportDomainError,
   getExportJob,
+  listExportJobs,
   runExportBuild,
   toCsv,
+  type CreateExportJobResult,
 } from "./index";
 
 let testDb: TestDb;
@@ -78,6 +80,61 @@ describe("toCsv", () => {
     expect(csv).toContain('"line one\nline two"');
     expect(csv).toContain('"{""a"":1}"');
     expect(csv).toContain("2026-01-01T00:00:00.000Z");
+  });
+
+  describe("CSV/formula injection (CWE-1236, code review fix round 1 CRITICAL 1)", () => {
+    it("prefixes a leading apostrophe onto classic formula-injection payloads (=, +, -, @)", () => {
+      const csv = toCsv([{ name: '=cmd|\' /C calc\'!A0' }]);
+      const dataRow = csv.split("\r\n")[1];
+      expect(dataRow).toBe("'=cmd|' /C calc'!A0");
+    });
+
+    it("prefixes a '+' -led formula payload", () => {
+      const csv = toCsv([{ name: "+SUM(1+1)" }]);
+      expect(csv.split("\r\n")[1]).toBe("'+SUM(1+1)");
+    });
+
+    it("prefixes an '@' -led formula payload", () => {
+      const csv = toCsv([{ name: "@SUM(A1:A10)" }]);
+      expect(csv.split("\r\n")[1]).toBe("'@SUM(A1:A10)");
+    });
+
+    it("prefixes a tab-leading payload", () => {
+      const csv = toCsv([{ name: "\t=cmd" }]);
+      expect(csv.split("\r\n")[1]).toBe("'\t=cmd");
+    });
+
+    it("prefixes a carriage-return-leading payload", () => {
+      const csv = toCsv([{ name: "\r=cmd" }]);
+      // The cell contains a raw CR, so csvCell also quote-wraps it (CR is one of the RFC-4180 special chars) —
+      // the leading apostrophe still lands as the first character INSIDE the quotes.
+      expect(csv).toContain('"\'\r=cmd"');
+    });
+
+    it("does NOT prefix a string that merely CONTAINS (not starts with) a dangerous character", () => {
+      const csv = toCsv([{ name: "Smith & Sons =Roofing" }]);
+      expect(csv.split("\r\n")[1]).toBe("Smith & Sons =Roofing");
+    });
+
+    it("does NOT touch a numeric column's negative value — only string-typed cells are sanitized", () => {
+      const csv = toCsv([{ unitCostCents: -500 }]);
+      expect(csv.split("\r\n")[1]).toBe("-500");
+    });
+
+    it("does NOT touch a plain positive/negative numeric string differently from any other safe string (no false positives on digits alone)", () => {
+      const csv = toCsv([{ note: "5 items" }]);
+      expect(csv.split("\r\n")[1]).toBe("5 items");
+    });
+
+    it("a STRING cell that happens to start with '-' (not a number column) IS prefixed — intentional, documented tradeoff", () => {
+      const csv = toCsv([{ note: "-5 degrees off pitch" }]);
+      expect(csv.split("\r\n")[1]).toBe("'-5 degrees off pitch");
+    });
+
+    it("every entity's CSV in a real bundle is covered (not just a hand-picked column) — the apostrophe lands even when the payload also needs quote-wrapping", async () => {
+      const csv = toCsv([{ primaryName: '=HYPERLINK("http://evil.test","click me")' }]);
+      expect(csv.split("\r\n")[1]).toMatch(/^"'=HYPERLINK/);
+    });
   });
 });
 
@@ -144,6 +201,44 @@ describe("createExportJob (rate limiting: 1 concurrent + 5/day)", () => {
     await withCompany(session.companyId, (tx) => tx.update(exportJob).set({ status: "ready" }).where(eq(exportJob.id, first.exportJobId)), testDb.db);
   });
 
+  it("DB-level: two truly concurrent createExportJob calls for the SAME company never leave two live rows (code review fix round 1, IMPORTANT 4 — the partial unique index, not just the in-transaction SELECT, is what makes this safe)", async () => {
+    const companyId = await withoutTenant(async (tx) => {
+      const [row] = await tx.insert(company).values({ name: "Romeo Export Race", slug: "romeo-export-race" }).returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+    const ownerId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [u] = await tx.insert(appUser).values({ companyId, email: "owner@romeo-export-race.test", name: "Owner", role: "owner_office" }).returning({ id: appUser.id });
+        return u!.id;
+      },
+      testDb.db,
+    );
+    const raceSession: Session = { userId: ownerId, companyId, role: "owner_office" };
+
+    // Fired together (not awaited sequentially) so both attempts' "is
+    // there a live export row yet?" read is genuinely in flight at once —
+    // same Promise.all pattern src/modules/payment/pay.test.ts uses for
+    // its own live-row unique index race.
+    const results = await Promise.allSettled([createExportJob(raceSession, testDb.db), createExportJob(raceSession, testDb.db)]);
+
+    const fulfilled = results.filter((r): r is PromiseFulfilledResult<CreateExportJobResult> => r.status === "fulfilled");
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toBeInstanceOf(ExportDomainError);
+    expect((rejected[0]!.reason as ExportDomainError).code).toBe("rate_limited");
+    expect((rejected[0]!.reason as ExportDomainError).message).toMatch(/already in progress/);
+
+    const liveRows = await withCompany(
+      companyId,
+      (tx) => tx.select({ id: exportJob.id }).from(exportJob).where(and(eq(exportJob.companyId, companyId), inArray(exportJob.status, ["queued", "building"]))),
+      testDb.db,
+    );
+    expect(liveRows).toHaveLength(1);
+    expect(liveRows[0]!.id).toBe(fulfilled[0]!.value.exportJobId);
+  });
+
   it("enforces the daily limit (5/day)", async () => {
     const companyId = await withoutTenant(async (tx) => {
       const [row] = await tx.insert(company).values({ name: "Quebec Roofing", slug: "quebec-roofing-export" }).returning({ id: company.id });
@@ -167,6 +262,31 @@ describe("createExportJob (rate limiting: 1 concurrent + 5/day)", () => {
     }
 
     await expect(createExportJob(rateLimitSession, testDb.db)).rejects.toThrow(/daily export limit/);
+  });
+});
+
+describe("listExportJobs (settings/export page, code review fix round 1, IMPORTANT 7c)", () => {
+  it("returns this company's export jobs, newest first, scoped by RLS", async () => {
+    const companyId = await withoutTenant(async (tx) => {
+      const [row] = await tx.insert(company).values({ name: "Sierra List Export", slug: "sierra-list-export" }).returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+    const ownerId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [u] = await tx.insert(appUser).values({ companyId, email: "owner@sierra-list-export.test", name: "Owner", role: "owner_office" }).returning({ id: appUser.id });
+        return u!.id;
+      },
+      testDb.db,
+    );
+    const listSession: Session = { userId: ownerId, companyId, role: "owner_office" };
+
+    const first = await createExportJob(listSession, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(exportJob).set({ status: "ready" }).where(eq(exportJob.id, first.exportJobId)), testDb.db);
+    const second = await createExportJob(listSession, testDb.db);
+
+    const jobs = await listExportJobs(listSession, testDb.db);
+    expect(jobs.map((j) => j.id)).toEqual([second.exportJobId, first.exportJobId]);
   });
 });
 

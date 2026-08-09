@@ -4,7 +4,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, eq, gte, inArray } from "drizzle-orm";
+import { and, desc, eq, gte, inArray } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
@@ -13,7 +13,7 @@ import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { contract, signatureRecord } from "@/db/schema/contract";
 import { customer } from "@/db/schema/customer";
-import { EXPORT_JOB_STATUSES, exportJob, type ExportJobStatus } from "@/db/schema/export";
+import { EXPORT_JOB_LIVE_UNIQUE_INDEX, EXPORT_JOB_STATUSES, exportJob, type ExportJobStatus } from "@/db/schema/export";
 import { importBatch } from "@/db/schema/import";
 import { lead } from "@/db/schema/lead";
 import { conversation, message } from "@/db/schema/messaging";
@@ -70,70 +70,125 @@ const EXPORT_DAILY_LIMIT = 5;
 const EXPORT_RATE_WINDOW_MS = 24 * 60 * 60 * 1000;
 const EXPORT_LIVE_STATUSES: ExportJobStatus[] = ["queued", "building"];
 
+const CONCURRENT_EXPORT_MESSAGE =
+  "An export is already in progress for your company — wait for it to finish before requesting another.";
+
 export interface CreateExportJobResult {
   exportJobId: string;
+}
+
+/**
+ * True when `error` is a Postgres unique-violation (SQLSTATE 23505)
+ * against `EXPORT_JOB_LIVE_UNIQUE_INDEX` specifically (code review fix
+ * round 1, IMPORTANT 4) — the signature of a genuine concurrent
+ * `createExportJob` race: two transactions both read "no live export yet"
+ * before either committed, and the second insert loses to the partial
+ * unique index. Same shape as src/modules/proposal/index.ts's
+ * `isLiveProposalUniqueViolation` / src/modules/payment/pay.ts's
+ * equivalent — checks both the raw driver error shape and a possible
+ * `cause` wrapper, and requires an exact constraint-name match when the
+ * driver exposes one (falls back to the SQLSTATE alone otherwise).
+ */
+function isExportJobLiveUniqueViolation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const direct = error as { code?: unknown; constraint?: unknown };
+  const cause = error.cause instanceof Error ? (error.cause as { code?: unknown; constraint?: unknown }) : undefined;
+
+  const isUniqueViolation = direct.code === "23505" || cause?.code === "23505";
+  if (!isUniqueViolation) return false;
+
+  const constraint = direct.constraint ?? cause?.constraint;
+  if (typeof constraint === "string") {
+    return constraint === EXPORT_JOB_LIVE_UNIQUE_INDEX;
+  }
+  return true;
 }
 
 /**
  * Owner-only (contracts/api.md: "Owner role only"). Rejects with
  * `ExportDomainError("rate_limited")` when another export is already
  * in-flight for this company (`queued`/`building`) OR this company has
- * already requested `EXPORT_DAILY_LIMIT` exports in the last 24h — both
- * checks and the insert happen in ONE transaction, so two concurrent
- * requests can't both pass the check before either commits.
+ * already requested `EXPORT_DAILY_LIMIT` exports in the last 24h.
+ *
+ * TWO DIFFERENT ENFORCEMENT STRENGTHS (code review fix round 1, IMPORTANT
+ * 4 — the previous version's docstring incorrectly claimed the
+ * in-transaction SELECT-then-INSERT shape alone was race-proof; it is
+ * NOT, under Postgres's default READ COMMITTED isolation two concurrent
+ * transactions can both read "no live export" before either commits):
+ *   - The CONCURRENT (1-live-export) check is a hard DATABASE guarantee —
+ *     `EXPORT_JOB_LIVE_UNIQUE_INDEX` (src/db/schema/export.ts), a partial
+ *     unique index on `(company_id) WHERE status IN ('queued','building')`.
+ *     The in-transaction SELECT above is only a fast-path for a nicer
+ *     error message in the common (non-racing) case; the ACTUAL guarantee
+ *     against two concurrent requests both passing that check is the
+ *     index — a losing concurrent insert's 23505 is caught below
+ *     (`isExportJobLiveUniqueViolation`) and translated to the exact same
+ *     clean error a non-racing caller sees.
+ *   - The DAILY (5/day) check is a best-effort, COUNT-based limit — same
+ *     pattern as src/modules/crm/leads.ts's `assertFormNotRateLimited` —
+ *     not a hard DB constraint, since "at most 5 rows in a rolling 24h
+ *     window" isn't expressible as a simple uniqueness constraint. An
+ *     adversarial, tightly-timed concurrent burst could theoretically let
+ *     a 6th request slip past the count check in the same instant; an
+ *     accepted tradeoff for a soft usage cap that most callers already
+ *     hit synchronously through this same UI/API path.
  */
 export async function createExportJob(session: Session, db?: Database): Promise<CreateExportJobResult> {
   if (session.role !== "owner_office") {
     throw new ExportDomainError("Only an owner/office user can request a data export.", "forbidden");
   }
 
-  return withCompany(
-    session.companyId,
-    async (tx) => {
-      const [concurrent] = await tx
-        .select({ id: exportJob.id })
-        .from(exportJob)
-        .where(and(eq(exportJob.companyId, session.companyId), inArray(exportJob.status, EXPORT_LIVE_STATUSES)))
-        .limit(1);
-      if (concurrent) {
-        throw new ExportDomainError(
-          "An export is already in progress for your company — wait for it to finish before requesting another.",
-          "rate_limited",
-        );
-      }
+  try {
+    return await withCompany(
+      session.companyId,
+      async (tx) => {
+        const [concurrent] = await tx
+          .select({ id: exportJob.id })
+          .from(exportJob)
+          .where(and(eq(exportJob.companyId, session.companyId), inArray(exportJob.status, EXPORT_LIVE_STATUSES)))
+          .limit(1);
+        if (concurrent) {
+          throw new ExportDomainError(CONCURRENT_EXPORT_MESSAGE, "rate_limited");
+        }
 
-      const windowStart = new Date(Date.now() - EXPORT_RATE_WINDOW_MS);
-      const recent = await tx
-        .select({ id: exportJob.id })
-        .from(exportJob)
-        .where(and(eq(exportJob.companyId, session.companyId), gte(exportJob.createdAt, windowStart)));
-      if (recent.length >= EXPORT_DAILY_LIMIT) {
-        throw new ExportDomainError(
-          `You've reached the daily export limit (${EXPORT_DAILY_LIMIT}/day) — try again tomorrow.`,
-          "rate_limited",
-        );
-      }
+        const windowStart = new Date(Date.now() - EXPORT_RATE_WINDOW_MS);
+        const recent = await tx
+          .select({ id: exportJob.id })
+          .from(exportJob)
+          .where(and(eq(exportJob.companyId, session.companyId), gte(exportJob.createdAt, windowStart)));
+        if (recent.length >= EXPORT_DAILY_LIMIT) {
+          throw new ExportDomainError(
+            `You've reached the daily export limit (${EXPORT_DAILY_LIMIT}/day) — try again tomorrow.`,
+            "rate_limited",
+          );
+        }
 
-      const [row] = await tx
-        .insert(exportJob)
-        .values({ companyId: session.companyId, requestedBy: session.userId, status: "queued" })
-        .returning({ id: exportJob.id });
-      if (!row) {
-        throw new Error("createExportJob: insert returned no row");
-      }
+        const [row] = await tx
+          .insert(exportJob)
+          .values({ companyId: session.companyId, requestedBy: session.userId, status: "queued" })
+          .returning({ id: exportJob.id });
+        if (!row) {
+          throw new Error("createExportJob: insert returned no row");
+        }
 
-      await writeAudit(tx, {
-        companyId: session.companyId,
-        entityType: "export_job",
-        entityId: row.id,
-        action: "requested",
-        actorUserId: session.userId,
-      });
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "export_job",
+          entityId: row.id,
+          action: "requested",
+          actorUserId: session.userId,
+        });
 
-      return { exportJobId: row.id };
-    },
-    db,
-  );
+        return { exportJobId: row.id };
+      },
+      db,
+    );
+  } catch (error) {
+    if (isExportJobLiveUniqueViolation(error)) {
+      throw new ExportDomainError(CONCURRENT_EXPORT_MESSAGE, "rate_limited");
+    }
+    throw error;
+  }
 }
 
 export async function getExportJob(session: Session, exportJobId: string, db?: Database): Promise<typeof exportJob.$inferSelect | null> {
@@ -147,8 +202,46 @@ export async function getExportJob(session: Session, exportJobId: string, db?: D
   );
 }
 
+/** Company-scoped export job history (settings/export page, IMPORTANT 7c), newest first. */
+export async function listExportJobs(session: Session, db?: Database): Promise<(typeof exportJob.$inferSelect)[]> {
+  return withCompany(
+    session.companyId,
+    (tx) => tx.select().from(exportJob).where(eq(exportJob.companyId, session.companyId)).orderBy(desc(exportJob.createdAt)),
+    db,
+  );
+}
+
 // --- CSV/JSON serialization ---------------------------------------------------
 
+/**
+ * CSV/"formula" injection (CWE-1236, code review fix round 1 CRITICAL 1):
+ * Excel/Sheets/LibreOffice treat a cell beginning with `=`, `+`, `-`, `@`,
+ * or a leading tab/carriage return as the start of a formula when a CSV is
+ * opened — an attacker-controlled string landing raw in an exported cell
+ * (an inbound SMS body, a public-form customer name, an imported price-
+ * book/customer row) can execute as a formula the moment someone opens the
+ * file, e.g. a customer named `=HYPERLINK("http://evil","click")`. The
+ * OWASP-documented mitigation is a leading apostrophe: every spreadsheet
+ * app treats a leading `'` as "force text," which is stripped from the
+ * DISPLAYED value while making formula evaluation impossible.
+ */
+const FORMULA_INJECTION_PREFIX_RE = /^[=+\-@\t\r]/;
+
+function sanitizeCsvString(str: string): string {
+  return FORMULA_INJECTION_PREFIX_RE.test(str) ? `'${str}` : str;
+}
+
+/**
+ * Applied ONLY to string-typed values — never to numbers/booleans/Dates
+ * (serialized from typed columns by THIS code, never attacker-controlled
+ * free text landing raw) and never to JSON-stringified objects/arrays
+ * (which always start with `{`/`[`, structurally immune to this class of
+ * injection). A numeric column's negative value (e.g. `-500`) therefore
+ * stays clean — it is `typeof "number"`, not a string — while a STRING
+ * column whose actual content happens to start with `-` (a customer note
+ * reading "-5 degrees", say) is intentionally, safely prefixed like any
+ * other risky string.
+ */
 function csvCell(value: unknown): string {
   let str: string;
   if (value === null || value === undefined) {
@@ -157,6 +250,8 @@ function csvCell(value: unknown): string {
     str = value.toISOString();
   } else if (typeof value === "object") {
     str = JSON.stringify(value);
+  } else if (typeof value === "string") {
+    str = sanitizeCsvString(value);
   } else {
     str = String(value);
   }
