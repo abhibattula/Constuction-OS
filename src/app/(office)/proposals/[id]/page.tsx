@@ -356,11 +356,13 @@ const EVENT_LABELS: Record<string, string> = {
   otp_requested: "Verification code requested",
   otp_verified: "Verification code confirmed",
   signed: "Signed",
+  sign_failed: "Signing needs attention",
   payment_started: "Payment started",
   payment_succeeded: "Deposit paid",
   payment_failed: "Payment failed",
   expired: "Link expired",
   declined: "Declined",
+  refresh_requested: "Homeowner requested a fresh link",
 };
 
 /** Minimal activity list — plain reverse-chronological rows, no icons/grouping/live updates (full activity-feed styling is T053). */

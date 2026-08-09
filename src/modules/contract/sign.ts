@@ -1,0 +1,459 @@
+// SERVER-ONLY MODULE: reads/writes the database via `withCompany`/
+// `withoutTenant`. Under plain Vitest/Node the `server-only` specifier is
+// aliased to an empty stub — see vitest.config.ts.
+import "server-only";
+
+import { createHash } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import type { Database } from "@/db";
+import { withCompany, withoutTenant } from "@/db";
+import { company } from "@/db/schema/company";
+import { contract, SIGNATURE_VERIFICATION_MODES, signatureRecord, type SignatureVerificationMode } from "@/db/schema/contract";
+import { estimate } from "@/db/schema/estimate";
+import { proposal, proposalEvent, proposalOption } from "@/db/schema/proposal";
+import { env, hasIntegration } from "@/lib/env";
+import { writeAudit } from "@/modules/audit";
+import { notify } from "@/modules/notifications";
+import { computeDepositCents } from "@/modules/payment/deposit";
+import { assembleProposalDocument } from "@/modules/proposal/render";
+import { resolveShareTokenRow, type ShareState, type ShareTokenRow } from "@/modules/proposal/share";
+import { createEmbeddedSignatureRequest, getEmbeddedSignUrl } from "@/integrations/sign";
+import { loadCustomerContact, verifySigningGrant, type SigningGrant } from "./otp";
+
+/**
+ * Contract creation + provider-agnostic signature finalization (T049).
+ *
+ * `startOrFinalizeSigning` is `POST /api/share/[token]/sign`'s domain logic:
+ * creates the `contract` row (if absent) from the selected option + company
+ * deposit settings, then either (a) initiates Dropbox Sign embedded signing
+ * — config-gated, finalizes later via webhook (src/jobs/signing.ts) — or
+ * (b) the NATIVE fallback, which can finalize SYNCHRONOUSLY in this same
+ * call once the homeowner's typed name + ESIGN consent are supplied.
+ *
+ * `finalizeSignature` is the SHARED, provider-agnostic finalize step
+ * (group-K-brief.md binding decision 2: "Native-fallback finalization goes
+ * through the SAME finalize function, single code path") — the ONLY place
+ * `signature_record` is ever inserted or `proposal.status` moves to
+ * `signed`/`declined`. Both `startOrFinalizeSigning`'s native branch AND
+ * src/jobs/signing.ts (the Dropbox Sign webhook consumer) call this same
+ * function. It respects the 0018/0019 trigger guarantees by construction:
+ * it never UPDATEs `contract` itself (only INSERTs `signature_record`,
+ * whose `BEFORE INSERT` lock trigger — migration 0019 — automatically takes
+ * the parent-contract lock), and reads `verification_mode`/`document_hash`
+ * from the contract row's OWN `pending_verification_mode`/
+ * `pending_document_hash` columns — never from a webhook body or any other
+ * caller-supplied value (src/integrations/webhook-verify.ts's
+ * `verifySignSignature` docstring: a webhook callback only authenticates
+ * time+type, never state).
+ */
+export class SignDomainError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "not_found"
+      | "terminal"
+      | "wrong_state"
+      | "invalid_grant"
+      | "consent_required"
+      | "deposit_not_configured",
+    readonly state?: ShareState,
+  ) {
+    super(message);
+    this.name = "SignDomainError";
+  }
+}
+
+/** Same "option selected, not yet finalized" eligibility window OTP uses (src/modules/contract/otp.ts's `requireOptionSelectedRow`) — a separate small function so this module's errors stay `SignDomainError`. */
+function requireSigningEligibleRow(resolved: ShareTokenRow): typeof proposal.$inferSelect {
+  if (resolved.state === "not_found") {
+    throw new SignDomainError("This link is not available.", "not_found");
+  }
+  if (resolved.state !== "active") {
+    throw new SignDomainError(
+      `This proposal is not available for signing (current state: ${resolved.state}).`,
+      "terminal",
+      resolved.state,
+    );
+  }
+  if (resolved.row.status !== "option_selected") {
+    throw new SignDomainError("Select an option before signing.", "wrong_state");
+  }
+  return resolved.row;
+}
+
+/** The contact channel actually used to verify (otp_sms -> phone, otp_email -> email) when available; `stub` mode used no real channel, so falls back to whichever the customer has on file, phone first. */
+function pickSignerContact(mode: SignatureVerificationMode, contact: { phone: string | null; email: string | null }): string {
+  if (mode === "otp_sms" && contact.phone) return contact.phone;
+  if (mode === "otp_email" && contact.email) return contact.email;
+  return contact.phone ?? contact.email ?? "not on file";
+}
+
+// --- Ensure the contract row exists (idempotent) --------------------------------------
+
+interface EnsureContractResult {
+  proposalRow: typeof proposal.$inferSelect;
+  contractRow: typeof contract.$inferSelect;
+  grant: SigningGrant;
+}
+
+async function ensureContract(
+  token: string,
+  signingGrantCookie: string | null | undefined,
+  db: Database | undefined,
+): Promise<EnsureContractResult> {
+  return withoutTenant(async (tx) => {
+    const resolved = await resolveShareTokenRow(tx, token);
+    const proposalRow = requireSigningEligibleRow(resolved);
+
+    const grant = verifySigningGrant(signingGrantCookie, proposalRow.id);
+    if (!grant) {
+      throw new SignDomainError(
+        "Your verification has expired or is invalid — please verify the code again before signing.",
+        "invalid_grant",
+      );
+    }
+
+    const [existing] = await tx.select().from(contract).where(eq(contract.proposalId, proposalRow.id)).limit(1);
+    if (existing) {
+      return { proposalRow, contractRow: existing, grant };
+    }
+
+    const [selectedOption] = await tx
+      .select()
+      .from(proposalOption)
+      .where(and(eq(proposalOption.proposalId, proposalRow.id), eq(proposalOption.selected, true)))
+      .limit(1);
+    if (!selectedOption) {
+      // Unreachable in the normal flow (status === "option_selected" implies
+      // selectOption already set exactly one option selected) — defensive.
+      throw new SignDomainError("No option has been selected for this proposal yet.", "wrong_state");
+    }
+
+    const [companyRow] = await tx
+      .select({ depositType: company.depositType, depositValue: company.depositValue })
+      .from(company)
+      .where(eq(company.id, proposalRow.companyId))
+      .limit(1);
+    if (!companyRow?.depositType || companyRow.depositValue == null) {
+      throw new SignDomainError(
+        "This company has not configured a deposit amount yet — contact your contractor.",
+        "deposit_not_configured",
+      );
+    }
+    const depositDueCents = computeDepositCents({
+      depositType: companyRow.depositType,
+      depositValue: companyRow.depositValue,
+      contractPriceCents: selectedOption.totalPriceCents,
+    });
+
+    const document = await assembleProposalDocument(tx, proposalRow);
+    const documentHash = createHash("sha256").update(JSON.stringify(document)).digest("hex");
+
+    const [inserted] = await tx
+      .insert(contract)
+      .values({
+        companyId: proposalRow.companyId,
+        proposalId: proposalRow.id,
+        selectedOptionTier: selectedOption.tier,
+        contractPriceCents: selectedOption.totalPriceCents,
+        depositDueCents,
+        pendingVerificationMode: grant.mode,
+        pendingDocumentHash: documentHash,
+      })
+      .returning();
+    const contractRow = inserted!;
+
+    await writeAudit(tx, {
+      companyId: proposalRow.companyId,
+      entityType: "contract",
+      entityId: contractRow.id,
+      action: "created",
+      newValue: {
+        proposalId: proposalRow.id,
+        selectedOptionTier: selectedOption.tier,
+        contractPriceCents: selectedOption.totalPriceCents,
+        depositDueCents,
+      },
+    });
+
+    return { proposalRow, contractRow, grant };
+  }, db);
+}
+
+// --- Start / finalize (POST /api/share/[token]/sign) ----------------------------------
+
+export interface NativeCapture {
+  signerName: string;
+  consent: boolean;
+}
+
+export interface StartSigningInput {
+  token: string;
+  signingGrantCookie: string | null | undefined;
+  /** Present only on the native-fallback finalize call (typed name + ESIGN consent checkbox). */
+  nativeCapture?: NativeCapture;
+}
+
+export type StartSigningResult =
+  | { provider: "embedded"; contractId: string; embedUrl: string; clientId: string }
+  | { provider: "embedded"; contractId: string; awaitingCapture: true }
+  | { provider: "native"; contractId: string; awaitingCapture: true }
+  | { provider: "native"; contractId: string; signed: true };
+
+/**
+ * `document_url` is a prerequisite for the embedded path (Dropbox Sign
+ * downloads the document FROM a public URL) — this codebase has no PDF
+ * render-to-R2 pipeline yet (proposal documents are only ever rendered as
+ * live HTML, src/modules/proposal/render.ts), so that column is never
+ * populated by anything today. Gating on it here means a deploy that sets
+ * DROPBOX_SIGN_* without also wiring that follow-on render step correctly
+ * falls back to native signing instead of dead-ending the homeowner on a
+ * broken embedded request.
+ */
+function embeddedPathAvailable(contractRow: typeof contract.$inferSelect): boolean {
+  return hasIntegration("dropboxSign") && Boolean(contractRow.documentUrl);
+}
+
+export async function startOrFinalizeSigning(input: StartSigningInput, db?: Database): Promise<StartSigningResult> {
+  const { proposalRow, contractRow, grant } = await ensureContract(input.token, input.signingGrantCookie, db);
+
+  if (embeddedPathAvailable(contractRow)) {
+    if (contractRow.signProviderRef) {
+      return { provider: "embedded", contractId: contractRow.id, awaitingCapture: true };
+    }
+    const contact = await withCompany(proposalRow.companyId, (tx) => loadCustomerContact(tx, proposalRow), db);
+    const created = await createEmbeddedSignatureRequest({
+      documentUrl: contractRow.documentUrl!,
+      title: `Proposal ${proposalRow.id.slice(0, 8)} — signature`,
+      signerEmail: contact.email ?? "unknown@example.com",
+      signerName: contact.name ?? "Homeowner",
+      testMode: true,
+    });
+    const embed = await getEmbeddedSignUrl(created.signatureId);
+    await withCompany(
+      proposalRow.companyId,
+      (tx) => tx.update(contract).set({ signProviderRef: created.signatureRequestId }).where(eq(contract.id, contractRow.id)),
+      db,
+    );
+    return {
+      provider: "embedded",
+      contractId: contractRow.id,
+      embedUrl: embed.signUrl,
+      clientId: env.DROPBOX_SIGN_CLIENT_ID as string,
+    };
+  }
+
+  // Native fallback.
+  if (!input.nativeCapture) {
+    return { provider: "native", contractId: contractRow.id, awaitingCapture: true };
+  }
+  if (!input.nativeCapture.consent) {
+    throw new SignDomainError("You must accept the consent checkbox to sign electronically (ESIGN).", "consent_required");
+  }
+  const signerName = input.nativeCapture.signerName.trim();
+  if (!signerName) {
+    throw new SignDomainError("A typed signature name is required.", "consent_required");
+  }
+
+  const contact = await withCompany(proposalRow.companyId, (tx) => loadCustomerContact(tx, proposalRow), db);
+  const signerContact = pickSignerContact(grant.mode, contact);
+
+  const outcome = await finalizeSignature(
+    { outcome: "signed", contractId: contractRow.id, signerName, signerContact },
+    db,
+  );
+  if (outcome.status !== "signed" && outcome.status !== "already_finalized") {
+    throw new Error(`startOrFinalizeSigning: unexpected finalize outcome "${outcome.status}" for a fresh native signature`);
+  }
+
+  return { provider: "native", contractId: contractRow.id, signed: true };
+}
+
+// --- Finalize (shared, provider-agnostic) ----------------------------------------------
+
+export type FinalizeSignatureInput =
+  | { outcome: "signed"; contractId: string; signerName: string; signerContact: string; providerAuditRef?: string | null; signedAt?: Date }
+  | { outcome: "declined"; contractId: string; declineReason?: string | null; providerAuditRef?: string | null };
+
+export type FinalizeSignatureResult =
+  | { status: "signed" }
+  | { status: "declined" }
+  | { status: "already_finalized" }
+  | { status: "contract_not_found" };
+
+/**
+ * The ONE finalize code path (group-K-brief.md binding decision 2). Opens
+ * its OWN transaction(s) (never assumes a caller-provided one — this is
+ * called from both a live HTTP request, src/modules/contract/sign.ts's
+ * native branch, and a background job, src/jobs/signing.ts, which starts
+ * with no transaction at all). `companyId` is ALWAYS re-derived from the
+ * contract row's own, already-persisted `company_id` — never accepted as a
+ * parameter — so this function cannot be tricked into writing under the
+ * wrong tenant. Idempotent: replays (a webhook retry, a duplicate finalize
+ * call) resolve to `"already_finalized"` rather than a duplicate write or a
+ * thrown constraint error, by checking `proposal.status` FIRST — cheaper
+ * than relying on `signature_record`'s unique-per-contract constraint to
+ * reject it, and correct for the `declined` outcome too (which writes no
+ * `signature_record` at all).
+ */
+export async function finalizeSignature(input: FinalizeSignatureInput, db?: Database): Promise<FinalizeSignatureResult> {
+  const [contractRow] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.id, input.contractId)).limit(1), db);
+  if (!contractRow) {
+    return { status: "contract_not_found" };
+  }
+  const companyId = contractRow.companyId;
+
+  return withCompany(
+    companyId,
+    async (tx) => {
+      const [proposalRow] = await tx.select().from(proposal).where(eq(proposal.id, contractRow.proposalId)).limit(1);
+      if (!proposalRow) {
+        return { status: "contract_not_found" };
+      }
+      if (proposalRow.status === "signed" || proposalRow.status === "deposit_paid" || proposalRow.status === "declined") {
+        return { status: "already_finalized" };
+      }
+
+      const [estimateRow] = await tx
+        .select({ createdBy: estimate.createdBy })
+        .from(estimate)
+        .where(eq(estimate.id, proposalRow.estimateId))
+        .limit(1);
+
+      if (input.outcome === "signed") {
+        const verificationMode = contractRow.pendingVerificationMode as SignatureVerificationMode | null;
+        if (!verificationMode || !(SIGNATURE_VERIFICATION_MODES as readonly string[]).includes(verificationMode)) {
+          throw new Error(`finalizeSignature: contract ${input.contractId} has no valid pending_verification_mode recorded`);
+        }
+        const documentHash = contractRow.pendingDocumentHash;
+        if (!documentHash) {
+          throw new Error(`finalizeSignature: contract ${input.contractId} has no pending_document_hash recorded`);
+        }
+
+        await tx.insert(signatureRecord).values({
+          companyId,
+          contractId: input.contractId,
+          signerName: input.signerName,
+          signerContact: input.signerContact,
+          signedAt: input.signedAt ?? new Date(),
+          verificationMode,
+          providerAuditRef: input.providerAuditRef ?? null,
+          documentHash,
+        });
+
+        await tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, proposalRow.id));
+        await tx.insert(proposalEvent).values({
+          companyId,
+          proposalId: proposalRow.id,
+          type: "signed",
+          actor: "homeowner",
+          metadata: { verificationMode },
+        });
+
+        await writeAudit(tx, {
+          companyId,
+          entityType: "contract",
+          entityId: input.contractId,
+          action: "signed",
+          newValue: { verificationMode, signerName: input.signerName },
+        });
+
+        if (estimateRow?.createdBy) {
+          await notify(tx, {
+            companyId,
+            userId: estimateRow.createdBy,
+            kind: "proposal_signed",
+            title: "Proposal signed",
+            body: "The homeowner signed the proposal.",
+            href: `/proposals/${proposalRow.id}`,
+          });
+        }
+
+        return { status: "signed" };
+      }
+
+      // declined
+      await tx.update(proposal).set({ status: "declined" }).where(eq(proposal.id, proposalRow.id));
+      await tx.insert(proposalEvent).values({
+        companyId,
+        proposalId: proposalRow.id,
+        type: "declined",
+        actor: "homeowner",
+        metadata: { declineReason: input.declineReason ?? null },
+      });
+
+      await writeAudit(tx, {
+        companyId,
+        entityType: "contract",
+        entityId: input.contractId,
+        action: "declined",
+        newValue: { declineReason: input.declineReason ?? null },
+      });
+
+      if (estimateRow?.createdBy) {
+        await notify(tx, {
+          companyId,
+          userId: estimateRow.createdBy,
+          kind: "proposal_declined",
+          title: "Proposal declined",
+          body: "The homeowner declined to sign the proposal.",
+          href: `/proposals/${proposalRow.id}`,
+        });
+      }
+
+      return { status: "declined" };
+    },
+    db,
+  );
+}
+
+// --- Visible-failure state (called by src/jobs/signing.ts) ----------------------------
+
+/**
+ * events.md's failure-mode contract: "writes a user-visible failure state
+ * ... and notifies the responsible user." Logs a `sign_failed`
+ * `proposal_event` (the office proposal page's activity list renders this
+ * as "Signing needs attention" — src/app/(office)/proposals/[id]/page.tsx's
+ * `EVENT_LABELS`) and best-effort notifies the estimate's creator. Never
+ * throws — callers (the signing job's `onFailure` handler) call this as a
+ * last resort and must not have IT be the thing that fails.
+ */
+export async function markSigningStuck(contractId: string, reason: string, db?: Database): Promise<void> {
+  const [contractRow] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.id, contractId)).limit(1), db);
+  if (!contractRow) return;
+
+  await withCompany(
+    contractRow.companyId,
+    async (tx) => {
+      const [proposalRow] = await tx.select().from(proposal).where(eq(proposal.id, contractRow.proposalId)).limit(1);
+      if (!proposalRow) return;
+      // Don't overwrite an already-resolved proposal with a stale failure note.
+      if (proposalRow.status === "signed" || proposalRow.status === "deposit_paid" || proposalRow.status === "declined") return;
+
+      await tx.insert(proposalEvent).values({
+        companyId: contractRow.companyId,
+        proposalId: proposalRow.id,
+        type: "sign_failed",
+        actor: "system",
+        metadata: { reason, contractId },
+      });
+
+      const [estimateRow] = await tx
+        .select({ createdBy: estimate.createdBy })
+        .from(estimate)
+        .where(eq(estimate.id, proposalRow.estimateId))
+        .limit(1);
+      if (estimateRow?.createdBy) {
+        await notify(tx, {
+          companyId: contractRow.companyId,
+          userId: estimateRow.createdBy,
+          kind: "signing_needs_attention",
+          title: "Signing needs attention",
+          body: `A signature for this proposal could not be confirmed automatically (${reason}) — check the signing status.`,
+          href: `/proposals/${proposalRow.id}`,
+        });
+      }
+    },
+    db,
+  );
+}

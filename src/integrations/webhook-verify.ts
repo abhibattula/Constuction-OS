@@ -176,3 +176,50 @@ export function deriveSignWebhookEventId(fields: SignWebhookEventIdFields): stri
   }
   return `${fields.eventHash}:${fields.signatureRequestId}`;
 }
+
+export interface SignEventFields {
+  eventHash: string | null;
+  eventTime: string | null;
+  eventType: string | null;
+  /** `signature_request.signature_request_id` — see `deriveSignWebhookEventId`'s docstring for why this is folded into the dedupe key. */
+  signatureRequestId: string | null;
+}
+
+/**
+ * Extracts the fields Dropbox Sign's callback-verification scheme (+ dedupe
+ * key, `deriveSignWebhookEventId`) needs from a parsed callback payload,
+ * tolerating either a numeric or string `event_time` (Dropbox Sign
+ * documents it as a string; being lenient here costs nothing and avoids a
+ * spurious verification failure over a JSON-number payload).
+ *
+ * Lives here, next to `verifySignSignature`/`deriveSignWebhookEventId`,
+ * rather than in src/app/api/webhooks/sign/route.ts (which uses it) or
+ * src/jobs/signing.ts (T049, which ALSO uses it — re-parsing the same
+ * persisted `webhook_events.payload` to get `event_type`/
+ * `signature_request_id` when deciding signed vs declined): Next's App
+ * Router route-module type contract only permits a fixed set of named
+ * exports from a `route.ts` file, and this is application logic two
+ * different callers share, not a route export.
+ */
+export function extractSignEventFields(payload: unknown): SignEventFields {
+  const candidate = (payload as { event?: { event_hash?: unknown; event_time?: unknown; event_type?: unknown } })
+    .event;
+  const eventHash = typeof candidate?.event_hash === "string" ? candidate.event_hash : null;
+  const eventTime =
+    typeof candidate?.event_time === "string"
+      ? candidate.event_time
+      : typeof candidate?.event_time === "number"
+        ? String(candidate.event_time)
+        : null;
+  const eventType = typeof candidate?.event_type === "string" ? candidate.event_type : null;
+
+  const signatureRequestCandidate = (
+    payload as { signature_request?: { signature_request_id?: unknown } }
+  ).signature_request;
+  const signatureRequestId =
+    typeof signatureRequestCandidate?.signature_request_id === "string"
+      ? signatureRequestCandidate.signature_request_id
+      : null;
+
+  return { eventHash, eventTime, eventType, signatureRequestId };
+}

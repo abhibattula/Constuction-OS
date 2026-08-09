@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
+import { ExpiredView } from "./expired";
 import { QuestionForm } from "./question-form";
 import { SelectOptionButton } from "./select-option-button";
+import { SignPanel } from "./sign-panel";
 
 interface SharePageProps {
   params: Promise<{ token: string }>;
@@ -15,40 +17,41 @@ function formatCents(cents: number): string {
 
 const TIER_LABELS: Record<string, string> = { good: "Good", better: "Better", best: "Best" };
 
-/** The states that never carry a document — a plain "not available" message, mobile-first single column (src/app/share/[token]/layout.tsx). */
-type UnavailableState = Extract<ShareState, "not_found" | "expired" | "superseded" | "declined">;
+/** The states that never carry a document — a plain "not available" message, mobile-first single column (src/app/share/[token]/layout.tsx). `expired` gets its OWN view (below) — T090's "request a fresh link" affordance. */
+type UnavailableState = Extract<ShareState, "not_found" | "superseded" | "declined">;
 
 /**
  * Homeowner share-link landing (T040/T042/T046 — completes the T021 stub;
- * T046 is the real interactive surface). `resolveShareToken` returns a
- * discriminated state so this page renders distinct, honest copy/behavior
- * for every shape a homeowner might hit, per data-model.md's proposal
- * status machine collapsed to the share-surface ladder:
- *   - `not_found` / `expired` / `superseded` / `declined`: terminal,
- *     read-nothing views (closes the Group I deferred minor — `declined`
- *     used to fall through to the generic "active" branch and render as if
- *     still actionable).
+ * T046 is the real interactive surface; T048/T049 add OTP + signing; T090
+ * adds the expired-link "request a fresh link" flow). `resolveShareToken`
+ * returns a discriminated state so this page renders distinct, honest
+ * copy/behavior for every shape a homeowner might hit, per data-model.md's
+ * proposal status machine collapsed to the share-surface ladder:
+ *   - `not_found` / `superseded` / `declined`: terminal, read-nothing views
+ *     (closes the Group I deferred minor — `declined` used to fall through
+ *     to the generic "active" branch and render as if still actionable).
+ *   - `expired`: terminal, but with a working "request a fresh link"
+ *     action (T090, src/app/share/[token]/expired.tsx).
  *   - `signed` / `paid`: terminal but INFORMATIVE — the homeowner can still
- *     see what they signed/paid, just with no further actions (OTP/sign/pay
- *     CTAs land in T048/T049/T051, out of this task's scope).
+ *     see what they signed/paid, just with no further actions.
  *   - `active` (proposal.status sent|viewed|option_selected): the real
  *     interactive surface — option cards with a working "select" button
- *     (T047) and a question form (T047). `recordView: true` here is what
- *     logs the deduped `viewed` proposal_event — the ONLY call site in the
- *     app that passes it (see share.ts's docstring on why route handlers
- *     never do).
+ *     (T047), a question form (T047), and — once an option is selected —
+ *     the OTP + sign panel (T048/T049, src/app/share/[token]/sign-panel.tsx).
+ *     `recordView: true` here is what logs the deduped `viewed`
+ *     proposal_event — the ONLY call site in the app that passes it (see
+ *     share.ts's docstring on why route handlers never do).
  */
 export default async function SharePage({ params }: SharePageProps) {
   const { token } = await params;
   const resolved = await resolveShareToken(token, undefined, { recordView: true });
 
-  if (
-    resolved.state === "not_found" ||
-    resolved.state === "expired" ||
-    resolved.state === "superseded" ||
-    resolved.state === "declined"
-  ) {
+  if (resolved.state === "not_found" || resolved.state === "superseded" || resolved.state === "declined") {
     return <UnavailableView state={resolved.state} />;
+  }
+
+  if (resolved.state === "expired") {
+    return <ExpiredView token={token} />;
   }
 
   if (resolved.state === "signed") {
@@ -83,16 +86,12 @@ function UnavailableView({ state }: { state: UnavailableState }) {
 }
 
 function unavailableHeading(state: UnavailableState): string {
-  if (state === "expired") return "This link has expired";
   if (state === "superseded") return "This proposal has been updated";
   if (state === "declined") return "This proposal was declined";
   return "This link is not available";
 }
 
 function unavailableCopy(state: UnavailableState): string {
-  if (state === "expired") {
-    return "This proposal's review window has closed. Contact your contractor for a fresh link.";
-  }
   if (state === "superseded") {
     return "Your contractor sent an updated version of this proposal. Check your messages for the newest link, or contact your contractor.";
   }
@@ -157,6 +156,8 @@ function ProposalView({
         <h2 className="text-sm font-medium">Terms</h2>
         <p className="whitespace-pre-wrap text-xs text-foreground/70">{document.termsSnapshot}</p>
       </section>
+
+      {interactive && document.status === "option_selected" && <SignPanel token={token} />}
 
       {interactive && (
         <section className="flex flex-col gap-2 rounded-default border border-muted p-4">

@@ -25,40 +25,13 @@ import { inngest } from "@/jobs/client";
 import { WEBHOOK_EVENTS } from "@/jobs/events";
 import { env } from "@/lib/env";
 import { captureError } from "@/lib/observability";
-import { deriveSignWebhookEventId, verifySignSignature } from "@/integrations/webhook-verify";
+import {
+  deriveSignWebhookEventId,
+  extractSignEventFields,
+  verifySignSignature,
+  type SignEventFields,
+} from "@/integrations/webhook-verify";
 import { ingestWebhookEvent, markWebhookEventEnqueued } from "@/modules/webhooks";
-
-interface SignEventFields {
-  eventHash: string | null;
-  eventTime: string | null;
-  eventType: string | null;
-  /** `signature_request.signature_request_id` — see `deriveSignWebhookEventId`'s docstring for why this is folded into the dedupe key. */
-  signatureRequestId: string | null;
-}
-
-/** Extracts the fields the real verification scheme (+ dedupe key, see below) needs, tolerating either a numeric or string `event_time` (Dropbox Sign documents it as a string; being lenient here costs nothing and avoids a spurious verification failure over a JSON-number payload). */
-function extractSignEventFields(payload: unknown): SignEventFields {
-  const candidate = (payload as { event?: { event_hash?: unknown; event_time?: unknown; event_type?: unknown } })
-    .event;
-  const eventHash = typeof candidate?.event_hash === "string" ? candidate.event_hash : null;
-  const eventTime =
-    typeof candidate?.event_time === "string"
-      ? candidate.event_time
-      : typeof candidate?.event_time === "number"
-        ? String(candidate.event_time)
-        : null;
-  const eventType = typeof candidate?.event_type === "string" ? candidate.event_type : null;
-
-  const signatureRequestCandidate = (
-    payload as { signature_request?: { signature_request_id?: unknown } }
-  ).signature_request;
-  const signatureRequestId =
-    typeof signatureRequestCandidate?.signature_request_id === "string"
-      ? signatureRequestCandidate.signature_request_id
-      : null;
-
-  return { eventHash, eventTime, eventType, signatureRequestId };
-}
 
 export async function POST(request: Request): Promise<Response> {
   if (!env.DROPBOX_SIGN_API_KEY) {
