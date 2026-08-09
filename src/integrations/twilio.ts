@@ -1,0 +1,110 @@
+// SERVER-ONLY MODULE: reads TWILIO_AUTH_TOKEN (a secret) via
+// src/lib/env.ts. Under plain Vitest/Node the `server-only` specifier is
+// aliased to an empty stub — see vitest.config.ts.
+import "server-only";
+
+import { env, hasIntegration } from "@/lib/env";
+
+/**
+ * Twilio Messages REST wrapper (T060) — fetch-based, no `twilio` SDK
+ * dependency, same convention src/integrations/{stripe,sign,maps}.ts
+ * already establish. PURE transport only: no DB, no consent/quiet-hours
+ * logic (that lives in src/jobs/sms.ts, which is the layer that actually
+ * knows about `lead`/`customer`/`message` rows) — mirrors
+ * src/integrations/stripe.ts's split between "call the provider" and
+ * "decide whether/what to write."
+ *
+ * Every export throws `TwilioUnavailableError` when Twilio isn't
+ * configured (`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` — see
+ * `hasIntegration("twilio")`, src/lib/env.ts) — callers treat that as
+ * "render/route the honest not-configured state," never a crash. TCPA/
+ * A2P-10DLC compliance is a constitutional release blocker (docs/ops/
+ * 10dlc.md): this module NEVER simulates a send when unconfigured.
+ */
+
+const API_BASE = "https://api.twilio.com/2010-04-01";
+const TIMEOUT_MS = 10_000;
+
+export class TwilioUnavailableError extends Error {
+  constructor(message = "Twilio is not configured (TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN absent).") {
+    super(message);
+    this.name = "TwilioUnavailableError";
+  }
+}
+
+function assertConfigured(): void {
+  if (!hasIntegration("twilio")) {
+    throw new TwilioUnavailableError();
+  }
+}
+
+function authHeader(): string {
+  const token = Buffer.from(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`).toString("base64");
+  return `Basic ${token}`;
+}
+
+export interface SendSmsInput {
+  /** E.164 destination number. */
+  to: string;
+  /** The company's own sender number (`company.twilio_number`) — per-company sender, per research.md D6 / docs/ops/10dlc.md ("one platform campaign for the beta with per-company sender numbers"). */
+  from: string;
+  body: string;
+  mediaUrls?: string[];
+}
+
+export interface SendSmsResult {
+  sid: string;
+  status: string;
+}
+
+/** `POST /Messages.json` — a single outbound SMS/MMS. Throws on any non-2xx Twilio response (callers, src/jobs/sms.ts, catch this and record `message.status = "failed"` + `error_code`). */
+export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
+  assertConfigured();
+
+  const body = new URLSearchParams();
+  body.set("To", input.to);
+  body.set("From", input.from);
+  body.set("Body", input.body);
+  for (const url of input.mediaUrls ?? []) {
+    body.append("MediaUrl", url);
+  }
+
+  const response = await fetch(`${API_BASE}/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`, {
+    method: "POST",
+    headers: {
+      Authorization: authHeader(),
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+
+  const payload = (await response.json().catch(() => null)) as
+    | { sid?: string; status?: string; message?: string; code?: number }
+    | null;
+  if (!response.ok) {
+    const message = payload?.message ?? `Twilio responded ${response.status}`;
+    throw new Error(`twilio sendSms: ${message}`);
+  }
+  if (payload === null || typeof payload.sid !== "string") {
+    throw new Error("twilio sendSms: malformed (non-JSON) Twilio response");
+  }
+  return { sid: payload.sid, status: payload.status ?? "queued" };
+}
+
+/**
+ * Carrier-mandated opt-out keywords Twilio itself already auto-handles at
+ * the number/Messaging-Service level (docs/ops/10dlc.md: "Twilio handles
+ * standard STOP automatically ... our flag mirrors it") — this app still
+ * checks a message body against this list to reflect the opt-out on our
+ * OWN `customer.sms_opt_out` for UI/consent-gating purposes (src/jobs/
+ * sms.ts). Matched case-insensitively against the FULL trimmed body (an
+ * exact keyword message, not merely containing the word — matches Twilio's
+ * own carrier-recognized-keyword behavior).
+ */
+export const STOP_KEYWORDS = ["STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"] as const;
+
+export function isStopKeyword(body: string | null | undefined): boolean {
+  if (!body) return false;
+  return (STOP_KEYWORDS as readonly string[]).includes(body.trim().toUpperCase());
+}

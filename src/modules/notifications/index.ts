@@ -73,7 +73,7 @@ async function insertNotification(tx: DatabaseTransaction, params: NotifyParams)
 
 const RESEND_FROM = "Construction OS <notifications@construction-os.app>";
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -82,24 +82,45 @@ function escapeHtml(value: string): string {
     .replace(/'/g, "&#39;");
 }
 
-async function sendNotificationEmail(to: string, params: NotifyParams): Promise<void> {
-  const html = params.href
-    ? `<p>${escapeHtml(params.body)}</p><p><a href="${escapeHtml(params.href)}">View details</a></p>`
-    : `<p>${escapeHtml(params.body)}</p>`;
+export interface SendEmailParams {
+  to: string;
+  subject: string;
+  html: string;
+}
 
+/**
+ * Raw Resend REST call (fetch, no SDK) — the shared primitive `notify`'s
+ * internal `sendNotificationEmail` uses below, and reused directly by
+ * src/jobs/lead-created.ts for the CUSTOMER-facing acknowledgment email
+ * (FR-003: "email acknowledgment when an email is on file") — a genuinely
+ * different recipient/purpose than `notify`'s own staff-facing in-app +
+ * email fan-out, but the SAME transport. Callers are responsible for
+ * gating on `hasIntegration("resend")` first; this throws when Resend
+ * rejects the request (never swallows — callers decide how to handle a
+ * failed send, matching `notify`'s own "caller decides" contract for this
+ * layer).
+ */
+export async function sendEmail(params: SendEmailParams): Promise<void> {
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.RESEND_API_KEY}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ from: RESEND_FROM, to, subject: params.title, html }),
+    body: JSON.stringify({ from: RESEND_FROM, to: params.to, subject: params.subject, html: params.html }),
     signal: AbortSignal.timeout(5000),
   });
 
   if (!response.ok) {
-    throw new Error(`notify: Resend responded ${response.status}`);
+    throw new Error(`sendEmail: Resend responded ${response.status}`);
   }
+}
+
+async function sendNotificationEmail(to: string, params: NotifyParams): Promise<void> {
+  const html = params.href
+    ? `<p>${escapeHtml(params.body)}</p><p><a href="${escapeHtml(params.href)}">View details</a></p>`
+    : `<p>${escapeHtml(params.body)}</p>`;
+  await sendEmail({ to, subject: params.title, html });
 }
 
 /**

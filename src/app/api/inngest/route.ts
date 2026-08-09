@@ -10,9 +10,11 @@ import { estimateDraft } from "@/jobs/estimate-draft";
 import { inngest } from "@/jobs/client";
 import { geocodeProperty } from "@/jobs/geocode";
 import { healthCheck } from "@/jobs/health";
+import { leadCreated } from "@/jobs/lead-created";
 import { paymentsWebhook } from "@/jobs/payments";
 import { proposalExpirySweep, proposalExpiringSoon } from "@/jobs/proposal-expiry";
 import { signingFinalize } from "@/jobs/signing";
+import { smsInboundReceived } from "@/jobs/sms";
 
 export const { GET, POST, PUT } = serve({
   client: inngest,
@@ -24,5 +26,7 @@ export const { GET, POST, PUT } = serve({
     paymentsWebhook,
     proposalExpiringSoon,
     proposalExpirySweep,
+    leadCreated,
+    smsInboundReceived,
   ],
 });
