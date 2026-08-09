@@ -11,6 +11,28 @@ import { defineConfig, devices } from "@playwright/test";
  * See T004 in specs/001-estimate-to-cash/tasks.md. This is baseline
  * scaffolding — the golden workflow spec (lead -> paid deposit) lands with
  * the user-story tasks that implement each step.
+ *
+ * T057 (group-L-brief.md binding decision 7): the golden-path/payment-retry
+ * specs gate themselves on `E2E_DATABASE_URL` + `E2E_ENABLED=true` (see
+ * golden-path.spec.ts's docstring) — but gating the SPEC is not enough on
+ * its own: the `webServer`-spawned Next.js PROCESS itself also needs
+ * `DATABASE_URL` (so office/share pages can actually query real data) and
+ * `DEV_COMPANY_ID`/`DEV_USER_EMAIL` (so `src/lib/auth.ts`'s dev-session path
+ * authenticates every office request as the seeded demo company's owner —
+ * see src/db/seed.ts). Wired here, once, rather than duplicated into every
+ * spec file: `E2E_DATABASE_URL` (a distinct name from the app's own
+ * `DATABASE_URL`, deliberately — running e2e must never accidentally point
+ * at whatever `DATABASE_URL` happens to be set in the shell already) maps
+ * onto the spawned process's `DATABASE_URL`, and `DEV_COMPANY_ID`/
+ * `DEV_USER_EMAIL` pass through unchanged from whoever invokes Playwright
+ * (that value is only known after running `pnpm db:seed` against
+ * `E2E_DATABASE_URL` and reading back the seeded company's id — an
+ * operational step, not something this config can derive on its own).
+ * Every other env var (STRIPE_*, DROPBOX_SIGN_*, ...) also passes through
+ * unchanged via the `...process.env` spread — a fully-configured E2E
+ * environment exercises the real paid-deposit flow; the DB-only baseline
+ * this repo can self-verify exercises the honest pay-unavailable path
+ * instead (see golden-path.spec.ts).
  */
 const PORT = 3000;
 const baseURL = `http://localhost:${PORT}`;
@@ -35,6 +57,12 @@ export default defineConfig({
     url: baseURL,
     reuseExistingServer: !isCI,
     timeout: 120_000,
+    env: {
+      ...process.env,
+      ...(process.env.E2E_DATABASE_URL ? { DATABASE_URL: process.env.E2E_DATABASE_URL } : {}),
+      ...(process.env.DEV_COMPANY_ID ? { DEV_COMPANY_ID: process.env.DEV_COMPANY_ID } : {}),
+      DEV_USER_EMAIL: process.env.DEV_USER_EMAIL ?? "owner@demo.local",
+    },
   },
   projects: [
     {
