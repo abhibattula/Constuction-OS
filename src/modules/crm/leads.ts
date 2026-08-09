@@ -326,6 +326,80 @@ export async function listLeads(session: Session, db?: Database): Promise<LeadLi
   );
 }
 
+/** One board column: the newest `limit` leads in a stage, plus the honest total so the column header/"show more" affordance never lies. */
+export interface LeadsBoardColumn {
+  stage: LeadStage;
+  leads: LeadListItem[];
+  totalCount: number;
+  hasMore: boolean;
+}
+
+export const LEADS_BOARD_DEFAULT_PER_STAGE = 50;
+
+/**
+ * Paginated pipeline board (polish audit C7): the stage filter and LIMIT
+ * are pushed into the QUERY — previously `listLeads` fetched every lead
+ * with no LIMIT and the page bucketed them in JS, so a 2k-lead tenant
+ * shipped ~2000 server-action forms in one RSC payload. One `withCompany`
+ * transaction runs a small indexed query per stage
+ * (`lead_company_stage_created_idx`) plus one grouped count for the column
+ * badges; per-stage `limit` overrides come from the page's "show more"
+ * affordance. FR-021 scoping (`scopedToAssignments`) applies identically
+ * to both the rows and the counts.
+ */
+export async function listLeadsBoard(
+  session: Session,
+  stageLimits: Partial<Record<LeadStage, number>> = {},
+  db?: Database,
+): Promise<LeadsBoardColumn[]> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const countRows = await tx
+        .select({ stage: lead.stage, count: sql<number>`count(*)::int` })
+        .from(lead)
+        .where(and(isNull(lead.deletedAt), scopedToAssignments(session, lead)))
+        .groupBy(lead.stage);
+      const countByStage = new Map(countRows.map((r) => [r.stage, r.count]));
+
+      const columns: LeadsBoardColumn[] = [];
+      for (const stage of LEAD_STAGES) {
+        const limit = Math.max(1, Math.min(stageLimits[stage] ?? LEADS_BOARD_DEFAULT_PER_STAGE, 500));
+        const totalCount = countByStage.get(stage) ?? 0;
+        const leads =
+          totalCount === 0
+            ? []
+            : await tx
+                .select({
+                  id: lead.id,
+                  stage: lead.stage,
+                  source: lead.source,
+                  createdAt: lead.createdAt,
+                  assignedUserId: lead.assignedUserId,
+                  assignedUserName: appUser.name,
+                  customerName: customer.primaryName,
+                  propertyAddressLine1: property.addressLine1,
+                  propertyCity: property.city,
+                  propertyState: property.state,
+                  ackSentAt: lead.ackSentAt,
+                  needsFirstTouchAt: lead.needsFirstTouchAt,
+                  dedupeSuspected: lead.dedupeSuspected,
+                })
+                .from(lead)
+                .innerJoin(customer, eq(customer.id, lead.customerId))
+                .innerJoin(property, eq(property.id, lead.propertyId))
+                .leftJoin(appUser, eq(appUser.id, lead.assignedUserId))
+                .where(and(isNull(lead.deletedAt), eq(lead.stage, stage), scopedToAssignments(session, lead)))
+                .orderBy(desc(lead.createdAt))
+                .limit(limit);
+        columns.push({ stage, leads, totalCount, hasMore: totalCount > leads.length });
+      }
+      return columns;
+    },
+    db,
+  );
+}
+
 export interface LeadDetail {
   id: string;
   stage: LeadStage;

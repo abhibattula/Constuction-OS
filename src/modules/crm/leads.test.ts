@@ -13,7 +13,7 @@ import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, recordVerbalConsent, updateLeadStage } from "./leads";
+import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, listLeadsBoard, recordVerbalConsent, updateLeadStage } from "./leads";
 
 let testDb: TestDb;
 
@@ -280,5 +280,63 @@ describe("recordVerbalConsent (IMPORTANT 8, code review fix round 1)", () => {
 
     const session: Session = { userId: ownerId, companyId, role: "owner_office" };
     await expect(recordVerbalConsent(session, created.leadId, true, testDb.db)).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
+describe("listLeadsBoard (polish audit C7 — stage filter + LIMIT pushed into the query)", () => {
+  it("returns per-stage columns with honest totals and a hasMore flag when capped", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+
+    for (let i = 0; i < 4; i++) {
+      await createLead(
+        companyId,
+        { source: "manual", customer: { primaryName: `Board Lead ${i}`, phone: `+1512555100${i}`, smsConsentBasis: "none" }, property: VALID_PROPERTY },
+        { actorUserId: ownerId },
+        testDb.db,
+      );
+    }
+
+    const columns = await listLeadsBoard(session, { new: 2 }, testDb.db);
+    const newColumn = columns.find((c) => c.stage === "new")!;
+    expect(newColumn.totalCount).toBe(4);
+    expect(newColumn.leads).toHaveLength(2);
+    expect(newColumn.hasMore).toBe(true);
+    // Newest first within the column.
+    expect(newColumn.leads[0]!.createdAt.getTime()).toBeGreaterThanOrEqual(newColumn.leads[1]!.createdAt.getTime());
+
+    // Empty stages come back as empty columns, not missing entries.
+    const wonColumn = columns.find((c) => c.stage === "won")!;
+    expect(wonColumn).toMatchObject({ totalCount: 0, hasMore: false });
+    expect(wonColumn.leads).toEqual([]);
+  });
+
+  it("applies FR-021 scoping to both rows and counts (sales sees only assigned/created leads)", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const salesId = await makeUser(companyId, "sales");
+    const ownerSession: Session = { userId: ownerId, companyId, role: "owner_office" };
+    const salesSession: Session = { userId: salesId, companyId, role: "sales" };
+
+    await createLead(
+      companyId,
+      { source: "manual", customer: { primaryName: "Owner Only", smsConsentBasis: "none" }, property: VALID_PROPERTY },
+      { actorUserId: ownerId },
+      testDb.db,
+    );
+    await createLead(
+      companyId,
+      { source: "manual", customer: { primaryName: "Sales Created", smsConsentBasis: "none" }, property: VALID_PROPERTY },
+      { actorUserId: salesId },
+      testDb.db,
+    );
+
+    const ownerNew = (await listLeadsBoard(ownerSession, {}, testDb.db)).find((c) => c.stage === "new")!;
+    expect(ownerNew.totalCount).toBe(2);
+
+    const salesNew = (await listLeadsBoard(salesSession, {}, testDb.db)).find((c) => c.stage === "new")!;
+    expect(salesNew.totalCount).toBe(1);
+    expect(salesNew.leads.map((l) => l.customerName)).toEqual(["Sales Created"]);
   });
 });
