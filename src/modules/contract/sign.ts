@@ -133,11 +133,6 @@ async function ensureContract(
       );
     }
 
-    const [existing] = await tx.select().from(contract).where(eq(contract.proposalId, proposalRow.id)).limit(1);
-    if (existing) {
-      return { proposalRow, contractRow: existing, grant };
-    }
-
     const [selectedOption] = await tx
       .select()
       .from(proposalOption)
@@ -165,6 +160,58 @@ async function ensureContract(
       depositValue: companyRow.depositValue,
       contractPriceCents: selectedOption.totalPriceCents,
     });
+
+    const [existing] = await tx.select().from(contract).where(eq(contract.proposalId, proposalRow.id)).limit(1);
+    if (existing) {
+      // Polish audit C4: an existing contract row was previously returned
+      // UNCHANGED, freezing tier/price/deposit/document-hash at
+      // first-contract-creation — so a homeowner who re-picked a different
+      // Good/Better/Best tier (selectOption now refuses once a contract
+      // exists, but the pre-refusal race and pre-fix rows remain) would
+      // sign a document bound to the OLD tier's price and be charged the
+      // OLD deposit. The contract is still mutable pre-signature (migration
+      // 0018 locks it only once a signature_record exists — the trigger is
+      // the DB-level backstop if a signature landed concurrently), so on
+      // mismatch: re-bind to the CURRENTLY selected option and audit the
+      // previous values.
+      if (existing.selectedOptionTier !== selectedOption.tier || existing.contractPriceCents !== selectedOption.totalPriceCents) {
+        const document = await assembleProposalDocument(tx, proposalRow);
+        const documentHash = createHash("sha256").update(JSON.stringify(document)).digest("hex");
+        const [updated] = await tx
+          .update(contract)
+          .set({
+            selectedOptionTier: selectedOption.tier,
+            contractPriceCents: selectedOption.totalPriceCents,
+            depositDueCents,
+            pendingDocumentHash: documentHash,
+            pendingVerificationMode: grant.mode,
+          })
+          .where(eq(contract.id, existing.id))
+          .returning();
+
+        await writeAudit(tx, {
+          companyId: proposalRow.companyId,
+          entityType: "contract",
+          entityId: existing.id,
+          action: "repriced",
+          previousValue: {
+            selectedOptionTier: existing.selectedOptionTier,
+            contractPriceCents: existing.contractPriceCents,
+            depositDueCents: existing.depositDueCents,
+            pendingDocumentHash: existing.pendingDocumentHash,
+          },
+          newValue: {
+            selectedOptionTier: selectedOption.tier,
+            contractPriceCents: selectedOption.totalPriceCents,
+            depositDueCents,
+            pendingDocumentHash: documentHash,
+          },
+        });
+
+        return { proposalRow, contractRow: updated!, grant };
+      }
+      return { proposalRow, contractRow: existing, grant };
+    }
 
     const document = await assembleProposalDocument(tx, proposalRow);
     const documentHash = createHash("sha256").update(JSON.stringify(document)).digest("hex");

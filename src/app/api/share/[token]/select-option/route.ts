@@ -28,6 +28,8 @@ function statusForCode(code: ShareActionError["code"]): number {
       return 429;
     case "invalid_message":
       return 400;
+    case "signing_started":
+      return 409;
   }
 }
 

@@ -25,6 +25,8 @@ function statusForCode(code: ShareActionError["code"]): number {
       return 400;
     case "rate_limited":
       return 429;
+    case "signing_started":
+      return 409;
   }
 }
 

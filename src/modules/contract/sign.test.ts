@@ -421,3 +421,88 @@ describe("SignDomainError shape", () => {
     expect((thrown as SignDomainError).code).toBe("not_found");
   });
 });
+
+describe("tier re-pick vs existing contract (polish audit C4)", () => {
+  /** Two-tier proposal so a re-pick has somewhere to go. */
+  async function makeTwoOptionProposal(companyId: string): Promise<{ shareToken: string; proposalId: string }> {
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    const { estimateId, lineIds } = await withCompany(
+      companyId,
+      async (tx) => {
+        const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Repick Customer", phone: "+15551230001" }).returning({ id: customer.id });
+        const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "2 Repick Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
+        const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
+        const [lineA] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Base", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+        const [lineB] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 2, description: "Upgrade", quantity: 1, unit: "ea", unitCostCents: 50_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+        return { estimateId: est!.id, lineIds: [lineA!.id, lineB!.id] as const };
+      },
+      testDb.db,
+    );
+    const created = await createProposal(
+      session,
+      estimateId,
+      {
+        options: [
+          { tier: "good", title: "Good", includedLineIds: [lineIds[0]], upgradeLineIds: [] },
+          { tier: "better", title: "Better", includedLineIds: [lineIds[0], lineIds[1]], upgradeLineIds: [] },
+        ],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    await approveAndSend(session, created.id, testDb.db);
+    await selectOption(created.shareToken, { tier: "good" }, testDb.db);
+    return { shareToken: created.shareToken, proposalId: created.id };
+  }
+
+  it("selectOption is refused once a contract exists (signing has started)", async () => {
+    const companyId = await makeCompany();
+    const { shareToken } = await makeTwoOptionProposal(companyId);
+    const grant = await getSigningGrantCookie(shareToken);
+    // First POST /sign creates the contract (native fallback, awaiting capture).
+    const started = await startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db);
+    expect(started).toMatchObject({ provider: "native", awaitingCapture: true });
+
+    await expect(selectOption(shareToken, { tier: "better" }, testDb.db)).rejects.toMatchObject({ code: "signing_started" });
+  });
+
+  it("ensureContract re-binds a stale contract to the CURRENTLY selected tier/price and audits the previous values", async () => {
+    const companyId = await makeCompany(); // 10% deposit
+    const { shareToken, proposalId } = await makeTwoOptionProposal(companyId);
+    const grant = await getSigningGrantCookie(shareToken);
+    await startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db);
+
+    const [before] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.proposalId, proposalId)), testDb.db);
+    expect(before).toMatchObject({ selectedOptionTier: "good", contractPriceCents: 100_000, depositDueCents: 10_000 });
+
+    // Simulate the pre-refusal race / a pre-fix row: flip the selected
+    // option to "better" directly (selectOption itself now refuses).
+    await withoutTenant(async (tx) => {
+      const { proposalOption } = await import("@/db/schema/proposal");
+      const { and } = await import("drizzle-orm");
+      await tx.update(proposalOption).set({ selected: false }).where(eq(proposalOption.proposalId, proposalId));
+      await tx
+        .update(proposalOption)
+        .set({ selected: true })
+        .where(and(eq(proposalOption.proposalId, proposalId), eq(proposalOption.tier, "better")));
+    }, testDb.db);
+
+    // Next signing POST must re-bind the contract, not sign the stale one.
+    const outcome = await startOrFinalizeSigning(
+      { token: shareToken, signingGrantCookie: grant, nativeCapture: { signerName: "Homer Owner", consent: true } },
+      testDb.db,
+    );
+    expect(outcome).toMatchObject({ provider: "native", signed: true });
+
+    const [after] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.proposalId, proposalId)), testDb.db);
+    expect(after).toMatchObject({ selectedOptionTier: "better", contractPriceCents: 150_000, depositDueCents: 15_000 });
+    expect(after!.pendingDocumentHash).not.toBe(before!.pendingDocumentHash);
+
+    const { auditLog } = await import("@/db/schema/audit");
+    const audits = await withCompany(companyId, (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, after!.id)), testDb.db);
+    const reprice = audits.find((a) => a.action === "repriced");
+    expect(reprice).toBeDefined();
+    expect(reprice!.previousValue).toMatchObject({ selectedOptionTier: "good", contractPriceCents: 100_000, depositDueCents: 10_000 });
+    expect(reprice!.newValue).toMatchObject({ selectedOptionTier: "better", contractPriceCents: 150_000, depositDueCents: 15_000 });
+  });
+});

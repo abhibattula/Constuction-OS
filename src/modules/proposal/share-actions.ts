@@ -7,6 +7,7 @@ import { and, eq, gte, inArray } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withoutTenant } from "@/db/tenancy";
+import { contract } from "@/db/schema/contract";
 import { estimate } from "@/db/schema/estimate";
 import { lead } from "@/db/schema/lead";
 import { conversation, message } from "@/db/schema/messaging";
@@ -37,7 +38,7 @@ import { resolveShareTokenRow, type ShareState, type ShareTokenRow } from "./sha
 export class ShareActionError extends Error {
   constructor(
     message: string,
-    readonly code: "not_found" | "terminal" | "invalid_option" | "invalid_message" | "rate_limited",
+    readonly code: "not_found" | "terminal" | "invalid_option" | "invalid_message" | "rate_limited" | "signing_started",
     /** Present only for `code: "terminal"` — which terminal state refused the mutation. */
     readonly state?: ShareState,
   ) {
@@ -153,6 +154,21 @@ export async function selectOption(token: string, input: SelectOptionInput, db?:
     const resolved = await resolveShareTokenRow(tx, token);
     const row = requireActiveRow(resolved);
     await assertNotRateLimited(tx, row.id);
+
+    // Polish audit C4: once signing has started (a `contract` row exists —
+    // created by POST /sign with tier/price/deposit/document-hash bound to
+    // the tier selected at that moment), a re-pick would let the live
+    // options drift from the contract the homeowner is about to sign.
+    // ensureContract also self-heals a mismatch (the race window between
+    // this check and contract creation), but the primary rule is simply:
+    // no tier changes after signing begins.
+    const [existingContract] = await tx.select({ id: contract.id }).from(contract).where(eq(contract.proposalId, row.id)).limit(1);
+    if (existingContract) {
+      throw new ShareActionError(
+        "Signing has already started for this proposal — the selected option can no longer be changed.",
+        "signing_started",
+      );
+    }
 
     const options = await tx
       .select({ id: proposalOption.id, tier: proposalOption.tier })
