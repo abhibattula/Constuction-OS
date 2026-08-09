@@ -394,7 +394,8 @@ export interface ImportApplyAuditSummary {
   appliedCount: number;
   unmatchedCount: number;
   rowCount: number;
-  issues: { rowIndex: number; reason: string }[];
+  /** `applied: true` entries are notes on rows that DID apply (e.g. a possible customer duplicate, or a markup that couldn't be parsed) — never a skip reason. See `ApplyRowIssue`. */
+  issues: { rowIndex: number; reason: string; applied?: boolean }[];
 }
 
 /**
@@ -430,11 +431,34 @@ export async function listImportBatches(session: Session, type: ImportBatchType,
   );
 }
 
-async function markImportBatchFailed(session: Session, batchId: string, message: string, db?: Database): Promise<void> {
-  await withCompany(
+/**
+ * Marks a batch `failed`. `expectedStatus`, when given, guards the UPDATE
+ * with `WHERE status = expectedStatus` and reports (via the return value)
+ * whether it actually applied — used by `runMapping` (code review fix
+ * round 1, IMPORTANT 3) so a late/duplicate delivery that loses the race
+ * against a batch the human has already moved past `uploaded` cannot
+ * stomp its status/error. Omitted (the `applyImportBatch` catch path)
+ * preserves the original unconditional-update behavior, since that call
+ * site has already validated `status === "review"` immediately before the
+ * apply run started and isn't guarding against the same race.
+ */
+async function markImportBatchFailed(
+  session: Session,
+  batchId: string,
+  message: string,
+  db?: Database,
+  expectedStatus?: ImportBatchStatus,
+): Promise<boolean> {
+  return withCompany(
     session.companyId,
     async (tx) => {
-      await tx.update(importBatch).set({ status: "failed", error: message }).where(eq(importBatch.id, batchId));
+      const whereClause = expectedStatus
+        ? and(eq(importBatch.id, batchId), eq(importBatch.status, expectedStatus))
+        : eq(importBatch.id, batchId);
+      const updated = await tx.update(importBatch).set({ status: "failed", error: message }).where(whereClause).returning({ id: importBatch.id });
+      if (updated.length === 0) {
+        return false;
+      }
       await writeAudit(tx, {
         companyId: session.companyId,
         entityType: "import_batch",
@@ -443,6 +467,7 @@ async function markImportBatchFailed(session: Session, batchId: string, message:
         actorUserId: session.userId,
         newValue: { error: message },
       });
+      return true;
     },
     db,
   );
@@ -460,7 +485,7 @@ export interface RunMappingParams {
 }
 
 export interface RunMappingResult {
-  status: "mapping" | "failed";
+  status: "mapping" | "failed" | "skipped";
   error?: string;
 }
 
@@ -473,11 +498,30 @@ export interface RunMappingResult {
  * persisting parsed rows in Postgres — the file is the single source of
  * truth throughout the batch's lifecycle, so every stage (`confirmMapping`,
  * `applyImportBatch`) independently re-derives from it.
+ *
+ * STATUS-GUARDED (code review fix round 1, IMPORTANT 3): this function
+ * ONLY ever transitions a batch OUT of `uploaded`. Inngest's at-least-once
+ * delivery means `import/batch.uploaded` can legitimately arrive more than
+ * once for the same batch (a retry after a lost ack, redelivery, ...) — a
+ * SECOND `runMapping` run for a batch a human has ALREADY confirmed a
+ * mapping for (now `review`, or even `applied`) must never silently knock
+ * it back to `mapping` and overwrite that human-confirmed mapping with a
+ * freshly-recomputed heuristic/AI one. The check at the top handles the
+ * common case (the batch has moved on by the time this runs); the FINAL
+ * write is additionally a guarded `UPDATE ... WHERE status = 'uploaded'`
+ * (checking the affected row count) so an even narrower race — two
+ * `runMapping` invocations both passing the top-of-function check before
+ * either writes — still can't produce two conflicting writes. Either guard
+ * losing resolves to `{status: "skipped"}`, never an error and never a
+ * silent no-op that pretends to have succeeded.
  */
 export async function runMapping(params: RunMappingParams): Promise<RunMappingResult> {
   const { session, batchId, targetFields, fetchText = getObjectText, db } = params;
 
   const batch = await withCompany(session.companyId, (tx) => requireImportBatch(tx, batchId), db);
+  if (batch.status !== "uploaded") {
+    return { status: "skipped" };
+  }
 
   let text: string;
   try {
@@ -485,22 +529,22 @@ export async function runMapping(params: RunMappingParams): Promise<RunMappingRe
   } catch (error) {
     captureError(error, { batchId, stage: "import-mapping-fetch" });
     const message = "Could not read the uploaded file from storage.";
-    await markImportBatchFailed(session, batchId, message, db);
-    return { status: "failed", error: message };
+    const applied = await markImportBatchFailed(session, batchId, message, db, "uploaded");
+    return applied ? { status: "failed", error: message } : { status: "skipped" };
   }
 
   if (looksLikeZipArchive(text)) {
     const message =
       "This looks like an Excel (.xlsx) or other binary file, not CSV — only CSV import is supported in this release. Export/save as CSV and re-upload.";
-    await markImportBatchFailed(session, batchId, message, db);
-    return { status: "failed", error: message };
+    const applied = await markImportBatchFailed(session, batchId, message, db, "uploaded");
+    return applied ? { status: "failed", error: message } : { status: "skipped" };
   }
 
   const parsed = parseCsv(text);
   if (parsed.headers.length === 0) {
     const message = "This file has no header row — nothing to map.";
-    await markImportBatchFailed(session, batchId, message, db);
-    return { status: "failed", error: message };
+    const applied = await markImportBatchFailed(session, batchId, message, db, "uploaded");
+    return applied ? { status: "failed", error: message } : { status: "skipped" };
   }
 
   const heuristic = matchHeaders(parsed.headers, targetFields);
@@ -533,13 +577,20 @@ export async function runMapping(params: RunMappingParams): Promise<RunMappingRe
     }
   }
 
-  await withCompany(
+  const wrote = await withCompany(
     session.companyId,
     async (tx) => {
-      await tx
+      // Guarded UPDATE + rowcount check (IMPORTANT 3): closes the narrower
+      // race where a SECOND runMapping call for this batch passed the
+      // top-of-function status check before this one's write landed.
+      const updated = await tx
         .update(importBatch)
         .set({ status: "mapping", rowCount: parsed.rows.length, mapping: mappingRecord })
-        .where(eq(importBatch.id, batchId));
+        .where(and(eq(importBatch.id, batchId), eq(importBatch.status, "uploaded")))
+        .returning({ id: importBatch.id });
+      if (updated.length === 0) {
+        return false;
+      }
       await writeAudit(tx, {
         companyId: session.companyId,
         entityType: "import_batch",
@@ -547,11 +598,12 @@ export async function runMapping(params: RunMappingParams): Promise<RunMappingRe
         action: "mapping_proposed",
         newValue: mappingRecord,
       });
+      return true;
     },
     db,
   );
 
-  return { status: "mapping" };
+  return wrote ? { status: "mapping" } : { status: "skipped" };
 }
 
 // --- Step 2: human confirms the mapping (mapping -> review) ----------------
@@ -628,7 +680,17 @@ export const IMPORT_APPLY_CHUNK_SIZE = 500;
 
 export type RowRecord = Record<string, string>;
 
-export type ApplyRowOutcome = { ok: true } | { ok: false; reason: string };
+/**
+ * `ok: true` optionally carries `note` (code review fix round 1, IMPORTANT
+ * 7b): a row can APPLY successfully and still be worth flagging for human
+ * attention — e.g. a customer import row that matches an existing
+ * customer's dedupe fingerprint (a live suggestion, not silently merged —
+ * see src/modules/import/customers.ts) is still inserted as its own row,
+ * but the batch's issues list should say so, not stay silent about it. A
+ * `note` is NEVER counted toward `unmatchedCount`/`ApplyRowIssue.applied`
+ * distinguishes the two shapes downstream (see `ApplyRowIssue`).
+ */
+export type ApplyRowOutcome = { ok: true; note?: string } | { ok: false; reason: string };
 
 export type ApplyRowFn<TOptions> = (
   tx: DatabaseTransaction,
@@ -641,6 +703,8 @@ export type ApplyRowFn<TOptions> = (
 export interface ApplyRowIssue {
   rowIndex: number;
   reason: string;
+  /** `true` when this row DID apply (its `note`, not a skip reason) — never counted toward `unmatchedCount`. Omitted/`false` for an actual skip. */
+  applied?: boolean;
 }
 
 export interface ApplyImportBatchResult {
@@ -719,10 +783,27 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
 
   const issues: ApplyRowIssue[] = [];
   let appliedCount = 0;
+  let unmatchedCount = 0;
 
   try {
     for (let chunkStart = 0; chunkStart < rows.length; chunkStart += IMPORT_APPLY_CHUNK_SIZE) {
       const chunk = rows.slice(chunkStart, chunkStart + IMPORT_APPLY_CHUNK_SIZE);
+      // Accumulate this chunk's outcomes LOCALLY, not into the outer
+      // appliedCount/unmatchedCount/issues — code review fix round 1,
+      // IMPORTANT 2: the outer variables used to be mutated DIRECTLY
+      // inside this callback, so a row that threw partway through a chunk
+      // (rows 1..N-1 already recorded "applied" in memory) left those
+      // in-memory counts standing even though withCompany's transaction
+      // wrapper rolls back the ENTIRE chunk — including those earlier
+      // rows' inserts — the moment any row in it throws. The counts
+      // reported to the caller (and written into the failure message /
+      // apply_failed audit row below) must reflect only chunks that
+      // actually COMMITTED; folding a chunk's results into the outer
+      // counters is therefore deferred until AFTER `withCompany` returns
+      // successfully.
+      const chunkIssues: ApplyRowIssue[] = [];
+      let chunkAppliedCount = 0;
+      let chunkUnmatchedCount = 0;
       await withCompany(
         session.companyId,
         async (tx) => {
@@ -730,14 +811,26 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
             const rowIndex = chunkStart + offset;
             const outcome = await applyRow(tx, session, chunk[offset]!, rowIndex, options);
             if (outcome.ok) {
-              appliedCount += 1;
+              chunkAppliedCount += 1;
+              // A note on an APPLIED row (IMPORTANT 7b, e.g. "possible
+              // duplicate of an existing customer") is recorded for
+              // visibility but never counted as unmatched — the row
+              // genuinely applied.
+              if (outcome.note) {
+                chunkIssues.push({ rowIndex, reason: outcome.note, applied: true });
+              }
             } else {
-              issues.push({ rowIndex, reason: outcome.reason });
+              chunkUnmatchedCount += 1;
+              chunkIssues.push({ rowIndex, reason: outcome.reason });
             }
           }
         },
         db,
       );
+      // Reached only once the chunk's transaction has committed.
+      appliedCount += chunkAppliedCount;
+      unmatchedCount += chunkUnmatchedCount;
+      issues.push(...chunkIssues);
     }
   } catch (error) {
     captureError(error, { batchId, stage: "import-apply" });
@@ -747,7 +840,7 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
       async (tx) => {
         await tx
           .update(importBatch)
-          .set({ status: "failed", error: message, rowCount: rows.length, unmatchedCount: issues.length })
+          .set({ status: "failed", error: message, rowCount: rows.length, unmatchedCount })
           .where(eq(importBatch.id, batchId));
         await writeAudit(tx, {
           companyId: session.companyId,
@@ -755,15 +848,13 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
           entityId: batchId,
           action: "apply_failed",
           actorUserId: session.userId,
-          newValue: { appliedCount, unmatchedCount: issues.length, issues: issues.slice(0, 500) },
+          newValue: { appliedCount, unmatchedCount, issues: issues.slice(0, 500) },
         });
       },
       db,
     );
     throw new ImportDomainError(message, "invalid_status");
   }
-
-  const unmatchedCount = issues.length;
 
   await withCompany(
     session.companyId,
@@ -848,12 +939,56 @@ function normalizePriceBookUnit(raw: string): PriceBookItemUnit | null {
   return PRICE_BOOK_UNIT_ALIASES[trimmed] ?? null;
 }
 
+/**
+ * Strict grammar for a dollar amount cell (code review fix round 1,
+ * IMPORTANT 5): optional leading `$`, then EITHER a plain digit run
+ * (`35`, `1234`) OR a POSITIONALLY-valid comma-thousands-grouped integer
+ * (`1,234`, `12,345,678` — first group 1-3 digits, every subsequent group
+ * EXACTLY 3 digits, so a European decimal-comma amount like `12,34` — 2
+ * digits after the comma — simply does not match), then an optional `.`
+ * followed by EXACTLY 1 or 2 decimal digits. No exponent notation, no
+ * hex, no whitespace inside the number, no sign.
+ */
+const DOLLARS_RE = /^\$?(\d+|\d{1,3}(?:,\d{3})+)(?:\.(\d{1,2}))?$/;
+
+/**
+ * Replaces a naive `Number(cleaned)` float parse (code review fix round 1,
+ * IMPORTANT 5), which silently:
+ *   - accepted `"12,34"` (a EUROPEAN decimal-comma amount) by blindly
+ *     stripping ALL commas before parsing, turning $12.34 into $1,234.00
+ *     — a silent 100x corruption of a plausible real-world CSV value;
+ *   - accepted `"1e3"` (exponential notation) and `"0x10"` (hex) as valid
+ *     JS number literals, neither of which is a sane dollar amount in a
+ *     spreadsheet cell;
+ *   - computed cents via a FLOAT multiply (`value * 100`), which is
+ *     lossy for some decimal inputs in IEEE 754 double precision (e.g.
+ *     `1.005 * 100` is `100.49999999999999`, so `Math.round(...)`
+ *     silently produces `100`, not `101` — an off-by-one-cent bug).
+ *
+ * This version validates the WHOLE string against `DOLLARS_RE` first —
+ * anything that doesn't match (including 3+ decimal places, which this
+ * grammar deliberately never accepts: there is no unambiguous way to
+ * round a sub-cent amount without guessing what the source system meant)
+ * returns `null`, becoming an unmatched-row issue upstream, never a
+ * best-effort guess — then computes cents directly from the STRING's
+ * integer/fractional parts with plain integer arithmetic. There is no
+ * float multiply anywhere in this function, so there is no rounding step
+ * that can get an unambiguous input wrong.
+ */
 function parseDollarsToCents(raw: string): number | null {
-  const cleaned = raw.trim().replace(/[$,]/g, "");
-  if (!cleaned) return null;
-  const value = Number(cleaned);
-  if (!Number.isFinite(value) || value < 0) return null;
-  return Math.round(value * 100);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = DOLLARS_RE.exec(trimmed);
+  if (!match) return null;
+
+  const integerPart = match[1]!.replace(/,/g, "");
+  const fractionalPart = (match[2] ?? "").padEnd(2, "0");
+
+  const dollars = Number.parseInt(integerPart, 10);
+  if (!Number.isSafeInteger(dollars)) return null;
+  const cents = Number.parseInt(fractionalPart, 10);
+
+  return dollars * 100 + cents;
 }
 
 function parsePercentToBps(raw: string): number | null {
@@ -902,7 +1037,16 @@ export async function applyPriceBookImportRow(
     return { ok: false, reason: row.unitCost ? `invalid unit cost "${row.unitCost}"` : "missing unit cost" };
   }
 
+  // A non-blank markup that fails to parse (code review fix round 1,
+  // IMPORTANT 6) still applies — markup is optional and always correctable
+  // by hand later, unlike name/kind/unit/cost — but it must NEVER be
+  // silently dropped: the row's outcome carries a `note` so the batch's
+  // issues list says exactly which rows need a markup double-checked,
+  // consistent with unit/kind's "never silent" discipline even though the
+  // resolution (apply-with-a-note vs. skip) differs.
+  const markupParseFailed = Boolean(row.markup) && parsePercentToBps(row.markup!) === null;
   const defaultMarkupBps = row.markup ? parsePercentToBps(row.markup) : null;
+  const markupNote = markupParseFailed ? `unrecognized markup "${row.markup}" — item saved with no markup` : undefined;
   const sku = row.sku?.trim() || null;
 
   const [existing] = await tx
@@ -933,7 +1077,7 @@ export async function applyPriceBookImportRow(
       previousValue: previous,
       newValue: { kind, unitCostCents, defaultMarkupBps, sku, importUpdated: true },
     });
-    return { ok: true };
+    return markupNote ? { ok: true, note: markupNote } : { ok: true };
   }
 
   const [inserted] = await tx
@@ -961,7 +1105,7 @@ export async function applyPriceBookImportRow(
     actorUserId: session.userId,
     newValue: { kind, name, unit, unitCostCents, defaultMarkupBps, sku, origin: "imported" },
   });
-  return { ok: true };
+  return markupNote ? { ok: true, note: markupNote } : { ok: true };
 }
 
 /** `fetchText` is injectable (tests only — production callers omit it and get the real `getObjectText`/R2 fetch). */

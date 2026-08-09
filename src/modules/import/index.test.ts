@@ -15,6 +15,7 @@ import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import {
+  applyImportBatch,
   applyPriceBookImportBatch,
   confirmPriceBookMapping,
   createImportBatch,
@@ -25,6 +26,7 @@ import {
   parseCsv,
   PRICE_BOOK_IMPORT_FIELDS,
   runPriceBookMapping,
+  type ApplyRowFn,
   type ImportMappingRecord,
   type ImportTargetField,
 } from "./index";
@@ -242,6 +244,46 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
     expect(mapping.fieldMapping.unit).toBe("Unit");
     expect(mapping.source).toBe("heuristic"); // no AI configured (zero env)
   });
+
+  it("code review fix round 1, IMPORTANT 3: is a no-op (never overwrites) when the batch has already moved past 'uploaded' — simulates a late/duplicate Inngest delivery arriving after a human already confirmed the mapping", async () => {
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const originalCsv = "Name,Unit,Cost\nOriginal Row,ea,1\n";
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => originalCsv, db: testDb.db });
+    await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
+
+    const beforeRow = await getImportBatch(session, batchId, testDb.db);
+    expect(beforeRow?.status).toBe("review");
+    const humanConfirmedMapping = beforeRow?.mapping as ImportMappingRecord;
+    expect(humanConfirmedMapping.source).toBe("human");
+
+    // A late/duplicate delivery re-runs mapping against a DIFFERENT file
+    // content (proving it never re-parsed/overwrote — if the guard were
+    // missing, rowCount and mapping.fieldMapping would reflect THIS csv).
+    const staleReplayCsv = "Name,Unit,Cost,SKU\nReplayed Row,ea,2,SKU-X\nSecond Row,ea,3,SKU-Y\n";
+    const result = await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => staleReplayCsv, db: testDb.db });
+    expect(result.status).toBe("skipped");
+
+    const afterRow = await getImportBatch(session, batchId, testDb.db);
+    expect(afterRow?.status).toBe("review"); // unchanged — never knocked back to "mapping"
+    expect(afterRow?.rowCount).toBe(1); // unchanged — never re-parsed from the replay's 2 rows
+    expect(afterRow?.mapping).toEqual(humanConfirmedMapping); // the human's confirmed mapping is untouched
+  });
+
+  it("is also a no-op against an already-'applied' batch", async () => {
+    const { runMapping } = await import("./index");
+    const csv = "Name,Unit,Cost\nApplied Row,ea,1\n";
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
+    await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
+    await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, async () => csv);
+
+    const result = await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name\nOther\n", db: testDb.db });
+    expect(result.status).toBe("skipped");
+
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("applied");
+  });
 });
 
 describe("confirmMapping (mapping -> review)", () => {
@@ -382,6 +424,128 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
     expect(result.issues[0]?.reason).toMatch(/unrecognized kind/);
   });
 
+  describe("parseDollarsToCents (code review fix round 1, IMPORTANT 5: strict string-based parser)", () => {
+    /** RFC-4180-quotes any field containing a comma/quote — the cost values under test here (e.g. "1,234.56") are NOT safe to splice unescaped into a hand-built CSV row, since an unquoted comma is a field separator. */
+    function csvField(value: string): string {
+      return /[,"\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+    }
+
+    async function applyOneCostRow(cost: string, itemName: string): Promise<Awaited<ReturnType<typeof applyPriceBookImportBatch>>> {
+      const csv = `Name,Unit,Cost\n${csvField(itemName)},ea,${csvField(cost)}\n`;
+      const { batchId, fetchText } = await makeReviewBatch(csv);
+      return applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    }
+
+    it("parses a plain amount", async () => {
+      const result = await applyOneCostRow("35.00", "Cost Test Plain");
+      expect(result.appliedCount).toBe(1);
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Cost Test Plain")), testDb.db);
+      expect(item?.unitCostCents).toBe(3500);
+    });
+
+    it("parses a correctly comma-grouped thousands amount", async () => {
+      const result = await applyOneCostRow("1,234.56", "Cost Test Thousands");
+      expect(result.appliedCount).toBe(1);
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Cost Test Thousands")), testDb.db);
+      expect(item?.unitCostCents).toBe(123456);
+    });
+
+    it("parses a leading $ amount", async () => {
+      const result = await applyOneCostRow("$42.50", "Cost Test Dollar Sign");
+      expect(result.appliedCount).toBe(1);
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Cost Test Dollar Sign")), testDb.db);
+      expect(item?.unitCostCents).toBe(4250);
+    });
+
+    it("REJECTS a European decimal-comma amount ('12,34') instead of silently multiplying by 100x", async () => {
+      const result = await applyOneCostRow("12,34", "Cost Test Euro");
+      expect(result.appliedCount).toBe(0);
+      expect(result.unmatchedCount).toBe(1);
+      expect(result.issues[0]?.reason).toMatch(/invalid unit cost/);
+    });
+
+    it("REJECTS exponential notation ('1e3')", async () => {
+      const result = await applyOneCostRow("1e3", "Cost Test Exponent");
+      expect(result.unmatchedCount).toBe(1);
+      expect(result.issues[0]?.reason).toMatch(/invalid unit cost/);
+    });
+
+    it("REJECTS hex notation ('0x10')", async () => {
+      const result = await applyOneCostRow("0x10", "Cost Test Hex");
+      expect(result.unmatchedCount).toBe(1);
+      expect(result.issues[0]?.reason).toMatch(/invalid unit cost/);
+    });
+
+    it("REJECTS an incorrectly-grouped thousands separator ('1,23')", async () => {
+      const result = await applyOneCostRow("1,23", "Cost Test Bad Grouping");
+      expect(result.unmatchedCount).toBe(1);
+    });
+
+    it("REJECTS 3+ decimal places rather than rounding ambiguously ('1.005')", async () => {
+      const result = await applyOneCostRow("1.005", "Cost Test Three Decimals");
+      expect(result.unmatchedCount).toBe(1);
+      expect(result.issues[0]?.reason).toMatch(/invalid unit cost/);
+    });
+
+    it("parses exactly 2 decimal places with exact integer arithmetic (no float rounding artifact)", async () => {
+      const result = await applyOneCostRow("1.99", "Cost Test Two Decimals");
+      expect(result.appliedCount).toBe(1);
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Cost Test Two Decimals")), testDb.db);
+      expect(item?.unitCostCents).toBe(199);
+    });
+
+    it("REJECTS a negative amount", async () => {
+      const result = await applyOneCostRow("-5.00", "Cost Test Negative");
+      expect(result.unmatchedCount).toBe(1);
+    });
+  });
+
+  describe("markup parsing (code review fix round 1, IMPORTANT 6)", () => {
+    it("a non-blank, unparseable markup still APPLIES the row (name/unit/cost were fine) but records an issue rather than silently discarding it", async () => {
+      const { runMapping } = await import("./index");
+      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+      const csv = "Name,Unit,Cost,Markup\nMarkup Test Item,ea,10,not-a-percent\n";
+      await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
+      await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost", markup: "Markup" }, testDb.db);
+
+      const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, async () => csv);
+      expect(result.appliedCount).toBe(1); // applied, not skipped
+      expect(result.unmatchedCount).toBe(0); // never counted as unmatched — it DID apply
+      expect(result.issues).toHaveLength(1);
+      expect(result.issues[0]?.applied).toBe(true);
+      expect(result.issues[0]?.reason).toMatch(/unrecognized markup/);
+
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Markup Test Item")), testDb.db);
+      expect(item).toBeDefined();
+      expect(item?.defaultMarkupBps).toBeNull();
+
+      const audit = await getLastApplyAudit(session, batchId, testDb.db);
+      expect(audit?.appliedCount).toBe(1);
+      expect(audit?.unmatchedCount).toBe(0);
+    });
+
+    it("a blank markup applies silently with no issue (absence is not a parse failure)", async () => {
+      const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nNo Markup Item,ea,10\n");
+      const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+      expect(result.appliedCount).toBe(1);
+      expect(result.issues).toHaveLength(0);
+    });
+
+    it("a valid markup parses and applies with no issue", async () => {
+      const { runMapping } = await import("./index");
+      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+      const csv = "Name,Unit,Cost,Markup\nGood Markup Item,ea,10,15\n";
+      await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
+      await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost", markup: "Markup" }, testDb.db);
+      const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, async () => csv);
+      expect(result.appliedCount).toBe(1);
+      expect(result.issues).toHaveLength(0);
+
+      const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Good Markup Item")), testDb.db);
+      expect(item?.defaultMarkupBps).toBe(1500);
+    });
+  });
+
   it("duplicate names default to 'skip'", async () => {
     const csv = "Name,Unit,Cost\nDup Shingle,ea,10\nDup Shingle,ea,20\n";
     const { batchId, fetchText } = await makeReviewBatch(csv);
@@ -415,6 +579,57 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
     await expect(
       applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText),
     ).rejects.toThrow(/must be in "review" status/);
+  });
+
+  it("code review fix round 1, IMPORTANT 2: a mid-chunk failure reports the TRUE (committed-only) applied count — earlier rows in the SAME chunk that were mutated in-memory before the throw must not be counted, since the whole chunk's transaction rolled back with them", async () => {
+    const csv = "Name,Unit,Cost\nRow One,ea,1\nRow Two BOOM,ea,2\nRow Three,ea,3\n";
+    const { runMapping } = await import("./index");
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const fetchText = async () => csv;
+    await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText, db: testDb.db });
+    await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
+
+    // All 3 rows land in ONE chunk (well under IMPORT_APPLY_CHUNK_SIZE=500).
+    // Row 0 "applies" (mutates the chunk-local counter) BEFORE row 1 throws
+    // — with the bug, that row-0 increment would have leaked into the
+    // outer appliedCount even though row 1's throw rolls back the WHOLE
+    // chunk transaction, including row 0's own (never-committed) insert.
+    const throwingApplyRow: ApplyRowFn<Record<string, never>> = async (_tx, _session, row) => {
+      if (row.name?.includes("BOOM")) {
+        throw new Error("simulated mid-chunk failure");
+      }
+      return { ok: true };
+    };
+
+    await expect(
+      applyImportBatch({
+        session,
+        batchId,
+        targetFields: PRICE_BOOK_IMPORT_FIELDS,
+        applyRow: throwingApplyRow,
+        options: {},
+        fetchText,
+        db: testDb.db,
+      }),
+    ).rejects.toThrow(/failed partway through \(after 0 row\(s\) applied\)/);
+
+    const row = await getImportBatch(session, batchId, testDb.db);
+    expect(row?.status).toBe("failed");
+    // The bug would have reported 1 here (row 0's in-memory-only "applied"
+    // count) even though row 0's insert was rolled back along with row 1's
+    // throw — zero rows genuinely committed.
+    expect(row?.unmatchedCount).toBe(0);
+
+    const audit = await getLastApplyAudit(session, batchId, testDb.db);
+    expect(audit?.appliedCount).toBe(0);
+
+    // Belt-and-suspenders: row 0 ("Row One") was never actually persisted.
+    const items = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, "Row One")),
+      testDb.db,
+    );
+    expect(items).toHaveLength(0);
   });
 });
 
