@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, boolean, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 
 /** `price_book_item.kind` — what category of line this catalog entry prices. */
@@ -36,6 +36,16 @@ export const priceBookItem = tenantTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    // Functional partial index (polish audit C6 / I12): serves the import
+    // pipeline's per-row duplicate lookup (lower(name) + unit over live
+    // rows) with an index instead of a per-row sequential scan.
+    index("price_book_item_company_lower_name_unit_idx")
+      .on(t.companyId, sql`lower(${t.name})`, t.unit)
+      .where(sql`${t.deletedAt} is null`),
+    index("price_book_item_company_id_idx").on(t.companyId),
     check(
       "price_book_item_kind_check",
       sql`${t.kind} in ('material', 'labor', 'equipment', 'disposal', 'other')`,
@@ -70,17 +80,28 @@ export const assembly = tenantTable(
     jobType: text("job_type", { enum: ASSEMBLY_JOB_TYPES }).notNull(),
     description: text("description"),
   },
-  (t) => [check("assembly_job_type_check", sql`${t.jobType} in ('replacement', 'repair')`)],
+  (t) => [
+    index("assembly_company_id_idx").on(t.companyId),
+    check("assembly_job_type_check", sql`${t.jobType} in ('replacement', 'repair')`),
+  ],
 );
 
-export const assemblyItem = tenantTable("assembly_item", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  assemblyId: uuid("assembly_id")
-    .notNull()
-    .references(() => assembly.id),
-  priceBookItemId: uuid("price_book_item_id")
-    .notNull()
-    .references(() => priceBookItem.id),
-  quantityFormula: text("quantity_formula").notNull(),
-  note: text("note"),
-});
+export const assemblyItem = tenantTable(
+  "assembly_item",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    assemblyId: uuid("assembly_id")
+      .notNull()
+      .references(() => assembly.id),
+    priceBookItemId: uuid("price_book_item_id")
+      .notNull()
+      .references(() => priceBookItem.id),
+    quantityFormula: text("quantity_formula").notNull(),
+    note: text("note"),
+  },
+  (t) => [
+    index("assembly_item_company_id_idx").on(t.companyId),
+    index("assembly_item_assembly_id_idx").on(t.assemblyId),
+    index("assembly_item_price_book_item_id_idx").on(t.priceBookItemId),
+  ],
+);

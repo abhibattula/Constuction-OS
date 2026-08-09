@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, text, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { check, index, integer, text, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { contract } from "./contract";
 import { tenantTable } from "./tenant";
 
@@ -75,6 +75,11 @@ export const payment = tenantTable(
     failureCode: text("failure_code"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("payment_company_id_idx").on(t.companyId),
+    index("payment_contract_status_idx").on(t.contractId, t.status),
     check("payment_kind_check", sql`${t.kind} in ('deposit')`),
     check("payment_method_check", sql`${t.method} in ('card', 'ach')`),
     check(

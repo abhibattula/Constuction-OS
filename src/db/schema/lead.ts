@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, index, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { customer } from "./customer";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
@@ -87,6 +87,15 @@ export const lead = tenantTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("lead_company_deleted_created_idx").on(t.companyId, t.deletedAt, t.createdAt.desc()),
+    index("lead_company_stage_created_idx").on(t.companyId, t.stage, t.createdAt.desc()).where(sql`${t.deletedAt} is null`),
+    index("lead_customer_id_idx").on(t.customerId),
+    index("lead_property_id_idx").on(t.propertyId),
+    index("lead_assigned_user_id_idx").on(t.assignedUserId),
+    index("lead_created_by_idx").on(t.createdBy),
     check(
       "lead_source_check",
       sql`${t.source} in ('manual', 'web_form', 'sms', 'referral', 'other')`,

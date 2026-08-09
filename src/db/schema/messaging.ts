@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, text, uuid } from "drizzle-orm/pg-core";
+import { check, index, text, uuid } from "drizzle-orm/pg-core";
 import { lead } from "./lead";
 import { tenantTable } from "./tenant";
 
@@ -7,12 +7,22 @@ import { tenantTable } from "./tenant";
  * The thread shell for a lead's messages (data-model.md "conversation /
  * message"). One row groups every inbound/outbound message tied to a lead.
  */
-export const conversation = tenantTable("conversation", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  leadId: uuid("lead_id")
-    .notNull()
-    .references(() => lead.id),
-});
+export const conversation = tenantTable(
+  "conversation",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    leadId: uuid("lead_id")
+      .notNull()
+      .references(() => lead.id),
+  },
+  (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("conversation_company_id_idx").on(t.companyId),
+    index("conversation_lead_id_idx").on(t.leadId),
+  ],
+);
 
 /** `message.direction` — inbound (homeowner -> company) or outbound. */
 export const MESSAGE_DIRECTIONS = ["in", "out"] as const;
@@ -73,6 +83,14 @@ export const message = tenantTable(
     kind: text("kind"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("message_company_id_idx").on(t.companyId),
+    index("message_conversation_created_idx").on(t.conversationId, t.createdAt),
+    // Status callbacks resolve by twilio_sid (src/jobs/sms.ts) — a real
+    // query shape, not an FK.
+    index("message_twilio_sid_idx").on(t.twilioSid),
     check("message_direction_check", sql`${t.direction} in ('in', 'out')`),
     check(
       "message_status_check",

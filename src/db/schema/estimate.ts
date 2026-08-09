@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { aiEvent } from "./ai";
 import { lead } from "./lead";
 import { measurementReport } from "./measurement";
@@ -59,6 +59,14 @@ export const estimate = tenantTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("estimate_company_deleted_updated_idx").on(t.companyId, t.deletedAt, t.updatedAt.desc()),
+    index("estimate_property_id_idx").on(t.propertyId),
+    index("estimate_lead_id_idx").on(t.leadId),
+    index("estimate_created_by_idx").on(t.createdBy),
+    index("estimate_measurement_report_id_idx").on(t.measurementReportId),
     check("estimate_job_type_check", sql`${t.jobType} in ('replacement', 'repair')`),
     check("estimate_status_check", sql`${t.status} in ('draft', 'review', 'approved')`),
     check(
@@ -120,6 +128,13 @@ export const estimateLine = tenantTable(
       .references(() => appUser.id),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("estimate_line_company_id_idx").on(t.companyId),
+    index("estimate_line_estimate_id_idx").on(t.estimateId),
+    index("estimate_line_ai_event_id_idx").on(t.aiEventId),
+    index("estimate_line_updated_by_idx").on(t.updatedBy),
     check(
       "estimate_line_confidence_check",
       sql`${t.confidence} is null or ${t.confidence} in ('high', 'medium', 'low')`,

@@ -1,4 +1,4 @@
-import { text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -17,14 +17,24 @@ import { appUser } from "./user";
  * `href` is an optional deep link into the office UI. Bell/inbox UI comes
  * later — this task only ships the write path + `GET /api/notifications`.
  */
-export const notification = tenantTable("notification", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  userId: uuid("user_id")
-    .notNull()
-    .references(() => appUser.id),
-  kind: text("kind").notNull(),
-  title: text("title").notNull(),
-  body: text("body").notNull(),
-  href: text("href"),
-  readAt: timestamp("read_at", { withTimezone: true }),
-});
+export const notification = tenantTable(
+  "notification",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => appUser.id),
+    kind: text("kind").notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    href: text("href"),
+    readAt: timestamp("read_at", { withTimezone: true }),
+  },
+  (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("notification_company_id_idx").on(t.companyId),
+    index("notification_user_created_idx").on(t.userId, t.createdAt.desc()),
+  ],
+);

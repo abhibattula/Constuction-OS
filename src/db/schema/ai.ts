@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
+import { check, index, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
 import { estimate, estimateLine } from "./estimate";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -51,6 +51,11 @@ export const aiEvent = tenantTable(
     tokenUsage: jsonb("token_usage"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("ai_event_company_kind_created_idx").on(t.companyId, t.kind, t.createdAt.desc()),
+    index("ai_event_disposition_by_idx").on(t.dispositionBy),
     check(
       "ai_event_kind_check",
       sql`${t.kind} in ('estimate_draft', 'line_suggest', 'message_draft', 'photo_classify', 'import_mapping')`,
@@ -94,5 +99,10 @@ export const jobActuals = tenantTable(
     source: text("source", { enum: JOB_ACTUALS_SOURCES }).notNull(),
     period: text("period").notNull(),
   },
-  (t) => [check("job_actuals_source_check", sql`${t.source} in ('qbo', 'manual')`)],
+  (t) => [
+    index("job_actuals_company_id_idx").on(t.companyId),
+    index("job_actuals_estimate_id_idx").on(t.estimateId),
+    index("job_actuals_estimate_line_id_idx").on(t.estimateLineId),
+    check("job_actuals_source_check", sql`${t.source} in ('qbo', 'manual')`),
+  ],
 );

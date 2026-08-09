@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, numeric, text, uuid } from "drizzle-orm/pg-core";
+import { index, check, integer, jsonb, numeric, text, uuid } from "drizzle-orm/pg-core";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -60,6 +60,13 @@ export const measurementReport = tenantTable(
     verifiedBy: uuid("verified_by").references(() => appUser.id),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("measurement_report_company_id_idx").on(t.companyId),
+    index("measurement_report_property_id_idx").on(t.propertyId),
+    index("measurement_report_entered_by_idx").on(t.enteredBy),
+    index("measurement_report_verified_by_idx").on(t.verifiedBy),
     check(
       "measurement_report_provenance_check",
       sql`${t.provenance} in ('manual', 'photo_assisted', 'provider')`,

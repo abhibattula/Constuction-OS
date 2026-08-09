@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, integer, jsonb, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
+import { boolean, check, index, integer, jsonb, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { estimate } from "./estimate";
 import { lead } from "./lead";
 import { tenantTable } from "./tenant";
@@ -134,6 +134,14 @@ export const proposal = tenantTable(
     // estimate, enforced by Postgres regardless of transaction interleaving
     // (see the docstring above).
     uniqueIndex("proposal_estimate_id_live_unique").on(t.estimateId).where(sql`${t.status} <> 'superseded'`),
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("proposal_company_id_idx").on(t.companyId),
+    index("proposal_estimate_id_idx").on(t.estimateId),
+    index("proposal_lead_id_idx").on(t.leadId),
+    index("proposal_superseded_by_idx").on(t.supersededBy),
+    index("proposal_approved_by_idx").on(t.approvedBy),
   ],
 );
 
@@ -162,7 +170,11 @@ export const proposalOption = tenantTable(
     totalPriceCents: integer("total_price_cents").notNull(),
     selected: boolean("selected").notNull().default(false),
   },
-  (t) => [check("proposal_option_tier_check", sql`${t.tier} in ('good', 'better', 'best')`)],
+  (t) => [
+    index("proposal_option_company_id_idx").on(t.companyId),
+    index("proposal_option_proposal_id_idx").on(t.proposalId),
+    check("proposal_option_tier_check", sql`${t.tier} in ('good', 'better', 'best')`),
+  ],
 );
 
 /**
@@ -189,6 +201,10 @@ export const proposalEvent = tenantTable(
     metadata: jsonb("metadata"),
   },
   (t) => [
+    // Serves BOTH the share-surface rate limiters and the activity feed
+    // (polish audit C6).
+    index("proposal_event_company_id_idx").on(t.companyId),
+    index("proposal_event_proposal_created_idx").on(t.proposalId, t.createdAt),
     check(
       "proposal_event_type_check",
       sql`${t.type} in ('sent', 'viewed', 'option_selected', 'question_asked', 'otp_requested', 'otp_verified', 'signed', 'sign_failed', 'payment_started', 'payment_succeeded', 'payment_failed', 'expired', 'declined', 'refresh_requested')`,

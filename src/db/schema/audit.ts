@@ -1,4 +1,4 @@
-import { jsonb, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, jsonb, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -33,13 +33,26 @@ import { appUser } from "./user";
  * src/modules/audit/index.ts, called inside the same transaction as the
  * mutation being audited.
  */
-export const auditLog = tenantTable("audit_log", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  entityType: text("entity_type").notNull(),
-  entityId: uuid("entity_id").notNull(),
-  action: text("action").notNull(),
-  actorUserId: uuid("actor_user_id").references(() => appUser.id),
-  previousValue: jsonb("previous_value"),
-  newValue: jsonb("new_value"),
-  at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
-});
+export const auditLog = tenantTable(
+  "audit_log",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    entityType: text("entity_type").notNull(),
+    entityId: uuid("entity_id").notNull(),
+    action: text("action").notNull(),
+    actorUserId: uuid("actor_user_id").references(() => appUser.id),
+    previousValue: jsonb("previous_value"),
+    newValue: jsonb("new_value"),
+    at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    // The highest-volume table in the system: serves the entity timeline
+    // reads AND the audit-count-based rate limiters (public lead form).
+    index("audit_log_company_entity_action_at_idx").on(t.companyId, t.entityType, t.action, t.at.desc()),
+    index("audit_log_entity_id_idx").on(t.entityId),
+    index("audit_log_actor_user_id_idx").on(t.actorUserId),
+  ],
+);

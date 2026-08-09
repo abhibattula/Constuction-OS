@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { check, index, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { proposal } from "./proposal";
 import { tenantTable } from "./tenant";
 
@@ -46,5 +46,12 @@ export const otpChallenge = tenantTable(
     attempts: integer("attempts").notNull().default(0),
     consumedAt: timestamp("consumed_at", { withTimezone: true }),
   },
-  (t) => [check("otp_challenge_mode_check", sql`${t.mode} in ('otp_sms', 'otp_email')`)],
+  (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("otp_challenge_company_id_idx").on(t.companyId),
+    index("otp_challenge_proposal_id_idx").on(t.proposalId),
+    check("otp_challenge_mode_check", sql`${t.mode} in ('otp_sms', 'otp_email')`),
+  ],
 );

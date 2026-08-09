@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
+import { check, index, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -56,6 +56,11 @@ export const importBatch = tenantTable(
     error: text("error"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("import_batch_company_id_idx").on(t.companyId),
+    index("import_batch_created_by_idx").on(t.createdBy),
     check("import_batch_type_check", sql`${t.type} in ('price_book', 'customers', 'history')`),
     check(
       "import_batch_status_check",

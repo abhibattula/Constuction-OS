@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, index, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 
 /** `customer.sms_consent_basis` — how SMS consent was obtained, or `none`. */
@@ -31,6 +31,10 @@ export const customer = tenantTable(
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("customer_company_dedupe_fingerprint_idx").on(t.companyId, t.dedupeFingerprint),
     check(
       "customer_sms_consent_basis_check",
       sql`${t.smsConsentBasis} in ('web_form', 'verbal', 'none')`,

@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { proposal, PROPOSAL_OPTION_TIERS, type ProposalOptionTier } from "./proposal";
 import { tenantTable } from "./tenant";
 
@@ -103,6 +103,11 @@ export const contract = tenantTable(
     pendingDocumentHash: text("pending_document_hash"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("contract_company_id_idx").on(t.companyId),
+    index("contract_proposal_id_idx").on(t.proposalId),
     check("contract_selected_option_tier_check", sql`${t.selectedOptionTier} in ('good', 'better', 'best')`),
     check(
       "contract_pending_verification_mode_check",
@@ -146,6 +151,8 @@ export const signatureRecord = tenantTable(
     documentHash: text("document_hash").notNull(),
   },
   (t) => [
+    index("signature_record_company_id_idx").on(t.companyId),
+    index("signature_record_contract_id_idx").on(t.contractId),
     check(
       "signature_record_verification_mode_check",
       sql`${t.verificationMode} in ('stub', 'otp_sms', 'otp_email')`,

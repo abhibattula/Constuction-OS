@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { check, index, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -63,6 +63,11 @@ export const exportJob = tenantTable(
     error: text("error"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("export_job_company_created_idx").on(t.companyId, t.createdAt.desc()),
+    index("export_job_requested_by_idx").on(t.requestedBy),
     check("export_job_status_check", sql`${t.status} in ('queued', 'building', 'ready', 'failed')`),
     // Partial unique index: at most one live (queued/building) export per
     // company, enforced by Postgres regardless of transaction interleaving

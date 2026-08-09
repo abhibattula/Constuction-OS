@@ -1,4 +1,4 @@
-import { text, uuid } from "drizzle-orm/pg-core";
+import { index, text, uuid } from "drizzle-orm/pg-core";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -17,13 +17,24 @@ import { appUser } from "./user";
  * any future AI extraction must route through the T016 AI gateway with
  * confidence/source on every quantity).
  */
-export const propertyPhoto = tenantTable("property_photo", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  propertyId: uuid("property_id")
-    .notNull()
-    .references(() => property.id),
-  storageKey: text("storage_key").notNull(),
-  uploadedBy: uuid("uploaded_by")
-    .notNull()
-    .references(() => appUser.id),
-});
+export const propertyPhoto = tenantTable(
+  "property_photo",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    propertyId: uuid("property_id")
+      .notNull()
+      .references(() => property.id),
+    storageKey: text("storage_key").notNull(),
+    uploadedBy: uuid("uploaded_by")
+      .notNull()
+      .references(() => appUser.id),
+  },
+  (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("property_photo_company_id_idx").on(t.companyId),
+    index("property_photo_property_id_idx").on(t.propertyId),
+    index("property_photo_uploaded_by_idx").on(t.uploadedBy),
+  ],
+);

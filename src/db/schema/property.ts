@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, doublePrecision, text, uuid } from "drizzle-orm/pg-core";
+import { check, doublePrecision, index, text, uuid } from "drizzle-orm/pg-core";
 import { customer } from "./customer";
 import { tenantTable } from "./tenant";
 
@@ -40,6 +40,11 @@ export const property = tenantTable(
     roofNotes: text("roof_notes"),
   },
   (t) => [
+    // Polish audit C6: btree indexes for the real query shapes + every FK
+    // column (Postgres does not auto-index FK referencing columns) — see
+    // src/db/index-coverage.test.ts for the catalog-derived invariant.
+    index("property_company_id_idx").on(t.companyId),
+    index("property_customer_id_idx").on(t.customerId),
     check(
       "property_geocode_status_check",
       sql`${t.geocodeStatus} in ('ok', 'manual_pin', 'failed')`,
