@@ -9,13 +9,14 @@ import { customer } from "@/db/schema/customer";
 import { property } from "@/db/schema/property";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
-import { computeDedupeFingerprint, normalizePhoneDigits } from "@/modules/crm/dedupe";
+import { computeDedupeFingerprint, findDuplicateCustomers, normalizePhoneDigits } from "@/modules/crm/dedupe";
 import { isPhoneOptedOut } from "@/modules/crm/optout";
 import {
   applyImportBatch,
   confirmMapping,
   runMapping,
   type ApplyImportBatchResult,
+  type ApplyRowOutcome,
   type ImportTargetField,
   type RowRecord,
   type RunMappingResult,
@@ -88,8 +89,19 @@ function hasAllAddressFields(row: RowRecord): boolean {
  * `findDuplicateCustomers`) automatically surfaces any duplicate the moment
  * both rows exist — no separate "import-time merge queue" is needed, and
  * none is built; a duplicate found during a bulk import is therefore never
- * treated as a `false`/skip outcome here, only as a live suggestion a human
- * later reviews in the ordinary CRM merge flow.
+ * treated as a `false`/skip outcome here.
+ *
+ * Instead (code review fix round 1, IMPORTANT 7b), the SAME
+ * `findDuplicateCustomers` query is run right here, right after insert, so
+ * a duplicate found during a bulk import is never silently invisible
+ * either: the row still applies (never blocked/skipped on a mere
+ * duplicate — that's the whole point of "suggestion, not silent merge"),
+ * but the outcome carries a `note` naming the existing customer it
+ * matches, so the batch's issues list surfaces it for a human to review
+ * on the ordinary CRM merge flow — without this, a human reviewing the
+ * import's results would have zero indication that dozens of imported
+ * rows were, in fact, duplicates of already-known customers until they
+ * happened to notice the dedupe-suspected badge somewhere else entirely.
  */
 export async function applyCustomerImportRow(
   tx: DatabaseTransaction,
@@ -97,7 +109,7 @@ export async function applyCustomerImportRow(
   row: RowRecord,
   _rowIndex: number,
   _options: CustomerImportOptions,
-): Promise<{ ok: true } | { ok: false; reason: string }> {
+): Promise<ApplyRowOutcome> {
   const primaryName = row.name?.trim();
   if (!primaryName) {
     return { ok: false, reason: "missing name" };
@@ -140,6 +152,15 @@ export async function applyCustomerImportRow(
     newValue: { primaryName, email, phone, smsConsentBasis: "none", smsOptOut: registryOptedOut },
   });
 
+  let duplicateNote: string | undefined;
+  if (fingerprint) {
+    const duplicates = await findDuplicateCustomers(tx, fingerprint, customerRow.id);
+    if (duplicates.length > 0) {
+      const names = duplicates.map((d) => d.primaryName).join(", ");
+      duplicateNote = `possible duplicate of existing customer ${names} — review on the customer/lead page`;
+    }
+  }
+
   if (hasAllAddressFields(row)) {
     const [propertyRow] = await tx
       .insert(property)
@@ -166,7 +187,7 @@ export async function applyCustomerImportRow(
     });
   }
 
-  return { ok: true };
+  return duplicateNote ? { ok: true, note: duplicateNote } : { ok: true };
 }
 
 /** `fetchText` is injectable (tests only — production callers omit it and get the real `getObjectText`/R2 fetch). */

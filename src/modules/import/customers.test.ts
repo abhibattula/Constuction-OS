@@ -18,7 +18,7 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { findDuplicateCustomers } from "@/modules/crm/dedupe";
 import { recordPhoneOptOut } from "@/modules/crm/optout";
-import { createImportBatch } from "./index";
+import { createImportBatch, getLastApplyAudit } from "./index";
 import {
   applyCustomerImportBatch,
   CUSTOMER_IMPORT_FIELDS,
@@ -140,6 +140,48 @@ describe("applyCustomerImportRow (via applyCustomerImportBatch)", () => {
       testDb.db,
     );
     expect(duplicates.some((d) => d.primaryName === "Dup Person")).toBe(true);
+  });
+
+  it("code review fix round 1, IMPORTANT 7b: a duplicate row STILL applies but surfaces a note in the batch's issues list (never silently invisible), naming the existing customer it matches", async () => {
+    const csv1 = "Name,Phone\nOriginal Customer,512-555-0177\n";
+    const { batchId: b1, fetchText: f1 } = await makeReviewCustomerBatch(csv1);
+    await applyCustomerImportBatch(session, b1, {}, testDb.db, f1);
+
+    const csv2 = "Name,Phone\nDuplicate Import Row,512-555-0177\n";
+    const { batchId: b2, fetchText: f2 } = await makeReviewCustomerBatch(csv2);
+    const result = await applyCustomerImportBatch(session, b2, {}, testDb.db, f2);
+
+    // Applied, not skipped — a duplicate is a suggestion, never a block.
+    expect(result.appliedCount).toBe(1);
+    expect(result.unmatchedCount).toBe(0);
+    // But visibly flagged in the issues list, tagged `applied: true` (never
+    // counted toward unmatchedCount) so the UI can tell "applied with a
+    // note" apart from "skipped".
+    expect(result.issues).toHaveLength(1);
+    expect(result.issues[0]?.applied).toBe(true);
+    expect(result.issues[0]?.reason).toMatch(/possible duplicate of existing customer Original Customer/);
+
+    // Persisted in the batch's apply audit row too, so it survives past the
+    // immediate apply-call return value.
+    const audit = await getLastApplyAudit(session, b2, testDb.db);
+    expect(audit?.appliedCount).toBe(1);
+    expect(audit?.issues[0]?.reason).toMatch(/possible duplicate/);
+
+    // The duplicate customer row genuinely exists (never silently dropped).
+    const rows = await withCompany(
+      session.companyId,
+      (tx) => tx.select({ id: customer.id }).from(customer).where(eq(customer.primaryName, "Duplicate Import Row")),
+      testDb.db,
+    );
+    expect(rows).toHaveLength(1);
+  });
+
+  it("no duplicate note when the row's fingerprint doesn't match anyone", async () => {
+    const csv = "Name,Phone\nUnique Customer,512-555-0166\n";
+    const { batchId, fetchText } = await makeReviewCustomerBatch(csv);
+    const result = await applyCustomerImportBatch(session, batchId, {}, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(1);
+    expect(result.issues).toHaveLength(0);
   });
 
   it("creates a property only when the full address is present", async () => {
