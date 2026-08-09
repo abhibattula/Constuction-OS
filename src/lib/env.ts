@@ -39,6 +39,22 @@ export const envSchema = z.object({
   STRIPE_WEBHOOK_SECRET: z.string().optional(),
   STRIPE_CONNECT_CLIENT_ID: z.string().optional(),
   STRIPE_CONNECT_WEBHOOK_SECRET: z.string().optional(),
+  /**
+   * The Connect platform's own publishable key (`pk_...`) — safe to expose
+   * to the browser (it authorizes nothing by itself), but deliberately NOT
+   * `NEXT_PUBLIC_`-prefixed: same convention CLERK_PUBLISHABLE_KEY already
+   * establishes in this file (src/middleware.ts's docstring) — server code
+   * reads it from here and passes it explicitly as a prop to the client
+   * component that calls `loadStripe` (src/app/share/[token]/pay/pay-panel.tsx),
+   * rather than relying on Next's build-time NEXT_PUBLIC_ inlining.
+   */
+  STRIPE_PUBLISHABLE_KEY: z.string().optional(),
+
+  // --- Wisetack (homeowner financing referral — T054) ----------------------
+  // Referral-only: no API calls carry these; WISETACK_MERCHANT_ID composes a
+  // static prequalification link. Absent -> the financing section never
+  // renders (src/integrations/wisetack.ts).
+  WISETACK_MERCHANT_ID: z.string().optional(),
 
   // --- Twilio (SMS / A2P 10DLC) --------------------------------------------
   TWILIO_ACCOUNT_SID: z.string().optional(),
@@ -147,7 +163,8 @@ export type IntegrationName =
   | "resend"
   | "inngest"
   | "sentry"
-  | "posthog";
+  | "posthog"
+  | "wisetack";
 
 const integrationChecks: Record<IntegrationName, (e: Env) => boolean> = {
   database: (e) => Boolean(e.DATABASE_URL),
@@ -165,6 +182,7 @@ const integrationChecks: Record<IntegrationName, (e: Env) => boolean> = {
   inngest: (e) => Boolean(e.INNGEST_EVENT_KEY && e.INNGEST_SIGNING_KEY),
   sentry: (e) => Boolean(e.SENTRY_DSN),
   posthog: (e) => Boolean(e.POSTHOG_API_KEY),
+  wisetack: (e) => Boolean(e.WISETACK_MERCHANT_ID),
 };
 
 /**

@@ -23,6 +23,12 @@ export default function SettingsIndexPage() {
             <p className="text-foreground/70">Materials, labor, and assemblies used to build estimates.</p>
           </Link>
         </li>
+        <li>
+          <Link href="/settings/payments" className="block p-4 text-sm hover:bg-muted">
+            <span className="font-medium">Payments</span>
+            <p className="text-foreground/70">Connect Stripe to collect signed-contract deposits.</p>
+          </Link>
+        </li>
       </ul>
     </div>
   );

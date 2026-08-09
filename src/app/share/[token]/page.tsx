@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import Link from "next/link";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
 import { ExpiredView } from "./expired";
@@ -58,7 +59,15 @@ export default async function SharePage({ params }: SharePageProps) {
     return (
       <ProposalView token={token} document={resolved.document} interactive={false}>
         <StatusBanner tone="info">
-          Signed — your deposit hasn&apos;t been collected yet. Your contractor will follow up with next steps.
+          <span className="flex flex-col items-center gap-2">
+            Signed — your deposit hasn&apos;t been collected yet.
+            <Link
+              href={`/share/${token}/pay`}
+              className="rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+            >
+              Pay deposit
+            </Link>
+          </span>
         </StatusBanner>
       </ProposalView>
     );

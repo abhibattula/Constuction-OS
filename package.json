@@ -30,6 +30,7 @@
     "@clerk/backend": "^3.16.1",
     "@clerk/nextjs": "^7.7.1",
     "@sentry/nextjs": "^10.69.0",
+    "@stripe/stripe-js": "^9.13.0",
     "drizzle-orm": "^0.45.2",
     "inngest": "^4.18.0",
     "next": "^15.5.23",
