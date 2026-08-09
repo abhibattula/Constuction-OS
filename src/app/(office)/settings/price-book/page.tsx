@@ -75,7 +75,15 @@ export default async function PriceBookPage({ searchParams }: PriceBookPageProps
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">Price book</h1>
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="text-2xl font-semibold">Price book</h1>
+          <a
+            href="/settings/price-book/import"
+            className="text-sm text-accent underline underline-offset-2 hover:no-underline"
+          >
+            Import from CSV
+          </a>
+        </div>
         <p className="max-w-2xl text-sm text-foreground/70">
           Materials, labor, equipment, and disposal costs used to price estimate lines.{" "}
           <strong>Industry baseline</strong> rows are Construction OS&apos;s starter numbers, not your real costs —
