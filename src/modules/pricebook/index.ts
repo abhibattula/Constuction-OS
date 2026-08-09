@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import {
@@ -92,14 +92,27 @@ export async function createPriceBookItem(
   );
 }
 
-/** Non-deleted price book items, newest first. */
+export interface ListPriceBookItemsOptions {
+  /** Page size (polish audit I11 — the settings page previously rendered EVERY item with a full inline edit form). Capped at 500. */
+  limit?: number;
+  offset?: number;
+}
+
+/** Non-deleted price book items. Pass `limit`/`offset` for the paginated settings page; omitted -> full list (domain callers like the AI-draft catalog load genuinely need every row). */
 export async function listPriceBookItems(
   session: Session,
   db?: Database,
+  options: ListPriceBookItemsOptions = {},
 ): Promise<(typeof priceBookItem.$inferSelect)[]> {
   return withCompany(
     session.companyId,
-    (tx) => tx.select().from(priceBookItem).where(isNull(priceBookItem.deletedAt)),
+    (tx) => {
+      const base = tx.select().from(priceBookItem).where(isNull(priceBookItem.deletedAt)).orderBy(priceBookItem.name, priceBookItem.id);
+      if (options.limit === undefined && options.offset === undefined) {
+        return base;
+      }
+      return base.limit(Math.min(options.limit ?? 200, 500)).offset(options.offset ?? 0);
+    },
     db,
   );
 }
@@ -335,6 +348,47 @@ export async function listAssemblyItemsWithPricing(
         note: row.item.note,
         priceBookItem: row.priced,
       }));
+    },
+    db,
+  );
+}
+
+/**
+ * Batched variant (polish audit I11): ONE `withCompany` transaction, ONE
+ * joined query for every requested assembly, grouped in JS — the settings
+ * page previously called `listAssemblyItemsWithPricing` once per assembly,
+ * paying a full transaction setup (BEGIN + set_config + SET LOCAL ROLE +
+ * COMMIT) per call: ~200 round trips at 40 assemblies just to open
+ * Settings > Price book. Every requested id gets an entry (empty array
+ * when the assembly has no live items).
+ */
+export async function listAssemblyItemsWithPricingForAssemblies(
+  session: Session,
+  assemblyIds: string[],
+  db?: Database,
+): Promise<Map<string, AssemblyItemWithPricing[]>> {
+  const grouped = new Map<string, AssemblyItemWithPricing[]>(assemblyIds.map((id) => [id, []]));
+  if (assemblyIds.length === 0) {
+    return grouped;
+  }
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const rows = await tx
+        .select({ item: assemblyItem, priced: priceBookItem })
+        .from(assemblyItem)
+        .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
+        .where(and(inArray(assemblyItem.assemblyId, assemblyIds), isNull(priceBookItem.deletedAt)));
+      for (const row of rows) {
+        grouped.get(row.item.assemblyId)?.push({
+          assemblyItemId: row.item.id,
+          priceBookItemId: row.item.priceBookItemId,
+          quantityFormula: row.item.quantityFormula,
+          note: row.item.note,
+          priceBookItem: row.priced,
+        });
+      }
+      return grouped;
     },
     db,
   );

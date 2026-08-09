@@ -4,7 +4,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -1022,9 +1022,23 @@ function parsePercentToBps(raw: string): number | null {
 export interface PriceBookImportOptions {
   /** Binding decision 3: "duplicate names (existing item, same name+unit) -> update-in-place with audit OR skip per a per-batch toggle (default skip)". */
   duplicateStrategy: "skip" | "update";
+  /**
+   * INTERNAL per-batch duplicate cache (polish audit I12): `lower(name) unit`
+   * -> existing item id. Lazily loaded ONCE per apply run from a single
+   * indexed query, then maintained as rows insert — previously every
+   * imported row ran its own `lower(name) = lower(?)` lookup, a full
+   * sequential scan of a growing table (~12.5M row comparisons on a
+   * 5000-row CSV). `applyPriceBookImportBatch` seeds this with a fresh
+   * object per run; never share one options object across batches.
+   */
+  duplicateCache?: Map<string, string>;
 }
 
 export const DEFAULT_PRICE_BOOK_IMPORT_OPTIONS: PriceBookImportOptions = { duplicateStrategy: "skip" };
+
+function priceBookDuplicateKey(name: string, unit: string): string {
+  return `${name.toLowerCase()} ${unit}`;
+}
 
 /**
  * Row applier for a `price_book` batch (T067/T068). `origin: "imported"`,
@@ -1069,29 +1083,32 @@ export async function applyPriceBookImportRow(
   const markupNote = markupParseFailed ? `unrecognized markup "${row.markup}" — item saved with no markup` : undefined;
   const sku = row.sku?.trim() || null;
 
-  const [existing] = await tx
-    .select({ id: priceBookItem.id })
-    .from(priceBookItem)
-    .where(
-      and(
-        eq(priceBookItem.companyId, session.companyId),
-        isNull(priceBookItem.deletedAt),
-        eq(priceBookItem.unit, unit),
-        sql`lower(${priceBookItem.name}) = lower(${name})`,
-      ),
-    )
-    .limit(1);
+  // Polish audit I12: the duplicate lookup is a per-BATCH Map, loaded once
+  // (from the functional index's own key shape: lower(name) + unit over
+  // live rows) and maintained as rows insert — never a per-row expression
+  // scan. In-file duplicates keep working: an earlier row's insert lands in
+  // the cache before the later row consults it, same visibility the old
+  // per-row SELECT had inside the chunk transaction.
+  if (!options.duplicateCache) {
+    const existingItems = await tx
+      .select({ id: priceBookItem.id, name: priceBookItem.name, unit: priceBookItem.unit })
+      .from(priceBookItem)
+      .where(and(eq(priceBookItem.companyId, session.companyId), isNull(priceBookItem.deletedAt)));
+    options.duplicateCache = new Map(existingItems.map((item) => [priceBookDuplicateKey(item.name, item.unit), item.id]));
+  }
+  const duplicateKey = priceBookDuplicateKey(name, unit);
+  const existingId = options.duplicateCache.get(duplicateKey);
 
-  if (existing) {
+  if (existingId) {
     if (options.duplicateStrategy === "skip") {
       return { ok: false, reason: `duplicate of existing item "${name}" (${unit}) — skipped (update-in-place not selected)` };
     }
-    const [previous] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, existing.id)).limit(1);
-    await tx.update(priceBookItem).set({ kind, unitCostCents, defaultMarkupBps, sku }).where(eq(priceBookItem.id, existing.id));
+    const [previous] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, existingId)).limit(1);
+    await tx.update(priceBookItem).set({ kind, unitCostCents, defaultMarkupBps, sku }).where(eq(priceBookItem.id, existingId));
     await writeAudit(tx, {
       companyId: session.companyId,
       entityType: "price_book_item",
-      entityId: existing.id,
+      entityId: existingId,
       action: "updated",
       actorUserId: session.userId,
       previousValue: previous,
@@ -1117,6 +1134,7 @@ export async function applyPriceBookImportRow(
   if (!inserted) {
     throw new Error("applyPriceBookImportRow: insert returned no row");
   }
+  options.duplicateCache.set(duplicateKey, inserted.id);
   await writeAudit(tx, {
     companyId: session.companyId,
     entityType: "price_book_item",
@@ -1155,5 +1173,9 @@ export function applyPriceBookImportBatch(
   db?: Database,
   fetchText?: (fileUrl: string) => Promise<string>,
 ): Promise<ApplyImportBatchResult> {
-  return applyImportBatch({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, applyRow: applyPriceBookImportRow, options, fetchText, db });
+  // Fresh options object per run: the duplicate cache (I12) is per-batch
+  // state and must never leak across runs (or mutate a caller's — least of
+  // all the module-level DEFAULT's — object).
+  const runOptions: PriceBookImportOptions = { duplicateStrategy: options.duplicateStrategy };
+  return applyImportBatch({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, applyRow: applyPriceBookImportRow, options: runOptions, fetchText, db });
 }

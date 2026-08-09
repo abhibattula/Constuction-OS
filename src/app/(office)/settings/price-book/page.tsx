@@ -1,16 +1,20 @@
 import { PRICE_BOOK_ITEM_KINDS, PRICE_BOOK_ITEM_UNITS } from "@/db/schema/pricebook";
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import Link from "next/link";
 import {
   listAssemblies,
-  listAssemblyItemsWithPricing,
+  listAssemblyItemsWithPricingForAssemblies,
   listPriceBookItems,
 } from "@/modules/pricebook";
 import { createItemAction, deleteItemAction, updateItemAction } from "./actions";
 
 interface PriceBookPageProps {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string; itemsPage?: string }>;
 }
+
+/** Items page size (polish audit I11 — the list was previously unbounded, one full inline edit form per row). */
+const ITEMS_PAGE_SIZE = 100;
 
 const FIELD_CLASS =
   "rounded-default border border-muted bg-background px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
@@ -52,7 +56,8 @@ export default async function PriceBookPage({ searchParams }: PriceBookPageProps
     }
     throw error;
   }
-  const { error } = await searchParams;
+  const { error, itemsPage } = await searchParams;
+  const pageNumber = Math.max(1, Number.parseInt(itemsPage ?? "1", 10) || 1);
 
   if (!hasIntegration("database")) {
     return (
@@ -63,14 +68,16 @@ export default async function PriceBookPage({ searchParams }: PriceBookPageProps
     );
   }
 
-  const items = await listPriceBookItems(session);
+  // Polish audit I11: fetch limit+1 to detect a next page without a count
+  // query, and load EVERY assembly's items in one transaction/one joined
+  // query instead of one withCompany transaction per assembly (an N+1 that
+  // cost ~5 round trips per assembly).
+  const itemsPlusOne = await listPriceBookItems(session, undefined, { limit: ITEMS_PAGE_SIZE + 1, offset: (pageNumber - 1) * ITEMS_PAGE_SIZE });
+  const hasNextItemsPage = itemsPlusOne.length > ITEMS_PAGE_SIZE;
+  const items = itemsPlusOne.slice(0, ITEMS_PAGE_SIZE);
   const assemblies = await listAssemblies(session);
-  const assembliesWithItems = await Promise.all(
-    assemblies.map(async (asm) => ({
-      assembly: asm,
-      items: await listAssemblyItemsWithPricing(session, asm.id),
-    })),
-  );
+  const itemsByAssemblyId = await listAssemblyItemsWithPricingForAssemblies(session, assemblies.map((a) => a.id));
+  const assembliesWithItems = assemblies.map((asm) => ({ assembly: asm, items: itemsByAssemblyId.get(asm.id) ?? [] }));
 
   return (
     <div className="flex flex-col gap-8">
@@ -171,6 +178,22 @@ export default async function PriceBookPage({ searchParams }: PriceBookPageProps
               </li>
             ))}
           </ul>
+        )}
+
+        {(pageNumber > 1 || hasNextItemsPage) && (
+          <nav className="flex items-center gap-3 text-sm" aria-label="Price book item pages">
+            {pageNumber > 1 && (
+              <Link href={`/settings/price-book?itemsPage=${pageNumber - 1}`} className="text-accent underline underline-offset-2 hover:no-underline">
+                Previous page
+              </Link>
+            )}
+            <span className="text-foreground/60">Page {pageNumber}</span>
+            {hasNextItemsPage && (
+              <Link href={`/settings/price-book?itemsPage=${pageNumber + 1}`} className="text-accent underline underline-offset-2 hover:no-underline">
+                Next page
+              </Link>
+            )}
+          </nav>
         )}
 
         <form action={createItemAction} className="flex flex-wrap items-end gap-3 rounded-default border border-muted p-4">
