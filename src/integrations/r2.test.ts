@@ -114,7 +114,7 @@ describe("presignUpload", () => {
     expect(getSignedUrl).toHaveBeenCalledWith(
       expect.anything(),
       expect.anything(),
-      { expiresIn: 15 * 60 },
+      expect.objectContaining({ expiresIn: 15 * 60, signableHeaders: new Set(["content-type", "content-length", "host"]) }),
     );
   });
 
@@ -125,7 +125,7 @@ describe("presignUpload", () => {
     mockEnv.R2_BUCKET_NAME = "bucket";
 
     await presignUpload({ key: "k", contentType: "image/jpeg", sizeBytes: 1024, expiresInSeconds: 60 });
-    expect(getSignedUrl).toHaveBeenCalledWith(expect.anything(), expect.anything(), { expiresIn: 60 });
+    expect(getSignedUrl).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({ expiresIn: 60 }));
   });
 });
 

@@ -99,6 +99,17 @@ export async function presignUpload(params: PresignUploadParams): Promise<string
   });
   return getSignedUrl(client, command, {
     expiresIn: params.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
+    // Fix round 1, review finding 3: setting ContentType on the command
+    // alone does NOT sign it — the presigner emitted
+    // `X-Amz-SignedHeaders=content-length;host`, leaving Content-Type
+    // entirely unconstrained on the PUT (the route's allowlist was
+    // advisory only). Forcing it into signableHeaders makes R2 reject any
+    // upload whose Content-Type differs from what the route validated —
+    // proven against the REAL presigner in r2.signed-headers.test.ts,
+    // which asserts on the emitted X-Amz-SignedHeaders rather than on
+    // what was handed to PutObjectCommand (the layer that turned out not
+    // to matter).
+    signableHeaders: new Set(["content-type", "content-length", "host"]),
   });
 }
 

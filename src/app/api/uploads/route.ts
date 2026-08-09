@@ -6,6 +6,13 @@
  * automatically by Clerk middleware when configured (this route is not in
  * src/middleware.ts's PUBLIC_ROUTES) and by `requireSession()` here for
  * the no-keys dev-mode path.
+ *
+ * ENFORCEMENT, not just validation (fix round 1, review finding 3): both
+ * the content type AND the declared size are SIGNED into the presigned PUT
+ * (src/integrations/r2.ts forces them into signableHeaders — merely
+ * setting them on PutObjectCommand did NOT sign Content-Type, so this
+ * route's allowlist used to be advisory). R2 rejects any upload whose
+ * Content-Type or body length differs from what was validated here.
  */
 import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
