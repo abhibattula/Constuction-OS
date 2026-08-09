@@ -438,11 +438,14 @@ async function applyPricedLines(
       // explicitly). `ai_event_id IS NOT NULL` is what actually means
       // "this line came from an AI draft run" — only THOSE lines are ever
       // replaced by a fresh draft.
-      // Polish audit I6: the prior run's unreviewed AI lines are about to
-      // be bulk-replaced — record a `rejected` disposition on their
-      // ai_event(s) (constitution VI: no disposition may be skipped) and an
-      // audit row carrying the deleted pre-images, BEFORE the delete
-      // destroys the only copy.
+      // Polish audit I6 + fix round 1 (review finding 2): the prior run's
+      // unreviewed AI lines are SOFT-rejected, not hard-deleted — a hard
+      // delete removed them from the SC-002 gate's line-level denominator
+      // (the exact bias I6 was raised about). `rejected` lines contribute
+      // zero to totals and can never enter a proposal, so this is the same
+      // soft semantics `rejectLine`/`deleteLine` use; the event-level
+      // `rejected` disposition and the replaced-lines audit row land in the
+      // same transaction.
       const replaced = await tx
         .select()
         .from(estimateLine)
@@ -458,6 +461,18 @@ async function applyPricedLines(
         for (const replacedEventId of replacedEventIds) {
           await recordDispositionInTx(tx, session, replacedEventId, "rejected");
         }
+
+        await tx
+          .update(estimateLine)
+          .set({ reviewState: "rejected", updatedBy: session.userId })
+          .where(
+            and(
+              eq(estimateLine.estimateId, estimateId),
+              eq(estimateLine.reviewState, "unreviewed"),
+              isNotNull(estimateLine.aiEventId),
+            ),
+          );
+
         await writeAudit(tx, {
           companyId: session.companyId,
           entityType: "estimate",
@@ -465,19 +480,9 @@ async function applyPricedLines(
           action: "ai_draft_lines_replaced",
           actorUserId: session.userId,
           previousValue: { replacedLineIds: replaced.map((l) => l.id), replacedAiEventIds: replacedEventIds },
-          newValue: { aiEventId },
+          newValue: { aiEventId, softDeleted: true, reviewState: "rejected" },
         });
       }
-
-      await tx
-        .delete(estimateLine)
-        .where(
-          and(
-            eq(estimateLine.estimateId, estimateId),
-            eq(estimateLine.reviewState, "unreviewed"),
-            isNotNull(estimateLine.aiEventId),
-          ),
-        );
 
       const insertedLineIds: string[] = [];
       for (const line of priced) {

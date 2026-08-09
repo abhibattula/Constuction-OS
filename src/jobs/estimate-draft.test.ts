@@ -349,6 +349,26 @@ describe("runEstimateDraft — unreviewed-only replacement", () => {
     void firstAiEventId;
   });
 
+  it("a prior run's still-UNREVIEWED ai line is SOFT-rejected on re-draft, never hard-deleted (fix round 1, review finding 2 — the SC-002 denominator must keep it)", async () => {
+    const estimateId = await createDraftableEstimate();
+    await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 60, rationale: "first draft", confidence: "high" }]);
+    await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+    const afterFirst = await getLines(estimateId);
+    expect(afterFirst).toHaveLength(1);
+    const staleLineId = afterFirst[0]!.id;
+    expect(afterFirst[0]!.reviewState).toBe("unreviewed");
+
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 5, rationale: "second draft", confidence: "medium" }]);
+    const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+    expect(result.status).toBe("ready");
+
+    const finalLines = await getLines(estimateId);
+    const stale = finalLines.find((l) => l.id === staleLineId);
+    expect(stale).toBeDefined(); // still present —
+    expect(stale!.reviewState).toBe("rejected"); // — as a soft rejection
+    expect(finalLines.find((l) => l.source === `price_book:${itemBId}`)?.reviewState).toBe("unreviewed");
+  });
+
   it(
     "Finding 2 (group-H fix-round-1): a MANUAL line explicitly carrying review_state='unreviewed' " +
       "(ai_event_id null) survives a re-draft — only ai_event_id IS NOT NULL lines are ever replaced",

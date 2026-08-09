@@ -497,6 +497,15 @@ export async function updateLineInTx(
   if (parsedPatch.costBreakdown !== undefined) changes.costBreakdown = parsedPatch.costBreakdown;
 
   if (Object.keys(changes).length > 0) {
+    // Fix round 1, review finding 2: an AI-drafted line edited WITHOUT an
+    // explicit reviewState (the builder form's updateLineAction sends none)
+    // must become `edited` — the SC-002 acceptance gate is computed from
+    // line-level review_state, so leaving it `unreviewed` removed the
+    // commonest human rejection from the gate's denominator entirely
+    // (recordDispositionInTx below only fixed the EVENT-level record).
+    if (existing.aiEventId && parsedPatch.reviewState === undefined) {
+      changes.reviewState = "edited";
+    }
     changes.updatedBy = session.userId;
     await tx.update(estimateLine).set(changes).where(eq(estimateLine.id, params.estimateLineId));
 
@@ -568,23 +577,40 @@ export async function deleteLine(
       const estRow = await requireEstimate(tx, session, existing.estimateId, { forUpdate: true });
       assertEditable(estRow.status, existing.estimateId);
 
-      await tx.delete(estimateLine).where(eq(estimateLine.id, params.estimateLineId));
-
-      // Polish audit I6: deleting an AI-drafted line from the builder is a
-      // rejection — record the disposition so the ai_event never sits
-      // `pending` for a line a human actively removed.
       if (existing.aiEventId) {
+        // Fix round 1, review finding 2: an AI-drafted line is SOFT-deleted
+        // as `rejected` (the same soft semantics `rejectLine` uses — totals
+        // already exclude rejected lines, proposals can't include them),
+        // never hard-deleted. Hard delete removed the line from the SC-002
+        // gate's line-level denominator entirely, so a 1-of-10-accepted
+        // estimate reported acceptanceRate = 1. The event-level disposition
+        // (I6) is recorded alongside; the audit action stays `deleted` — it
+        // is what the human did — with the soft mechanics in newValue.
+        await tx
+          .update(estimateLine)
+          .set({ reviewState: "rejected", updatedBy: session.userId })
+          .where(eq(estimateLine.id, params.estimateLineId));
         await recordDispositionInTx(tx, session, existing.aiEventId, "rejected");
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "estimate_line",
+          entityId: params.estimateLineId,
+          action: "deleted",
+          actorUserId: session.userId,
+          previousValue: existing,
+          newValue: { softDeleted: true, reviewState: "rejected" },
+        });
+      } else {
+        await tx.delete(estimateLine).where(eq(estimateLine.id, params.estimateLineId));
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "estimate_line",
+          entityId: params.estimateLineId,
+          action: "deleted",
+          actorUserId: session.userId,
+          previousValue: existing,
+        });
       }
-
-      await writeAudit(tx, {
-        companyId: session.companyId,
-        entityType: "estimate_line",
-        entityId: params.estimateLineId,
-        action: "deleted",
-        actorUserId: session.userId,
-        previousValue: existing,
-      });
 
       const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
       return { totals };

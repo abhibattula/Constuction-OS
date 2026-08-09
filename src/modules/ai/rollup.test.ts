@@ -137,6 +137,48 @@ describe("computeAcceptanceMetricsInTx", () => {
   });
 });
 
+describe("gate visibility of builder-surface rejections (fix round 1, review finding 2)", () => {
+  it("counts a builder-form edit (updateLine, no explicit reviewState) and a builder delete (deleteLine) against the acceptance rate — driven through the REAL domain functions, not seeded review states", async () => {
+    const { updateLine, deleteLine } = await import("@/modules/estimate");
+    const { acceptLine } = await import("@/modules/estimate/dispositions");
+    const fixture = await makeCompanyFixture("builder-drive");
+    // One draft run of 10 unreviewed AI lines — the reviewer's repro shape.
+    await seedDraftRun(fixture, Array.from({ length: 10 }, () => "unreviewed" as const));
+    const lineRows = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select({ id: estimateLine.id }).from(estimateLine).where(eq(estimateLine.estimateId, fixture.estimateId)),
+      testDb.db,
+    );
+    expect(lineRows).toHaveLength(10);
+
+    // 1 accepted via the review screen; 6 silently rewritten from the
+    // builder form (updateLineAction sends NO reviewState); 3 deleted from
+    // the builder.
+    await acceptLine(fixture.session, { estimateLineId: lineRows[0]!.id }, testDb.db);
+    for (const row of lineRows.slice(1, 7)) {
+      await updateLine(fixture.session, { estimateLineId: row.id, patch: { unitCostCents: 1234 } }, testDb.db);
+    }
+    for (const row of lineRows.slice(7, 10)) {
+      await deleteLine(fixture.session, { estimateLineId: row.id }, testDb.db);
+    }
+
+    const metrics = await withCompany(fixture.companyId, (tx) => computeAcceptanceMetricsInTx(tx), testDb.db);
+    // Old code: edited lines stayed `unreviewed` and deleted lines vanished
+    // from the table entirely, so this reported dispositioned=1,
+    // acceptanceRate=1 and cleared the SC-002 gate at a real 10% acceptance.
+    expect(metrics).toMatchObject({
+      totalDraftedLines: 10,
+      acceptedLines: 1,
+      editedLines: 6,
+      rejectedLines: 3,
+      unreviewedLines: 0,
+      dispositionedLines: 10,
+    });
+    expect(metrics.acceptanceRate).toBeCloseTo(0.1);
+    expect(isGateMet(metrics)).toBe(false);
+  });
+});
+
 describe("runDispositionRollup", () => {
   it("persists one rollup row per company so history accrues", async () => {
     const fixture = await makeCompanyFixture("persist");
