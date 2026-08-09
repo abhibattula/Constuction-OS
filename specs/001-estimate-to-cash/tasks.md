@@ -125,15 +125,15 @@ signed-paid states and a working payment retry path.
 - [X] T047 [US2] Option selection + homeowner question routes in src/app/api/share/[token]/{select-option,question}/route.ts
 - [X] T048 [US2] OTP provision: request/verify routes, stub mode `0000`, short-lived signing grant, verification_mode audit-flagged (FR-013a) in src/modules/contract/otp.ts, src/app/api/share/[token]/otp/
 - [X] T049 [US2] Dropbox Sign embedded signing + webhook finalize → immutable contract + signature_record bound to document version; stuck/failed finalization surfaces a visible state on the proposal with responsible-user notification (events.md failure contract) in src/integrations/sign.ts, src/app/api/share/[token]/sign/route.ts, src/jobs/signing.ts
-- [ ] T050 [US2] Stripe Connect Standard onboarding for companies in src/app/(office)/settings/payments/page.tsx, src/integrations/stripe.ts
-- [ ] T051 [US2] Deposit PaymentIntent — card + ACH (us_bank_account) — direct charge + application_fee, deposit amount computed by the T083-tested money-math module, payment UI in src/modules/payment/deposit.ts, src/app/api/share/[token]/pay/route.ts, src/app/share/[token]/pay/page.tsx
-- [ ] T052 [US2] Stripe webhook processing: payment states incl. ACH multi-day `processing` and delayed-failure that restores the retry path, receipts, retry preserved (SC-008); exhausted-retry failures render a visible state on the payment record (events.md failure contract) in src/jobs/payments.ts
-- [ ] T053 [US2] Contractor real-time status feed (proposal_event stream on lead/proposal pages) in src/app/(office)/proposals/[id]/activity.tsx
-- [ ] T054 [P] [US2] Wisetack financing section on share page (config-gated, referral-only, graceful absence) in src/integrations/wisetack.ts
+- [X] T050 [US2] Stripe Connect Standard onboarding for companies in src/app/(office)/settings/payments/page.tsx, src/integrations/stripe.ts
+- [X] T051 [US2] Deposit PaymentIntent — card + ACH (us_bank_account) — direct charge + application_fee, deposit amount computed by the T083-tested money-math module, payment UI in src/modules/payment/deposit.ts, src/app/api/share/[token]/pay/route.ts, src/app/share/[token]/pay/page.tsx
+- [X] T052 [US2] Stripe webhook processing: payment states incl. ACH multi-day `processing` and delayed-failure that restores the retry path, receipts, retry preserved (SC-008); exhausted-retry failures render a visible state on the payment record (events.md failure contract) in src/jobs/payments.ts
+- [X] T053 [US2] Contractor real-time status feed (proposal_event stream on lead/proposal pages) in src/app/(office)/proposals/[id]/activity.tsx
+- [X] T054 [P] [US2] Wisetack financing section on share page (config-gated, referral-only, graceful absence) in src/integrations/wisetack.ts
 - [X] T055 [US2] Version guard: supersede flow, exactly one signable version, post-signature edits require new version in src/modules/proposal/versions.ts
-- [ ] T056 [US2] Notifications on signed/deposit-paid/payment-failed to assigned user (uses T024) in src/jobs/notify-sales.ts
+- [X] T056 [US2] Notifications on signed/deposit-paid/payment-failed to assigned user (uses T024) in src/jobs/notify-sales.ts
 - [X] T090 [US2] Proposal expiry cron (proposal/expiring.soon daily) + expired-link "request a fresh link" flow notifying the contractor in src/jobs/proposal-expiry.ts, src/app/share/[token]/expired.tsx
-- [ ] T057 [US2] Golden-path e2e green (T044 passes) + payment-failure retry spec including an ACH delayed-failure case in e2e/payment-retry.spec.ts
+- [X] T057 [US2] Golden-path e2e green (T044 passes) + payment-failure retry spec including an ACH delayed-failure case in e2e/payment-retry.spec.ts
 
 **Checkpoint**: Money loop closed — lead to collected deposit works end-to-end
 
