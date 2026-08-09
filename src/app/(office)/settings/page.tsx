@@ -35,6 +35,12 @@ export default function SettingsIndexPage() {
             <p className="text-foreground/70">Connect Stripe to collect signed-contract deposits.</p>
           </Link>
         </li>
+        <li>
+          <Link href="/settings/export" className="block p-4 text-sm hover:bg-muted">
+            <span className="font-medium">Export your data</span>
+            <p className="text-foreground/70">Free, complete, structured export of everything you&apos;ve entered — no fees, no ticket.</p>
+          </Link>
+        </li>
       </ul>
     </div>
   );

@@ -131,11 +131,15 @@ export default async function PriceBookImportPage({ searchParams }: PageProps) {
               </p>
               {applyAudit && applyAudit.issues.length > 0 && (
                 <details>
-                  <summary className="cursor-pointer text-foreground/70">Skipped rows and why</summary>
+                  {/* `applied: true` entries are notes on rows that DID apply
+                      (e.g. a markup that couldn't be parsed) — distinct from a
+                      genuine skip, so the summary/label says "row notes," not
+                      "skipped rows," and each line says which it was. */}
+                  <summary className="cursor-pointer text-foreground/70">Row notes</summary>
                   <ul className="mt-2 flex flex-col gap-1 text-xs text-foreground/70">
                     {applyAudit.issues.slice(0, 50).map((issue) => (
                       <li key={issue.rowIndex}>
-                        Row {issue.rowIndex + 1}: {issue.reason}
+                        Row {issue.rowIndex + 1} ({issue.applied ? "applied" : "skipped"}): {issue.reason}
                       </li>
                     ))}
                   </ul>
