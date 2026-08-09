@@ -151,16 +151,16 @@ a deliberate duplicate.
 
 ### Implementation for User Story 3
 
-- [ ] T058 [P] [US3] Hosted lead form page + POST route (rate limit, honeypot, SMS consent capture) in src/app/forms/[companySlug]/page.tsx, src/app/api/forms/[companySlug]/leads/route.ts
-- [ ] T059 [US3] lead/created pipeline job: geocode, dedupe fingerprint, assignment rule, ack SMS within SLA, notify assignee in src/jobs/lead-created.ts
-- [ ] T060 [US3] Twilio integration: outbound sends with consent + quiet-hours check, inbound webhook → conversation threads, lead auto-creation from unknown-number inbound texts (source=sms), STOP → opt-out block, failed-delivery status visible in the thread (events.md failure contract) in src/integrations/twilio.ts, src/jobs/sms.ts
-- [ ] T061 [US3] Messaging settings UI: ack template, consent basis, sender number in src/app/(office)/settings/messaging/page.tsx
-- [ ] T062 [US3] Pipeline board UI with fixed stage machine + auto-advance wiring from proposal/contract/payment events, plus manual lead creation form (incl. staff-logged phone calls, verbal SMS-consent basis checkbox) in src/app/(office)/leads/page.tsx, src/app/(office)/leads/new/page.tsx
-- [ ] T063 [US3] Lead conversation UI (thread, send, media, per-message delivery status incl. failures) in src/app/(office)/leads/[id]/messages.tsx
-- [ ] T064 [P] [US3] Dedupe suggestion engine + human-confirmed merge flow (audited) in src/modules/crm/dedupe.ts, src/app/(office)/leads/[id]/merge.tsx
-- [ ] T065 [US3] SC-004 instrumentation: ack latency metric + PostHog funnel in src/modules/crm/metrics.ts
-- [ ] T086 [P] [US3] Twilio contract tests: inbound message, STOP keyword, delivery status callbacks against sandbox fixtures in src/integrations/twilio.contract.test.ts
-- [ ] T066 [US3] Lead-intake integration spec (form/manual/inbound-text channels → consent-scoped ack or manual-follow-up flag + placement + auto-advance) in e2e/lead-intake.spec.ts
+- [X] T058 [P] [US3] Hosted lead form page + POST route (rate limit, honeypot, SMS consent capture) in src/app/forms/[companySlug]/page.tsx, src/app/api/forms/[companySlug]/leads/route.ts
+- [X] T059 [US3] lead/created pipeline job: geocode, dedupe fingerprint, assignment rule, ack SMS within SLA, notify assignee in src/jobs/lead-created.ts
+- [X] T060 [US3] Twilio integration: outbound sends with consent + quiet-hours check, inbound webhook → conversation threads, lead auto-creation from unknown-number inbound texts (source=sms), STOP → opt-out block, failed-delivery status visible in the thread (events.md failure contract) in src/integrations/twilio.ts, src/jobs/sms.ts
+- [X] T061 [US3] Messaging settings UI: ack template, consent basis, sender number in src/app/(office)/settings/messaging/page.tsx
+- [X] T062 [US3] Pipeline board UI with fixed stage machine + auto-advance wiring from proposal/contract/payment events, plus manual lead creation form (incl. staff-logged phone calls, verbal SMS-consent basis checkbox) in src/app/(office)/leads/page.tsx, src/app/(office)/leads/new/page.tsx
+- [X] T063 [US3] Lead conversation UI (thread, send, media, per-message delivery status incl. failures) in src/app/(office)/leads/[id]/messages.tsx
+- [X] T064 [P] [US3] Dedupe suggestion engine + human-confirmed merge flow (audited) in src/modules/crm/dedupe.ts, src/app/(office)/leads/[id]/merge.tsx
+- [X] T065 [US3] SC-004 instrumentation: ack latency metric + PostHog funnel in src/modules/crm/metrics.ts
+- [X] T086 [P] [US3] Twilio contract tests: inbound message, STOP keyword, delivery status callbacks against sandbox fixtures in src/integrations/twilio.contract.test.ts
+- [X] T066 [US3] Lead-intake integration spec (form/manual/inbound-text channels → consent-scoped ack or manual-follow-up flag + placement + auto-advance) in e2e/lead-intake.spec.ts
 
 **Checkpoint**: Speed-to-lead live; all three revenue stories independently working
 
