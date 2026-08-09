@@ -4,9 +4,8 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { AuthError, requireRole } from "@/lib/auth";
-import { hasIntegration } from "@/lib/env";
 import { captureError } from "@/lib/observability";
-import { listIncomingPhoneNumbers } from "@/integrations/twilio";
+import { hasTwilioRestCredentials, listIncomingPhoneNumbers } from "@/integrations/twilio";
 import { E164_PATTERN, updateCompanySettings } from "@/modules/company";
 
 const PATH = "/settings/messaging";
@@ -65,18 +64,27 @@ function isTwilioNumberUniqueViolation(error: unknown): boolean {
  * write path, so this page and Settings > Company never disagree about
  * what's actually stored.
  *
- * Sender-number hardening (polish audit C1) — three independent layers:
+ * Sender-number hardening (polish audit C1; tightened by fix round 1,
+ * review finding 5) — three independent layers:
  *   1. E.164 shape (rejected here with a friendly message; enforced again
  *      by the domain layer's schema so no other caller can bypass it);
- *   2. ownership: when Twilio is configured, the number must be one the
- *      PLATFORM account actually owns (`listIncomingPhoneNumbers`) — a
- *      verification failure REJECTS the save (fail closed), never shrugs;
+ *   2. ownership: the number must be verified against the PLATFORM
+ *      account's own numbers (`listIncomingPhoneNumbers`) — and a number
+ *      that CANNOT be verified is REFUSED outright, including when the
+ *      Twilio REST credentials are absent. The stored value is durable
+ *      and becomes the authoritative inbound routing key / outbound From
+ *      the moment Twilio IS configured, with no re-verification — so
+ *      "no sends possible right now" was never a safe reason to accept an
+ *      unverified claim, and the unique index would have turned a squat
+ *      into a permanent denial of service against the number's legitimate
+ *      owner. Fail closed at the write. (Gated on the REST credentials
+ *      verification actually needs — SID + token — not on
+ *      hasIntegration("twilio"), which also demands the messaging-service
+ *      SID that verification never uses.)
  *   3. uniqueness: the `company_twilio_number_unique` partial unique index
  *      makes a second tenant's claim of an already-claimed number a
  *      database error, translated to a friendly message below.
- * With Twilio unconfigured (zero-env dev), layer 2 is skipped — no account
- * exists to verify against, and no SMS can be sent in that state anyway
- * (`queueOutboundMessageTx` gates on `hasIntegration("twilio")`).
+ * Clearing the number (empty field) is always allowed.
  */
 export async function updateMessagingSettingsAction(formData: FormData): Promise<void> {
   const session = await requireOwnerOrRedirect();
@@ -99,19 +107,25 @@ export async function updateMessagingSettingsAction(formData: FormData): Promise
     if (!E164_PATTERN.test(twilioNumber)) {
       redirect(`${PATH}?error=${encodeURIComponent("Sender number must be in E.164 format, e.g. +15125550142.")}`);
     }
-    if (hasIntegration("twilio")) {
-      let ownedNumbers: string[];
-      try {
-        ownedNumbers = await listIncomingPhoneNumbers();
-      } catch (error) {
-        captureError(error, { stage: "messaging-settings-verify-number" });
-        redirect(`${PATH}?error=${encodeURIComponent("Could not verify this number against the SMS provider — try again.")}`);
-      }
-      if (!ownedNumbers.includes(twilioNumber)) {
-        redirect(
-          `${PATH}?error=${encodeURIComponent("That number is not provisioned for your company — contact support to get a sender number assigned.")}`,
-        );
-      }
+    if (!hasTwilioRestCredentials()) {
+      // Fail closed (review finding 5): an unverifiable number is never
+      // persisted — the value would survive into a configured deploy as
+      // the inbound routing key with no re-check.
+      redirect(
+        `${PATH}?error=${encodeURIComponent("A sender number can only be saved once Twilio credentials are configured, so ownership can be verified.")}`,
+      );
+    }
+    let ownedNumbers: string[];
+    try {
+      ownedNumbers = await listIncomingPhoneNumbers();
+    } catch (error) {
+      captureError(error, { stage: "messaging-settings-verify-number" });
+      redirect(`${PATH}?error=${encodeURIComponent("Could not verify this number against the SMS provider — try again.")}`);
+    }
+    if (!ownedNumbers.includes(twilioNumber)) {
+      redirect(
+        `${PATH}?error=${encodeURIComponent("That number is not provisioned for your company — contact support to get a sender number assigned.")}`,
+      );
     }
   }
 

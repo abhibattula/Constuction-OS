@@ -103,8 +103,22 @@ export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
  * fully verified. Throws when unconfigured or on any non-2xx — callers
  * treat a thrown error as "cannot verify -> reject" (fail closed).
  */
+/**
+ * True when the REST credentials `listIncomingPhoneNumbers` actually needs
+ * are present (fix round 1, review finding 5): SID + auth token only —
+ * `hasIntegration("twilio")` additionally requires the messaging-service
+ * SID, which number-ownership verification does not use, so gating
+ * verification on it created a window (SID+token set, messaging SID not)
+ * where verification was silently skipped.
+ */
+export function hasTwilioRestCredentials(): boolean {
+  return Boolean(env.TWILIO_ACCOUNT_SID && env.TWILIO_AUTH_TOKEN);
+}
+
 export async function listIncomingPhoneNumbers(): Promise<string[]> {
-  assertConfigured();
+  if (!hasTwilioRestCredentials()) {
+    throw new TwilioUnavailableError();
+  }
 
   const numbers: string[] = [];
   // `next_page_uri` comes back with the `/2010-04-01` version prefix
