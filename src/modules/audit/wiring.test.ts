@@ -115,10 +115,6 @@ async function rowsFor(entityId: string): Promise<AuditRow[]> {
   return withCompany(companyId, (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, entityId)), testDb.db);
 }
 
-function findRow(rows: AuditRow[], entityType: string, action: string): AuditRow | undefined {
-  return rows.find((r) => r.entityType === entityType && r.action === action);
-}
-
 /** Assert exactly-one audit row of this shape exists, with the expected actor and (when required) a non-null previous_value. */
 function expectAudit(
   rows: AuditRow[],
