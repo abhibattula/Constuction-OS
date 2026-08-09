@@ -7,6 +7,7 @@ import { and, eq, gte, inArray } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withoutTenant } from "@/db/tenancy";
+import { estimate } from "@/db/schema/estimate";
 import { lead } from "@/db/schema/lead";
 import { conversation, message } from "@/db/schema/messaging";
 import { proposal, proposalEvent, proposalOption, PROPOSAL_OPTION_TIERS, type ProposalOptionTier } from "@/db/schema/proposal";
@@ -68,7 +69,10 @@ async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: string)
     .where(
       and(
         eq(proposalEvent.proposalId, proposalId),
-        inArray(proposalEvent.type, ["option_selected", "question_asked"]),
+        // "refresh_requested" (T090) shares this counter rather than getting
+        // its own — one per-proposal-per-hour cap across every mutating
+        // share-surface action is simplest and sufficient at this volume.
+        inArray(proposalEvent.type, ["option_selected", "question_asked", "refresh_requested"]),
         gte(proposalEvent.createdAt, windowStart),
       ),
     );
@@ -238,6 +242,77 @@ export async function askQuestion(token: string, input: AskQuestionInput, db?: D
         kind: "homeowner_question",
         title: "Homeowner asked a question",
         body,
+        href: `/proposals/${row.id}`,
+      });
+    }
+
+    return { proposalId: row.id };
+  }, db);
+}
+
+// --- Request a fresh link (expired proposals only) ------------------------------------
+
+export interface RequestRefreshResult {
+  proposalId: string;
+}
+
+/**
+ * `POST /api/share/[token]/request-refresh` (T090, group-K-brief.md
+ * binding decision 4): the ONE mutation on this surface that is only ever
+ * valid on a TERMINAL state (`expired`) — every other mutation here
+ * (`selectOption`/`askQuestion`) requires the `active` bucket via
+ * `requireActiveRow`, so this function has its own gate rather than reusing
+ * that one. Logs a `refresh_requested` `proposal_event` (the CHECK
+ * constraint was extended via migration for this — src/db/schema/
+ * proposal.ts's `PROPOSAL_EVENT_TYPES` docstring: "prefer extending the
+ * CHECK ... to stay honest" over overloading `question_asked`'s shape) and
+ * best-effort notifies whoever can act on it: the lead's assigned user if
+ * one exists, falling back to the estimate's creator otherwise (unlike
+ * `askQuestion`, which stays silent for an unassigned lead — a refresh
+ * request needs SOMEONE notified to actually issue a fresh proposal
+ * version, so this always tries a fallback recipient).
+ *
+ * Fulfillment is NOT automatic (group-K-brief.md: "no auto-issue") — a
+ * human contractor creates a new proposal version through the existing
+ * `createProposal` flow (T055's version guard: an `expired` live proposal
+ * is freely supersedable, exactly for this path) and re-sends it.
+ */
+export async function requestRefresh(token: string, db?: Database): Promise<RequestRefreshResult> {
+  return withoutTenant(async (tx) => {
+    const resolved = await resolveShareTokenRow(tx, token);
+    if (resolved.state === "not_found") {
+      throw new ShareActionError("This link is not available.", "not_found");
+    }
+    if (resolved.state !== "expired") {
+      throw new ShareActionError(
+        `A fresh link can only be requested for an expired proposal (current state: ${resolved.state}).`,
+        "terminal",
+        resolved.state,
+      );
+    }
+    const row = resolved.row;
+    await assertNotRateLimited(tx, row.id);
+
+    await tx.insert(proposalEvent).values({
+      companyId: row.companyId,
+      proposalId: row.id,
+      type: "refresh_requested",
+      actor: "homeowner",
+      metadata: {},
+    });
+
+    const [leadRow] = row.leadId
+      ? await tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(eq(lead.id, row.leadId)).limit(1)
+      : [undefined];
+    const [estRow] = await tx.select({ createdBy: estimate.createdBy }).from(estimate).where(eq(estimate.id, row.estimateId)).limit(1);
+    const notifyUserId = leadRow?.assignedUserId ?? estRow?.createdBy;
+    if (notifyUserId) {
+      await notify(tx, {
+        companyId: row.companyId,
+        userId: notifyUserId,
+        kind: "proposal_refresh_requested",
+        title: "Homeowner requested a fresh link",
+        body: "Their proposal link expired — create and send a new proposal version.",
         href: `/proposals/${row.id}`,
       });
     }

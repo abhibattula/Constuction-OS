@@ -23,7 +23,7 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { createProposal } from "./index";
 import { approveAndSend } from "./send";
-import { askQuestion, MESSAGE_CHANNEL_PORTAL, selectOption, ShareActionError } from "./share-actions";
+import { askQuestion, MESSAGE_CHANNEL_PORTAL, requestRefresh, selectOption, ShareActionError } from "./share-actions";
 
 let testDb: TestDb;
 let companyId: string;
@@ -286,5 +286,57 @@ describe("askQuestion", () => {
     }
     expect(thrown).toBeInstanceOf(ShareActionError);
     expect((thrown as ShareActionError).code).toBe("not_found");
+  });
+});
+
+describe("requestRefresh", () => {
+  it("logs refresh_requested and notifies the lead's assigned user when one exists", async () => {
+    const { shareToken, proposalId } = await createSentProposalWithLead(salesId);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "expired" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const result = await requestRefresh(shareToken, testDb.db);
+    expect(result).toEqual({ proposalId });
+
+    const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type, actor: proposalEvent.actor }).from(proposalEvent).where(eq(proposalEvent.proposalId, proposalId)), testDb.db);
+    expect(events).toContainEqual({ type: "refresh_requested", actor: "homeowner" });
+
+    const notifications = await withCompany(companyId, (tx) => tx.select({ kind: notification.kind, href: notification.href }).from(notification).where(eq(notification.userId, salesId)), testDb.db);
+    expect(notifications).toContainEqual({ kind: "proposal_refresh_requested", href: `/proposals/${proposalId}` });
+  });
+
+  it("falls back to notifying the estimate's creator when the lead is unassigned", async () => {
+    const { shareToken, proposalId } = await createSentProposalWithLead(); // no assignedUserId
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "expired" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    await requestRefresh(shareToken, testDb.db);
+
+    const notifications = await withCompany(companyId, (tx) => tx.select({ kind: notification.kind }).from(notification).where(eq(notification.userId, ownerId)), testDb.db);
+    expect(notifications).toContainEqual({ kind: "proposal_refresh_requested" });
+  });
+
+  it("rejects a nonexistent token (not_found)", async () => {
+    await expect(requestRefresh("this-token-does-not-exist", testDb.db)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("rejects with 'terminal' for a proposal that is NOT expired (e.g. still active)", async () => {
+    const { shareToken } = await createSentProposalNoLead();
+    await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "terminal", state: "active" });
+  });
+
+  it("rejects with 'terminal' for a declined (not expired) proposal", async () => {
+    const { shareToken, proposalId } = await createSentProposalNoLead();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "declined" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "terminal", state: "declined" });
+  });
+
+  it("is rate-limited (shares the per-proposal-per-hour counter)", async () => {
+    const { shareToken, proposalId } = await createSentProposalNoLead();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "expired" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    for (let i = 0; i < 20; i++) {
+      await requestRefresh(shareToken, testDb.db);
+    }
+    await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
   });
 });
