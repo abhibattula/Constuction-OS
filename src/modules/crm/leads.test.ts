@@ -96,10 +96,10 @@ describe("assertFormNotRateLimited", () => {
     const companyId = await makeCompany();
     const ip = "203.0.113.9";
     for (let i = 0; i < 5; i++) {
-      await assertFormNotRateLimited(companyId, ip, null, testDb.db);
+      await assertFormNotRateLimited(companyId, ip, {}, testDb.db);
       await createLead(companyId, { source: "web_form", customer: { primaryName: `Lead ${i}`, smsConsentBasis: "none" }, property: VALID_PROPERTY }, { clientIp: ip }, testDb.db);
     }
-    await expect(assertFormNotRateLimited(companyId, ip, null, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(assertFormNotRateLimited(companyId, ip, {}, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
   });
 
   it("caps per-CONTACT submissions even when the IP rotates (polish audit M4)", async () => {
@@ -114,9 +114,9 @@ describe("assertFormNotRateLimited", () => {
       );
     }
     // A sixth submission from yet another IP, same contact -> blocked.
-    await expect(assertFormNotRateLimited(companyId, "198.51.100.99", fingerprint, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
+    await expect(assertFormNotRateLimited(companyId, "198.51.100.99", { contactFingerprint: fingerprint }, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
     // A different contact from that IP is fine.
-    await expect(assertFormNotRateLimited(companyId, "198.51.100.99", "phone:5125550778", testDb.db)).resolves.toBeUndefined();
+    await expect(assertFormNotRateLimited(companyId, "198.51.100.99", { contactFingerprint: "phone:5125550778" }, testDb.db)).resolves.toBeUndefined();
   });
 
   it("does not rate-limit a different IP", async () => {
@@ -124,7 +124,7 @@ describe("assertFormNotRateLimited", () => {
     for (let i = 0; i < 5; i++) {
       await createLead(companyId, { source: "web_form", customer: { primaryName: `Lead ${i}`, smsConsentBasis: "none" }, property: VALID_PROPERTY }, { clientIp: "203.0.113.1" }, testDb.db);
     }
-    await expect(assertFormNotRateLimited(companyId, "203.0.113.2", null, testDb.db)).resolves.toBeUndefined();
+    await expect(assertFormNotRateLimited(companyId, "203.0.113.2", {}, testDb.db)).resolves.toBeUndefined();
   });
 });
 

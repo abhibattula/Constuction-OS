@@ -1,3 +1,10 @@
+-- MAINTENANCE WINDOW NOTE (fix round 1, review finding 10): these 68
+-- CREATE INDEX statements run WITHOUT CONCURRENTLY — each takes a SHARE
+-- lock that blocks writes to its table for the duration of the build.
+-- Acceptable as a one-time pre-launch migration on small tables; do NOT
+-- inherit this pattern for post-launch index additions on hot tables —
+-- those should be hand-written CREATE INDEX CONCURRENTLY migrations run
+-- outside a transaction.
 CREATE INDEX "audit_log_company_entity_action_at_idx" ON "audit_log" USING btree ("company_id","entity_type","action","at" DESC NULLS LAST);--> statement-breakpoint
 CREATE INDEX "audit_log_entity_id_idx" ON "audit_log" USING btree ("entity_id");--> statement-breakpoint
 CREATE INDEX "audit_log_actor_user_id_idx" ON "audit_log" USING btree ("actor_user_id");--> statement-breakpoint

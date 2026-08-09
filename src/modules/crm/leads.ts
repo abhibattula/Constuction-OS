@@ -228,13 +228,20 @@ const FORM_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
  * instead of `proposal_event` rows. Call BEFORE `createLead` from the form
  * route.
  */
+export interface FormRateLimitOptions {
+  /** Optional secondary key (polish audit M4): the submitted contact's dedupe fingerprint — caps per-CONTACT submissions so an IP-rotating attacker cannot SMS-bomb one number with ack texts. */
+  contactFingerprint?: string | null;
+}
+
 export async function assertFormNotRateLimited(
   companyId: string,
   clientIp: string,
-  /** Optional secondary key (polish audit M4): the submitted contact's dedupe fingerprint — caps per-CONTACT submissions so an IP-rotating attacker cannot SMS-bomb one number with ack texts. */
-  contactFingerprint?: string | null,
+  // Options object (fix round 1, review finding 12): a positional
+  // string-ish param directly before `db` was a silent-miscall footgun.
+  options: FormRateLimitOptions = {},
   db?: Database,
 ): Promise<void> {
+  const contactFingerprint = options.contactFingerprint ?? null;
   const windowStart = new Date(Date.now() - FORM_RATE_LIMIT_WINDOW_MS);
   await withCompany(
     companyId,

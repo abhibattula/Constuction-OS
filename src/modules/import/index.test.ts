@@ -357,7 +357,9 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
         batchId,
         targetFields: PRICE_BOOK_IMPORT_FIELDS,
         applyRow: applyPriceBookImportRow,
-        options: { duplicateStrategy: "skip" },
+        // Direct callers must construct their OWN per-run context (review
+        // finding 13) — the cache can never ride a shared options constant.
+        options: { duplicateStrategy: "skip" as const, duplicateCache: { map: null } },
         fetchText: async () => "Name,Unit,Cost\nA,ea,1\n",
         db: testDb.db,
       }),

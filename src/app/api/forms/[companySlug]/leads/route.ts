@@ -99,7 +99,7 @@ export async function POST(request: Request, context: { params: Promise<{ compan
   // per-lead ack texts.
   const fingerprint = computeDedupeFingerprint({ phone: input.phone, email: input.email || null });
   try {
-    await assertFormNotRateLimited(companyRow.id, ip, fingerprint);
+    await assertFormNotRateLimited(companyRow.id, ip, { contactFingerprint: fingerprint });
   } catch (error) {
     if (error instanceof LeadDomainError && error.code === "rate_limited") {
       return NextResponse.json({ error: error.message }, { status: 429 });
