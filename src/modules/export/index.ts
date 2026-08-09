@@ -4,7 +4,8 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, gte, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray } from "drizzle-orm";
+import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
@@ -294,104 +295,129 @@ export interface ExportBundleResult {
   entityCounts: Record<string, number>;
 }
 
-async function fetchExportData(tx: DatabaseTransaction) {
-  const [
-    companyRows,
-    users,
-    customers,
-    properties,
-    leads,
-    conversations,
-    messages,
-    priceBookItems,
-    assemblies,
-    assemblyItems,
-    measurementReports,
-    estimates,
-    estimateLines,
-    proposals,
-    proposalOptions,
-    proposalEvents,
-    contracts,
-    signatureRecords,
-    payments,
-    notifications,
-    auditLogRows,
-    aiEvents,
-    optOutRows,
-    propertyPhotos,
-    importBatches,
-    exportJobs,
-  ] = await Promise.all([
-    tx.select().from(company),
-    // "users (sans clerk ids)" (binding decision 5) — clerk_id is a
-    // third-party account linkage, not the company's own data.
-    tx
-      .select({
-        id: appUser.id,
-        companyId: appUser.companyId,
-        email: appUser.email,
-        name: appUser.name,
-        role: appUser.role,
-        phone: appUser.phone,
-        createdAt: appUser.createdAt,
-        updatedAt: appUser.updatedAt,
-      })
-      .from(appUser),
-    tx.select().from(customer),
-    tx.select().from(property),
-    tx.select().from(lead),
-    tx.select().from(conversation),
-    tx.select().from(message),
-    tx.select().from(priceBookItem),
-    tx.select().from(assembly),
-    tx.select().from(assemblyItem),
-    tx.select().from(measurementReport),
-    tx.select().from(estimate),
-    tx.select().from(estimateLine),
-    tx.select().from(proposal),
-    tx.select().from(proposalOption),
-    tx.select().from(proposalEvent),
-    tx.select().from(contract),
-    tx.select().from(signatureRecord),
-    tx.select().from(payment),
-    tx.select().from(notification),
-    tx.select().from(auditLog),
-    tx.select().from(aiEvent),
-    tx.select().from(smsOptOutRegistry),
-    tx.select().from(propertyPhoto),
-    tx.select().from(importBatch),
-    tx.select().from(exportJob),
-  ]);
+/**
+ * Keyset page size (polish audit I10): peak memory scales with ONE table's
+ * rows + the accumulated per-entity output buffers, never 25 unbounded
+ * parallel result sets held simultaneously.
+ */
+const EXPORT_PAGE_SIZE = 5000;
 
-  return {
-    companyRows,
-    users,
-    customers,
-    properties,
-    leads,
-    conversations,
-    messages,
-    priceBookItems,
-    assemblies,
-    assemblyItems,
-    measurementReports,
-    estimates,
-    estimateLines,
-    proposals,
-    proposalOptions,
-    proposalEvents,
-    contracts,
-    signatureRecords,
-    payments,
-    notifications,
-    auditLogRows,
-    aiEvents,
-    optOutRows,
-    propertyPhotos,
-    importBatches,
-    exportJobs,
-  };
+type ExportRow = Record<string, unknown> & { id: string };
+
+interface ExportEntitySpec {
+  folder: string;
+  fetchPage: (tx: DatabaseTransaction, afterId: string | null) => Promise<ExportRow[]>;
+  /** Harvest media-manifest entries while this entity's rows are in hand (so no second pass re-materializes them). */
+  collectMedia?: (row: ExportRow, media: MediaManifestEntry[]) => void;
+  /** True -> rows feed ONLY the media manifest; no folder/CSV/JSON/count is emitted. */
+  mediaOnly?: boolean;
+}
+
+/**
+ * The full entity list (binding decision 5's list, plus `import_batch`/
+ * `export_job` for genuine completeness). Declared as page-fetching
+ * closures so `buildExportBundle` can stream one table at a time —
+ * everything still runs inside ONE `withCompany` transaction, so the
+ * bundle stays a consistent snapshot.
+ */
+function exportEntities(): ExportEntitySpec[] {
+  // Every exported table has a uuid `id` PK — keyset pagination is
+  // `WHERE id > $last ORDER BY id LIMIT n` (any total order works; uuid
+  // order is fine, output ordering was never part of the bundle contract).
+  const simple = (folder: string, table: PgTable & { id: AnyPgColumn }): ExportEntitySpec => ({
+    folder,
+    fetchPage: async (tx, afterId) =>
+      (await tx
+        .select()
+        .from(table)
+        .where(afterId === null ? undefined : gt(table.id, afterId))
+        .orderBy(asc(table.id))
+        .limit(EXPORT_PAGE_SIZE)) as ExportRow[],
+  });
+
+  return [
+    {
+      ...simple("company", company),
+      collectMedia: (row, media) => {
+        if (row.logoUrl) {
+          media.push({ entityType: "company", entityId: row.id, storageKey: String(row.logoUrl), description: "Company logo" });
+        }
+      },
+    },
+    {
+      // "users (sans clerk ids)" (binding decision 5) — clerk_id is a
+      // third-party account linkage, not the company's own data.
+      folder: "users",
+      fetchPage: async (tx, afterId) =>
+        (await tx
+          .select({
+            id: appUser.id,
+            companyId: appUser.companyId,
+            email: appUser.email,
+            name: appUser.name,
+            role: appUser.role,
+            phone: appUser.phone,
+            createdAt: appUser.createdAt,
+            updatedAt: appUser.updatedAt,
+          })
+          .from(appUser)
+          .where(afterId === null ? undefined : gt(appUser.id, afterId))
+          .orderBy(asc(appUser.id))
+          .limit(EXPORT_PAGE_SIZE)) as ExportRow[],
+    },
+    simple("customers", customer),
+    simple("properties", property),
+    simple("leads", lead),
+    simple("conversations", conversation),
+    simple("messages", message),
+    simple("price_book_items", priceBookItem),
+    simple("assemblies", assembly),
+    simple("assembly_items", assemblyItem),
+    {
+      ...simple("measurement_reports", measurementReport),
+      collectMedia: (row, media) => {
+        if (row.reportDocumentUrl) {
+          media.push({ entityType: "measurement_report", entityId: row.id, storageKey: String(row.reportDocumentUrl), description: "Measurement report document" });
+        }
+      },
+    },
+    simple("estimates", estimate),
+    simple("estimate_lines", estimateLine),
+    simple("proposals", proposal),
+    simple("proposal_options", proposalOption),
+    simple("proposal_events", proposalEvent),
+    {
+      ...simple("contracts", contract),
+      collectMedia: (row, media) => {
+        if (row.documentUrl) {
+          media.push({ entityType: "contract", entityId: row.id, storageKey: String(row.documentUrl), description: "Signed contract document" });
+        }
+      },
+    },
+    simple("signature_records", signatureRecord),
+    simple("payments", payment),
+    simple("notifications", notification),
+    simple("audit_log", auditLog),
+    simple("ai_events", aiEvent),
+    simple("sms_opt_out_registry", smsOptOutRegistry),
+    {
+      // MEDIA-ONLY: property photos have never been an entity folder in the
+      // bundle (their storage keys go in media/manifest.json) — mediaOnly
+      // keeps the bundle contents identical to the pre-I10 shape.
+      ...simple("property_photos", propertyPhoto),
+      mediaOnly: true,
+      collectMedia: (row, media) => {
+        media.push({
+          entityType: "property_photo",
+          entityId: row.id,
+          storageKey: String(row.storageKey),
+          description: `Property photo (property ${String(row.propertyId)})`,
+        });
+      },
+    },
+    simple("import_batches", importBatch),
+    simple("export_jobs", exportJob),
+  ];
 }
 
 /**
@@ -416,73 +442,45 @@ async function fetchExportData(tx: DatabaseTransaction) {
  * a mock R2 (bundle content assembled in memory)").
  */
 export async function buildExportBundle(companyId: string, db?: Database, now: Date = new Date()): Promise<ExportBundleResult> {
-  const data = await withCompany(companyId, fetchExportData, db);
-
   const media: MediaManifestEntry[] = [];
-  for (const photo of data.propertyPhotos) {
-    media.push({
-      entityType: "property_photo",
-      entityId: photo.id,
-      storageKey: photo.storageKey,
-      description: `Property photo (property ${photo.propertyId})`,
-    });
-  }
-  for (const report of data.measurementReports) {
-    if (report.reportDocumentUrl) {
-      media.push({
-        entityType: "measurement_report",
-        entityId: report.id,
-        storageKey: report.reportDocumentUrl,
-        description: "Measurement report document",
-      });
-    }
-  }
-  for (const c of data.contracts) {
-    if (c.documentUrl) {
-      media.push({ entityType: "contract", entityId: c.id, storageKey: c.documentUrl, description: "Signed contract document" });
-    }
-  }
-  for (const companyRow of data.companyRows) {
-    if (companyRow.logoUrl) {
-      media.push({ entityType: "company", entityId: companyRow.id, storageKey: companyRow.logoUrl, description: "Company logo" });
-    }
-  }
-
-  const entities: { folder: string; rows: Record<string, unknown>[] }[] = [
-    { folder: "company", rows: data.companyRows },
-    { folder: "users", rows: data.users },
-    { folder: "customers", rows: data.customers },
-    { folder: "properties", rows: data.properties },
-    { folder: "leads", rows: data.leads },
-    { folder: "conversations", rows: data.conversations },
-    { folder: "messages", rows: data.messages },
-    { folder: "price_book_items", rows: data.priceBookItems },
-    { folder: "assemblies", rows: data.assemblies },
-    { folder: "assembly_items", rows: data.assemblyItems },
-    { folder: "measurement_reports", rows: data.measurementReports },
-    { folder: "estimates", rows: data.estimates },
-    { folder: "estimate_lines", rows: data.estimateLines },
-    { folder: "proposals", rows: data.proposals },
-    { folder: "proposal_options", rows: data.proposalOptions },
-    { folder: "proposal_events", rows: data.proposalEvents },
-    { folder: "contracts", rows: data.contracts },
-    { folder: "signature_records", rows: data.signatureRecords },
-    { folder: "payments", rows: data.payments },
-    { folder: "notifications", rows: data.notifications },
-    { folder: "audit_log", rows: data.auditLogRows },
-    { folder: "ai_events", rows: data.aiEvents },
-    { folder: "sms_opt_out_registry", rows: data.optOutRows },
-    { folder: "import_batches", rows: data.importBatches },
-    { folder: "export_jobs", rows: data.exportJobs },
-  ];
-
   const entries: ZipEntry[] = [];
   const entityCounts: Record<string, number> = {};
-  for (const entity of entities) {
-    entityCounts[entity.folder] = entity.rows.length;
-    entries.push({ name: `${entity.folder}/${entity.folder}.json`, data: Buffer.from(toJson(entity.rows), "utf-8") });
-    entries.push({ name: `${entity.folder}/${entity.folder}.csv`, data: Buffer.from(toCsv(entity.rows), "utf-8") });
-  }
+
+  // Polish audit I10: iterate ONE entity at a time with a keyset-paginated
+  // cursor, serialize it, and release its rows before the next table —
+  // previously 25 unbounded selects ran in a Promise.all and every table's
+  // rows + JSON string + CSV string + Buffers were all live at once (~4x
+  // the tenant's full dataset in memory; OOM territory for exactly the
+  // large tenants the FR-018 export guarantee matters most to). Peak is now
+  // roughly the finished zip entries (~1x) plus a single table's rows. One
+  // withCompany transaction keeps the bundle a consistent snapshot.
+  await withCompany(
+    companyId,
+    async (tx) => {
+      for (const entity of exportEntities()) {
+        let rows: ExportRow[] = [];
+        let afterId: string | null = null;
+        for (;;) {
+          const page = await entity.fetchPage(tx, afterId);
+          rows.push(...page);
+          if (page.length < EXPORT_PAGE_SIZE) break;
+          afterId = page[page.length - 1]!.id;
+        }
+
+        if (entity.collectMedia) {
+          for (const row of rows) entity.collectMedia(row, media);
+        }
+        if (!entity.mediaOnly) {
+          entityCounts[entity.folder] = rows.length;
+          entries.push({ name: `${entity.folder}/${entity.folder}.json`, data: Buffer.from(toJson(rows), "utf-8") });
+          entries.push({ name: `${entity.folder}/${entity.folder}.csv`, data: Buffer.from(toCsv(rows), "utf-8") });
+        }
+        rows = []; // release before the next table
+      }
+    },
+    db,
+  );
+
   entries.push({ name: "media/manifest.json", data: Buffer.from(toJson(media), "utf-8") });
 
   return { zip: buildZip(entries, now), entityCounts };
