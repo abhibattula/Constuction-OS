@@ -18,6 +18,12 @@ export default function SettingsIndexPage() {
           </Link>
         </li>
         <li>
+          <Link href="/settings/messaging" className="block p-4 text-sm hover:bg-muted">
+            <span className="font-medium">Messaging</span>
+            <p className="text-foreground/70">Lead acknowledgment template, sender number, and quiet hours.</p>
+          </Link>
+        </li>
+        <li>
           <Link href="/settings/price-book" className="block p-4 text-sm hover:bg-muted">
             <span className="font-medium">Price book</span>
             <p className="text-foreground/70">Materials, labor, and assemblies used to build estimates.</p>

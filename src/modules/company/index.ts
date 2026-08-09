@@ -14,6 +14,7 @@ import {
   type CompanyAssignmentRule,
   type CompanyDepositType,
 } from "@/db/schema/company";
+import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 
@@ -45,6 +46,11 @@ export interface CompanySettings {
   proposalExpiryDays: number;
   ackMessageTemplate: string | null;
   assignmentRule: CompanyAssignmentRule | null;
+  /** T061 (Settings > Messaging) — see src/db/schema/company.ts. */
+  twilioNumber: string | null;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  defaultAssigneeUserId: string | null;
 }
 
 export async function getCompanySettings(session: Session, db?: Database): Promise<CompanySettings> {
@@ -67,11 +73,18 @@ export async function getCompanySettings(session: Session, db?: Database): Promi
         proposalExpiryDays: row.proposalExpiryDays,
         ackMessageTemplate: row.ackMessageTemplate,
         assignmentRule: row.assignmentRule,
+        twilioNumber: row.twilioNumber,
+        quietHoursStart: row.quietHoursStart,
+        quietHoursEnd: row.quietHoursEnd,
+        defaultAssigneeUserId: row.defaultAssigneeUserId,
       };
     },
     db,
   );
 }
+
+const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+const hhmm = z.string().regex(HHMM_PATTERN, "must be HH:MM (24h)");
 
 const updateCompanySettingsSchema = z.object({
   name: z.string().trim().min(1).optional(),
@@ -84,6 +97,10 @@ const updateCompanySettingsSchema = z.object({
   proposalExpiryDays: z.number().int().min(1).optional(),
   ackMessageTemplate: z.string().nullable().optional(),
   assignmentRule: z.enum(COMPANY_ASSIGNMENT_RULES).nullable().optional(),
+  twilioNumber: z.string().trim().nullable().optional(),
+  quietHoursStart: hhmm.optional(),
+  quietHoursEnd: hhmm.optional(),
+  defaultAssigneeUserId: z.string().uuid().nullable().optional(),
 });
 export type UpdateCompanySettingsInput = z.input<typeof updateCompanySettingsSchema>;
 
@@ -110,6 +127,20 @@ export async function updateCompanySettings(session: Session, patch: UpdateCompa
       if (parsed.proposalExpiryDays !== undefined) changes.proposalExpiryDays = parsed.proposalExpiryDays;
       if (parsed.ackMessageTemplate !== undefined) changes.ackMessageTemplate = parsed.ackMessageTemplate;
       if (parsed.assignmentRule !== undefined) changes.assignmentRule = parsed.assignmentRule;
+      if (parsed.twilioNumber !== undefined) changes.twilioNumber = parsed.twilioNumber;
+      if (parsed.quietHoursStart !== undefined) changes.quietHoursStart = parsed.quietHoursStart;
+      if (parsed.quietHoursEnd !== undefined) changes.quietHoursEnd = parsed.quietHoursEnd;
+      if (parsed.defaultAssigneeUserId !== undefined) {
+        if (parsed.defaultAssigneeUserId !== null) {
+          // Bare-uuid column (src/db/schema/company.ts's docstring — no DB
+          // FK to avoid an import cycle): validate membership here instead.
+          const [candidate] = await tx.select({ id: appUser.id }).from(appUser).where(eq(appUser.id, parsed.defaultAssigneeUserId)).limit(1);
+          if (!candidate) {
+            throw new Error(`updateCompanySettings: defaultAssigneeUserId ${parsed.defaultAssigneeUserId} is not a member of this company`);
+          }
+        }
+        changes.defaultAssigneeUserId = parsed.defaultAssigneeUserId;
+      }
 
       if (Object.keys(changes).length === 0) {
         return;
