@@ -473,7 +473,7 @@ export async function runPaymentsWebhook(data: PaymentsWebhookReceivedData, db?:
  * Sentry alone, same tradeoff `resolveContractForSignEvent`'s "let the
  * retry catch it" reasoning documents). Never throws.
  */
-async function markPaymentProcessingStuck(webhookEventId: string, db?: Database): Promise<void> {
+export async function markPaymentProcessingStuck(webhookEventId: string, db?: Database): Promise<void> {
   try {
     const [eventRow] = await withoutTenant((tx) => tx.select().from(webhookEvent).where(eq(webhookEvent.id, webhookEventId)).limit(1), db);
     if (!eventRow) return;

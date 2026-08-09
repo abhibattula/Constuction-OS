@@ -29,29 +29,50 @@
  * the same PR that adds them (the same social contract rls-coverage.test.ts
  * relies on for brand-new tables defined outside `tenantTable`).
  */
-import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
-const { createDepositPaymentIntentMock, retrieveDepositPaymentIntentMock, cancelDepositPaymentIntentMock, retrieveChargeMock, mockEnv } = vi.hoisted(
-  () => ({
-    createDepositPaymentIntentMock: vi.fn(),
-    retrieveDepositPaymentIntentMock: vi.fn(),
-    cancelDepositPaymentIntentMock: vi.fn(),
-    retrieveChargeMock: vi.fn(),
-    mockEnv: { STRIPE_CONFIGURED: true },
-  }),
-);
-// Only `hasIntegration("stripe")` is overridden (same pattern as
-// pay.test.ts) — everything else stays the real zero-env module, since this
-// suite drives real OTP/signing/domain flows.
+const {
+  createDepositPaymentIntentMock,
+  retrieveDepositPaymentIntentMock,
+  cancelDepositPaymentIntentMock,
+  retrieveChargeMock,
+  createEmbeddedSignatureRequestMock,
+  getEmbeddedSignUrlMock,
+  draftEstimateLinesMock,
+  mockIntegrations,
+} = vi.hoisted(() => ({
+  createDepositPaymentIntentMock: vi.fn(),
+  retrieveDepositPaymentIntentMock: vi.fn(),
+  cancelDepositPaymentIntentMock: vi.fn(),
+  retrieveChargeMock: vi.fn(),
+  createEmbeddedSignatureRequestMock: vi.fn(),
+  getEmbeddedSignUrlMock: vi.fn(),
+  draftEstimateLinesMock: vi.fn(),
+  mockIntegrations: { enabled: new Set<string>(["stripe"]) },
+}));
+// Only `hasIntegration` for the two mocked providers is overridden (same
+// pattern as pay.test.ts) — everything else stays the real zero-env module,
+// since this suite drives real OTP/signing/domain flows. dropboxSign is
+// flipped on only for the embedded-branch drive (sign_provider_ref_set).
 vi.mock("@/lib/env", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/env")>();
   return {
     ...actual,
     hasIntegration: (name: string, source?: unknown) =>
-      name === "stripe" ? mockEnv.STRIPE_CONFIGURED : actual.hasIntegration(name as never, source as never),
+      name === "stripe" || name === "dropboxSign"
+        ? mockIntegrations.enabled.has(name)
+        : actual.hasIntegration(name as never, source as never),
   };
 });
+vi.mock("@/integrations/sign", () => ({
+  createEmbeddedSignatureRequest: createEmbeddedSignatureRequestMock,
+  getEmbeddedSignUrl: getEmbeddedSignUrlMock,
+}));
+// The AI gateway itself (aiCall/ai_event bookkeeping) is not under test
+// here — the drive inserts the governed ai_event row directly and mocks the
+// model call, so runEstimateDraft's audit wiring (ai_draft_requested /
+// status changes / applied / lines_replaced) runs for real against pglite.
+vi.mock("@/modules/ai/draft-estimate", () => ({ draftEstimateLines: draftEstimateLinesMock }));
 vi.mock("@/integrations/stripe", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/integrations/stripe")>();
   return {
@@ -63,9 +84,13 @@ vi.mock("@/integrations/stripe", async (importOriginal) => {
   };
 });
 
+import { and, eq } from "drizzle-orm";
+import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
+import { estimateLine } from "@/db/schema/estimate";
+import { proposalOption } from "@/db/schema/proposal";
 import { withCompany, withoutTenant } from "@/db/tenancy";
 import type { Session } from "@/lib/auth";
 import { requestOtp, verifyOtp } from "@/modules/contract/otp";
@@ -84,7 +109,15 @@ import { approveAndSend } from "@/modules/proposal/send";
 import { resolveShareToken } from "@/modules/proposal/share";
 import { selectOption } from "@/modules/proposal/share-actions";
 import { ingestWebhookEvent } from "@/modules/webhooks";
-import { runPaymentsWebhook } from "@/jobs/payments";
+import { markPaymentProcessingStuck, runPaymentsWebhook } from "@/jobs/payments";
+import { runExpireProposals } from "@/jobs/proposal-expiry";
+import { runEstimateDraft } from "@/jobs/estimate-draft";
+import { requestAiDraft } from "@/modules/estimate";
+import { acceptLine } from "@/modules/estimate/dispositions";
+import { finalizeSignature } from "@/modules/contract/sign";
+import { createMeasurementReport, verifyMeasurementReport } from "@/modules/measurement";
+import { updateConnectStatusFromAccountEvent } from "@/modules/payment/connect";
+import { runDispositionRollup, setAiDraftingDefaultOn } from "@/modules/ai/rollup";
 import { updateCompanySettings } from "@/modules/company";
 import { createTestDb, type TestDb } from "@/test/db";
 
@@ -111,6 +144,17 @@ const ids = {
   paymentId: "",
   importBatchId: "",
   exportJobId: "",
+  // Fix round 1 (review finding 7) — the extended drive:
+  declinedProposalId: "",
+  declinedContractId: "",
+  repricedProposalId: "",
+  repricedContractId: "",
+  failedPaymentId: "",
+  refundedPaymentId: "",
+  expiredProposalId: "",
+  measurementReportId: "",
+  draftEstimateId: "",
+  draftLineRun2Id: "",
 };
 
 type AuditRow = typeof auditLog.$inferSelect;
@@ -293,7 +337,243 @@ beforeAll(async () => {
 
   // --- Export request -------------------------------------------------------
   ids.exportJobId = (await createExportJob(session, testDb.db)).exportJobId;
-}, 180_000);
+
+  // ==== Fix round 1 (review finding 7): extend the drive to the audit ====
+  // ==== actions the first cut added but never produced.               ====
+
+  /** estimate -> approved -> proposal (1 or 2 tiers) -> sent. */
+  async function makeSentProposal(tiers: 1 | 2): Promise<{ proposalId: string; shareToken: string }> {
+    const estimateId = (await createEstimate(session, { propertyId: ids.propertyId, jobType: "replacement" }, testDb.db)).id;
+    const lineA = (
+      await addLine(session, { estimateId, line: { description: "Base scope", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual" } }, testDb.db)
+    ).lineId;
+    const optionInputs: Parameters<typeof createProposal>[2]["options"] = [
+      { tier: "good", title: "Good", includedLineIds: [lineA], upgradeLineIds: [] },
+    ];
+    if (tiers === 2) {
+      const lineB = (
+        await addLine(session, { estimateId, line: { description: "Upgrade scope", quantity: 1, unit: "ea", unitCostCents: 50_000, markupBps: 0, source: "manual" } }, testDb.db)
+      ).lineId;
+      optionInputs.push({ tier: "better", title: "Better", includedLineIds: [lineA, lineB], upgradeLineIds: [] });
+    }
+    await approve(session, estimateId, testDb.db);
+    const created = await createProposal(session, estimateId, { options: optionInputs, paymentSchedule: [{ label: "Due", percentBps: 10_000 }] }, testDb.db);
+    await approveAndSend(session, created.id, testDb.db);
+    return { proposalId: created.id, shareToken: created.shareToken };
+  }
+
+  // --- Embedded provider ref + decline (contract/sign_provider_ref_set,
+  // --- proposal/declined, contract/declined) -------------------------------
+  {
+    const fx = await makeSentProposal(1);
+    ids.declinedProposalId = fx.proposalId;
+    await selectOption(fx.shareToken, { tier: "good" }, testDb.db);
+    await requestOtp(fx.shareToken, testDb.db);
+    const { grant } = await verifyOtp(fx.shareToken, "0000", testDb.db);
+    await startOrFinalizeSigning({ token: fx.shareToken, signingGrantCookie: grant }, testDb.db); // creates the contract (native, awaiting capture)
+    const [declinedContract] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.proposalId, fx.proposalId)), testDb.db);
+    ids.declinedContractId = declinedContract!.id;
+
+    // The embedded branch needs a document URL + the provider flag.
+    await withoutTenant(
+      (tx) => tx.update(contract).set({ documentUrl: `${companyId}/document/proposal-${fx.proposalId}.pdf` }).where(eq(contract.id, declinedContract!.id)),
+      testDb.db,
+    );
+    createEmbeddedSignatureRequestMock.mockResolvedValue({ signatureRequestId: "sr_wiring_1", signatureId: "sig_wiring_1" });
+    getEmbeddedSignUrlMock.mockResolvedValue({ signUrl: "https://sign.example/embed" });
+    mockIntegrations.enabled.add("dropboxSign");
+    await startOrFinalizeSigning({ token: fx.shareToken, signingGrantCookie: grant }, testDb.db); // -> sign_provider_ref_set
+    mockIntegrations.enabled.delete("dropboxSign");
+
+    // Provider webhook reports declined -> the ONE shared finalize path.
+    await finalizeSignature({ outcome: "declined", contractId: declinedContract!.id, declineReason: "changed my mind" }, testDb.db);
+  }
+
+  // --- Tier re-pick re-bind + the full payment failure lifecycle -----------
+  {
+    const fx = await makeSentProposal(2);
+    ids.repricedProposalId = fx.proposalId;
+    await selectOption(fx.shareToken, { tier: "good" }, testDb.db);
+    await requestOtp(fx.shareToken, testDb.db);
+    const { grant } = await verifyOtp(fx.shareToken, "0000", testDb.db);
+    await startOrFinalizeSigning({ token: fx.shareToken, signingGrantCookie: grant }, testDb.db);
+    const [repricedContract] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.proposalId, fx.proposalId)), testDb.db);
+    ids.repricedContractId = repricedContract!.id;
+
+    // Simulate the pre-refusal race: flip the selected option directly
+    // (selectOption itself now refuses once a contract exists — C4).
+    await withoutTenant(async (tx) => {
+      await tx.update(proposalOption).set({ selected: false }).where(eq(proposalOption.proposalId, fx.proposalId));
+      await tx.update(proposalOption).set({ selected: true }).where(and(eq(proposalOption.proposalId, fx.proposalId), eq(proposalOption.tier, "better")));
+    }, testDb.db);
+    await startOrFinalizeSigning(
+      { token: fx.shareToken, signingGrantCookie: grant, nativeCapture: { signerName: "Wiring Homeowner", consent: true } },
+      testDb.db,
+    ); // -> contract/repriced + signed
+
+    // Payment: failed -> processing_stuck -> retry -> succeeded -> refunded.
+    createDepositPaymentIntentMock.mockResolvedValueOnce({ id: "pi_wiring_fail", clientSecret: "cs_fail", status: "requires_payment_method" });
+    ids.failedPaymentId = (await createOrResumeDepositIntent(fx.shareToken, testDb.db)).paymentId;
+    const failedEvent = await ingestWebhookEvent(
+      {
+        source: "stripe",
+        eventId: "evt_wiring_failed",
+        payload: {
+          id: "evt_wiring_failed",
+          type: "payment_intent.payment_failed",
+          data: { object: { id: "pi_wiring_fail", object: "payment_intent", payment_method_types: ["card"], last_payment_error: { code: "card_declined" } } },
+        },
+        signatureValid: true,
+      },
+      testDb.db,
+    );
+    await runPaymentsWebhook({ webhookEventId: failedEvent.id }, testDb.db);
+    await markPaymentProcessingStuck(failedEvent.id, testDb.db); // -> payment/processing_stuck
+
+    cancelDepositPaymentIntentMock.mockResolvedValue({});
+    createDepositPaymentIntentMock.mockResolvedValueOnce({ id: "pi_wiring_retry", clientSecret: "cs_retry", status: "requires_payment_method" });
+    ids.refundedPaymentId = (await createOrResumeDepositIntent(fx.shareToken, testDb.db)).paymentId;
+    const retrySucceeded = await ingestWebhookEvent(
+      {
+        source: "stripe",
+        eventId: "evt_wiring_retry_succeeded",
+        payload: {
+          id: "evt_wiring_retry_succeeded",
+          type: "payment_intent.succeeded",
+          data: { object: { id: "pi_wiring_retry", object: "payment_intent", payment_method_types: ["card"], latest_charge: "ch_wiring_2" } },
+        },
+        signatureValid: true,
+      },
+      testDb.db,
+    );
+    await runPaymentsWebhook({ webhookEventId: retrySucceeded.id }, testDb.db);
+    const refunded = await ingestWebhookEvent(
+      {
+        source: "stripe",
+        eventId: "evt_wiring_refunded",
+        payload: {
+          id: "evt_wiring_refunded",
+          type: "charge.refunded",
+          data: { object: { id: "ch_wiring_2", object: "charge", payment_intent: "pi_wiring_retry" } },
+        },
+        signatureValid: true,
+      },
+      testDb.db,
+    );
+    await runPaymentsWebhook({ webhookEventId: refunded.id }, testDb.db);
+  }
+
+  // --- Connect status flip (AFTER the payment drives — they need charges
+  // --- enabled) -------------------------------------------------------------
+  await updateConnectStatusFromAccountEvent("acct_wiring", { chargesEnabled: false, detailsSubmitted: true }, testDb.db);
+
+  // --- Repeat STOP: the registry re-confirm path ----------------------------
+  await withCompany(companyId, (tx) => recordPhoneOptOut(tx, companyId, "5125554444", "manual"), testDb.db);
+
+  // --- Measurement + the AI drafting pipeline (two runs: the second
+  // --- soft-rejects run 1's unreviewed line) --------------------------------
+  {
+    ids.measurementReportId = (
+      await createMeasurementReport(session, { propertyId: ids.propertyId, provenance: "manual", status: "complete", quantities: { totalAreaSqft: 2000, squares: 20 } }, testDb.db)
+    ).id;
+    await verifyMeasurementReport(session, ids.measurementReportId, testDb.db);
+
+    ids.draftEstimateId = (
+      await createEstimate(session, { propertyId: ids.propertyId, jobType: "replacement", measurementReportId: ids.measurementReportId }, testDb.db)
+    ).id;
+    await requestAiDraft(session, ids.draftEstimateId, testDb.db);
+
+    const insertAiEventRow = async (hash: string): Promise<string> =>
+      withCompany(
+        companyId,
+        async (tx) => {
+          const [row] = await tx
+            .insert(aiEvent)
+            .values({ companyId, kind: "estimate_draft", model: "claude-opus-5", inputHash: hash, disposition: "pending" })
+            .returning({ id: aiEvent.id });
+          return row!.id;
+        },
+        testDb.db,
+      );
+
+    const run1EventId = await insertAiEventRow("wiring-draft-1");
+    draftEstimateLinesMock.mockResolvedValueOnce({
+      aiEventId: run1EventId,
+      lines: [{ price_book_item_id: ids.priceBookItemId, quantity: 3, rationale: "run 1", confidence: "medium" }],
+    });
+    await runEstimateDraft({ companyId, estimateId: ids.draftEstimateId, requestedBy: { userId: session.userId, role: "owner_office" } }, testDb.db);
+
+    const run2EventId = await insertAiEventRow("wiring-draft-2");
+    draftEstimateLinesMock.mockResolvedValueOnce({
+      aiEventId: run2EventId,
+      lines: [{ price_book_item_id: ids.priceBookItemId, quantity: 4, rationale: "run 2", confidence: "medium" }],
+    });
+    await runEstimateDraft({ companyId, estimateId: ids.draftEstimateId, requestedBy: { userId: session.userId, role: "owner_office" } }, testDb.db);
+
+    const [run2Line] = await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .select({ id: estimateLine.id })
+          .from(estimateLine)
+          .where(and(eq(estimateLine.estimateId, ids.draftEstimateId), eq(estimateLine.reviewState, "unreviewed"))),
+      testDb.db,
+    );
+    ids.draftLineRun2Id = run2Line!.id;
+    await acceptLine(session, { estimateLineId: ids.draftLineRun2Id }, testDb.db);
+  }
+
+  // --- SC-002 rollup + the default-on toggle (gate met: >=20 dispositioned,
+  // --- >=80% accepted across ALL this company's AI lines) -------------------
+  {
+    const gateEventId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(aiEvent)
+          .values({ companyId, kind: "estimate_draft", model: "claude-opus-5", inputHash: "wiring-gate", disposition: "accepted" })
+          .returning({ id: aiEvent.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+    await withCompany(
+      companyId,
+      async (tx) => {
+        for (let i = 0; i < 25; i++) {
+          await tx.insert(estimateLine).values({
+            companyId,
+            estimateId: ids.draftEstimateId,
+            position: 100 + i,
+            description: `Gate line ${i}`,
+            quantity: 1,
+            unit: "ea",
+            unitCostCents: 1000,
+            markupBps: 0,
+            source: "ai_inference",
+            reviewState: "accepted",
+            aiEventId: gateEventId,
+            updatedBy: session.userId,
+          });
+        }
+      },
+      testDb.db,
+    );
+    await runDispositionRollup(testDb.db);
+    await setAiDraftingDefaultOn(session, true, testDb.db);
+  }
+
+  // --- Expiry sweep LAST: by now every other proposal is terminal, so the
+  // --- injected future clock expires exactly the one live proposal ---------
+  {
+    const fx = await makeSentProposal(1);
+    ids.expiredProposalId = fx.proposalId;
+    const swept = await runExpireProposals(testDb.db, () => new Date(Date.now() + 40 * 24 * 60 * 60 * 1000));
+    if (!swept.expiredProposalIds.includes(fx.proposalId)) {
+      throw new Error("wiring drive: expiry sweep did not expire the fixture proposal");
+    }
+  }
+}, 240_000);
 
 afterAll(async () => {
   await testDb.close();
@@ -328,7 +608,7 @@ describe("T089 — every mutation class writes its audit row", () => {
   it("lead transitions: manual stage move (pre-image), assignment, and forward-only auto-advances (pre-images)", async () => {
     const rows = await rowsFor(ids.leadId);
     expectAudit(rows, { entityType: "lead", action: "stage_manually_moved", actor: USER_ACTOR, previousValueNonNull: true });
-    expectAudit(rows, { entityType: "lead", action: "assigned", actor: "system" });
+    expectAudit(rows, { entityType: "lead", action: "assigned", actor: "system", previousValueNonNull: true });
     // proposal_sent (approveAndSend), negotiation (signature), won (deposit).
     const autoAdvances = rows.filter((r) => r.action === "stage_auto_advanced");
     expect(autoAdvances.length).toBeGreaterThanOrEqual(3);
@@ -427,35 +707,122 @@ describe("T089 — every mutation class writes its audit row", () => {
   });
 });
 
+describe("fix round 1 (review finding 7) — the drive now covers what the change set added", () => {
+  it("decline lifecycle: sign_provider_ref_set (pre-image), contract/declined, proposal/declined (pre-image)", async () => {
+    const contractRows = await rowsFor(ids.declinedContractId);
+    expectAudit(contractRows, { entityType: "contract", action: "created", actor: "homeowner" });
+    expectAudit(contractRows, { entityType: "contract", action: "sign_provider_ref_set", actor: "system", previousValueNonNull: true });
+    expectAudit(contractRows, { entityType: "contract", action: "declined", actor: "homeowner" });
+    const proposalRows = await rowsFor(ids.declinedProposalId);
+    const declined = expectAudit(proposalRows, { entityType: "proposal", action: "declined", actor: "homeowner", previousValueNonNull: true });
+    expect(declined.previousValue).toMatchObject({ status: "option_selected" });
+  });
+
+  it("tier re-pick: contract/repriced carries the OLD tier/price/deposit (C4)", async () => {
+    const rows = await rowsFor(ids.repricedContractId);
+    const repriced = expectAudit(rows, { entityType: "contract", action: "repriced", actor: "homeowner", previousValueNonNull: true });
+    expect(repriced.previousValue).toMatchObject({ selectedOptionTier: "good", contractPriceCents: 100_000 });
+    expect(repriced.newValue).toMatchObject({ selectedOptionTier: "better", contractPriceCents: 150_000 });
+  });
+
+  it("payment failure lifecycle: failed (pre-image), processing_stuck (pre-image), refunded (pre-image)", async () => {
+    const failedRows = await rowsFor(ids.failedPaymentId);
+    const failed = expectAudit(failedRows, { entityType: "payment", action: "failed", actor: "system", previousValueNonNull: true });
+    expect(failed.previousValue).toMatchObject({ status: "requires_payment" });
+    const stuck = expectAudit(failedRows, { entityType: "payment", action: "processing_stuck", actor: "system", previousValueNonNull: true });
+    expect(stuck.previousValue).toHaveProperty("failureCode");
+
+    const refundedRows = await rowsFor(ids.refundedPaymentId);
+    expectAudit(refundedRows, { entityType: "payment", action: "succeeded", actor: "system", previousValueNonNull: true });
+    const refunded = expectAudit(refundedRows, { entityType: "payment", action: "refunded", actor: "system", previousValueNonNull: true });
+    expect(refunded.previousValue).toMatchObject({ status: "succeeded" });
+  });
+
+  it("expiry sweep: proposal/expired with the live-bucket pre-image", async () => {
+    const rows = await rowsFor(ids.expiredProposalId);
+    const expired = expectAudit(rows, { entityType: "proposal", action: "expired", actor: "system", previousValueNonNull: true });
+    expect(expired.previousValue).toMatchObject({ status: "sent" });
+  });
+
+  it("measurement: created + verified (previous verifier recorded, M7)", async () => {
+    const rows = await rowsFor(ids.measurementReportId);
+    expectAudit(rows, { entityType: "measurement_report", action: "created", actor: USER_ACTOR });
+    const verified = expectAudit(rows, { entityType: "measurement_report", action: "verified", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(verified.previousValue).toMatchObject({ verifiedBy: null });
+  });
+
+  it("AI drafting: requested (pre-image), every status change (pre-images), applied, run-2 replacement (pre-image), review-screen accept (pre-image)", async () => {
+    const rows = await rowsFor(ids.draftEstimateId);
+    expectAudit(rows, { entityType: "estimate", action: "ai_draft_requested", actor: USER_ACTOR, previousValueNonNull: true });
+
+    const statusChanges = rows.filter((r) => r.action === "ai_draft_status_changed");
+    expect(statusChanges.length).toBeGreaterThanOrEqual(4); // queued->drafting, drafting->ready, twice
+    for (const change of statusChanges) {
+      expect(change.previousValue, "ai_draft_status_changed previous_value").not.toBeNull();
+    }
+
+    const applied = rows.filter((r) => r.action === "ai_draft_applied");
+    expect(applied).toHaveLength(2);
+
+    const replaced = expectAudit(rows, { entityType: "estimate", action: "ai_draft_lines_replaced", actor: USER_ACTOR, previousValueNonNull: true });
+    expect((replaced.previousValue as { replacedLineIds: string[] }).replacedLineIds).toHaveLength(1);
+
+    const lineRows = await rowsFor(ids.draftLineRun2Id);
+    expectAudit(lineRows, { entityType: "estimate_line", action: "line_accepted", actor: USER_ACTOR, previousValueNonNull: true });
+  });
+
+  it("Connect status flip: audited with the flag pre-image (M10)", async () => {
+    const rows = await rowsFor(companyId);
+    const flipped = expectAudit(rows, { entityType: "company", action: "stripe_connect_status_changed", actor: "system", previousValueNonNull: true });
+    expect(flipped.previousValue).toMatchObject({ stripeChargesEnabled: true });
+  });
+
+  it("repeat STOP: opt_out_re_confirmed with the prior source AND the preserved original opted_out_at", async () => {
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityType, "sms_opt_out_registry")),
+      testDb.db,
+    );
+    const reconfirmed = rows.filter((r) => r.action === "opt_out_re_confirmed");
+    expect(reconfirmed).toHaveLength(1);
+    expect(reconfirmed[0]!.previousValue).toMatchObject({ source: "stop" });
+    const original = rows.find((r) => r.action === "opted_out")!;
+    expect((reconfirmed[0]!.newValue as { optedOutAt: string }).optedOutAt).toBe((original.newValue as { optedOutAt: string }).optedOutAt);
+  });
+
+  it("SC-002 toggle: ai_drafting_default_on_changed with pre-image and gate evidence (T078)", async () => {
+    const rows = await rowsFor(companyId);
+    const toggled = expectAudit(rows, { entityType: "company", action: "ai_drafting_default_on_changed", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(toggled.previousValue).toMatchObject({ aiDraftingDefaultOn: false });
+    expect((toggled.newValue as { gateEvidence: { acceptanceRate: number } }).gateEvidence.acceptanceRate).toBeGreaterThanOrEqual(0.8);
+  });
+});
+
 /**
- * Actions that mutate EXISTING state — every audit row this suite produced
- * for one of these MUST carry a non-null previous_value (constitution VII).
- * Creation-shaped actions are deliberately absent (there is no pre-image to
- * record).
+ * THE PRE-IMAGE RULE (fix round 1, review finding 7): instead of a
+ * hand-curated allowlist of actions that need `previous_value`, the rule
+ * is inverted — EVERY observed audit row must carry a non-null
+ * previous_value UNLESS its action is creation-shaped
+ * (`CREATION_ACTIONS`: brand-new state, no pre-image exists) or sits in
+ * the small, individually-justified `NO_PRE_IMAGE_EXEMPT` set. A new
+ * mutating action added to the drive without a pre-image now FAILS this
+ * suite by default; exempting it is a visible diff to one of these two
+ * lists, never an implicit omission.
  */
-const PREVIOUS_VALUE_REQUIRED = new Set([
-  "company/settings_updated",
-  "customer/merged",
-  "customer/merged_into",
-  "customer/sms_consent_recorded",
-  "estimate/approved",
-  "estimate/submitted_for_review",
-  "estimate_line/deleted",
-  "estimate_line/updated",
-  "import_batch/mapping_confirmed",
-  "lead/stage_auto_advanced",
-  "lead/stage_manually_moved",
-  "payment/processing",
-  "payment/succeeded",
-  "price_book_item/deleted",
-  "price_book_item/updated",
-  "proposal/deposit_paid",
-  "proposal/option_selected",
-  "proposal/options_updated",
-  "proposal/sent",
-  "proposal/signed",
-  "proposal/superseded",
-  "proposal/viewed",
+const CREATION_ACTIONS = new Set([
+  "created", // every entity's insert action
+  "imported", // import-path inserts (customer/property/price_book_item)
+  "requested", // export_job request — the row IS the new state
+  "opted_out", // first registry insert for a number
+  "ai_draft_applied", // records the freshly inserted line ids of a run
+]);
+
+const NO_PRE_IMAGE_EXEMPT = new Set([
+  // finalizeSignature never UPDATEs the contract row (0018's invariant —
+  // the mutation is the signature_record INSERT / the decline event); the
+  // pre-image-bearing transition is audited on the PROPOSAL row instead.
+  "contract/signed",
+  "contract/declined",
 ]);
 
 /**
@@ -465,19 +832,29 @@ const PREVIOUS_VALUE_REQUIRED = new Set([
  * change. (See the file docstring for this formulation's honest limits.)
  */
 const EXPECTED_AUDIT_SURFACE = [
+  "company/ai_drafting_default_on_changed",
   "company/settings_updated",
+  "company/stripe_connect_status_changed",
   "contract/created",
+  "contract/declined",
+  "contract/repriced",
+  "contract/sign_provider_ref_set",
   "contract/signed",
   "customer/created",
   "customer/merged",
   "customer/merged_into",
   "customer/sms_consent_recorded",
   "customer/sms_opted_out",
+  "estimate/ai_draft_applied",
+  "estimate/ai_draft_lines_replaced",
+  "estimate/ai_draft_requested",
+  "estimate/ai_draft_status_changed",
   "estimate/approved",
   "estimate/created",
   "estimate/submitted_for_review",
   "estimate_line/created",
   "estimate_line/deleted",
+  "estimate_line/line_accepted",
   "estimate_line/updated",
   "export_job/requested",
   "import_batch/applied",
@@ -488,21 +865,29 @@ const EXPECTED_AUDIT_SURFACE = [
   "lead/created",
   "lead/stage_auto_advanced",
   "lead/stage_manually_moved",
+  "measurement_report/created",
+  "measurement_report/verified",
   "payment/created",
+  "payment/failed",
   "payment/processing",
+  "payment/processing_stuck",
+  "payment/refunded",
   "payment/succeeded",
   "price_book_item/created",
   "price_book_item/deleted",
   "price_book_item/updated",
   "property/created",
   "proposal/created",
+  "proposal/declined",
   "proposal/deposit_paid",
+  "proposal/expired",
   "proposal/option_selected",
   "proposal/options_updated",
   "proposal/sent",
   "proposal/signed",
   "proposal/superseded",
   "proposal/viewed",
+  "sms_opt_out_registry/opt_out_re_confirmed",
   "sms_opt_out_registry/opted_out",
 ].sort();
 
@@ -513,13 +898,14 @@ describe("I8 — audit-coverage invariant over everything the drive produced", (
     expect(observed).toEqual(EXPECTED_AUDIT_SURFACE);
   });
 
-  it("every row carries a well-formed actor, and every existing-state mutation carries a pre-image", async () => {
+  it("every row carries a well-formed actor, and every non-creation row carries a pre-image (rule, not allowlist)", async () => {
     const rows = await withCompany(companyId, (tx) => tx.select().from(auditLog), testDb.db);
-    expect(rows.length).toBeGreaterThan(30); // sanity: the drive really ran
+    expect(rows.length).toBeGreaterThan(60); // sanity: the extended drive really ran
     for (const row of rows) {
       expect(row.actor, `${row.entityType}/${row.action} actor`).toMatch(/^(homeowner|system|user:.+)$/);
-      if (PREVIOUS_VALUE_REQUIRED.has(`${row.entityType}/${row.action}`)) {
-        expect(row.previousValue, `${row.entityType}/${row.action} previous_value`).not.toBeNull();
+      const pair = `${row.entityType}/${row.action}`;
+      if (!CREATION_ACTIONS.has(row.action) && !NO_PRE_IMAGE_EXEMPT.has(pair)) {
+        expect(row.previousValue, `${pair} previous_value (add a pre-image to the domain function, or an explicit justified exemption here)`).not.toBeNull();
       }
     }
   });

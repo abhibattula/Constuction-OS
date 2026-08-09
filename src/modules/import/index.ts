@@ -615,6 +615,9 @@ export async function runMapping(params: RunMappingParams): Promise<RunMappingRe
         entityType: "import_batch",
         entityId: batchId,
         action: "mapping_proposed",
+        // Guarded transition uploaded -> mapping: the guard predicate IS
+        // the pre-image (fix round 1, review finding 7 rule).
+        previousValue: { status: "uploaded" },
         newValue: mappingRecord,
       });
       return true;
@@ -868,6 +871,7 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
           entityId: batchId,
           action: "apply_failed",
           actorUserId: session.userId,
+          previousValue: { status: "review" },
           newValue: { appliedCount, unmatchedCount, issues: issues.slice(0, 500) },
         });
       },
@@ -889,6 +893,9 @@ export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<
         entityId: batchId,
         action: "applied",
         actorUserId: session.userId,
+        // review -> applied: applyImportBatch validated `review` before the
+        // run and is the only reader out of it.
+        previousValue: { status: "review" },
         newValue: { appliedCount, unmatchedCount, rowCount: rows.length, issues: issues.slice(0, 500) },
       });
     },

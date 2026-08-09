@@ -494,24 +494,60 @@ export async function buildExportBundle(companyId: string, db?: Database, now: D
     companyId,
     async (tx) => {
       for (const entity of exportEntities()) {
-        let rows: ExportRow[] = [];
+        // Fix round 1 (review finding 6): serialize PER PAGE and release
+        // each page's row objects immediately — the first cut paged the
+        // query but accumulated the entire table into one array before
+        // serializing, so the largest tables (message, audit_log) were
+        // still fully materialized as JS objects. Honest residual, stated
+        // plainly: the per-entity JSON/CSV strings, the accumulated zip
+        // entries, and buildZip's final concatenation are all still
+        // O(dataset) — true chunk-scaled memory needs a streaming zip
+        // writer + R2 multipart upload, which is a deliberate deferral
+        // (recorded in the group report), not an oversight.
+        let rowCount = 0;
+        const jsonRowChunks: string[] = [];
+        const csvLineChunks: string[] = [];
+        let headers: string[] | null = null;
         let afterId: string | null = null;
         for (;;) {
           const page = await entity.fetchPage(tx, afterId);
-          rows.push(...page);
+          if (page.length > 0 && !entity.mediaOnly && headers === null) {
+            // Drizzle rows for one table are uniform — the first page's key
+            // union is the header set for every page.
+            headers = Array.from(
+              page.reduce((set, row) => {
+                for (const key of Object.keys(row)) set.add(key);
+                return set;
+              }, new Set<string>()),
+            );
+          }
+          for (const row of page) {
+            if (entity.collectMedia) entity.collectMedia(row, media);
+            if (!entity.mediaOnly) {
+              // Matches JSON.stringify(rows, null, 2)'s per-element layout so
+              // the emitted file is parse- and format-identical to the
+              // pre-streaming output.
+              jsonRowChunks.push(
+                JSON.stringify(row, null, 2)
+                  .split("\n")
+                  .map((line) => `  ${line}`)
+                  .join("\n"),
+              );
+              csvLineChunks.push(headers!.map((h) => csvCell(row[h])).join(","));
+            }
+          }
+          rowCount += page.length;
           if (page.length < EXPORT_PAGE_SIZE) break;
           afterId = page[page.length - 1]!.id;
         }
 
-        if (entity.collectMedia) {
-          for (const row of rows) entity.collectMedia(row, media);
-        }
         if (!entity.mediaOnly) {
-          entityCounts[entity.folder] = rows.length;
-          entries.push({ name: `${entity.folder}/${entity.folder}.json`, data: Buffer.from(toJson(rows), "utf-8") });
-          entries.push({ name: `${entity.folder}/${entity.folder}.csv`, data: Buffer.from(toCsv(rows), "utf-8") });
+          entityCounts[entity.folder] = rowCount;
+          const json = rowCount === 0 ? "[]" : `[\n${jsonRowChunks.join(",\n")}\n]`;
+          const csv = rowCount === 0 ? "" : [headers!.map(csvCell).join(","), ...csvLineChunks].join("\r\n") + "\r\n";
+          entries.push({ name: `${entity.folder}/${entity.folder}.json`, data: Buffer.from(json, "utf-8") });
+          entries.push({ name: `${entity.folder}/${entity.folder}.csv`, data: Buffer.from(csv, "utf-8") });
         }
-        rows = []; // release before the next table
       }
     },
     db,

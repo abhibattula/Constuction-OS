@@ -52,6 +52,17 @@ export async function recordPhoneOptOut(
   // audit entry; xmax = 0 distinguishes a genuinely-new registration from
   // a conflict-update so replays audit as `re_confirmed`, not a second
   // `opted_out`.
+  // Pre-image for the re-confirm case (fix round 1, review finding 7):
+  // read the existing registry row before the upsert so the audit records
+  // what the repeat STOP replaced (source may change; opted_out_at never
+  // does — that is the TCPA-relevant original timestamp).
+  const [existingRegistryRow] = await tx
+    .select({ id: smsOptOutRegistry.id, source: smsOptOutRegistry.source, optedOutAt: smsOptOutRegistry.optedOutAt })
+    .from(smsOptOutRegistry)
+    .where(and(eq(smsOptOutRegistry.companyId, companyId), eq(smsOptOutRegistry.phoneFingerprint, phoneFingerprint)))
+    .limit(1)
+    .for("update");
+
   const [registryRow] = await tx
     .insert(smsOptOutRegistry)
     .values({ companyId, phoneFingerprint, source })
@@ -67,6 +78,7 @@ export async function recordPhoneOptOut(
       entityType: "sms_opt_out_registry",
       entityId: registryRow.id,
       action: registryRow.inserted ? "opted_out" : "opt_out_re_confirmed",
+      previousValue: existingRegistryRow ? { source: existingRegistryRow.source, optedOutAt: existingRegistryRow.optedOutAt } : undefined,
       newValue: { phoneFingerprint, source, optedOutAt: registryRow.optedOutAt },
     });
   }
@@ -84,7 +96,10 @@ export async function recordPhoneOptOut(
       entityType: "customer",
       entityId: row.id,
       action: "sms_opted_out",
-      newValue: { source, phoneFingerprint },
+      // The guarded UPDATE's own predicate (sms_opt_out = false) is the
+      // pre-image (fix round 1, review finding 7 rule).
+      previousValue: { smsOptOut: false },
+      newValue: { smsOptOut: true, source, phoneFingerprint },
     });
   }
 }

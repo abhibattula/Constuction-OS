@@ -81,12 +81,23 @@ export async function assignLead(tx: DatabaseTransaction, companyId: string, lea
   // pipeline board (T062).
 
   if (nextUserId) {
+    // Fix round 1, review finding 7: assignment REPLACES assigned_user_id —
+    // an existing-state mutation, so the audit row records the prior
+    // assignee, read under a row lock so it is the value this write
+    // actually replaces (finding 8's freshness discipline).
+    const [currentLead] = await tx
+      .select({ assignedUserId: lead.assignedUserId })
+      .from(lead)
+      .where(eq(lead.id, leadId))
+      .limit(1)
+      .for("update");
     await tx.update(lead).set({ assignedUserId: nextUserId }).where(eq(lead.id, leadId));
     await writeAudit(tx, {
       companyId,
       entityType: "lead",
       entityId: leadId,
       action: "assigned",
+      previousValue: { assignedUserId: currentLead?.assignedUserId ?? null },
       newValue: { assignedUserId: nextUserId, rule: companyRow.assignmentRule },
     });
   }
