@@ -78,11 +78,14 @@ async function writeConnectStatus(companyId: string, accountId: string, remote: 
       // real deposit charges can start — audit the flip (only when the
       // flags actually changed; webhook replays re-asserting the same
       // state stay quiet).
+      // FOR UPDATE (fix round 1, review finding 8): the pre-image must be
+      // the value this write replaces, not the value at read time.
       const [before] = await tx
         .select({ chargesEnabled: company.stripeChargesEnabled, detailsSubmitted: company.stripeDetailsSubmitted })
         .from(company)
         .where(and(eq(company.id, companyId), eq(company.stripeAccountId, accountId)))
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       await tx
         .update(company)

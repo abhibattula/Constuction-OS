@@ -177,6 +177,11 @@ async function ensureContract(
       if (existing.selectedOptionTier !== selectedOption.tier || existing.contractPriceCents !== selectedOption.totalPriceCents) {
         const document = await assembleProposalDocument(tx, proposalRow);
         const documentHash = createHash("sha256").update(JSON.stringify(document)).digest("hex");
+        // Fix round 1, review finding 15: guarded on the pre-image the
+        // mismatch decision was made from (rowcount-checked) — the one
+        // write in the C4 fix that had reintroduced the unguarded shape
+        // C5/I1 removed everywhere else. A concurrent re-bind losing this
+        // race resolves cleanly rather than silently overwriting.
         const [updated] = await tx
           .update(contract)
           .set({
@@ -186,8 +191,20 @@ async function ensureContract(
             pendingDocumentHash: documentHash,
             pendingVerificationMode: grant.mode,
           })
-          .where(eq(contract.id, existing.id))
+          .where(
+            and(
+              eq(contract.id, existing.id),
+              eq(contract.selectedOptionTier, existing.selectedOptionTier),
+              eq(contract.contractPriceCents, existing.contractPriceCents),
+            ),
+          )
           .returning();
+        if (!updated) {
+          throw new SignDomainError(
+            "This contract changed while re-binding the selected option — retry signing.",
+            "wrong_state",
+          );
+        }
 
         await writeAudit(tx, {
           companyId: proposalRow.companyId,

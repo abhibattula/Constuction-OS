@@ -81,11 +81,13 @@ async function setDraftStatus(
   // Polish audit M10: draft_status transitions from within the job were
   // the one estimate mutation with no audit row — capture the pre-image
   // and write one, same shape as requestAiDraft/markAiDraftFailed.
+  // FOR UPDATE (fix round 1, review finding 8): pre-image freshness.
   const [existing] = await tx
     .select({ companyId: estimate.companyId, draftStatus: estimate.draftStatus, draftError: estimate.draftError })
     .from(estimate)
     .where(eq(estimate.id, estimateId))
-    .limit(1);
+    .limit(1)
+    .for("update");
   await tx.update(estimate).set({ draftStatus, draftError }).where(eq(estimate.id, estimateId));
   if (existing) {
     await writeAudit(tx, {

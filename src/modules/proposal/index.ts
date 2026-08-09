@@ -378,6 +378,18 @@ async function attemptCreateProposal(
       // back any earlier supersede in this same loop too — never partially
       // supersede).
       for (const old of existing) {
+        // Fix round 1, review finding 8: FOR UPDATE re-read immediately
+        // before the guarded UPDATE (proposal-expiry.ts's pattern) so the
+        // audit pre-image is the value the write actually replaced — the
+        // `existing` snapshot was taken before any lock, and a concurrent
+        // sent -> viewed commit would otherwise record the wrong prior
+        // status on the voiding of a legal document.
+        const [lockedOld] = await tx
+          .select({ status: proposal.status })
+          .from(proposal)
+          .where(eq(proposal.id, old.id))
+          .limit(1)
+          .for("update");
         const updated = await tx
           .update(proposal)
           .set({ status: "superseded" })
@@ -394,7 +406,7 @@ async function attemptCreateProposal(
             entityId: old.id,
             action: "superseded",
             actorUserId: session.userId,
-            previousValue: { status: old.status },
+            previousValue: { status: lockedOld?.status ?? old.status },
             newValue: { status: "superseded", supersededBy: newProposalId },
           });
         }
@@ -563,6 +575,18 @@ export async function updateProposalOptions(
       // either lands wholly before it (fine — still draft) or fails cleanly
       // with `not_draft`, never rewrites prices on a proposal already
       // delivered to a homeowner (constitution II / FR-016).
+      //
+      // Fix round 1, review finding 8: the paymentSchedule pre-image is
+      // read HERE, under FOR UPDATE, immediately before the guarded write
+      // replaces it — `proposalRow.paymentSchedule` was read before any
+      // lock, so two concurrent Saves could audit a stale schedule.
+      const [lockedRow] = await tx
+        .select({ paymentSchedule: proposal.paymentSchedule })
+        .from(proposal)
+        .where(eq(proposal.id, proposalId))
+        .limit(1)
+        .for("update");
+      const previousPaymentSchedule = lockedRow?.paymentSchedule ?? proposalRow.paymentSchedule;
       const guarded = await tx
         .update(proposal)
         .set({ paymentSchedule })
@@ -609,7 +633,7 @@ export async function updateProposalOptions(
             includedLineIds: o.includedLineIds,
             upgradeLineIds: o.upgradeLineIds,
           })),
-          paymentSchedule: proposalRow.paymentSchedule,
+          paymentSchedule: previousPaymentSchedule,
         },
         newValue: {
           options: pricedOptions.map((o) => ({

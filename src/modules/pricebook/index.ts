@@ -198,7 +198,9 @@ export async function softDeletePriceBookItem(session: Session, priceBookItemId:
       // baseline flag at deletion time were previously unrecoverable) and
       // guard against replay — a re-delete must not reset the deletion
       // timestamp or append a second misleading audit row.
-      const [existing] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, priceBookItemId)).limit(1);
+      // FOR UPDATE (fix round 1, review finding 8): pre-image freshness —
+      // the audited snapshot is the row this write actually soft-deletes.
+      const [existing] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, priceBookItemId)).limit(1).for("update");
       if (!existing) {
         throw new PriceBookDomainError(`softDeletePriceBookItem: price book item ${priceBookItemId} not found`, "not_found");
       }

@@ -184,18 +184,43 @@ export async function selectOption(token: string, input: SelectOptionInput, db?:
     await tx.update(proposalOption).set({ selected: true }).where(eq(proposalOption.id, target.id));
 
     if (row.status !== "option_selected") {
-      await tx.update(proposal).set({ status: "option_selected" }).where(eq(proposal.id, row.id));
-      // Polish audit I4: status transitions carry an audit row with the
-      // pre-image under the proposal's own id.
-      await writeAudit(tx, {
-        companyId: row.companyId,
-        entityType: "proposal",
-        entityId: row.id,
-        action: "option_selected",
-        actor: "homeowner",
-        previousValue: { status: row.status },
-        newValue: { status: "option_selected", tier },
-      });
+      // Fix round 1, review finding 9: the same guarded-UPDATE-plus-
+      // rowcount discipline as every other proposal transition (C5) — a
+      // FOR UPDATE re-read for an honest pre-image, then a
+      // status-predicated write, so a raced transition (e.g. the expiry
+      // sweep) can never be stomped back to option_selected.
+      const [locked] = await tx
+        .select({ status: proposal.status })
+        .from(proposal)
+        .where(eq(proposal.id, row.id))
+        .limit(1)
+        .for("update");
+      if (locked && locked.status !== "option_selected") {
+        if (locked.status !== "sent" && locked.status !== "viewed") {
+          throw new ShareActionError(
+            `This proposal no longer accepts changes (current state: ${locked.status}).`,
+            "terminal",
+          );
+        }
+        const advanced = await tx
+          .update(proposal)
+          .set({ status: "option_selected" })
+          .where(and(eq(proposal.id, row.id), inArray(proposal.status, ["sent", "viewed"])))
+          .returning({ id: proposal.id });
+        if (advanced.length > 0) {
+          // Polish audit I4: status transitions carry an audit row with
+          // the pre-image under the proposal's own id.
+          await writeAudit(tx, {
+            companyId: row.companyId,
+            entityType: "proposal",
+            entityId: row.id,
+            action: "option_selected",
+            actor: "homeowner",
+            previousValue: { status: locked.status },
+            newValue: { status: "option_selected", tier },
+          });
+        }
+      }
     }
 
     await tx.insert(proposalEvent).values({

@@ -269,11 +269,14 @@ export async function verifyMeasurementReport(
       // Polish audit M7: measurement verification is money-provenance
       // ("who verified these numbers, and did anyone verify them before?")
       // — record the previous verifier instead of silently replacing them.
+      // FOR UPDATE (fix round 1, review finding 8): lock so the recorded
+      // previous verifier is the one this write actually replaces.
       const [existing] = await tx
         .select({ verifiedBy: measurementReport.verifiedBy })
         .from(measurementReport)
         .where(eq(measurementReport.id, measurementReportId))
-        .limit(1);
+        .limit(1)
+        .for("update");
       if (!existing) {
         throw new Error(`verifyMeasurementReport: measurement report ${measurementReportId} not found`);
       }
