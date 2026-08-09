@@ -1,0 +1,476 @@
+import { and, eq, inArray, notInArray } from "drizzle-orm";
+import type { Database, DatabaseTransaction } from "@/db";
+import { withCompany, withoutTenant } from "@/db";
+import { company } from "@/db/schema/company";
+import { contract } from "@/db/schema/contract";
+import { lead } from "@/db/schema/lead";
+import { payment, type PaymentMethod } from "@/db/schema/payment";
+import { proposal, proposalEvent } from "@/db/schema/proposal";
+import { webhookEvent } from "@/db/schema/webhook-events";
+import { captureError, trackFunnelEvent } from "@/lib/observability";
+import { retrieveCharge } from "@/integrations/stripe";
+import { writeAudit } from "@/modules/audit";
+import { updateConnectStatusFromAccountEvent } from "@/modules/payment/connect";
+import { notifySalesOnProposalEvent, SALES_NOTIFICATION_KINDS } from "./notify-sales";
+import { inngest } from "./client";
+import { WEBHOOK_EVENTS } from "./events";
+
+/**
+ * Stripe webhook processing (T052) — consumes `webhook/stripe.received`
+ * (enqueued by src/app/api/webhooks/stripe/route.ts after signature
+ * verification + durable intake). UNLIKE src/jobs/signing.ts's Dropbox Sign
+ * consumer, this job trusts the ALREADY-VERIFIED webhook payload's own
+ * `data.object` fields directly rather than re-fetching current state from
+ * the Stripe API for every event: a Stripe Event is a genuine point-in-time
+ * snapshot the platform account's own secret key produced (the signature
+ * proves both authenticity AND timing — see src/integrations/
+ * webhook-verify.ts's `verifyStripeSignature`), unlike Dropbox Sign's
+ * hash-only "go check" scheme. The one exception is the receipt URL (see
+ * `retrieveCharge` below) — Stripe's PaymentIntent event payload only
+ * carries a bare charge ID (`latest_charge`), not the hosted receipt page
+ * URL, so that ONE field needs a follow-up API call.
+ *
+ * Every transition below is GUARDED (never regresses `succeeded`/
+ * `refunded`) and IDEMPOTENT ON REPLAY (group-L-brief.md binding decision
+ * 3: "idempotent on event replay (payment_intent id + status check)") —
+ * each handler re-reads the payment row's CURRENT status inside its own
+ * `withCompany` transaction and only applies the UPDATE when the current
+ * status is still in the expected "previous" set, exactly the same
+ * check-then-guarded-UPDATE discipline src/modules/contract/sign.ts's
+ * `finalizeSignature` uses for `proposal.status`.
+ */
+
+// --- Stripe event payload parsing (pure) -------------------------------------------------
+
+interface ResolvedStripeEvent {
+  type: string;
+  object: Record<string, unknown>;
+}
+
+/** Extracts `{type, data.object}` from an already-durably-persisted `webhook_events.payload` — returns `null` for anything not shaped like a Stripe Event (never expected for a signature-verified Stripe payload, but defensive). */
+function extractStripeEvent(payload: unknown): ResolvedStripeEvent | null {
+  const candidate = payload as { type?: unknown; data?: { object?: unknown } };
+  if (typeof candidate.type !== "string") return null;
+  const object = candidate.data?.object;
+  if (typeof object !== "object" || object === null) return null;
+  return { type: candidate.type, object: object as Record<string, unknown> };
+}
+
+function stringField(object: Record<string, unknown>, key: string): string | null {
+  const value = object[key];
+  return typeof value === "string" ? value : null;
+}
+
+/**
+ * A single PaymentIntent offers BOTH `card` and `us_bank_account`
+ * (src/modules/payment/pay.ts creates it with both `payment_method_types`).
+ * Reads the event payload's own `payment_method_types` array — matching
+ * this codebase's established contract-test fixture convention
+ * (src/integrations/stripe.contract.test.ts, T084: a card event carries
+ * `["card"]`, an ACH event carries `["us_bank_account"]` — i.e. narrowed to
+ * the method actually attempted by the time a definitive succeeded/
+ * processing/failed event fires). `method` is a display/audit field, not
+ * money-authoritative (the `status` transition is) — an occasional
+ * misclassification here is a cosmetic gap, never a money-correctness one.
+ * Defaults to `card` (the common case) when the field is absent/empty,
+ * never throws.
+ */
+function derivePaymentMethod(object: Record<string, unknown>): PaymentMethod {
+  const types = object.payment_method_types;
+  if (Array.isArray(types) && types.includes("us_bank_account")) return "ach";
+  return "card";
+}
+
+// --- Result type ---------------------------------------------------------------------
+
+export type RunPaymentsWebhookResult =
+  | { status: "succeeded" }
+  | { status: "processing" }
+  | { status: "failed" }
+  | { status: "refunded" }
+  | { status: "account_updated" }
+  | { status: "already_processed" }
+  | { status: "skipped-not-actionable" };
+
+// --- Shared lookups --------------------------------------------------------------------
+
+/** Finds the `payment` row this PaymentIntent event is about. `null` when this app never created that intent (a stale/foreign fixture) or the DB write that set `stripe_payment_intent` hasn't committed yet (safe to let Inngest's own retries catch — the same "not found yet, not an error" shape src/jobs/signing.ts's `resolveContractForSignEvent` uses). */
+async function findPaymentByIntentId(paymentIntentId: string, db?: Database): Promise<typeof payment.$inferSelect | null> {
+  const [row] = await withoutTenant((tx) => tx.select().from(payment).where(eq(payment.stripePaymentIntent, paymentIntentId)).limit(1), db);
+  return row ?? null;
+}
+
+interface ProposalLink {
+  proposalId: string;
+  leadId: string | null;
+}
+
+/** `payment.contract_id` -> `contract.proposal_id` -> the proposal row's own id/lead_id, all re-scoped to the payment's own `company_id` (never anything caller-supplied). */
+async function loadProposalLinkForContract(tx: DatabaseTransaction, contractId: string): Promise<ProposalLink | null> {
+  const [contractRow] = await tx.select({ proposalId: contract.proposalId }).from(contract).where(eq(contract.id, contractId)).limit(1);
+  if (!contractRow) return null;
+  const [proposalRow] = await tx.select({ id: proposal.id, leadId: proposal.leadId }).from(proposal).where(eq(proposal.id, contractRow.proposalId)).limit(1);
+  if (!proposalRow) return null;
+  return { proposalId: proposalRow.id, leadId: proposalRow.leadId };
+}
+
+// --- payment_intent.succeeded ----------------------------------------------------------
+
+async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const paymentIntentId = stringField(object, "id");
+  if (!paymentIntentId) return { status: "skipped-not-actionable" };
+  const paymentRow = await findPaymentByIntentId(paymentIntentId, db);
+  if (!paymentRow) return { status: "skipped-not-actionable" };
+
+  const method = derivePaymentMethod(object);
+  const latestChargeId = stringField(object, "latest_charge");
+
+  return withCompany(
+    paymentRow.companyId,
+    async (tx) => {
+      let receiptUrl: string | null = null;
+      if (latestChargeId) {
+        const [companyRow] = await tx.select({ stripeAccountId: company.stripeAccountId }).from(company).where(eq(company.id, paymentRow.companyId)).limit(1);
+        if (companyRow?.stripeAccountId) {
+          try {
+            const charge = await retrieveCharge(companyRow.stripeAccountId, latestChargeId);
+            receiptUrl = charge.receiptUrl;
+          } catch (error) {
+            // Receipt URL is a convenience, not the money-critical fact —
+            // never let a failure here block recording success.
+            captureError(error, { stage: "payments-fetch-receipt", paymentId: paymentRow.id });
+          }
+        }
+      }
+
+      // DB-level guard (never trust the pre-read `paymentRow.status` alone —
+      // this transaction's UPDATE must be the thing that decides, in case
+      // another concurrent delivery raced ahead of it): only ever transitions
+      // INTO succeeded from a non-terminal status.
+      const updated = await tx
+        .update(payment)
+        .set({ status: "succeeded", method, receiptUrl, failureCode: null })
+        .where(and(eq(payment.id, paymentRow.id), notInArray(payment.status, ["succeeded", "refunded"])))
+        .returning({ id: payment.id });
+      if (updated.length === 0) {
+        return { status: "already_processed" };
+      }
+
+      await writeAudit(tx, {
+        companyId: paymentRow.companyId,
+        entityType: "payment",
+        entityId: paymentRow.id,
+        action: "succeeded",
+        previousValue: { status: paymentRow.status },
+        newValue: { status: "succeeded", method, receiptUrl },
+      });
+
+      const link = await loadProposalLinkForContract(tx, paymentRow.contractId);
+      if (!link) {
+        return { status: "succeeded" };
+      }
+
+      // Guarded the same way: only advances a `signed` proposal — never
+      // regresses any other status. src/modules/payment/pay.ts refuses to
+      // even start a PaymentIntent unless the proposal is `signed`, so this
+      // finds that state in the normal flow; defensive otherwise.
+      await tx.update(proposal).set({ status: "deposit_paid" }).where(and(eq(proposal.id, link.proposalId), eq(proposal.status, "signed")));
+
+      await tx.insert(proposalEvent).values({
+        companyId: paymentRow.companyId,
+        proposalId: link.proposalId,
+        type: "payment_succeeded",
+        actor: "system",
+        metadata: { paymentId: paymentRow.id, amountCents: paymentRow.amountCents, method },
+      });
+
+      if (link.leadId) {
+        const leadUpdate = await tx
+          .update(lead)
+          .set({ stage: "won" })
+          .where(eq(lead.id, link.leadId))
+          .returning({ id: lead.id, previousStage: lead.stage });
+        if (leadUpdate.length > 0 && leadUpdate[0]!.previousStage !== "won") {
+          await writeAudit(tx, {
+            companyId: paymentRow.companyId,
+            entityType: "lead",
+            entityId: link.leadId,
+            action: "stage_auto_advanced",
+            previousValue: { stage: leadUpdate[0]!.previousStage },
+            newValue: { stage: "won" },
+          });
+        }
+      }
+
+      await notifySalesOnProposalEvent(tx, {
+        companyId: paymentRow.companyId,
+        proposalId: link.proposalId,
+        kind: SALES_NOTIFICATION_KINDS.depositPaid,
+        title: "Deposit paid",
+        body: "The homeowner's deposit payment succeeded.",
+      });
+
+      trackFunnelEvent("sc003_homeowner_completion", "finish", { proposalId: link.proposalId }, link.proposalId);
+
+      return { status: "succeeded" };
+    },
+    db,
+  );
+}
+
+// --- payment_intent.processing (ACH multi-day settlement) ------------------------------
+
+async function handlePaymentIntentProcessing(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const paymentIntentId = stringField(object, "id");
+  if (!paymentIntentId) return { status: "skipped-not-actionable" };
+  const paymentRow = await findPaymentByIntentId(paymentIntentId, db);
+  if (!paymentRow) return { status: "skipped-not-actionable" };
+
+  const method = derivePaymentMethod(object);
+
+  return withCompany(
+    paymentRow.companyId,
+    async (tx) => {
+      // DB-level guard: only a fresh `requires_payment` row moves to
+      // `processing` — a replayed/duplicate processing event, or a row
+      // already resolved further (succeeded/failed/refunded) by a
+      // concurrent delivery, is left untouched.
+      const updated = await tx
+        .update(payment)
+        .set({ status: "processing", method })
+        .where(and(eq(payment.id, paymentRow.id), eq(payment.status, "requires_payment")))
+        .returning({ id: payment.id });
+      if (updated.length === 0) return { status: "already_processed" };
+      return { status: "processing" };
+    },
+    db,
+  );
+}
+
+// --- payment_intent.payment_failed (incl. ACH delayed failure) -------------------------
+
+/** `processing` -> `failed` is exactly the ACH delayed-failure case (group-L-brief.md binding decision 3); `requires_payment` -> `failed` is a same-day card decline. Both restore the retry path (SC-008) simply by NOT being a live row anymore — src/modules/payment/pay.ts's `LIVE_PAYMENT_STATUSES` only counts `requires_payment`/`processing` as "already have a live attempt," so the very next `POST /pay` call inserts a fresh row. */
+const FAILABLE_FROM_STATUSES = ["requires_payment", "processing"] as const;
+
+async function handlePaymentIntentPaymentFailed(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const paymentIntentId = stringField(object, "id");
+  if (!paymentIntentId) return { status: "skipped-not-actionable" };
+  const paymentRow = await findPaymentByIntentId(paymentIntentId, db);
+  if (!paymentRow) return { status: "skipped-not-actionable" };
+
+  const method = derivePaymentMethod(object);
+  const lastPaymentError = object.last_payment_error as { code?: unknown; message?: unknown } | undefined;
+  const failureCode = typeof lastPaymentError?.code === "string" ? lastPaymentError.code : "unknown_failure";
+
+  return withCompany(
+    paymentRow.companyId,
+    async (tx) => {
+      // DB-level guard: only `requires_payment`/`processing` fail — never
+      // regresses an already-succeeded/refunded/failed row.
+      const updated = await tx
+        .update(payment)
+        .set({ status: "failed", failureCode, method })
+        .where(and(eq(payment.id, paymentRow.id), inArray(payment.status, FAILABLE_FROM_STATUSES)))
+        .returning({ id: payment.id });
+      if (updated.length === 0) return { status: "already_processed" };
+
+      await writeAudit(tx, {
+        companyId: paymentRow.companyId,
+        entityType: "payment",
+        entityId: paymentRow.id,
+        action: "failed",
+        previousValue: { status: paymentRow.status },
+        newValue: { status: "failed", failureCode },
+      });
+
+      const link = await loadProposalLinkForContract(tx, paymentRow.contractId);
+      if (link) {
+        await tx.insert(proposalEvent).values({
+          companyId: paymentRow.companyId,
+          proposalId: link.proposalId,
+          type: "payment_failed",
+          actor: "system",
+          metadata: { paymentId: paymentRow.id, failureCode },
+        });
+
+        await notifySalesOnProposalEvent(tx, {
+          companyId: paymentRow.companyId,
+          proposalId: link.proposalId,
+          kind: SALES_NOTIFICATION_KINDS.paymentFailed,
+          title: "Payment failed",
+          body: `The homeowner's deposit payment failed (${failureCode}) — the retry path is still open.`,
+        });
+
+        // sc008 funnel: only the START leg is ours to emit — "no retry
+        // within 7 days" is computed analytics-side, in PostHog itself,
+        // by whether a later sc003/payment_succeeded-shaped event follows
+        // within the funnel window (src/lib/observability.ts's
+        // `FUNNEL_EVENTS` docstring).
+        trackFunnelEvent("sc008_payment_dead_end", "start", { proposalId: link.proposalId, failureCode }, link.proposalId);
+      }
+
+      return { status: "failed" };
+    },
+    db,
+  );
+}
+
+// --- charge.refunded ---------------------------------------------------------------------
+
+async function handleChargeRefunded(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const paymentIntentId = stringField(object, "payment_intent");
+  if (!paymentIntentId) return { status: "skipped-not-actionable" };
+  const paymentRow = await findPaymentByIntentId(paymentIntentId, db);
+  if (!paymentRow) return { status: "skipped-not-actionable" };
+
+  return withCompany(
+    paymentRow.companyId,
+    async (tx) => {
+      // Only a `succeeded` charge can ever be refunded — Stripe itself
+      // guarantees the succeeded event exists before any refund event can,
+      // so out-of-order delivery of THIS pair specifically is not a
+      // realistic race the way it is for processing/failed above.
+      const updated = await tx
+        .update(payment)
+        .set({ status: "refunded" })
+        .where(and(eq(payment.id, paymentRow.id), eq(payment.status, "succeeded")))
+        .returning({ id: payment.id });
+      if (updated.length === 0) return { status: "already_processed" };
+
+      await writeAudit(tx, {
+        companyId: paymentRow.companyId,
+        entityType: "payment",
+        entityId: paymentRow.id,
+        action: "refunded",
+        previousValue: { status: "succeeded" },
+        newValue: { status: "refunded" },
+      });
+
+      return { status: "refunded" };
+    },
+    db,
+  );
+}
+
+// --- account.updated (Stripe Connect status cache — T050) -------------------------------
+
+async function handleAccountUpdated(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const accountId = stringField(object, "id");
+  if (!accountId) return { status: "skipped-not-actionable" };
+
+  const chargesEnabled = Boolean(object.charges_enabled);
+  const detailsSubmitted = Boolean(object.details_submitted);
+
+  const result = await updateConnectStatusFromAccountEvent(accountId, { chargesEnabled, detailsSubmitted }, db);
+  return result ? { status: "account_updated" } : { status: "skipped-not-actionable" };
+}
+
+// --- Entry point + Inngest wiring -------------------------------------------------------
+
+export interface PaymentsWebhookReceivedData {
+  webhookEventId: string;
+}
+
+/** Core dispatch (mirrors src/jobs/signing.ts's `runSigningFinalize`: no Inngest `step` wrapper, so a plain unit test can drive it directly with `@/integrations/stripe` mocked). */
+export async function runPaymentsWebhook(data: PaymentsWebhookReceivedData, db?: Database): Promise<RunPaymentsWebhookResult> {
+  const [eventRow] = await withoutTenant((tx) => tx.select().from(webhookEvent).where(eq(webhookEvent.id, data.webhookEventId)).limit(1), db);
+  if (!eventRow) return { status: "skipped-not-actionable" };
+
+  const resolved = extractStripeEvent(eventRow.payload);
+  if (!resolved) return { status: "skipped-not-actionable" };
+
+  switch (resolved.type) {
+    case "payment_intent.succeeded":
+      return handlePaymentIntentSucceeded(resolved.object, db);
+    case "payment_intent.processing":
+      return handlePaymentIntentProcessing(resolved.object, db);
+    case "payment_intent.payment_failed":
+      return handlePaymentIntentPaymentFailed(resolved.object, db);
+    case "charge.refunded":
+      return handleChargeRefunded(resolved.object, db);
+    case "account.updated":
+      return handleAccountUpdated(resolved.object, db);
+    default:
+      return { status: "skipped-not-actionable" };
+  }
+}
+
+/**
+ * events.md's failure-mode contract: "any step exhausting retries writes a
+ * user-visible failure state on the owning record (`payment.failure_code`,
+ * ...) and notifies the responsible user." Called from `paymentsWebhook`'s
+ * `onFailure` once Inngest's own retries (this app's OWN processing
+ * failing repeatedly — a DB blip, a bug — not a Stripe-reported payment
+ * failure, which the handlers above already record directly) are
+ * exhausted. Re-resolves which `payment` row the event was about (only
+ * possible for PaymentIntent-shaped events, which carry the intent id as
+ * `data.object.id` — `charge.refunded`'s id is a charge id, not a
+ * payment_intent id, and `account.updated` has no payment row at all; both
+ * are rarer, non-money-authority paths and are left to Inngest's retries +
+ * Sentry alone, same tradeoff `resolveContractForSignEvent`'s "let the
+ * retry catch it" reasoning documents). Never throws.
+ */
+async function markPaymentProcessingStuck(webhookEventId: string, db?: Database): Promise<void> {
+  try {
+    const [eventRow] = await withoutTenant((tx) => tx.select().from(webhookEvent).where(eq(webhookEvent.id, webhookEventId)).limit(1), db);
+    if (!eventRow) return;
+    const resolved = extractStripeEvent(eventRow.payload);
+    if (!resolved) return;
+
+    const paymentIntentId = stringField(resolved.object, "id");
+    if (!paymentIntentId) return;
+    const paymentRow = await findPaymentByIntentId(paymentIntentId, db);
+    if (!paymentRow) return;
+
+    const reason = "This payment's webhook could not be processed after repeated attempts — check its status in Stripe.";
+
+    await withCompany(
+      paymentRow.companyId,
+      async (tx) => {
+        if (paymentRow.status === "succeeded" || paymentRow.status === "refunded") return; // already resolved — don't clobber
+
+        await tx.update(payment).set({ failureCode: reason }).where(eq(payment.id, paymentRow.id));
+
+        const link = await loadProposalLinkForContract(tx, paymentRow.contractId);
+        if (link) {
+          await tx.insert(proposalEvent).values({
+            companyId: paymentRow.companyId,
+            proposalId: link.proposalId,
+            type: "payment_failed",
+            actor: "system",
+            metadata: { paymentId: paymentRow.id, reason },
+          });
+
+          await notifySalesOnProposalEvent(tx, {
+            companyId: paymentRow.companyId,
+            proposalId: link.proposalId,
+            kind: SALES_NOTIFICATION_KINDS.paymentFailed,
+            title: "Payment status needs attention",
+            body: reason,
+          });
+        }
+      },
+      db,
+    );
+  } catch (error) {
+    captureError(error, { webhookEventId, stage: "payments-webhook-mark-stuck-after-retries" });
+  }
+}
+
+/** Real event wiring (registered in src/app/api/inngest/route.ts). `retries: 4`, same as `signingFinalize` — transient failures (a DB blip) get room to resolve before the visible-failure marker lands. */
+export const paymentsWebhook = inngest.createFunction(
+  {
+    id: "payments-webhook",
+    triggers: [{ event: WEBHOOK_EVENTS.stripeReceived }],
+    retries: 4,
+    onFailure: async ({ event }) => {
+      const original = event.data.event.data as PaymentsWebhookReceivedData;
+      await markPaymentProcessingStuck(original.webhookEventId);
+    },
+  },
+  async ({ event, logger }) => {
+    const result = await runPaymentsWebhook(event.data as PaymentsWebhookReceivedData);
+    logger.info("payments-webhook: done", { ...event.data, ...result });
+    return result;
+  },
+);

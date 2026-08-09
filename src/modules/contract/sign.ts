@@ -12,6 +12,7 @@ import { contract, SIGNATURE_VERIFICATION_MODES, signatureRecord, type Signature
 import { estimate } from "@/db/schema/estimate";
 import { proposal, proposalEvent, proposalOption } from "@/db/schema/proposal";
 import { env, hasIntegration } from "@/lib/env";
+import { notifySalesOnProposalEvent, SALES_NOTIFICATION_KINDS } from "@/jobs/notify-sales";
 import { writeAudit } from "@/modules/audit";
 import { notify } from "@/modules/notifications";
 import { computeDepositCents } from "@/modules/payment/deposit";
@@ -446,16 +447,18 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           newValue: { verificationMode, signerName: input.signerName },
         });
 
-        if (estimateRow?.createdBy) {
-          await notify(tx, {
-            companyId,
-            userId: estimateRow.createdBy,
-            kind: "proposal_signed",
-            title: "Proposal signed",
-            body: "The homeowner signed the proposal.",
-            href: `/proposals/${proposalRow.id}`,
-          });
-        }
+        // T056: routes through the same consolidated, deduped
+        // signed/deposit_paid/payment_failed notification point
+        // src/jobs/payments.ts uses for the other two — see
+        // src/jobs/notify-sales.ts's docstring for why this cross-layer
+        // import (a module calling into src/jobs/) is intentional here.
+        await notifySalesOnProposalEvent(tx, {
+          companyId,
+          proposalId: proposalRow.id,
+          kind: SALES_NOTIFICATION_KINDS.signed,
+          title: "Proposal signed",
+          body: "The homeowner signed the proposal.",
+        });
 
         return { status: "signed" };
       }

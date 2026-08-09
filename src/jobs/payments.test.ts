@@ -1,0 +1,379 @@
+/**
+ * Stripe webhook processing job (T052), on real Postgres (pglite, zero env
+ * vars), with src/integrations/stripe.ts's `retrieveCharge` MOCKED (no live
+ * Stripe account — every other handler trusts the already-verified webhook
+ * payload directly, per this file's own docstring, so nothing else needs
+ * mocking). Proves: guarded/idempotent state transitions for succeeded/
+ * processing/failed/refunded, the ACH delayed-failure lifecycle
+ * (processing -> failed) restoring the retry path, lead auto-advance to
+ * `won`, the deposit-paid/payment-failed notifications (deduped), the
+ * `account.updated` Connect status cache, and never-regress-succeeded
+ * guards on replay.
+ */
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { retrieveChargeMock } = vi.hoisted(() => ({ retrieveChargeMock: vi.fn() }));
+vi.mock("@/integrations/stripe", () => ({ retrieveCharge: retrieveChargeMock }));
+
+import { auditLog } from "@/db/schema/audit";
+import { company } from "@/db/schema/company";
+import { contract } from "@/db/schema/contract";
+import { customer } from "@/db/schema/customer";
+import { estimate, estimateLine } from "@/db/schema/estimate";
+import { lead } from "@/db/schema/lead";
+import { notification } from "@/db/schema/notification";
+import { payment } from "@/db/schema/payment";
+import { proposal, proposalEvent } from "@/db/schema/proposal";
+import { property } from "@/db/schema/property";
+import { appUser } from "@/db/schema/user";
+import { withCompany, withoutTenant } from "@/db/tenancy";
+import type { Session } from "@/lib/auth";
+import { requestOtp, verifyOtp } from "@/modules/contract/otp";
+import { startOrFinalizeSigning } from "@/modules/contract/sign";
+import { createProposal } from "@/modules/proposal";
+import { approveAndSend } from "@/modules/proposal/send";
+import { selectOption } from "@/modules/proposal/share-actions";
+import { ingestWebhookEvent } from "@/modules/webhooks";
+import { createTestDb, type TestDb } from "@/test/db";
+import { runPaymentsWebhook } from "./payments";
+
+let testDb: TestDb;
+let ownerId: string;
+
+async function makeCompany(overrides: Partial<typeof company.$inferInsert> = {}): Promise<string> {
+  return withoutTenant(async (tx) => {
+    const [row] = await tx
+      .insert(company)
+      .values({
+        name: "Payments Job Test Co",
+        slug: `payments-job-test-co-${Math.random().toString(36).slice(2, 10)}`,
+        termsText: "Standard terms.",
+        proposalExpiryDays: 30,
+        signVerificationMode: "stub",
+        depositType: "percent",
+        depositValue: 1000, // 10%
+        stripeAccountId: `acct_${Math.random().toString(36).slice(2, 10)}`,
+        stripeChargesEnabled: true,
+        ...overrides,
+      })
+      .returning({ id: company.id });
+    return row!.id;
+  }, testDb.db);
+}
+
+interface SignedFixture {
+  companyId: string;
+  contractId: string;
+  proposalId: string;
+  leadId: string;
+  depositDueCents: number;
+}
+
+/** Lead -> estimate ($1000 line, 10% deposit -> $100 due) -> proposal -> sent -> option selected -> OTP verified -> NATIVE signed (finalizes synchronously, no Dropbox Sign config). */
+async function makeSignedContract(companyId: string): Promise<SignedFixture> {
+  const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+  const { estimateId, lineId, leadId } = await withCompany(
+    companyId,
+    async (tx) => {
+      const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Payments Customer", phone: "+15551239999", email: "payments-homeowner@example.test" }).returning({ id: customer.id });
+      const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "1 Payments Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
+      const [leadRow] = await tx.insert(lead).values({ companyId, customerId: cust!.id, propertyId: prop!.id, source: "manual", stage: "estimating" }).returning({ id: lead.id });
+      const [est] = await tx
+        .insert(estimate)
+        .values({ companyId, propertyId: prop!.id, leadId: leadRow!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 })
+        .returning({ id: estimate.id });
+      const [line] = await tx
+        .insert(estimateLine)
+        .values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId })
+        .returning({ id: estimateLine.id });
+      return { estimateId: est!.id, lineId: line!.id, leadId: leadRow!.id };
+    },
+    testDb.db,
+  );
+
+  const created = await createProposal(session, estimateId, { options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] }, testDb.db);
+  await approveAndSend(session, created.id, testDb.db);
+  await selectOption(created.shareToken, { tier: "good" }, testDb.db);
+
+  await requestOtp(created.shareToken, testDb.db);
+  const { grant } = await verifyOtp(created.shareToken, "0000", testDb.db);
+  await startOrFinalizeSigning({ token: created.shareToken, signingGrantCookie: grant }, testDb.db);
+  await startOrFinalizeSigning({ token: created.shareToken, signingGrantCookie: grant, nativeCapture: { signerName: "Homer Owner", consent: true } }, testDb.db);
+
+  const [contractRow] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.proposalId, created.id)), testDb.db);
+
+  return { companyId, contractId: contractRow!.id, proposalId: created.id, leadId, depositDueCents: contractRow!.depositDueCents };
+}
+
+/** A `requires_payment` payment row with a live Stripe intent — what src/modules/payment/pay.ts's `createOrResumeDepositIntent` would have created. */
+async function makePaymentRow(fixture: SignedFixture, stripePaymentIntent: string): Promise<string> {
+  const [row] = await withCompany(
+    fixture.companyId,
+    (tx) =>
+      tx
+        .insert(payment)
+        .values({ companyId: fixture.companyId, contractId: fixture.contractId, kind: "deposit", method: "card", amountCents: fixture.depositDueCents, status: "requires_payment", stripePaymentIntent })
+        .returning({ id: payment.id }),
+    testDb.db,
+  );
+  return row!.id;
+}
+
+async function makeWebhookEvent(eventId: string, type: string, object: Record<string, unknown>): Promise<string> {
+  const { id } = await ingestWebhookEvent({ source: "stripe", eventId, payload: { id: eventId, object: "event", type, data: { object } }, signatureValid: true }, testDb.db);
+  return id;
+}
+
+function paymentIntentEvent(id: string, amountCents: number, status: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { id, object: "payment_intent", amount: amountCents, currency: "usd", status, payment_method_types: ["card"], ...extra };
+}
+
+beforeAll(async () => {
+  testDb = await createTestDb();
+  const bootstrapCompanyId = await withoutTenant(async (tx) => {
+    const [row] = await tx.insert(company).values({ name: "Payments Job Bootstrap Co", slug: "payments-job-bootstrap-co" }).returning({ id: company.id });
+    return row!.id;
+  }, testDb.db);
+  ownerId = await withCompany(
+    bootstrapCompanyId,
+    async (tx) => {
+      const [owner] = await tx.insert(appUser).values({ companyId: bootstrapCompanyId, email: "owner@payments-job-bootstrap.test", name: "Owner", role: "owner_office" }).returning({ id: appUser.id });
+      return owner!.id;
+    },
+    testDb.db,
+  );
+}, 60_000);
+
+afterAll(async () => {
+  await testDb.close();
+});
+
+beforeEach(() => {
+  retrieveChargeMock.mockReset();
+  retrieveChargeMock.mockResolvedValue({ receiptUrl: "https://pay.stripe.com/receipts/test" });
+});
+
+describe("runPaymentsWebhook — not actionable", () => {
+  it("skips a nonexistent webhook_events id", async () => {
+    const result = await runPaymentsWebhook({ webhookEventId: "00000000-0000-0000-0000-000000000000" }, testDb.db);
+    expect(result).toEqual({ status: "skipped-not-actionable" });
+  });
+
+  it("skips an event type this app doesn't handle", async () => {
+    const id = await makeWebhookEvent("evt_unhandled", "payment_intent.created", paymentIntentEvent("pi_unhandled", 1000, "requires_payment_method"));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "skipped-not-actionable" });
+  });
+
+  it("skips a payment_intent event for an intent this app never created", async () => {
+    const id = await makeWebhookEvent("evt_foreign", "payment_intent.succeeded", paymentIntentEvent("pi_foreign", 1000, "succeeded"));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "skipped-not-actionable" });
+    expect(retrieveChargeMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("runPaymentsWebhook — payment_intent.succeeded", () => {
+  it("marks the payment succeeded, fetches the receipt, advances the proposal + lead, notifies, and is idempotent on replay", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_succeeded_1");
+
+    const id = await makeWebhookEvent("evt_succeeded_1", "payment_intent.succeeded", paymentIntentEvent("pi_succeeded_1", fixture.depositDueCents, "succeeded", { latest_charge: "ch_1", payment_method_types: ["card"] }));
+
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "succeeded" });
+    expect(retrieveChargeMock).toHaveBeenCalledWith(expect.any(String), "ch_1");
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select().from(payment).where(eq(payment.contractId, fixture.contractId)), testDb.db);
+    expect(paymentRow).toMatchObject({ status: "succeeded", method: "card", receiptUrl: "https://pay.stripe.com/receipts/test", failureCode: null });
+
+    const [proposalRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, fixture.proposalId)), testDb.db);
+    expect(proposalRow).toEqual({ status: "deposit_paid" });
+
+    const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type }).from(proposalEvent).where(eq(proposalEvent.proposalId, fixture.proposalId)), testDb.db);
+    expect(events.map((e) => e.type)).toContain("payment_succeeded");
+
+    const [leadRow] = await withCompany(companyId, (tx) => tx.select({ stage: lead.stage }).from(lead).where(eq(lead.id, fixture.leadId)), testDb.db);
+    expect(leadRow).toEqual({ stage: "won" });
+
+    const notifications = await withCompany(companyId, (tx) => tx.select({ kind: notification.kind }).from(notification).where(eq(notification.userId, ownerId)), testDb.db);
+    expect(notifications.map((n) => n.kind)).toContain("deposit_paid");
+
+    const auditRows = await withCompany(companyId, (tx) => tx.select({ action: auditLog.action, entityType: auditLog.entityType, entityId: auditLog.entityId }).from(auditLog).where(eq(auditLog.entityType, "payment")), testDb.db);
+    expect(auditRows).toContainEqual({ action: "succeeded", entityType: "payment", entityId: paymentRow!.id });
+
+    // Replay: the SAME event id is already durably persisted -> dedupe means this exact
+    // webhookEventId would never be re-delivered to the job in production (ingestWebhookEvent's
+    // own idempotency), but a SECOND, distinct event for the same already-succeeded intent
+    // (e.g. a duplicate delivery Stripe sends with a different event id) must still be a no-op.
+    const replayId = await makeWebhookEvent("evt_succeeded_1_replay", "payment_intent.succeeded", paymentIntentEvent("pi_succeeded_1", fixture.depositDueCents, "succeeded", { latest_charge: "ch_1" }));
+    const replayResult = await runPaymentsWebhook({ webhookEventId: replayId }, testDb.db);
+    expect(replayResult).toEqual({ status: "already_processed" });
+
+    const notificationsAfterReplay = await withCompany(companyId, (tx) => tx.select({ id: notification.id }).from(notification).where(eq(notification.userId, ownerId)), testDb.db);
+    expect(notificationsAfterReplay).toHaveLength(notifications.length); // deduped — no second notification
+  });
+
+  it("still marks succeeded when the receipt fetch fails (receipt URL is a convenience, not money-critical)", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_succeeded_receipt_fail");
+    retrieveChargeMock.mockRejectedValue(new Error("Stripe responded 503"));
+
+    const id = await makeWebhookEvent("evt_succeeded_receipt_fail", "payment_intent.succeeded", paymentIntentEvent("pi_succeeded_receipt_fail", fixture.depositDueCents, "succeeded", { latest_charge: "ch_2" }));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "succeeded" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status, receiptUrl: payment.receiptUrl }).from(payment).where(eq(payment.contractId, fixture.contractId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "succeeded", receiptUrl: null });
+  });
+
+  it("never regresses an already-refunded payment back to succeeded", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    const paymentId = await makePaymentRow(fixture, "pi_already_refunded");
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "refunded" }).where(eq(payment.id, paymentId)), testDb.db);
+
+    const id = await makeWebhookEvent("evt_late_succeeded", "payment_intent.succeeded", paymentIntentEvent("pi_already_refunded", fixture.depositDueCents, "succeeded", { latest_charge: "ch_3" }));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "already_processed" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "refunded" });
+  });
+});
+
+describe("runPaymentsWebhook — ACH delayed failure (processing -> failed) restores the retry path", () => {
+  it("processing marks the payment processing (visible bank-transfer-processing state)", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_ach_1");
+
+    const id = await makeWebhookEvent("evt_ach_processing", "payment_intent.processing", paymentIntentEvent("pi_ach_1", fixture.depositDueCents, "processing", { payment_method_types: ["us_bank_account"] }));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "processing" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status, method: payment.method }).from(payment).where(eq(payment.contractId, fixture.contractId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "processing", method: "ach" });
+  });
+
+  it("a delayed payment_failed after processing transitions to failed, restoring the retry path, and notifies + logs payment_failed", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_ach_2");
+
+    const processingId = await makeWebhookEvent("evt_ach2_processing", "payment_intent.processing", paymentIntentEvent("pi_ach_2", fixture.depositDueCents, "processing", { payment_method_types: ["us_bank_account"] }));
+    await runPaymentsWebhook({ webhookEventId: processingId }, testDb.db);
+
+    const failedId = await makeWebhookEvent(
+      "evt_ach2_failed",
+      "payment_intent.payment_failed",
+      paymentIntentEvent("pi_ach_2", fixture.depositDueCents, "requires_payment_method", {
+        payment_method_types: ["us_bank_account"],
+        last_payment_error: { code: "bank_account_unusable", message: "Your bank account could not be used." },
+      }),
+    );
+    const result = await runPaymentsWebhook({ webhookEventId: failedId }, testDb.db);
+    expect(result).toEqual({ status: "failed" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status, failureCode: payment.failureCode }).from(payment).where(eq(payment.contractId, fixture.contractId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "failed", failureCode: "bank_account_unusable" });
+
+    // Retry path restored: src/modules/payment/pay.ts's LIVE_PAYMENT_STATUSES
+    // only counts requires_payment/processing as "already live" — `failed`
+    // is NOT in that set, so a fresh POST /pay would insert a new row. This
+    // job's job is only the state transition; the retry INSERT itself is
+    // covered in src/modules/payment/pay.test.ts.
+    expect(["requires_payment", "processing"]).not.toContain(paymentRow!.status);
+
+    const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type, metadata: proposalEvent.metadata }).from(proposalEvent).where(eq(proposalEvent.proposalId, fixture.proposalId)), testDb.db);
+    expect(events.map((e) => e.type)).toContain("payment_failed");
+
+    const notifications = await withCompany(companyId, (tx) => tx.select({ kind: notification.kind }).from(notification).where(eq(notification.userId, ownerId)), testDb.db);
+    expect(notifications.map((n) => n.kind)).toContain("payment_failed");
+
+    const auditRows = await withCompany(companyId, (tx) => tx.select({ action: auditLog.action }).from(auditLog).where(eq(auditLog.entityType, "payment")), testDb.db);
+    expect(auditRows.map((r) => r.action)).toContain("failed");
+  });
+
+  it("a same-day card decline (requires_payment -> failed, no processing step) also transitions to failed", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_card_decline");
+
+    const id = await makeWebhookEvent(
+      "evt_card_decline",
+      "payment_intent.payment_failed",
+      paymentIntentEvent("pi_card_decline", fixture.depositDueCents, "requires_payment_method", { last_payment_error: { code: "card_declined" } }),
+    );
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "failed" });
+  });
+
+  it("never regresses an already-succeeded payment on a stale/out-of-order failed event", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    const paymentId = await makePaymentRow(fixture, "pi_stale_fail");
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "succeeded" }).where(eq(payment.id, paymentId)), testDb.db);
+
+    const id = await makeWebhookEvent("evt_stale_fail", "payment_intent.payment_failed", paymentIntentEvent("pi_stale_fail", fixture.depositDueCents, "requires_payment_method", { last_payment_error: { code: "generic_decline" } }));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "already_processed" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "succeeded" });
+  });
+});
+
+describe("runPaymentsWebhook — charge.refunded", () => {
+  it("marks a succeeded payment refunded", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    const paymentId = await makePaymentRow(fixture, "pi_refund_1");
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "succeeded" }).where(eq(payment.id, paymentId)), testDb.db);
+
+    const id = await makeWebhookEvent("evt_refunded_1", "charge.refunded", { id: "ch_refund_1", object: "charge", amount: fixture.depositDueCents, amount_refunded: fixture.depositDueCents, currency: "usd", refunded: true, payment_intent: "pi_refund_1" });
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "refunded" });
+
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "refunded" });
+
+    const auditRows = await withCompany(companyId, (tx) => tx.select({ action: auditLog.action, entityId: auditLog.entityId }).from(auditLog).where(eq(auditLog.entityType, "payment")), testDb.db);
+    expect(auditRows).toContainEqual({ action: "refunded", entityId: paymentId });
+  });
+
+  it("no-ops a refund event for a payment that was never marked succeeded", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_refund_unpaid");
+
+    const id = await makeWebhookEvent("evt_refund_unpaid", "charge.refunded", { id: "ch_refund_unpaid", object: "charge", amount: fixture.depositDueCents, amount_refunded: fixture.depositDueCents, currency: "usd", refunded: true, payment_intent: "pi_refund_unpaid" });
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "already_processed" });
+  });
+});
+
+describe("runPaymentsWebhook — account.updated (Stripe Connect status cache, T050)", () => {
+  it("updates the company's cached charges_enabled/details_submitted from the event payload", async () => {
+    const companyId = await withoutTenant(async (tx) => {
+      const [row] = await tx.insert(company).values({ name: "Connect Webhook Co", slug: `connect-webhook-co-${Math.random().toString(36).slice(2, 10)}`, stripeAccountId: "acct_webhook_1" }).returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const id = await makeWebhookEvent("evt_account_updated_1", "account.updated", { id: "acct_webhook_1", object: "account", charges_enabled: true, details_submitted: true });
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "account_updated" });
+
+    const [companyRow] = await withCompany(companyId, (tx) => tx.select({ chargesEnabled: company.stripeChargesEnabled, detailsSubmitted: company.stripeDetailsSubmitted }).from(company).where(eq(company.id, companyId)), testDb.db);
+    expect(companyRow).toEqual({ chargesEnabled: true, detailsSubmitted: true });
+  });
+
+  it("skips (no company match) for an account id this app never onboarded", async () => {
+    const id = await makeWebhookEvent("evt_account_updated_foreign", "account.updated", { id: "acct_foreign", object: "account", charges_enabled: true, details_submitted: true });
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+    expect(result).toEqual({ status: "skipped-not-actionable" });
+  });
+});
