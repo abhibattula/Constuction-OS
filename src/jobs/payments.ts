@@ -88,6 +88,7 @@ export type RunPaymentsWebhookResult =
   | { status: "processing" }
   | { status: "failed" }
   | { status: "refunded" }
+  | { status: "refund_unmatched" }
   | { status: "account_updated" }
   | { status: "already_processed" }
   | { status: "skipped-not-actionable" };
@@ -317,6 +318,23 @@ async function handlePaymentIntentPaymentFailed(object: Record<string, unknown>,
 
 // --- charge.refunded ---------------------------------------------------------------------
 
+/**
+ * Stripe does NOT guarantee webhook delivery order (its own docs are
+ * explicit about this) — a `charge.refunded` event CAN arrive before the
+ * `payment_intent.succeeded` event for the underlying charge, however
+ * unlikely in practice for a manually-issued refund (code review fix round
+ * 1, Finding 2 — corrects this function's previous, FALSE claim that
+ * Stripe "guarantees the succeeded event exists before any refund event
+ * can"). The guarded UPDATE below still only ever transitions FROM
+ * `succeeded` (never regresses any other status), but when it finds the row
+ * NOT already `succeeded`, this now distinguishes a genuine idempotent
+ * replay (already `refunded` — silent no-op, correct) from a real
+ * out-of-order/unmatched delivery (any OTHER status) — the latter is never
+ * silently dropped: it's reported to Sentry and written as a durable,
+ * inspectable `audit_log` row (`action: "refund_unmatched"`) so a human can
+ * reconcile it, without guessing at or mutating `payment.status` from a
+ * refund event alone.
+ */
 async function handleChargeRefunded(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
   const paymentIntentId = stringField(object, "payment_intent");
   if (!paymentIntentId) return { status: "skipped-not-actionable" };
@@ -326,27 +344,39 @@ async function handleChargeRefunded(object: Record<string, unknown>, db?: Databa
   return withCompany(
     paymentRow.companyId,
     async (tx) => {
-      // Only a `succeeded` charge can ever be refunded — Stripe itself
-      // guarantees the succeeded event exists before any refund event can,
-      // so out-of-order delivery of THIS pair specifically is not a
-      // realistic race the way it is for processing/failed above.
       const updated = await tx
         .update(payment)
         .set({ status: "refunded" })
         .where(and(eq(payment.id, paymentRow.id), eq(payment.status, "succeeded")))
         .returning({ id: payment.id });
-      if (updated.length === 0) return { status: "already_processed" };
+      if (updated.length > 0) {
+        await writeAudit(tx, {
+          companyId: paymentRow.companyId,
+          entityType: "payment",
+          entityId: paymentRow.id,
+          action: "refunded",
+          previousValue: { status: "succeeded" },
+          newValue: { status: "refunded" },
+        });
+        return { status: "refunded" };
+      }
 
+      const [current] = await tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentRow.id)).limit(1);
+      if (current?.status === "refunded") {
+        return { status: "already_processed" };
+      }
+
+      const reason = `charge.refunded arrived for payment ${paymentRow.id} while its status was "${current?.status ?? "unknown"}", not "succeeded" — Stripe does not guarantee webhook delivery order.`;
+      captureError(new Error(reason), { stage: "payments-refund-unmatched", paymentId: paymentRow.id, currentStatus: current?.status ?? null });
       await writeAudit(tx, {
         companyId: paymentRow.companyId,
         entityType: "payment",
         entityId: paymentRow.id,
-        action: "refunded",
-        previousValue: { status: "succeeded" },
-        newValue: { status: "refunded" },
+        action: "refund_unmatched",
+        previousValue: { status: current?.status ?? null },
+        newValue: { note: reason },
       });
-
-      return { status: "refunded" };
+      return { status: "refund_unmatched" };
     },
     db,
   );

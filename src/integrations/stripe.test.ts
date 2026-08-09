@@ -19,6 +19,7 @@ vi.mock("@/lib/env", () => ({ env: mockEnv, hasIntegration: mockHasIntegration }
 vi.stubGlobal("fetch", fetchMock);
 
 import {
+  cancelDepositPaymentIntent,
   createAccountLink,
   createConnectAccount,
   createDepositPaymentIntent,
@@ -45,6 +46,7 @@ describe("unavailable path", () => {
     ).rejects.toBeInstanceOf(StripeUnavailableError);
     await expect(retrieveDepositPaymentIntent("acct_1", "pi_1")).rejects.toBeInstanceOf(StripeUnavailableError);
     await expect(retrieveCharge("acct_1", "ch_1")).rejects.toBeInstanceOf(StripeUnavailableError);
+    await expect(cancelDepositPaymentIntent("acct_1", "pi_1")).rejects.toBeInstanceOf(StripeUnavailableError);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -142,6 +144,21 @@ describe("configured", () => {
 
     fetchMock.mockResolvedValue({ ok: true, json: async () => ({ id: "ch_2" }) });
     expect(await retrieveCharge("acct_1", "ch_2")).toEqual({ receiptUrl: null });
+  });
+
+  it("cancelDepositPaymentIntent POSTs to /payment_intents/{id}/cancel with the Stripe-Account header (Finding 4)", async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ id: "pi_1", status: "canceled" }) });
+    await cancelDepositPaymentIntent("acct_1", "pi_1");
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("https://api.stripe.com/v1/payment_intents/pi_1/cancel");
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>)["Stripe-Account"]).toBe("acct_1");
+  });
+
+  it("cancelDepositPaymentIntent propagates a non-OK response as an error (caller treats this as best-effort)", async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 400, json: async () => ({ error: { message: "This PaymentIntent could not be canceled." } }) });
+    await expect(cancelDepositPaymentIntent("acct_1", "pi_1")).rejects.toThrow("This PaymentIntent could not be canceled.");
   });
 
   it("throws with Stripe's own error message on a non-OK response", async () => {

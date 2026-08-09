@@ -11,9 +11,10 @@
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { createDepositPaymentIntentMock, retrieveDepositPaymentIntentMock, mockEnv } = vi.hoisted(() => ({
+const { createDepositPaymentIntentMock, retrieveDepositPaymentIntentMock, cancelDepositPaymentIntentMock, mockEnv } = vi.hoisted(() => ({
   createDepositPaymentIntentMock: vi.fn(),
   retrieveDepositPaymentIntentMock: vi.fn(),
+  cancelDepositPaymentIntentMock: vi.fn(),
   mockEnv: { STRIPE_CONFIGURED: false },
 }));
 // Only `hasIntegration("stripe")` is overridden — everything else (env,
@@ -31,6 +32,7 @@ vi.mock("@/lib/env", async (importOriginal) => {
 vi.mock("@/integrations/stripe", () => ({
   createDepositPaymentIntent: createDepositPaymentIntentMock,
   retrieveDepositPaymentIntent: retrieveDepositPaymentIntentMock,
+  cancelDepositPaymentIntent: cancelDepositPaymentIntentMock,
 }));
 
 import { auditLog } from "@/db/schema/audit";
@@ -242,6 +244,27 @@ describe("createOrResumeDepositIntent", () => {
     const rows = await withCompany(companyId, (tx) => tx.select({ status: payment.status, stripePaymentIntent: payment.stripePaymentIntent }).from(payment).where(eq(payment.companyId, companyId)), testDb.db);
     expect(rows).toHaveLength(2); // the failed attempt AND the fresh retry both persist
     expect(rows.map((r) => r.status).sort()).toEqual(["failed", "requires_payment"]);
+
+    // Finding 4: the superseded FAILED attempt's Stripe intent is canceled
+    // before the new one is created — closes the stale-tab window where
+    // both the old and new intent are simultaneously confirmable.
+    expect(cancelDepositPaymentIntentMock).toHaveBeenCalledWith("acct_3", "pi_attempt_1");
+  });
+
+  it("Finding 4: a cancellation failure is logged but never blocks the retry itself", async () => {
+    mockEnv.STRIPE_CONFIGURED = true;
+    const companyId = await makeCompany({ stripeAccountId: "acct_cancel_fail", stripeChargesEnabled: true });
+    const { shareToken } = await makeSignedProposal(companyId);
+    createDepositPaymentIntentMock.mockResolvedValueOnce({ id: "pi_cf_1", clientSecret: "s1", status: "requires_payment_method" });
+    await createOrResumeDepositIntent(shareToken, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "failed", failureCode: "card_declined" }).where(eq(payment.stripePaymentIntent, "pi_cf_1")), testDb.db);
+
+    cancelDepositPaymentIntentMock.mockRejectedValueOnce(new Error("Stripe responded 409 (intent already canceled)"));
+    createDepositPaymentIntentMock.mockResolvedValueOnce({ id: "pi_cf_2", clientSecret: "s2", status: "requires_payment_method" });
+
+    const retryResult = await createOrResumeDepositIntent(shareToken, testDb.db);
+    expect(retryResult.clientSecret).toBe("s2"); // retry still succeeds despite the cancel failure
+    expect(cancelDepositPaymentIntentMock).toHaveBeenCalledWith("acct_cancel_fail", "pi_cf_1");
   });
 
   it("throws already_paid once the deposit has succeeded", async () => {
@@ -255,6 +278,125 @@ describe("createOrResumeDepositIntent", () => {
 
   it("re-throws a PayDomainError instance (not a generic Error) so route handlers can map it", async () => {
     await expect(createOrResumeDepositIntent("does-not-exist", testDb.db)).rejects.toBeInstanceOf(PayDomainError);
+  });
+});
+
+describe("Finding 1: payment_contract_id_live_unique — DB-enforced, not just check-then-act", () => {
+  it("a raw second INSERT of a live (requires_payment) payment row for the SAME contract is rejected at the database layer", async () => {
+    const companyId = await makeCompany();
+    const { shareToken } = await makeSignedProposal(companyId);
+    const [realContractRow] = await withoutTenant(
+      (tx) => tx.select({ id: contract.id }).from(contract).innerJoin(proposal, eq(proposal.id, contract.proposalId)).where(eq(proposal.shareToken, shareToken)).limit(1),
+      testDb.db,
+    );
+    const contractId = realContractRow!.id;
+
+    await withCompany(companyId, (tx) => tx.insert(payment).values({ companyId, contractId, kind: "deposit", method: "card", amountCents: 10_000, status: "requires_payment" }), testDb.db);
+
+    let thrown: unknown;
+    try {
+      await withCompany(companyId, (tx) => tx.insert(payment).values({ companyId, contractId, kind: "deposit", method: "card", amountCents: 10_000, status: "requires_payment" }), testDb.db);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    // Drizzle wraps the driver's raw error with the real Postgres error
+    // attached as `.cause` (same pattern src/db/schema/proposal.test.ts's
+    // own live-unique-index test asserts on).
+    const cause = (thrown as Error).cause;
+    expect((cause as { code?: unknown } | undefined)?.code).toBe("23505");
+    expect((cause as { constraint?: unknown } | undefined)?.constraint).toBe("payment_contract_id_live_unique");
+  });
+
+  it("a second live row is allowed once the first is terminal (processing does NOT collide with a later failed/refunded row)", async () => {
+    const companyId = await makeCompany();
+    const { shareToken } = await makeSignedProposal(companyId);
+    const [realContractRow] = await withoutTenant(
+      (tx) => tx.select({ id: contract.id }).from(contract).innerJoin(proposal, eq(proposal.id, contract.proposalId)).where(eq(proposal.shareToken, shareToken)).limit(1),
+      testDb.db,
+    );
+    const contractId = realContractRow!.id;
+
+    const [first] = await withCompany(companyId, (tx) => tx.insert(payment).values({ companyId, contractId, kind: "deposit", method: "card", amountCents: 10_000, status: "requires_payment" }).returning({ id: payment.id }), testDb.db);
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "failed", failureCode: "card_declined" }).where(eq(payment.id, first!.id)), testDb.db);
+
+    // A NEW live row for the same contract is fine now that the first is terminal.
+    await expect(
+      withCompany(companyId, (tx) => tx.insert(payment).values({ companyId, contractId, kind: "deposit", method: "card", amountCents: 10_000, status: "requires_payment" }), testDb.db),
+    ).resolves.not.toThrow();
+  });
+
+  it("concurrent createOrResumeDepositIntent calls for the SAME contract never leave two live rows — the loser's retry resolves cleanly", async () => {
+    mockEnv.STRIPE_CONFIGURED = true;
+    const companyId = await makeCompany({ stripeAccountId: "acct_race", stripeChargesEnabled: true });
+    const { shareToken } = await makeSignedProposal(companyId);
+    createDepositPaymentIntentMock.mockResolvedValue({ id: "pi_race_1", clientSecret: "pi_race_1_secret", status: "requires_payment_method" });
+    retrieveDepositPaymentIntentMock.mockResolvedValue({ id: "pi_race_1", clientSecret: "pi_race_1_secret", status: "requires_payment_method" });
+
+    // Fired together (not awaited sequentially) so both attempts' "is there
+    // a live payment row yet?" read is genuinely in flight at once — same
+    // Promise.all pattern src/modules/proposal/index.test.ts uses for its
+    // own live-row unique index race.
+    const [a, b] = await Promise.all([
+      createOrResumeDepositIntent(shareToken, testDb.db),
+      createOrResumeDepositIntent(shareToken, testDb.db),
+    ]);
+
+    expect(a.clientSecret).toBe("pi_race_1_secret");
+    expect(b.clientSecret).toBe("pi_race_1_secret");
+    expect(a.paymentId).toBe(b.paymentId); // both resolved to the SAME row
+
+    const rows = await withCompany(companyId, (tx) => tx.select({ id: payment.id }).from(payment).where(eq(payment.companyId, companyId)), testDb.db);
+    expect(rows).toHaveLength(1); // never two live rows for one contract
+    expect(createDepositPaymentIntentMock).toHaveBeenCalledTimes(1); // Stripe's create endpoint was hit exactly once — no double charge
+  });
+});
+
+describe("Finding 5: the resume path also counts toward the shared per-proposal rate limit", () => {
+  it("logs payment_started on the idempotent-resume path too, not just on a fresh PaymentIntent", async () => {
+    mockEnv.STRIPE_CONFIGURED = true;
+    const companyId = await makeCompany({ stripeAccountId: "acct_resume_rl", stripeChargesEnabled: true });
+    const { shareToken, proposalId } = await makeSignedProposal(companyId);
+    createDepositPaymentIntentMock.mockResolvedValue({ id: "pi_resume_rl", clientSecret: "s", status: "requires_payment_method" });
+    retrieveDepositPaymentIntentMock.mockResolvedValue({ id: "pi_resume_rl", clientSecret: "s2", status: "requires_payment_method" });
+
+    await createOrResumeDepositIntent(shareToken, testDb.db); // fresh create
+    await createOrResumeDepositIntent(shareToken, testDb.db); // resume #1
+    await createOrResumeDepositIntent(shareToken, testDb.db); // resume #2
+
+    const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type }).from(proposalEvent).where(eq(proposalEvent.proposalId, proposalId)), testDb.db);
+    const paymentStarted = events.filter((e) => e.type === "payment_started");
+    expect(paymentStarted).toHaveLength(3); // every call counted, not just the first
+  });
+
+  it("repeated resume-only calls eventually trip the shared rate limiter (POST /pay is genuinely rate-limited)", async () => {
+    mockEnv.STRIPE_CONFIGURED = true;
+    const companyId = await makeCompany({ stripeAccountId: "acct_resume_trip", stripeChargesEnabled: true });
+    const { shareToken } = await makeSignedProposal(companyId);
+    createDepositPaymentIntentMock.mockResolvedValue({ id: "pi_trip", clientSecret: "s", status: "requires_payment_method" });
+    retrieveDepositPaymentIntentMock.mockResolvedValue({ id: "pi_trip", clientSecret: "s2", status: "requires_payment_method" });
+
+    await createOrResumeDepositIntent(shareToken, testDb.db); // fresh create
+
+    // The shared limiter (src/modules/proposal/share-actions.ts) caps at
+    // 20/hour across EVERY counted share-surface event — `makeSignedProposal`'s
+    // own setup (option_selected/otp_requested/otp_verified/signed) already
+    // spent some of that budget, so don't hardcode an exact trip-count; just
+    // prove repeated resume calls DO eventually trip it within a bounded
+    // number of attempts (never "unlimited").
+    let rateLimited = false;
+    for (let i = 0; i < 20 && !rateLimited; i++) {
+      try {
+        await createOrResumeDepositIntent(shareToken, testDb.db);
+      } catch (error) {
+        if (error instanceof PayDomainError && error.code === "rate_limited") {
+          rateLimited = true;
+        } else {
+          throw error;
+        }
+      }
+    }
+    expect(rateLimited).toBe(true);
   });
 });
 

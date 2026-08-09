@@ -77,10 +77,14 @@ export async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: 
     .where(
       and(
         eq(proposalEvent.proposalId, proposalId),
-        // "refresh_requested" (T090) and the signing-flow events (T048/T049)
-        // share this ONE counter rather than each getting their own — one
-        // per-proposal-per-hour cap across every mutating share-surface
-        // action is simplest and sufficient at this volume.
+        // "refresh_requested" (T090), the signing-flow events (T048/T049),
+        // and the payment-flow events (T051, code review fix round 1,
+        // Finding 5 — "payment_started" is logged on BOTH a fresh
+        // PaymentIntent creation AND the idempotent-resume path, so
+        // `POST /pay` genuinely increments this counter on every call, not
+        // just the first) share this ONE counter rather than each getting
+        // their own — one per-proposal-per-hour cap across every mutating
+        // share-surface action is simplest and sufficient at this volume.
         inArray(proposalEvent.type, [
           "option_selected",
           "question_asked",
@@ -90,6 +94,7 @@ export async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: 
           "signed",
           "declined",
           "sign_failed",
+          "payment_started",
         ]),
         gte(proposalEvent.createdAt, windowStart),
       ),

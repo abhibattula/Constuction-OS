@@ -9,11 +9,12 @@ import type { Database } from "@/db";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
-import { payment, type PaymentStatus } from "@/db/schema/payment";
+import { payment, PAYMENT_CONTRACT_LIVE_UNIQUE_INDEX, type PaymentStatus } from "@/db/schema/payment";
 import { proposalEvent } from "@/db/schema/proposal";
 import type { Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { createDepositPaymentIntent, retrieveDepositPaymentIntent } from "@/integrations/stripe";
+import { captureError } from "@/lib/observability";
+import { cancelDepositPaymentIntent, createDepositPaymentIntent, retrieveDepositPaymentIntent } from "@/integrations/stripe";
 import { writeAudit } from "@/modules/audit";
 import { computeApplicationFeeCents } from "@/modules/payment/deposit";
 import { ProposalDomainError, requireProposalWithEstimate } from "@/modules/proposal";
@@ -45,7 +46,8 @@ export class PayDomainError extends Error {
       | "stripe_not_configured"
       | "connect_not_ready"
       | "no_deposit_due"
-      | "rate_limited",
+      | "rate_limited"
+      | "concurrent_attempt",
     readonly state?: ShareState,
   ) {
     super(message);
@@ -138,6 +140,34 @@ export interface DepositIntentResult {
 const LIVE_PAYMENT_STATUSES = ["requires_payment", "processing"] as const;
 
 /**
+ * True when `error` is a Postgres unique-violation (SQLSTATE 23505) against
+ * `PAYMENT_CONTRACT_LIVE_UNIQUE_INDEX` specifically (code review fix round
+ * 1, Finding 1) — the signature of a genuine concurrent `POST /pay` race:
+ * two calls (two devices/tabs) both read "no live payment row yet" before
+ * either commits, and the SECOND one to insert loses to the partial unique
+ * index (src/db/schema/payment.ts). Same shape as src/modules/proposal/
+ * index.ts's `isLiveProposalUniqueViolation` — checks both the raw driver
+ * error shape and a possible `cause` wrapper, and requires an exact
+ * constraint-name match whenever the driver exposes one so an unrelated
+ * unique violation (e.g. `stripe_payment_intent`) is never mishandled as
+ * this race.
+ */
+function isLivePaymentUniqueViolation(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const direct = error as { code?: unknown; constraint?: unknown };
+  const cause = error.cause instanceof Error ? (error.cause as { code?: unknown; constraint?: unknown }) : undefined;
+
+  const isUniqueViolation = direct.code === "23505" || cause?.code === "23505";
+  if (!isUniqueViolation) return false;
+
+  const constraint = direct.constraint ?? cause?.constraint;
+  if (typeof constraint === "string") {
+    return constraint === PAYMENT_CONTRACT_LIVE_UNIQUE_INDEX;
+  }
+  return true;
+}
+
+/**
  * Idempotent: an existing `requires_payment`/`processing` payment row that
  * already has a live Stripe PaymentIntent returns that intent's (re-fetched)
  * `client_secret` rather than creating a duplicate. A row that exists but
@@ -147,6 +177,29 @@ const LIVE_PAYMENT_STATUSES = ["requires_payment", "processing"] as const;
  * `refunded`) — or there is no row at all — does this insert a fresh one,
  * which is exactly SC-008's "retry preserved" behavior.
  *
+ * DB-ENFORCED, NOT JUST CHECK-THEN-ACT (code review fix round 1, Finding
+ * 1 — corrects this docstring's previous, FALSE claim that the DB-row
+ * check above "fully de-duplicates concurrent double-submits"; a bare
+ * SELECT-then-INSERT under READ COMMITTED does NOT — two concurrent calls
+ * can both read "no live row" before either commits and each insert a
+ * separate row, each driving its own confirmable direct-charge Stripe
+ * PaymentIntent to completion: a double deposit charge): the actual
+ * guarantee comes from `payment_contract_id_live_unique`
+ * (src/db/schema/payment.ts), a partial unique index enforced by Postgres
+ * regardless of transaction interleaving. `createOrResumeDepositIntent`
+ * (the exported wrapper below) catches the loser's unique-violation and
+ * retries ONCE — the retry's own read now sees the winner's committed (and,
+ * because Postgres blocks the loser's INSERT until the winner's whole
+ * transaction finishes, by then fully Stripe-provisioned) row and resumes
+ * it — mirroring src/modules/proposal/index.ts's `createProposal`
+ * retry-once pattern for its own live-row unique index.
+ *
+ * Also cancels the previous FAILED attempt's Stripe PaymentIntent (best
+ * effort) before creating a genuinely new one (Finding 4) — a `failed`
+ * PaymentIntent stays confirmable at Stripe otherwise, so a stale browser
+ * tab still showing the old Payment Element could confirm it even after a
+ * fresh retry's new intent has already been confirmed.
+ *
  * IDEMPOTENCY KEY: group-L-brief.md's binding decision says "use idempotency
  * key contract_id" — taken LITERALLY (reusing `contract_id` alone across
  * every attempt, forever) that would make Stripe return the SAME PaymentIntent
@@ -155,11 +208,9 @@ const LIVE_PAYMENT_STATUSES = ["requires_payment", "processing"] as const;
  * creates a NEW intent" guarantee this same task requires. Scoping the key
  * to `${contractId}_${paymentRow.id}` keeps `contract_id` as the traceable
  * prefix while giving each genuinely distinct ATTEMPT (a new payment row)
- * its own key — concurrent double-submits of the SAME attempt are still
- * fully de-duplicated by the DB-row check above, which runs before Stripe
- * is ever called.
+ * its own key.
  */
-export async function createOrResumeDepositIntent(token: string, db?: Database): Promise<DepositIntentResult> {
+async function attemptCreateOrResumeDepositIntent(token: string, db: Database | undefined): Promise<DepositIntentResult> {
   return withoutTenant(async (tx) => {
     const resolved = await resolveShareTokenRow(tx, token);
     if (resolved.state === "not_found") {
@@ -213,12 +264,53 @@ export async function createOrResumeDepositIntent(token: string, db?: Database):
 
     if (existing?.stripePaymentIntent) {
       const remote = await retrieveDepositPaymentIntent(companyRow.stripeAccountId, existing.stripePaymentIntent);
+      // Rate-limit fix (Finding 5): the idempotent-RESUME path previously
+      // wrote nothing, so repeated `POST /pay` calls (pay-panel.tsx
+      // auto-POSTs on every mount) never incremented the shared per-proposal
+      // counter (src/modules/proposal/share-actions.ts's
+      // `assertNotRateLimited`, which counts `proposal_event` rows) — this
+      // endpoint was effectively unlimited. Logging `payment_started` again
+      // here (flagged `resumed: true`) makes every call to this route count,
+      // genuinely rate-limited like every other mutating share-surface
+      // action.
+      await tx.insert(proposalEvent).values({
+        companyId: proposalRow.companyId,
+        proposalId: proposalRow.id,
+        type: "payment_started",
+        actor: "homeowner",
+        metadata: { paymentId: existing.id, resumed: true },
+      });
       return { clientSecret: remote.clientSecret, accountId: companyRow.stripeAccountId, amountCents: existing.amountCents, paymentId: existing.id };
     }
 
-    // Either no live row at all, or a live row with no intent yet (a
-    // previous attempt's Stripe call failed before it could be set) —
-    // reuse that row for this attempt rather than inserting a second one.
+    if (!existing) {
+      // Genuinely new attempt (SC-008 retry): the contract's most recent
+      // attempt, if any, is terminal (`failed`) — cancel ITS Stripe intent
+      // before creating a new one (Finding 4, see this function's
+      // docstring). Best-effort: logged, never blocks the retry.
+      const [previousFailed] = await tx
+        .select({ stripePaymentIntent: payment.stripePaymentIntent })
+        .from(payment)
+        .where(and(eq(payment.contractId, contractRow.id), eq(payment.status, "failed")))
+        .orderBy(desc(payment.createdAt))
+        .limit(1);
+      if (previousFailed?.stripePaymentIntent) {
+        try {
+          await cancelDepositPaymentIntent(companyRow.stripeAccountId, previousFailed.stripePaymentIntent);
+        } catch (error) {
+          captureError(error, {
+            stage: "payments-cancel-superseded-intent",
+            contractId: contractRow.id,
+            stripePaymentIntent: previousFailed.stripePaymentIntent,
+          });
+        }
+      }
+    }
+
+    // Either no live row at all (handled the cancellation above), or a live
+    // row with no intent yet (a previous attempt's Stripe call failed
+    // before it could be set) — reuse that row for THIS attempt rather than
+    // inserting a second one.
     const paymentRow =
       existing ??
       (
@@ -280,6 +372,33 @@ export async function createOrResumeDepositIntent(token: string, db?: Database):
 
     return { clientSecret: intent.clientSecret, accountId: companyRow.stripeAccountId, amountCents: contractRow.depositDueCents, paymentId: paymentRow.id };
   }, db);
+}
+
+/**
+ * Public entry point (`POST /api/share/[token]/pay`'s core): wraps
+ * `attemptCreateOrResumeDepositIntent` with the retry-once-on-unique-
+ * violation handling `payment_contract_id_live_unique` needs (Finding 1).
+ * A second collision on the retry itself would require a THIRD genuinely
+ * concurrent call landing in the same narrow window — vanishingly unlikely
+ * (same reasoning as `createProposal`'s own retry loop) — and surfaces as
+ * `PayDomainError("concurrent_attempt")` rather than a raw database error.
+ */
+export async function createOrResumeDepositIntent(token: string, db?: Database): Promise<DepositIntentResult> {
+  try {
+    return await attemptCreateOrResumeDepositIntent(token, db);
+  } catch (error) {
+    if (!isLivePaymentUniqueViolation(error)) {
+      throw error;
+    }
+    try {
+      return await attemptCreateOrResumeDepositIntent(token, db);
+    } catch (retryError) {
+      if (isLivePaymentUniqueViolation(retryError)) {
+        throw new PayDomainError("A payment attempt was created for this contract at the same moment — try again.", "concurrent_attempt");
+      }
+      throw retryError;
+    }
+  }
 }
 
 // --- Office-side read (session-scoped) --------------------------------------------------

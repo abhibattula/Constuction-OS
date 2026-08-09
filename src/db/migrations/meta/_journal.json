@@ -176,6 +176,20 @@
       "when": 1786241813915,
       "tag": "0024_company-stripe-connect-columns",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1786246129831,
+      "tag": "0025_payment-contract-live-unique-index",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1786246488371,
+      "tag": "0026_webhook-events-verified-secret",
+      "breakpoints": true
     }
   ]
 }

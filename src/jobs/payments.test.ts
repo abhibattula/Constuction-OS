@@ -13,8 +13,13 @@
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { retrieveChargeMock } = vi.hoisted(() => ({ retrieveChargeMock: vi.fn() }));
+const { retrieveChargeMock, captureErrorMock } = vi.hoisted(() => ({ retrieveChargeMock: vi.fn(), captureErrorMock: vi.fn() }));
 vi.mock("@/integrations/stripe", () => ({ retrieveCharge: retrieveChargeMock }));
+// Real `captureError`/`trackFunnelEvent` are no-ops under zero-env (no
+// SENTRY_DSN/POSTHOG_API_KEY) — mocked here only so Finding 2's
+// refund_unmatched anomaly path can assert it was actually reported, not
+// silently swallowed.
+vi.mock("@/lib/observability", () => ({ captureError: captureErrorMock, trackFunnelEvent: vi.fn() }));
 
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
@@ -152,6 +157,7 @@ afterAll(async () => {
 beforeEach(() => {
   retrieveChargeMock.mockReset();
   retrieveChargeMock.mockResolvedValue({ receiptUrl: "https://pay.stripe.com/receipts/test" });
+  captureErrorMock.mockReset();
 });
 
 describe("runPaymentsWebhook — not actionable", () => {
@@ -345,15 +351,42 @@ describe("runPaymentsWebhook — charge.refunded", () => {
     expect(auditRows).toContainEqual({ action: "refunded", entityId: paymentId });
   });
 
-  it("no-ops a refund event for a payment that was never marked succeeded", async () => {
+  it("dedupes a genuine replay (already refunded) silently — no captureError, no duplicate audit row", async () => {
     const companyId = await makeCompany();
     const fixture = await makeSignedContract(companyId);
-    await makePaymentRow(fixture, "pi_refund_unpaid");
+    const paymentId = await makePaymentRow(fixture, "pi_refund_replay");
+    await withCompany(companyId, (tx) => tx.update(payment).set({ status: "refunded" }).where(eq(payment.id, paymentId)), testDb.db);
 
-    const id = await makeWebhookEvent("evt_refund_unpaid", "charge.refunded", { id: "ch_refund_unpaid", object: "charge", amount: fixture.depositDueCents, amount_refunded: fixture.depositDueCents, currency: "usd", refunded: true, payment_intent: "pi_refund_unpaid" });
+    const id = await makeWebhookEvent("evt_refund_replay", "charge.refunded", { id: "ch_refund_replay", object: "charge", amount: fixture.depositDueCents, amount_refunded: fixture.depositDueCents, currency: "usd", refunded: true, payment_intent: "pi_refund_replay" });
     const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
     expect(result).toEqual({ status: "already_processed" });
+    expect(captureErrorMock).not.toHaveBeenCalled();
   });
+
+  it(
+    "Finding 2: a refund event for a payment NOT (yet) marked succeeded is never silently dropped — Stripe does not " +
+      "guarantee webhook delivery order, so this reports to Sentry + writes a visible refund_unmatched audit row, " +
+      "without guessing at payment.status",
+    async () => {
+      const companyId = await makeCompany();
+      const fixture = await makeSignedContract(companyId);
+      const paymentId = await makePaymentRow(fixture, "pi_refund_unmatched");
+      // Payment is still `requires_payment` — the refund event arrived
+      // before the corresponding payment_intent.succeeded event ever did.
+
+      const id = await makeWebhookEvent("evt_refund_unmatched", "charge.refunded", { id: "ch_refund_unmatched", object: "charge", amount: fixture.depositDueCents, amount_refunded: fixture.depositDueCents, currency: "usd", refunded: true, payment_intent: "pi_refund_unmatched" });
+      const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+      expect(result).toEqual({ status: "refund_unmatched" });
+      expect(captureErrorMock).toHaveBeenCalledTimes(1);
+
+      // payment.status is left untouched — never guessed/mutated from a refund event alone.
+      const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
+      expect(paymentRow).toEqual({ status: "requires_payment" });
+
+      const auditRows = await withCompany(companyId, (tx) => tx.select({ action: auditLog.action, entityId: auditLog.entityId }).from(auditLog).where(eq(auditLog.entityType, "payment")), testDb.db);
+      expect(auditRows).toContainEqual({ action: "refund_unmatched", entityId: paymentId });
+    },
+  );
 });
 
 describe("runPaymentsWebhook — account.updated (Stripe Connect status cache, T050)", () => {

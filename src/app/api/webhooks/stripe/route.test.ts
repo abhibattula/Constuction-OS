@@ -22,7 +22,10 @@ const { ingestWebhookEvent, markWebhookEventEnqueued, inngestSend, captureError,
     markWebhookEventEnqueued: vi.fn(),
     inngestSend: vi.fn(),
     captureError: vi.fn(),
-    mockEnv: { STRIPE_WEBHOOK_SECRET: undefined as string | undefined },
+    mockEnv: {
+      STRIPE_WEBHOOK_SECRET: undefined as string | undefined,
+      STRIPE_CONNECT_WEBHOOK_SECRET: undefined as string | undefined,
+    },
   }),
 );
 
@@ -50,12 +53,13 @@ function validRequest(body: string, secret = "whsec_test"): Request {
 beforeEach(() => {
   vi.clearAllMocks();
   mockEnv.STRIPE_WEBHOOK_SECRET = undefined;
+  mockEnv.STRIPE_CONNECT_WEBHOOK_SECRET = undefined;
   markWebhookEventEnqueued.mockResolvedValue(undefined);
   inngestSend.mockResolvedValue(undefined);
 });
 
 describe("POST /api/webhooks/stripe", () => {
-  it("responds 503 when STRIPE_WEBHOOK_SECRET is absent", async () => {
+  it("responds 503 when NEITHER STRIPE_WEBHOOK_SECRET nor STRIPE_CONNECT_WEBHOOK_SECRET is set", async () => {
     const res = await POST(new Request("https://x.test/api/webhooks/stripe", { method: "POST", body: "{}" }));
     expect(res.status).toBe(503);
     const body = await res.json();
@@ -82,7 +86,7 @@ describe("POST /api/webhooks/stripe", () => {
     expect(inngestSend).not.toHaveBeenCalled();
   });
 
-  it("responds 200 and enqueues on a valid, new event", async () => {
+  it("responds 200 and enqueues on a valid, new event signed with the PLATFORM secret", async () => {
     mockEnv.STRIPE_WEBHOOK_SECRET = "whsec_test";
     ingestWebhookEvent.mockResolvedValue({ id: "wh_2", alreadyEnqueued: false });
 
@@ -91,12 +95,42 @@ describe("POST /api/webhooks/stripe", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
     expect(ingestWebhookEvent).toHaveBeenCalledWith(
-      expect.objectContaining({ source: "stripe", eventId: "evt_2", signatureValid: true }),
+      expect.objectContaining({ source: "stripe", eventId: "evt_2", signatureValid: true, verifiedSecret: "platform" }),
     );
     expect(inngestSend).toHaveBeenCalledWith(
       expect.objectContaining({ data: { webhookEventId: "wh_2" } }),
     );
     expect(markWebhookEventEnqueued).toHaveBeenCalledWith("wh_2");
+  });
+
+  it(
+    "code review fix round 1, Finding 3: a direct-charge/account.updated event signed with the CONNECT secret " +
+      "verifies (this is how every real payment event actually arrives)",
+    async () => {
+      mockEnv.STRIPE_WEBHOOK_SECRET = "whsec_platform";
+      mockEnv.STRIPE_CONNECT_WEBHOOK_SECRET = "whsec_connect";
+      ingestWebhookEvent.mockResolvedValue({ id: "wh_connect", alreadyEnqueued: false });
+
+      const res = await POST(validRequest(JSON.stringify({ id: "evt_connect", type: "payment_intent.succeeded" }), "whsec_connect"));
+
+      expect(res.status).toBe(200);
+      expect(ingestWebhookEvent).toHaveBeenCalledWith(
+        expect.objectContaining({ source: "stripe", eventId: "evt_connect", signatureValid: true, verifiedSecret: "connect" }),
+      );
+    },
+  );
+
+  it("a signature that matches NEITHER the platform NOR the connect secret still 400s", async () => {
+    mockEnv.STRIPE_WEBHOOK_SECRET = "whsec_platform";
+    mockEnv.STRIPE_CONNECT_WEBHOOK_SECRET = "whsec_connect";
+    ingestWebhookEvent.mockResolvedValue({ id: "wh_wrong", alreadyEnqueued: false });
+
+    const res = await POST(validRequest(JSON.stringify({ id: "evt_wrong" }), "whsec_totally_different"));
+
+    expect(res.status).toBe(400);
+    expect(ingestWebhookEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ source: "stripe", eventId: null, signatureValid: false }),
+    );
   });
 
   it("responds 200 WITHOUT re-enqueueing a true duplicate (already marked enqueued)", async () => {

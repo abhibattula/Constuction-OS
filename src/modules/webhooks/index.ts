@@ -8,7 +8,7 @@ import "server-only";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withoutTenant } from "@/db";
-import { webhookEvent, type WebhookSource } from "@/db/schema/webhook-events";
+import { webhookEvent, type WebhookSource, type WebhookVerifiedSecret } from "@/db/schema/webhook-events";
 
 export interface IngestWebhookEventParams {
   source: WebhookSource;
@@ -22,6 +22,8 @@ export interface IngestWebhookEventParams {
   eventId: string | null;
   payload: unknown;
   signatureValid: boolean;
+  /** Which of a provider's multiple possible webhook secrets validated this signature (code review fix round 1, Finding 3) — see src/db/schema/webhook-events.ts's `verified_secret` docstring. Omit/`null` when not applicable (every non-Stripe source, and any `signatureValid: false` row). */
+  verifiedSecret?: WebhookVerifiedSecret | null;
 }
 
 export interface IngestWebhookEventResult {
@@ -61,6 +63,7 @@ export async function ingestWebhookEvent(
         eventId: params.eventId,
         payload: params.payload,
         signatureValid: params.signatureValid,
+        verifiedSecret: params.verifiedSecret ?? null,
       })
       .onConflictDoNothing({
         target: [webhookEvent.source, webhookEvent.eventId],

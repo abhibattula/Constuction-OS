@@ -200,3 +200,21 @@ export async function retrieveCharge(accountId: string, chargeId: string): Promi
   });
   return { receiptUrl: result.receipt_url ?? null };
 }
+
+/**
+ * `POST /v1/payment_intents/{id}/cancel` on the connected account — closes
+ * a SUPERSEDED failed attempt's PaymentIntent when a retry creates a new
+ * one (code review fix round 1, Finding 4). Without this, a `failed`
+ * PaymentIntent stays confirmable (Stripe does not auto-cancel a
+ * `requires_payment_method` intent), so a stale browser tab still showing
+ * the OLD Payment Element could confirm it after a fresh retry's NEW intent
+ * has already been confirmed — two live, confirmable intents for the same
+ * deposit. Callers (src/modules/payment/pay.ts) treat this as best-effort:
+ * a cancel failure (e.g. the intent already moved to a state Stripe refuses
+ * to cancel from) is logged and swallowed, never blocking the retry itself.
+ */
+export async function cancelDepositPaymentIntent(accountId: string, paymentIntentId: string): Promise<void> {
+  await stripeRequest<{ id: string }>(`/payment_intents/${encodeURIComponent(paymentIntentId)}/cancel`, new URLSearchParams(), {
+    stripeAccount: accountId,
+  });
+}

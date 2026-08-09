@@ -40,7 +40,22 @@ export type WebhookSource = (typeof WEBHOOK_SOURCES)[number];
  * `processed_at` is reserved for the downstream Inngest consumer to set
  * once it finishes handling the event — a later, separate lifecycle stage
  * this task does not populate.
+ *
+ * `verified_secret` (code review fix round 1, Finding 3): which of a
+ * provider's MULTIPLE possible webhook secrets actually validated this
+ * payload's signature — only meaningful for Stripe today, where the
+ * platform account's own events (`STRIPE_WEBHOOK_SECRET`) and Connect
+ * application events — direct-charge payment events + `account.updated`,
+ * which land on a SEPARATE endpoint signed with
+ * `STRIPE_CONNECT_WEBHOOK_SECRET` — are two genuinely different signing
+ * secrets hitting the SAME `/api/webhooks/stripe` route (src/app/api/
+ * webhooks/stripe/route.ts tries both). Null for Twilio/Dropbox Sign rows
+ * (single-secret schemes) and for any row where signature verification
+ * failed outright (`signature_valid = false`).
  */
+export const WEBHOOK_VERIFIED_SECRETS = ["platform", "connect"] as const;
+export type WebhookVerifiedSecret = (typeof WEBHOOK_VERIFIED_SECRETS)[number];
+
 export const webhookEvent = pgTable(
   "webhook_events",
   {
@@ -49,12 +64,14 @@ export const webhookEvent = pgTable(
     eventId: text("event_id"),
     payload: jsonb("payload").notNull(),
     signatureValid: boolean("signature_valid").notNull(),
+    verifiedSecret: text("verified_secret", { enum: WEBHOOK_VERIFIED_SECRETS }),
     enqueuedAt: timestamp("enqueued_at", { withTimezone: true }),
     processedAt: timestamp("processed_at", { withTimezone: true }),
     receivedAt: timestamp("received_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
     check("webhook_events_source_check", sql`${t.source} in ('stripe', 'twilio', 'sign')`),
+    check("webhook_events_verified_secret_check", sql`${t.verifiedSecret} is null or ${t.verifiedSecret} in ('platform', 'connect')`),
     uniqueIndex("webhook_events_source_event_id_unique")
       .on(t.source, t.eventId)
       .where(sql`${t.eventId} is not null`),

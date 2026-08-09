@@ -34,6 +34,8 @@ function statusForCode(code: PayDomainError["code"]): number {
       return 409;
     case "rate_limited":
       return 429;
+    case "concurrent_attempt":
+      return 409;
   }
 }
 
