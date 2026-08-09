@@ -3,12 +3,15 @@
 // empty stub — see vitest.config.ts.
 import "server-only";
 
-import { PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { env, hasIntegration } from "@/lib/env";
 
 /** Presigned upload URLs expire in 15 minutes by default — long enough for a slow mobile upload, short enough to not linger as a live credential. */
 const DEFAULT_EXPIRES_IN_SECONDS = 15 * 60;
+
+/** Presigned download URLs (export bundles, data-model.md export_job) default to a 7-day expiry (binding decision 5: "presigned GET (7-day expiry)") — long enough that an owner who requests an export doesn't have to grab it same-day, short enough that a leaked link doesn't stay live as a permanent credential. */
+const DEFAULT_DOWNLOAD_EXPIRES_IN_SECONDS = 7 * 24 * 60 * 60;
 
 /**
  * R2 is S3-compatible (research.md D12): the AWS SDK works unmodified
@@ -54,5 +57,64 @@ export async function presignUpload(params: PresignUploadParams): Promise<string
   });
   return getSignedUrl(client, command, {
     expiresIn: params.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
+  });
+}
+
+/**
+ * Fetch a previously-uploaded object's body as UTF-8 text (T067/T068's
+ * import pipeline: the client presigned-PUTs a CSV straight to R2 —
+ * `import_batch.file_url` records only the storage key — and this is how
+ * the server reads it back to parse). Throws (not configured, or the object
+ * doesn't exist) rather than returning a sentinel — callers are already
+ * inside a job/domain-error path that turns a thrown error into a `failed`
+ * status, same discipline `presignUpload` follows.
+ */
+export async function getObjectText(key: string): Promise<string> {
+  const client = buildClient();
+  const response = await client.send(new GetObjectCommand({ Bucket: env.R2_BUCKET_NAME, Key: key }));
+  if (!response.Body) {
+    throw new Error(`getObjectText: object ${key} has no body.`);
+  }
+  return response.Body.transformToString("utf-8");
+}
+
+export interface UploadObjectParams {
+  key: string;
+  body: Buffer | Uint8Array;
+  contentType: string;
+}
+
+/**
+ * Direct server-side upload (as opposed to `presignUpload`'s client-side
+ * grant) — used by the export bundle builder (T071), which assembles the
+ * ZIP entirely in memory server-side and has real bytes to hand R2 directly,
+ * with no browser leg involved.
+ */
+export async function uploadObject(params: UploadObjectParams): Promise<void> {
+  const client = buildClient();
+  await client.send(
+    new PutObjectCommand({
+      Bucket: env.R2_BUCKET_NAME,
+      Key: params.key,
+      Body: params.body,
+      ContentType: params.contentType,
+    }),
+  );
+}
+
+export interface PresignDownloadParams {
+  key: string;
+  expiresInSeconds?: number;
+}
+
+/**
+ * A presigned `GetObject` URL (export bundle delivery, T071/FR-018) —
+ * defaults to a 7-day expiry (see `DEFAULT_DOWNLOAD_EXPIRES_IN_SECONDS`).
+ */
+export async function presignDownload(params: PresignDownloadParams): Promise<string> {
+  const client = buildClient();
+  const command = new GetObjectCommand({ Bucket: env.R2_BUCKET_NAME, Key: params.key });
+  return getSignedUrl(client, command, {
+    expiresIn: params.expiresInSeconds ?? DEFAULT_DOWNLOAD_EXPIRES_IN_SECONDS,
   });
 }
