@@ -176,12 +176,12 @@ exact rates with citations, then run a full export and verify completeness.
 
 ### Implementation for User Story 4
 
-- [ ] T067 [P] [US4] import_batch schema + parse/mapping engine in src/db/schema/import.ts, src/modules/import/index.ts
-- [ ] T068 [US4] Price-book import UI: upload → claude-sonnet-5 mapping suggestions (as ai_event) → human review → apply; nothing applies unreviewed in src/app/(office)/settings/price-book/import/page.tsx
-- [ ] T069 [P] [US4] Customer/history CSV import with the same review gate in src/modules/import/customers.ts
-- [ ] T070 [US4] Source-citation test: estimates price only from imported items or labeled baseline; FR-008 blocks verified in src/modules/estimate/sourcing.test.ts
-- [ ] T071 [P] [US4] export_job + bundle builder (CSV/JSON + media manifest, presigned, no fee gate) in src/modules/export/index.ts, src/app/api/export/route.ts
-- [ ] T072 [US4] Import→export round-trip completeness spec in e2e/export.spec.ts
+- [X] T067 [P] [US4] import_batch schema + parse/mapping engine in src/db/schema/import.ts, src/modules/import/index.ts
+- [X] T068 [US4] Price-book import UI: upload → claude-sonnet-5 mapping suggestions (as ai_event) → human review → apply; nothing applies unreviewed in src/app/(office)/settings/price-book/import/page.tsx
+- [X] T069 [P] [US4] Customer/history CSV import with the same review gate in src/modules/import/customers.ts
+- [X] T070 [US4] Source-citation test: estimates price only from imported items or labeled baseline; FR-008 blocks verified in src/modules/estimate/sourcing.test.ts
+- [X] T071 [P] [US4] export_job + bundle builder (CSV/JSON + media manifest, presigned, no fee gate) in src/modules/export/index.ts, src/app/api/export/route.ts
+- [X] T072 [US4] Import→export round-trip completeness spec in e2e/export.spec.ts
 
 **Checkpoint**: Onboarding + data portability complete — migration offer is real
 
