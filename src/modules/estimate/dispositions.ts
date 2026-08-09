@@ -63,7 +63,10 @@ async function requireEditableLine(
   if (!line) {
     throw new EstimateDomainError(`Estimate line ${estimateLineId} not found`, "not_found");
   }
-  const estRow = await requireEstimate(tx, session, line.estimateId);
+  // Polish audit I1: FOR UPDATE — a disposition mutates estimate_line rows,
+  // so it must hold the estimate row lock to serialise against a
+  // concurrent approve (same rule as every line writer in index.ts).
+  const estRow = await requireEstimate(tx, session, line.estimateId, { forUpdate: true });
   assertEditable(estRow.status, line.estimateId);
   return line;
 }
@@ -236,7 +239,7 @@ export async function acceptAllHighConfidence(
   return withCompany(
     session.companyId,
     async (tx) => {
-      const estRow = await requireEstimate(tx, session, params.estimateId);
+      const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
       assertEditable(estRow.status, params.estimateId);
 
       const candidates = await tx

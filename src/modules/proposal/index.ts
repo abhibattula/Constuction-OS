@@ -537,6 +537,35 @@ export async function updateProposalOptions(
       const pricedOptions = priceOptions(parsedOptions, lineById, estRow.taxRateBps);
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
+      // Polish audit C5(a): make the draft check THE WRITE ITSELF, and make
+      // it FIRST. The plain status read above (`requireProposalWithEstimate`)
+      // is only a fast-path for a friendly error — under READ COMMITTED a
+      // concurrent `approveAndSend` could commit `sent` between that read
+      // and these writes, and the option delete/insert below touches a
+      // different row family, so nothing else would serialise the two.
+      // This guarded UPDATE (rowcount-checked) takes the `proposal` row
+      // lock before any option row is touched: a Save racing an Approve now
+      // either lands wholly before it (fine — still draft) or fails cleanly
+      // with `not_draft`, never rewrites prices on a proposal already
+      // delivered to a homeowner (constitution II / FR-016).
+      const guarded = await tx
+        .update(proposal)
+        .set({ paymentSchedule })
+        .where(and(eq(proposal.id, proposalId), eq(proposal.status, "draft")))
+        .returning({ id: proposal.id });
+      if (guarded.length === 0) {
+        throw new ProposalDomainError(
+          `Proposal ${proposalId} is no longer a draft — only a draft proposal can be edited.`,
+          "not_draft",
+        );
+      }
+
+      // Polish audit C5(b): capture the outgoing option rows BEFORE the
+      // delete — `proposal_option` has no version history, and these are
+      // the figures a contract is later priced from, so the audit row must
+      // carry the previous tier prices, not just an optionCount.
+      const previousOptions = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
+
       await tx.delete(proposalOption).where(eq(proposalOption.proposalId, proposalId));
       await tx.insert(proposalOption).values(
         pricedOptions.map((option) => ({
@@ -550,7 +579,6 @@ export async function updateProposalOptions(
           totalPriceCents: option.totalPriceCents,
         })),
       );
-      await tx.update(proposal).set({ paymentSchedule }).where(eq(proposal.id, proposalId));
 
       await writeAudit(tx, {
         companyId: session.companyId,
@@ -558,7 +586,26 @@ export async function updateProposalOptions(
         entityId: proposalId,
         action: "options_updated",
         actorUserId: session.userId,
-        newValue: { optionCount: pricedOptions.length },
+        previousValue: {
+          options: previousOptions.map((o) => ({
+            tier: o.tier,
+            title: o.title,
+            totalPriceCents: o.totalPriceCents,
+            includedLineIds: o.includedLineIds,
+            upgradeLineIds: o.upgradeLineIds,
+          })),
+          paymentSchedule: proposalRow.paymentSchedule,
+        },
+        newValue: {
+          options: pricedOptions.map((o) => ({
+            tier: o.tier,
+            title: o.title,
+            totalPriceCents: o.totalPriceCents,
+            includedLineIds: o.includedLineIds,
+            upgradeLineIds: o.upgradeLineIds,
+          })),
+          paymentSchedule,
+        },
       });
     },
     db,

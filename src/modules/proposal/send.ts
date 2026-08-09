@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
@@ -74,10 +74,26 @@ export async function approveAndSend(session: Session, proposalId: string, db?: 
       const now = new Date();
       const expiresAt = new Date(now.getTime() + expiryDays * MS_PER_DAY);
 
-      await tx
+      // Polish audit C5 fix 2: the status check above is a plain read — a
+      // concurrent send (double-click, second tab) could commit between it
+      // and this write. The guarded UPDATE (rowcount-checked) makes the
+      // draft->sent transition itself the arbiter, same
+      // guarded-UPDATE-plus-rowcount discipline as every payment/signature
+      // transition; it also serialises against updateProposalOptions'
+      // own guarded proposal UPDATE, so a Save can never interleave with
+      // an Approve on the same proposal row.
+      const updated = await tx
         .update(proposal)
         .set({ approvedBy: session.userId, sentAt: now, status: "sent", expiresAt })
-        .where(eq(proposal.id, proposalId));
+        .where(and(eq(proposal.id, proposalId), eq(proposal.status, "draft")))
+        .returning({ id: proposal.id });
+      if (updated.length === 0) {
+        const [current] = await tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)).limit(1);
+        throw new ProposalDomainError(
+          `Proposal ${proposalId} is already ${current?.status ?? "resolved"} — it cannot be sent again.`,
+          "already_sent",
+        );
+      }
 
       await tx.insert(proposalEvent).values({
         companyId: session.companyId,

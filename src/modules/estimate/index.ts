@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -101,12 +101,28 @@ export function assertAccessible(session: Session, estimateRow: typeof estimate.
   }
 }
 
+export interface RequireEstimateOptions {
+  /**
+   * Take a `FOR UPDATE` row lock on the estimate (polish audit I1): every
+   * MUTATION path — status transitions AND line writers — passes true, so
+   * the estimate row lock serialises line mutations against a concurrent
+   * `approve` within the transaction. Without it, `addLine`/`updateLine`/
+   * `deleteLine`/`insertAssembly` write `estimate_line` (a different
+   * table), so nothing blocks approval committing in between and the
+   * approved-lock invariant (`assertEditable`) is check-then-act
+   * breakable. Read-only callers omit it and keep the plain read.
+   */
+  forUpdate?: boolean;
+}
+
 export async function requireEstimate(
   tx: DatabaseTransaction,
   session: Session,
   estimateId: string,
+  options: RequireEstimateOptions = {},
 ): Promise<typeof estimate.$inferSelect> {
-  const [row] = await tx.select().from(estimate).where(eq(estimate.id, estimateId)).limit(1);
+  const baseQuery = tx.select().from(estimate).where(eq(estimate.id, estimateId)).limit(1);
+  const [row] = options.forUpdate ? await baseQuery.for("update") : await baseQuery;
   if (!row) {
     throw new EstimateDomainError(`Estimate ${estimateId} not found`, "not_found");
   }
@@ -357,7 +373,7 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
   return withCompany(
     session.companyId,
     async (tx) => {
-      const estRow = await requireEstimate(tx, session, params.estimateId);
+      const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
       assertEditable(estRow.status, params.estimateId);
 
       const position = await nextPosition(tx, params.estimateId);
@@ -438,7 +454,7 @@ export async function updateLineInTx(
   if (!existing) {
     throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
   }
-  const estRow = await requireEstimate(tx, session, existing.estimateId);
+  const estRow = await requireEstimate(tx, session, existing.estimateId, { forUpdate: true });
   assertEditable(estRow.status, existing.estimateId);
 
   const changes: Partial<typeof estimateLine.$inferInsert> = {};
@@ -510,7 +526,7 @@ export async function deleteLine(
       if (!existing) {
         throw new EstimateDomainError(`Estimate line ${params.estimateLineId} not found`, "not_found");
       }
-      const estRow = await requireEstimate(tx, session, existing.estimateId);
+      const estRow = await requireEstimate(tx, session, existing.estimateId, { forUpdate: true });
       assertEditable(estRow.status, existing.estimateId);
 
       await tx.delete(estimateLine).where(eq(estimateLine.id, params.estimateLineId));
@@ -559,7 +575,7 @@ export async function insertAssembly(
   return withCompany(
     session.companyId,
     async (tx) => {
-      const estRow = await requireEstimate(tx, session, params.estimateId);
+      const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
       assertEditable(estRow.status, params.estimateId);
 
       if (!estRow.measurementReportId) {
@@ -685,7 +701,15 @@ export async function submitForReview(session: Session, estimateId: string, db?:
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireEstimate(tx, session, estimateId);
+      // Polish audit I1: FOR UPDATE + a guarded (status-predicated,
+      // rowcount-checked) UPDATE — the row lock makes the read-then-check
+      // atomic against a concurrent `approve`, and the WHERE clause is the
+      // belt-and-suspenders arbiter (same discipline as proposal supersede
+      // / every payment transition). Previously a concurrent approve could
+      // commit between the plain read and a blind UPDATE, knocking an
+      // APPROVED estimate back to `review` (re-opening line editing) with
+      // a false previousValue in the audit row.
+      const row = await requireEstimate(tx, session, estimateId, { forUpdate: true });
       if (row.status !== "draft") {
         throw new EstimateDomainError(
           `Estimate ${estimateId} must be in draft status to submit for review (current status: ${row.status}).`,
@@ -693,7 +717,17 @@ export async function submitForReview(session: Session, estimateId: string, db?:
         );
       }
 
-      await tx.update(estimate).set({ status: "review" }).where(eq(estimate.id, estimateId));
+      const updated = await tx
+        .update(estimate)
+        .set({ status: "review" })
+        .where(and(eq(estimate.id, estimateId), eq(estimate.status, "draft")))
+        .returning({ id: estimate.id });
+      if (updated.length === 0) {
+        throw new EstimateDomainError(
+          `Estimate ${estimateId} must be in draft status to submit for review.`,
+          "invalid_transition",
+        );
+      }
 
       await writeAudit(tx, {
         companyId: session.companyId,
@@ -723,12 +757,23 @@ export async function approve(session: Session, estimateId: string, db?: Databas
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireEstimate(tx, session, estimateId);
+      // Polish audit I1: same FOR UPDATE + guarded-UPDATE discipline as
+      // submitForReview above — approval is what freezes the lines every
+      // stored proposal_option price was computed from, so it must never
+      // be a check-then-act write.
+      const row = await requireEstimate(tx, session, estimateId, { forUpdate: true });
       if (row.status === "approved") {
         throw new EstimateDomainError(`Estimate ${estimateId} is already approved.`, "already_approved");
       }
 
-      await tx.update(estimate).set({ status: "approved" }).where(eq(estimate.id, estimateId));
+      const updated = await tx
+        .update(estimate)
+        .set({ status: "approved" })
+        .where(and(eq(estimate.id, estimateId), ne(estimate.status, "approved")))
+        .returning({ id: estimate.id });
+      if (updated.length === 0) {
+        throw new EstimateDomainError(`Estimate ${estimateId} is already approved.`, "already_approved");
+      }
 
       await writeAudit(tx, {
         companyId: session.companyId,
@@ -843,7 +888,7 @@ export async function requestAiDraft(session: Session, estimateId: string, db?: 
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireEstimate(tx, session, estimateId);
+      const row = await requireEstimate(tx, session, estimateId, { forUpdate: true });
 
       if (row.jobType !== "replacement") {
         throw new EstimateDomainError(
