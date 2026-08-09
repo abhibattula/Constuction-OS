@@ -4,7 +4,7 @@
 // stub — see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
@@ -210,8 +210,51 @@ function isLivePaymentUniqueViolation(error: unknown): boolean {
  * prefix while giving each genuinely distinct ATTEMPT (a new payment row)
  * its own key.
  */
+/** Everything phase 1 (the reservation transaction) hands to the Stripe phase — plain data, no live transaction handle. */
+interface DepositIntentReservation {
+  companyId: string;
+  proposalId: string;
+  accountId: string;
+  contractId: string;
+  depositDueCents: number;
+  applicationFeeBps: number;
+  paymentId: string;
+  paymentAmountCents: number;
+  /** Non-null -> resume this live intent instead of creating one. */
+  existingIntentId: string | null;
+  /** A prior terminal attempt's intent to cancel best-effort before creating a new one (Finding 4). */
+  previousFailedIntentId: string | null;
+}
+
+/**
+ * THREE-PHASE SPLIT (polish audit I2 — the same discipline
+ * src/jobs/sms.ts's `deliverQueuedMessage` documents): the Stripe HTTP
+ * round trips (up to ~10s each at the client timeout) must never run
+ * inside an open Postgres transaction. Previously this whole function was
+ * one `withoutTenant` transaction holding a pooled connection across up to
+ * three sequential Stripe calls — and pay-panel.tsx auto-POSTs this route
+ * on every mount, so a handful of homeowners hitting a slow Stripe were
+ * enough to exhaust the pool and stall the entire app.
+ *
+ *   Phase 1 (txn): resolve + validate + rate-limit + reserve the payment
+ *     row (insert or reuse — the partial unique index
+ *     `payment_contract_id_live_unique` still arbitrates concurrent
+ *     inserts exactly as before).
+ *   Phase 2 (NO txn): the Stripe call(s). The deterministic idempotency
+ *     key `dep_${contractId}_${paymentId}` makes create safe to retry
+ *     across this boundary — two racers resuming the same intent-less row
+ *     get the SAME intent back from Stripe.
+ *   Phase 3 (txn): attach the intent id under a guarded WHERE
+ *     (`stripe_payment_intent IS NULL OR = this intent`) so a concurrent
+ *     attempt cannot double-apply, then the proposal_event + audit row.
+ *
+ * A Stripe failure after phase 1 now genuinely leaves a live intent-less
+ * payment row behind — exactly the "row with no intent yet is reused for
+ * the retry" case the resume logic has always handled.
+ */
 async function attemptCreateOrResumeDepositIntent(token: string, db: Database | undefined): Promise<DepositIntentResult> {
-  return withoutTenant(async (tx) => {
+  // --- Phase 1: reserve, inside one short transaction --------------------
+  const reservation = await withoutTenant(async (tx): Promise<DepositIntentReservation> => {
     const resolved = await resolveShareTokenRow(tx, token);
     if (resolved.state === "not_found") {
       throw new PayDomainError("This link is not available.", "not_found");
@@ -262,55 +305,23 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
       .orderBy(desc(payment.createdAt))
       .limit(1);
 
-    if (existing?.stripePaymentIntent) {
-      const remote = await retrieveDepositPaymentIntent(companyRow.stripeAccountId, existing.stripePaymentIntent);
-      // Rate-limit fix (Finding 5): the idempotent-RESUME path previously
-      // wrote nothing, so repeated `POST /pay` calls (pay-panel.tsx
-      // auto-POSTs on every mount) never incremented the shared per-proposal
-      // counter (src/modules/proposal/share-actions.ts's
-      // `assertNotRateLimited`, which counts `proposal_event` rows) — this
-      // endpoint was effectively unlimited. Logging `payment_started` again
-      // here (flagged `resumed: true`) makes every call to this route count,
-      // genuinely rate-limited like every other mutating share-surface
-      // action.
-      await tx.insert(proposalEvent).values({
-        companyId: proposalRow.companyId,
-        proposalId: proposalRow.id,
-        type: "payment_started",
-        actor: "homeowner",
-        metadata: { paymentId: existing.id, resumed: true },
-      });
-      return { clientSecret: remote.clientSecret, accountId: companyRow.stripeAccountId, amountCents: existing.amountCents, paymentId: existing.id };
-    }
-
+    let previousFailedIntentId: string | null = null;
     if (!existing) {
       // Genuinely new attempt (SC-008 retry): the contract's most recent
-      // attempt, if any, is terminal (`failed`) — cancel ITS Stripe intent
-      // before creating a new one (Finding 4, see this function's
-      // docstring). Best-effort: logged, never blocks the retry.
+      // attempt, if any, is terminal (`failed`) — its Stripe intent gets
+      // cancelled in phase 2 (Finding 4). Best-effort: never blocks.
       const [previousFailed] = await tx
         .select({ stripePaymentIntent: payment.stripePaymentIntent })
         .from(payment)
         .where(and(eq(payment.contractId, contractRow.id), eq(payment.status, "failed")))
         .orderBy(desc(payment.createdAt))
         .limit(1);
-      if (previousFailed?.stripePaymentIntent) {
-        try {
-          await cancelDepositPaymentIntent(companyRow.stripeAccountId, previousFailed.stripePaymentIntent);
-        } catch (error) {
-          captureError(error, {
-            stage: "payments-cancel-superseded-intent",
-            contractId: contractRow.id,
-            stripePaymentIntent: previousFailed.stripePaymentIntent,
-          });
-        }
-      }
+      previousFailedIntentId = previousFailed?.stripePaymentIntent ?? null;
     }
 
-    // Either no live row at all (handled the cancellation above), or a live
-    // row with no intent yet (a previous attempt's Stripe call failed
-    // before it could be set) — reuse that row for THIS attempt rather than
-    // inserting a second one.
+    // Either no live row at all, or a live row with no intent yet (a
+    // previous attempt's Stripe call failed after the row committed) —
+    // reuse that row for THIS attempt rather than inserting a second one.
     const paymentRow =
       existing ??
       (
@@ -325,7 +336,7 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
             // Element picks at confirm time) — "card" is a placeholder,
             // corrected once the actual method is known from the Stripe
             // webhook payload's own `payment_method_types`
-                // (src/jobs/payments.ts).
+            // (src/jobs/payments.ts).
             method: "card",
             amountCents: contractRow.depositDueCents,
             status: "requires_payment",
@@ -333,27 +344,94 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
           .returning()
       )[0]!;
 
-    const applicationFeeCents = computeApplicationFeeCents({
-      amountCents: contractRow.depositDueCents,
-      applicationFeeBps: companyRow.applicationFeeBps,
-    });
-
-    const intent = await createDepositPaymentIntent({
-      accountId: companyRow.stripeAccountId,
-      amountCents: contractRow.depositDueCents,
-      applicationFeeCents,
-      idempotencyKey: `dep_${contractRow.id}_${paymentRow.id}`,
-      metadata: { proposalId: proposalRow.id, contractId: contractRow.id, companyId: proposalRow.companyId, paymentId: paymentRow.id },
-    });
-
-    await tx.update(payment).set({ stripePaymentIntent: intent.id }).where(eq(payment.id, paymentRow.id));
-
-    await tx.insert(proposalEvent).values({
+    return {
       companyId: proposalRow.companyId,
       proposalId: proposalRow.id,
+      accountId: companyRow.stripeAccountId,
+      contractId: contractRow.id,
+      depositDueCents: contractRow.depositDueCents,
+      applicationFeeBps: companyRow.applicationFeeBps,
+      paymentId: paymentRow.id,
+      paymentAmountCents: paymentRow.amountCents,
+      existingIntentId: paymentRow.stripePaymentIntent,
+      previousFailedIntentId,
+    };
+  }, db);
+
+  // --- Phase 2 (resume): re-fetch the live intent, NO transaction open ---
+  if (reservation.existingIntentId) {
+    const remote = await retrieveDepositPaymentIntent(reservation.accountId, reservation.existingIntentId);
+    // Rate-limit fix (Finding 5): the idempotent-RESUME path previously
+    // wrote nothing, so repeated `POST /pay` calls (pay-panel.tsx
+    // auto-POSTs on every mount) never incremented the shared per-proposal
+    // counter (src/modules/proposal/share-actions.ts's
+    // `assertNotRateLimited`, which counts `proposal_event` rows) — this
+    // endpoint was effectively unlimited. Logging `payment_started` again
+    // here (flagged `resumed: true`) makes every call to this route count,
+    // genuinely rate-limited like every other mutating share-surface
+    // action.
+    await withoutTenant(
+      (tx) =>
+        tx.insert(proposalEvent).values({
+          companyId: reservation.companyId,
+          proposalId: reservation.proposalId,
+          type: "payment_started",
+          actor: "homeowner",
+          metadata: { paymentId: reservation.paymentId, resumed: true },
+        }),
+      db,
+    );
+    return { clientSecret: remote.clientSecret, accountId: reservation.accountId, amountCents: reservation.paymentAmountCents, paymentId: reservation.paymentId };
+  }
+
+  // --- Phase 2 (create): Stripe calls, NO transaction open ---------------
+  if (reservation.previousFailedIntentId) {
+    try {
+      await cancelDepositPaymentIntent(reservation.accountId, reservation.previousFailedIntentId);
+    } catch (error) {
+      captureError(error, {
+        stage: "payments-cancel-superseded-intent",
+        contractId: reservation.contractId,
+        stripePaymentIntent: reservation.previousFailedIntentId,
+      });
+    }
+  }
+
+  const applicationFeeCents = computeApplicationFeeCents({
+    amountCents: reservation.depositDueCents,
+    applicationFeeBps: reservation.applicationFeeBps,
+  });
+
+  const intent = await createDepositPaymentIntent({
+    accountId: reservation.accountId,
+    amountCents: reservation.depositDueCents,
+    applicationFeeCents,
+    idempotencyKey: `dep_${reservation.contractId}_${reservation.paymentId}`,
+    metadata: { proposalId: reservation.proposalId, contractId: reservation.contractId, companyId: reservation.companyId, paymentId: reservation.paymentId },
+  });
+
+  // --- Phase 3: attach + record, in a fresh transaction -------------------
+  await withoutTenant(async (tx) => {
+    // Guarded attach: only ever fills an empty slot (or re-affirms the SAME
+    // intent — two racers with the same idempotency key get identical
+    // intents from Stripe). A DIFFERENT intent landing here would mean a
+    // genuinely conflicting concurrent attempt — refuse rather than
+    // silently overwrite which intent the payment row points at.
+    const attached = await tx
+      .update(payment)
+      .set({ stripePaymentIntent: intent.id })
+      .where(and(eq(payment.id, reservation.paymentId), or(isNull(payment.stripePaymentIntent), eq(payment.stripePaymentIntent, intent.id))))
+      .returning({ id: payment.id });
+    if (attached.length === 0) {
+      throw new PayDomainError("A payment attempt was created for this contract at the same moment — try again.", "concurrent_attempt");
+    }
+
+    await tx.insert(proposalEvent).values({
+      companyId: reservation.companyId,
+      proposalId: reservation.proposalId,
       type: "payment_started",
       actor: "homeowner",
-      metadata: { paymentId: paymentRow.id },
+      metadata: { paymentId: reservation.paymentId },
     });
 
     // data-model.md: `payment` is one of the audit-relevant tables
@@ -363,15 +441,15 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
     // succeeded/failed/refunded transitions are audited from
     // src/jobs/payments.ts, the module that actually applies them.
     await writeAudit(tx, {
-      companyId: proposalRow.companyId,
+      companyId: reservation.companyId,
       entityType: "payment",
-      entityId: paymentRow.id,
+      entityId: reservation.paymentId,
       action: "created",
-      newValue: { contractId: contractRow.id, amountCents: contractRow.depositDueCents, stripePaymentIntent: intent.id },
+      newValue: { contractId: reservation.contractId, amountCents: reservation.depositDueCents, stripePaymentIntent: intent.id },
     });
-
-    return { clientSecret: intent.clientSecret, accountId: companyRow.stripeAccountId, amountCents: contractRow.depositDueCents, paymentId: paymentRow.id };
   }, db);
+
+  return { clientSecret: intent.clientSecret, accountId: reservation.accountId, amountCents: reservation.depositDueCents, paymentId: reservation.paymentId };
 }
 
 /**

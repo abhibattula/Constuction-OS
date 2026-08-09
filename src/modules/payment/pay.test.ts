@@ -346,9 +346,21 @@ describe("Finding 1: payment_contract_id_live_unique — DB-enforced, not just c
     expect(b.clientSecret).toBe("pi_race_1_secret");
     expect(a.paymentId).toBe(b.paymentId); // both resolved to the SAME row
 
-    const rows = await withCompany(companyId, (tx) => tx.select({ id: payment.id }).from(payment).where(eq(payment.companyId, companyId)), testDb.db);
+    const rows = await withCompany(companyId, (tx) => tx.select({ id: payment.id, stripePaymentIntent: payment.stripePaymentIntent }).from(payment).where(eq(payment.companyId, companyId)), testDb.db);
     expect(rows).toHaveLength(1); // never two live rows for one contract
-    expect(createDepositPaymentIntentMock).toHaveBeenCalledTimes(1); // Stripe's create endpoint was hit exactly once — no double charge
+    expect(rows[0]!.stripePaymentIntent).toBe("pi_race_1"); // one intent attached, never overwritten
+
+    // No-double-charge mechanism since the I2 three-phase split (Stripe
+    // calls run OUTSIDE any transaction): racers that both reach the create
+    // phase for the same reserved payment row carry the IDENTICAL
+    // deterministic idempotency key `dep_${contractId}_${paymentId}`, so
+    // Stripe returns the SAME PaymentIntent to both — a second wire call is
+    // possible, a second charge is not. Assert every create call used one
+    // and the same key.
+    expect(createDepositPaymentIntentMock).toHaveBeenCalled();
+    const idempotencyKeys = new Set(createDepositPaymentIntentMock.mock.calls.map((c) => (c[0] as { idempotencyKey: string }).idempotencyKey));
+    expect(idempotencyKeys.size).toBe(1);
+    expect([...idempotencyKeys][0]).toMatch(/^dep_/);
   });
 });
 

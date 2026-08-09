@@ -379,59 +379,88 @@ export interface RequestOtpResult {
  * (FR-013a: audit-flagged, honest about which mode was actually used).
  */
 export async function requestOtp(token: string, db?: Database): Promise<RequestOtpResult> {
-  return withoutTenant(async (tx) => {
-    const resolved = await resolveShareTokenRow(tx, token);
-    const row = requireOptionSelectedRow(resolved);
-    await assertNotRateLimited(tx, row.id);
+  // THREE-PHASE SPLIT (polish audit I2 — same discipline as
+  // src/jobs/sms.ts's deliverQueuedMessage and src/modules/payment/pay.ts's
+  // deposit flow): the Twilio/Resend delivery fetch (5s AbortSignal
+  // timeout) must never run inside an open Postgres transaction holding a
+  // pooled connection. Phase 1 persists the challenge (the code hash is
+  // durable at that point); delivery runs with NO transaction open; phase 2
+  // records the `otp_requested` event with the actual `delivered` flag.
+  // Delivery was already best-effort and never throws, so failure
+  // semantics are unchanged.
+  const prepared = await withoutTenant(
+    async (
+      tx,
+    ): Promise<
+      | { kind: "stub" }
+      | { kind: "real"; companyId: string; proposalId: string; mode: SignatureVerificationMode; contact: CustomerContact; code: string }
+    > => {
+      const resolved = await resolveShareTokenRow(tx, token);
+      const row = requireOptionSelectedRow(resolved);
+      await assertNotRateLimited(tx, row.id);
 
-    const [companyRow] = await tx
-      .select({ signVerificationMode: company.signVerificationMode })
-      .from(company)
-      .where(eq(company.id, row.companyId))
-      .limit(1);
-    const mode: SignatureVerificationMode = companyRow?.signVerificationMode ?? "stub";
+      const [companyRow] = await tx
+        .select({ signVerificationMode: company.signVerificationMode })
+        .from(company)
+        .where(eq(company.id, row.companyId))
+        .limit(1);
+      const mode: SignatureVerificationMode = companyRow?.signVerificationMode ?? "stub";
 
-    if (mode === "stub") {
-      assertStubModePermitted();
-      await tx.insert(proposalEvent).values({
+      if (mode === "stub") {
+        assertStubModePermitted();
+        await tx.insert(proposalEvent).values({
+          companyId: row.companyId,
+          proposalId: row.id,
+          type: "otp_requested",
+          actor: "homeowner",
+          metadata: { mode: "stub" },
+        });
+        return { kind: "stub" };
+      }
+
+      const contact = await loadCustomerContact(tx, row);
+      const code = generateSixDigitCode();
+      const expiresAt = new Date(Date.now() + OTP_CHALLENGE_TTL_MINUTES * 60_000);
+
+      await tx.insert(otpChallenge).values({
         companyId: row.companyId,
         proposalId: row.id,
+        codeHash: hashCode(code),
+        mode: mode as OtpChallengeMode,
+        expiresAt,
+      });
+
+      return { kind: "real", companyId: row.companyId, proposalId: row.id, mode, contact, code };
+    },
+    db,
+  );
+
+  if (prepared.kind === "stub") {
+    return { mode: "stub" };
+  }
+
+  // Phase 2: best-effort delivery, NO transaction open.
+  let delivered = false;
+  if (prepared.mode === "otp_sms" && prepared.contact.phone) {
+    delivered = await sendOtpSms(prepared.contact.phone, prepared.code);
+  } else if (prepared.mode === "otp_email" && prepared.contact.email) {
+    delivered = await sendOtpEmail(prepared.contact.email, prepared.code);
+  }
+
+  // Phase 3: record the request event with the honest delivered flag.
+  await withoutTenant(
+    (tx) =>
+      tx.insert(proposalEvent).values({
+        companyId: prepared.companyId,
+        proposalId: prepared.proposalId,
         type: "otp_requested",
         actor: "homeowner",
-        metadata: { mode: "stub" },
-      });
-      return { mode: "stub" };
-    }
+        metadata: { mode: prepared.mode, delivered },
+      }),
+    db,
+  );
 
-    const contact = await loadCustomerContact(tx, row);
-    const code = generateSixDigitCode();
-    const expiresAt = new Date(Date.now() + OTP_CHALLENGE_TTL_MINUTES * 60_000);
-
-    await tx.insert(otpChallenge).values({
-      companyId: row.companyId,
-      proposalId: row.id,
-      codeHash: hashCode(code),
-      mode: mode as OtpChallengeMode,
-      expiresAt,
-    });
-
-    let delivered = false;
-    if (mode === "otp_sms" && contact.phone) {
-      delivered = await sendOtpSms(contact.phone, code);
-    } else if (mode === "otp_email" && contact.email) {
-      delivered = await sendOtpEmail(contact.email, code);
-    }
-
-    await tx.insert(proposalEvent).values({
-      companyId: row.companyId,
-      proposalId: row.id,
-      type: "otp_requested",
-      actor: "homeowner",
-      metadata: { mode, delivered },
-    });
-
-    return { mode, deliveryUnavailable: !delivered };
-  }, db);
+  return { mode: prepared.mode, deliveryUnavailable: !delivered };
 }
 
 // --- Verify ----------------------------------------------------------------------------
