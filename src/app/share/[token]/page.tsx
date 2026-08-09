@@ -3,6 +3,7 @@ import Link from "next/link";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
 import { ExpiredView } from "./expired";
+import { FinancingSection } from "./financing-section";
 import { QuestionForm } from "./question-form";
 import { SelectOptionButton } from "./select-option-button";
 import { SignPanel } from "./sign-panel";
@@ -122,6 +123,14 @@ function StatusBanner({ tone, children }: { tone: "info" | "success"; children: 
   );
 }
 
+/** The selected option's price when one has been picked; otherwise the lowest-priced option — a reasonable illustrative figure for the "as low as $X/mo" teaser before a homeowner has committed to a tier. `0` when there are no options at all (FinancingSection renders a generic "Financing available" line in that case). */
+function financingIllustrationPriceCents(document: ProposalDocument): number {
+  const selected = document.options.find((o) => o.selected);
+  if (selected) return selected.totalPriceCents;
+  if (document.options.length === 0) return 0;
+  return Math.min(...document.options.map((o) => o.totalPriceCents));
+}
+
 function ProposalView({
   token,
   document,
@@ -155,6 +164,8 @@ function ProposalView({
           <OptionCard key={option.id} token={token} option={option} interactive={interactive} />
         ))}
       </section>
+
+      {interactive && <FinancingSection financingEnabled={document.company.financingEnabled} priceCents={financingIllustrationPriceCents(document)} />}
 
       <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
         <h2 className="text-sm font-medium">Payment schedule</h2>

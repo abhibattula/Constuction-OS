@@ -51,6 +51,8 @@ export interface ProposalDocumentCompany {
   name: string;
   logoUrl: string | null;
   brandColor: string | null;
+  /** T054: gates the Wisetack financing section on the share page — see src/app/share/[token]/financing-section.tsx. */
+  financingEnabled: boolean;
 }
 
 export interface ProposalDocument {
@@ -85,7 +87,7 @@ export async function assembleProposalDocument(
   proposalRow: typeof proposal.$inferSelect,
 ): Promise<ProposalDocument> {
   const [companyRow] = await tx
-    .select({ name: company.name, logoUrl: company.logoUrl, brandColor: company.brandColor })
+    .select({ name: company.name, logoUrl: company.logoUrl, brandColor: company.brandColor, financingEnabled: company.financingEnabled })
     .from(company)
     .where(eq(company.id, proposalRow.companyId))
     .limit(1);
@@ -132,7 +134,12 @@ export async function assembleProposalDocument(
     proposalId: proposalRow.id,
     status: proposalRow.status,
     version: proposalRow.version,
-    company: { name: companyRow?.name ?? "", logoUrl: companyRow?.logoUrl ?? null, brandColor: companyRow?.brandColor ?? null },
+    company: {
+      name: companyRow?.name ?? "",
+      logoUrl: companyRow?.logoUrl ?? null,
+      brandColor: companyRow?.brandColor ?? null,
+      financingEnabled: companyRow?.financingEnabled ?? false,
+    },
     options,
     paymentSchedule: proposalRow.paymentSchedule,
     termsSnapshot: proposalRow.termsSnapshot,
