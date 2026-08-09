@@ -9,7 +9,7 @@
  * `createProposal` itself NEVER sets `approved_by`/`sent_at` — creating a
  * proposal is not sending one.
  */
-import { eq } from "drizzle-orm";
+import { and, eq, notInArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
@@ -22,6 +22,7 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { createProposal, getProposalBuilderData, listProposals, ProposalDomainError, updateProposalOptions } from "./index";
 import { approveAndSend } from "./send";
+import { CONTRACTED_PROPOSAL_STATUSES } from "./versions";
 
 let testDb: TestDb;
 let companyId: string;
@@ -398,6 +399,54 @@ describe("T055 version guard: signed/deposit_paid live proposals can never be su
     const [firstRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, first.id)), testDb.db);
     expect(firstRow).toEqual({ status: "superseded" });
     expect(second.id).not.toBe(first.id);
+  });
+
+  /**
+   * Fix round 2, Finding 3: the upfront `findContractedProposal` check
+   * above reads a SNAPSHOT — under READ COMMITTED, a concurrent
+   * `finalizeSignature` could commit `status = 'signed'` on the row in the
+   * window between that SELECT and the supersede UPDATE. The production
+   * fix guards that UPDATE with `notInArray(status, CONTRACTED_PROPOSAL_
+   * STATUSES)` + a `.returning()` rowcount check (src/modules/proposal/
+   * index.ts). pglite is a SINGLE, non-concurrent connection (src/test/
+   * db.ts's own documented limitation — same one migration 0019's lock-
+   * trigger test lives with), so the actual concurrent interleaving can't
+   * be reproduced here. What IS provable in-process: the EXACT guarded
+   * query shape production code runs — `UPDATE ... WHERE id = ? AND status
+   * NOT IN ('signed','deposit_paid') RETURNING id` — correctly matches
+   * zero rows against an already-contracted row (proving the guard would
+   * catch the race if it landed in that order) and still matches normally
+   * against a freely-supersedable one (proving it doesn't over-block the
+   * happy path already exercised above).
+   */
+  it("the guarded supersede UPDATE's exact query shape matches zero rows against an already-signed row, and matches normally otherwise", async () => {
+    const session = await ownerSession();
+    const { estimateId: signedEstimateId, lineIds: signedLineIds } = await makeEstimate(session, [{}]);
+    const optionsParam = (lineIds: string[]) => ({ options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] });
+    const signedProposal = await createProposal(session, signedEstimateId, optionsParam(signedLineIds), testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, signedProposal.id)), testDb.db);
+
+    const { estimateId: sentEstimateId, lineIds: sentLineIds } = await makeEstimate(session, [{}]);
+    const sentProposal = await createProposal(session, sentEstimateId, optionsParam(sentLineIds), testDb.db);
+
+    const guardedUpdate = (id: string) =>
+      withCompany(
+        companyId,
+        (tx) =>
+          tx
+            .update(proposal)
+            .set({ status: "superseded" })
+            .where(and(eq(proposal.id, id), notInArray(proposal.status, [...CONTRACTED_PROPOSAL_STATUSES])))
+            .returning({ id: proposal.id }),
+        testDb.db,
+      );
+
+    await expect(guardedUpdate(signedProposal.id)).resolves.toHaveLength(0);
+    await expect(guardedUpdate(sentProposal.id)).resolves.toHaveLength(1);
+
+    // The signed row is provably untouched by the zero-row guarded update.
+    const [signedRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, signedProposal.id)), testDb.db);
+    expect(signedRow).toEqual({ status: "signed" });
   });
 });
 

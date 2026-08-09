@@ -330,6 +330,30 @@ describe("requestRefresh", () => {
     await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "terminal", state: "declined" });
   });
 
+  it(
+    "fix round 2, Finding 1: rejects a signed proposal even with a past expires_at — signed/deposit_paid resolve " +
+      "as their own state, never 'expired', so a fresh link can never be requested against a live contract",
+    async () => {
+      const { shareToken, proposalId } = await createSentProposalNoLead();
+      await withoutTenant(
+        (tx) => tx.update(proposal).set({ status: "signed", expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)),
+        testDb.db,
+      );
+
+      await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "terminal", state: "signed" });
+    },
+  );
+
+  it("fix round 2, Finding 1: rejects a deposit_paid proposal even with a past expires_at", async () => {
+    const { shareToken, proposalId } = await createSentProposalNoLead();
+    await withoutTenant(
+      (tx) => tx.update(proposal).set({ status: "deposit_paid", expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)),
+      testDb.db,
+    );
+
+    await expect(requestRefresh(shareToken, testDb.db)).rejects.toMatchObject({ code: "terminal", state: "paid" });
+  });
+
   it("is rate-limited (shares the per-proposal-per-hour counter)", async () => {
     const { shareToken, proposalId } = await createSentProposalNoLead();
     await withoutTenant((tx) => tx.update(proposal).set({ status: "expired" }).where(eq(proposal.id, proposalId)), testDb.db);

@@ -121,6 +121,13 @@ export async function runSigningFinalize(data: SigningReceivedData, db?: Databas
     if (outcome.status === "signed" || outcome.status === "already_finalized") {
       return { status: outcome.status };
     }
+    if (outcome.status === "conflict") {
+      // Fix round 2, Finding 3 (mirror case): raced with a concurrent
+      // createProposal supersede. finalizeSignature already wrote the
+      // sign_failed event + notified — do NOT call markSigningStuck again
+      // (that would double-log).
+      return { status: "stuck", reason: "proposal was superseded before finalize could complete" };
+    }
     // Should be unreachable (contractRow was just loaded above) — defensive.
     await markSigningStuck(contractRow.id, `finalize returned unexpected outcome "${outcome.status}"`, db);
     return { status: "stuck", reason: outcome.status };
@@ -133,6 +140,9 @@ export async function runSigningFinalize(data: SigningReceivedData, db?: Databas
     );
     if (outcome.status === "declined" || outcome.status === "already_finalized") {
       return { status: outcome.status };
+    }
+    if (outcome.status === "conflict") {
+      return { status: "stuck", reason: "proposal was superseded before finalize could complete" };
     }
     await markSigningStuck(contractRow.id, `finalize returned unexpected outcome "${outcome.status}"`, db);
     return { status: "stuck", reason: outcome.status };

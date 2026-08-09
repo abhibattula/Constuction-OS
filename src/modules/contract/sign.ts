@@ -4,8 +4,8 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import type { Database } from "@/db";
+import { and, eq, ne } from "drizzle-orm";
+import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { contract, SIGNATURE_VERIFICATION_MODES, signatureRecord, type SignatureVerificationMode } from "@/db/schema/contract";
@@ -16,6 +16,7 @@ import { writeAudit } from "@/modules/audit";
 import { notify } from "@/modules/notifications";
 import { computeDepositCents } from "@/modules/payment/deposit";
 import { assembleProposalDocument } from "@/modules/proposal/render";
+import { assertNotRateLimited, ShareActionError } from "@/modules/proposal/share-actions";
 import { resolveShareTokenRow, type ShareState, type ShareTokenRow } from "@/modules/proposal/share";
 import { createEmbeddedSignatureRequest, getEmbeddedSignUrl } from "@/integrations/sign";
 import { loadCustomerContact, verifySigningGrant, type SigningGrant } from "./otp";
@@ -55,7 +56,9 @@ export class SignDomainError extends Error {
       | "wrong_state"
       | "invalid_grant"
       | "consent_required"
-      | "deposit_not_configured",
+      | "deposit_not_configured"
+      | "proposal_superseded"
+      | "rate_limited",
     readonly state?: ShareState,
   ) {
     super(message);
@@ -104,6 +107,21 @@ async function ensureContract(
   return withoutTenant(async (tx) => {
     const resolved = await resolveShareTokenRow(tx, token);
     const proposalRow = requireSigningEligibleRow(resolved);
+
+    // Fix round 2, Finding 4: this public route previously had NO rate
+    // limit at all (group-K-brief.md binding constraint 5: "rate limits on
+    // all new public routes"). Reuses the SAME shared, DB-count-based
+    // limiter select-option/question/request-refresh already use (same
+    // key: proposalId; same window/cap) — src/modules/proposal/
+    // share-actions.ts's `assertNotRateLimited`.
+    try {
+      await assertNotRateLimited(tx, proposalRow.id);
+    } catch (error) {
+      if (error instanceof ShareActionError && error.code === "rate_limited") {
+        throw new SignDomainError(error.message, "rate_limited");
+      }
+      throw error;
+    }
 
     const grant = verifySigningGrant(signingGrantCookie, proposalRow.id);
     if (!grant) {
@@ -262,6 +280,16 @@ export async function startOrFinalizeSigning(input: StartSigningInput, db?: Data
     { outcome: "signed", contractId: contractRow.id, signerName, signerContact },
     db,
   );
+  if (outcome.status === "conflict") {
+    // Fix round 2, Finding 3: raced with a concurrent createProposal that
+    // superseded this proposal version between contract-creation and this
+    // finalize call. finalizeSignature already logged sign_failed + notified
+    // — surface a proper domain error (409) rather than a raw 500.
+    throw new SignDomainError(
+      "This proposal version was superseded before signing could complete — request a fresh link.",
+      "proposal_superseded",
+    );
+  }
   if (outcome.status !== "signed" && outcome.status !== "already_finalized") {
     throw new Error(`startOrFinalizeSigning: unexpected finalize outcome "${outcome.status}" for a fresh native signature`);
   }
@@ -279,7 +307,17 @@ export type FinalizeSignatureResult =
   | { status: "signed" }
   | { status: "declined" }
   | { status: "already_finalized" }
-  | { status: "contract_not_found" };
+  | { status: "contract_not_found" }
+  /**
+   * Fix round 2, Finding 3 (mirror case): the proposal was superseded
+   * (by a concurrent `createProposal` — src/modules/proposal/index.ts's
+   * own guarded supersede UPDATE closes the other direction of this same
+   * race) between this function's read and its guarded status-flip UPDATE.
+   * NO signature_record was written and NO proposal status was flipped —
+   * a `sign_failed` event was logged instead. Callers must not treat this
+   * as a retryable failure; the live proposal is a different row now.
+   */
+  | { status: "conflict" };
 
 /**
  * The ONE finalize code path (group-K-brief.md binding decision 2). Opens
@@ -296,6 +334,33 @@ export type FinalizeSignatureResult =
  * reject it, and correct for the `declined` outcome too (which writes no
  * `signature_record` at all).
  */
+/** Shared write for the `"conflict"` outcome (fix round 2, Finding 3) — a `sign_failed` event + best-effort notify, same visible-failure shape `markSigningStuck` uses below, but scoped to an already-open transaction (this fires INSIDE `finalizeSignature`'s own `withCompany`, never as a separate call). */
+async function recordSupersededConflict(
+  tx: DatabaseTransaction,
+  companyId: string,
+  proposalId: string,
+  estimateCreatedBy: string | undefined,
+  reason: string,
+): Promise<void> {
+  await tx.insert(proposalEvent).values({
+    companyId,
+    proposalId,
+    type: "sign_failed",
+    actor: "system",
+    metadata: { reason },
+  });
+  if (estimateCreatedBy) {
+    await notify(tx, {
+      companyId,
+      userId: estimateCreatedBy,
+      kind: "signing_needs_attention",
+      title: "Signing could not be completed",
+      body: reason,
+      href: `/proposals/${proposalId}`,
+    });
+  }
+}
+
 export async function finalizeSignature(input: FinalizeSignatureInput, db?: Database): Promise<FinalizeSignatureResult> {
   const [contractRow] = await withoutTenant((tx) => tx.select().from(contract).where(eq(contract.id, input.contractId)).limit(1), db);
   if (!contractRow) {
@@ -330,6 +395,30 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           throw new Error(`finalizeSignature: contract ${input.contractId} has no pending_document_hash recorded`);
         }
 
+        // Fix round 2, Finding 3 (mirror case): guard the status flip
+        // BEFORE writing signature_record — never insert a signature bound
+        // to a proposal version that a concurrent createProposal already
+        // superseded out from under us. `ne(status, 'superseded')` is
+        // re-evaluated by Postgres at UPDATE time (blocking on any
+        // concurrent in-flight writer to this row first, same as the
+        // mirrored guard in src/modules/proposal/index.ts), so this closes
+        // the race in EITHER interleaving.
+        const statusUpdate = await tx
+          .update(proposal)
+          .set({ status: "signed" })
+          .where(and(eq(proposal.id, proposalRow.id), ne(proposal.status, "superseded")))
+          .returning({ id: proposal.id });
+        if (statusUpdate.length === 0) {
+          await recordSupersededConflict(
+            tx,
+            companyId,
+            proposalRow.id,
+            estimateRow?.createdBy,
+            "This proposal version was superseded before signing could be finalized.",
+          );
+          return { status: "conflict" };
+        }
+
         await tx.insert(signatureRecord).values({
           companyId,
           contractId: input.contractId,
@@ -341,7 +430,6 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           documentHash,
         });
 
-        await tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, proposalRow.id));
         await tx.insert(proposalEvent).values({
           companyId,
           proposalId: proposalRow.id,
@@ -372,8 +460,23 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
         return { status: "signed" };
       }
 
-      // declined
-      await tx.update(proposal).set({ status: "declined" }).where(eq(proposal.id, proposalRow.id));
+      // declined — same guard-before-write discipline as the signed branch above.
+      const statusUpdate = await tx
+        .update(proposal)
+        .set({ status: "declined" })
+        .where(and(eq(proposal.id, proposalRow.id), ne(proposal.status, "superseded")))
+        .returning({ id: proposal.id });
+      if (statusUpdate.length === 0) {
+        await recordSupersededConflict(
+          tx,
+          companyId,
+          proposalRow.id,
+          estimateRow?.createdBy,
+          "This proposal version was superseded before the decline could be recorded.",
+        );
+        return { status: "conflict" };
+      }
+
       await tx.insert(proposalEvent).values({
         companyId,
         proposalId: proposalRow.id,

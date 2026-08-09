@@ -125,8 +125,31 @@ async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: string)
  */
 const DEV_FALLBACK_APP_SECRET = "construction-os-INSECURE-dev-only-app-secret-49f3a2-DO-NOT-USE-IN-PRODUCTION";
 
+/**
+ * PRODUCTION GUARD (fix round 2, Finding 2 — mirrors src/lib/auth.ts's
+ * `getDevSession` production guard): a production deploy missing
+ * `APP_SECRET` must NEVER silently fall back to the public dev-only
+ * constant above — anyone who read this file could forge a valid signing
+ * grant without ever passing OTP, a full authentication bypass on the
+ * legal-signature step. Refusing loudly here (both `issueSigningGrant` and
+ * `verifySigningGrant` call this) is the fail-closed behavior: every
+ * grant issue/verify throws instead of silently trusting a public key, so
+ * a misconfigured production deploy breaks OBVIOUSLY (visible errors on
+ * every OTP verify) rather than SILENTLY (a working-looking OTP flow any
+ * outsider could bypass).
+ */
 function signingSecret(): string {
-  return env.APP_SECRET ?? DEV_FALLBACK_APP_SECRET;
+  if (env.APP_SECRET) {
+    return env.APP_SECRET;
+  }
+  if (env.NODE_ENV === "production") {
+    throw new Error(
+      "src/modules/contract/otp.ts: APP_SECRET is not set. Refusing to sign/verify signing grants with the " +
+        "public dev-only fallback constant in production (that would let anyone forge a valid grant without " +
+        "passing OTP) — set a real random APP_SECRET before deploying.",
+    );
+  }
+  return DEV_FALLBACK_APP_SECRET;
 }
 
 /** Cookie name for the signing grant (src/app/api/share/[token]/sign/route.ts reads this). */
@@ -165,9 +188,13 @@ export function issueSigningGrant(
  * Verifies a signing-grant cookie value against the EXPECTED `proposalId`
  * (the caller's already-resolved proposal — this function never trusts the
  * cookie's own claimed id without an external cross-check) and expiry.
- * Returns `null` (never throws) for anything malformed, tampered,
- * mismatched, or expired — the caller (the sign route) turns that into a
- * 401.
+ * Returns `null` for anything malformed, tampered, mismatched, or expired —
+ * the caller (the sign route) turns that into a 401. The one exception:
+ * `signingSecret()`'s production guard (fix round 2, Finding 2) THROWS
+ * rather than returning null when `APP_SECRET` is unset in production —
+ * deliberately loud, since silently returning null there would make a
+ * misconfigured production deploy look like "OTP verification is just
+ * always failing" instead of the actual, more urgent problem.
  */
 export function verifySigningGrant(
   cookieValue: string | null | undefined,

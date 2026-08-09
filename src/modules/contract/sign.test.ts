@@ -136,6 +136,30 @@ describe("startOrFinalizeSigning — gating", () => {
 
     await expect(startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db)).rejects.toMatchObject({ code: "deposit_not_configured" });
   });
+
+  it(
+    "fix round 2, Finding 4: is rate-limited via the SAME shared per-proposal-per-hour limiter select-option/" +
+      "question/request-refresh use — tripped here purely by repeated selectOption calls on the same proposal, " +
+      "proving the limiter is genuinely shared (not a separate sign-only counter)",
+    async () => {
+      const companyId = await makeCompany();
+      const { shareToken, proposalId } = await makeOptionSelectedProposal(companyId);
+      // A syntactically valid grant with NO otp_requested/otp_verified
+      // events attached (bypassing verifyOtp entirely) — isolates this
+      // test to proving selectOption's events alone trip the SAME limiter
+      // /sign now checks, at exactly the documented 20-per-hour cap.
+      const grant = issueSigningGrant(proposalId, "stub");
+
+      // makeOptionSelectedProposal's own setup already logged ONE
+      // option_selected event (picking "good" to reach option_selected in
+      // the first place) — 19 more brings the counted total to exactly 20.
+      for (let i = 0; i < 19; i++) {
+        await selectOption(shareToken, { tier: "good" }, testDb.db);
+      }
+
+      await expect(startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
+    },
+  );
 });
 
 describe("startOrFinalizeSigning — native fallback: create then finalize", () => {
@@ -300,6 +324,55 @@ describe("finalizeSignature — direct, provider-agnostic", () => {
   it("returns contract_not_found for a nonexistent contract id", async () => {
     const result = await finalizeSignature({ outcome: "signed", contractId: "00000000-0000-0000-0000-000000000000", signerName: "X", signerContact: "y" }, testDb.db);
     expect(result).toEqual({ status: "contract_not_found" });
+  });
+
+  it(
+    "fix round 2, Finding 3: refuses to flip a SUPERSEDED proposal to signed — writes no signature_record, " +
+      "logs sign_failed instead, and returns 'conflict' (simulates the race: a concurrent createProposal already " +
+      "won by the time finalize's guarded UPDATE runs)",
+    async () => {
+      const companyId = await makeCompany();
+      const { shareToken, proposalId } = await makeOptionSelectedProposal(companyId);
+      const grant = await getSigningGrantCookie(shareToken);
+      await startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db);
+      const [contractRow] = await withCompany(companyId, (tx) => tx.select({ id: contract.id }).from(contract).where(eq(contract.proposalId, proposalId)), testDb.db);
+
+      // Simulate the race directly: the proposal was superseded (as a
+      // concurrent createProposal would do) before finalize's guarded
+      // UPDATE runs.
+      await withoutTenant((tx) => tx.update(proposal).set({ status: "superseded" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+      const result = await finalizeSignature({ outcome: "signed", contractId: contractRow!.id, signerName: "Homer Owner", signerContact: "+15551230000" }, testDb.db);
+      expect(result).toEqual({ status: "conflict" });
+
+      const sigRows = await withCompany(companyId, (tx) => tx.select({ id: signatureRecord.id }).from(signatureRecord).where(eq(signatureRecord.contractId, contractRow!.id)), testDb.db);
+      expect(sigRows).toHaveLength(0);
+
+      const [proposalRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+      expect(proposalRow).toEqual({ status: "superseded" }); // untouched — still superseded, never flipped to signed
+
+      const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type, actor: proposalEvent.actor }).from(proposalEvent).where(eq(proposalEvent.proposalId, proposalId)), testDb.db);
+      expect(events).toContainEqual({ type: "sign_failed", actor: "system" });
+    },
+  );
+
+  it("fix round 2, Finding 3: refuses to flip a SUPERSEDED proposal to declined — logs sign_failed, returns 'conflict'", async () => {
+    const companyId = await makeCompany();
+    const { shareToken, proposalId } = await makeOptionSelectedProposal(companyId);
+    const grant = await getSigningGrantCookie(shareToken);
+    await startOrFinalizeSigning({ token: shareToken, signingGrantCookie: grant }, testDb.db);
+    const [contractRow] = await withCompany(companyId, (tx) => tx.select({ id: contract.id }).from(contract).where(eq(contract.proposalId, proposalId)), testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "superseded" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const result = await finalizeSignature({ outcome: "declined", contractId: contractRow!.id, declineReason: "n/a" }, testDb.db);
+    expect(result).toEqual({ status: "conflict" });
+
+    const [proposalRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(proposalRow).toEqual({ status: "superseded" });
+
+    const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type }).from(proposalEvent).where(eq(proposalEvent.proposalId, proposalId)), testDb.db);
+    expect(events.map((e) => e.type)).toContain("sign_failed");
+    expect(events.map((e) => e.type)).not.toContain("declined");
   });
 });
 

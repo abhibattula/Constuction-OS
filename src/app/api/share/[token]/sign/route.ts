@@ -36,6 +36,10 @@ function statusForCode(code: SignDomainError["code"]): number {
       return 400;
     case "deposit_not_configured":
       return 409;
+    case "proposal_superseded":
+      return 409;
+    case "rate_limited":
+      return 429;
   }
 }
 

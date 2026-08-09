@@ -293,6 +293,33 @@ describe("resolveShareToken: declined / signed / paid states", () => {
 
     await expect(resolveShareToken(shareToken, testDb.db)).resolves.toEqual({ state: "declined" });
   });
+
+  it(
+    "fix round 2, Finding 1: a signed proposal past its expires_at still resolves signed, not expired — a signed " +
+      "contract's link must keep rendering the signed state forever (expires_at is set once at send time and never " +
+      "cleared on signing)",
+    async () => {
+      const { shareToken, proposalId } = await createSentProposal();
+      await withoutTenant(
+        (tx) => tx.update(proposal).set({ status: "signed", expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)),
+        testDb.db,
+      );
+
+      const resolved = await resolveShareToken(shareToken, testDb.db);
+      expect(resolved.state).toBe("signed");
+    },
+  );
+
+  it("fix round 2, Finding 1: a deposit_paid proposal past its expires_at still resolves paid, not expired", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant(
+      (tx) => tx.update(proposal).set({ status: "deposit_paid", expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)),
+      testDb.db,
+    );
+
+    const resolved = await resolveShareToken(shareToken, testDb.db);
+    expect(resolved.state).toBe("paid");
+  });
 });
 
 /**

@@ -165,14 +165,23 @@ export async function resolveShareTokenRow(tx: DatabaseTransaction, token: strin
   if (row.status === "declined") {
     return { state: "declined", row };
   }
-  if (row.status === "expired" || (row.expiresAt !== null && row.expiresAt.getTime() < Date.now())) {
-    return { state: "expired", row };
-  }
+  // signed/deposit_paid MUST resolve before the expiry check (fix round 2,
+  // Finding 1): `expires_at` is set once at send time (approveAndSend) and
+  // never cleared on signing, so a contract signed early still has an
+  // `expires_at` in the past ~`proposal_expiry_days` after the ORIGINAL
+  // send — a signed/paid contract's share link must keep rendering its
+  // signed/paid state forever, never degrade to "expired" (which would
+  // also incorrectly offer a "request a fresh link" action T055's version
+  // guard then refuses, since a signed/deposit_paid live proposal can never
+  // be superseded).
   if (row.status === "signed") {
     return { state: "signed", row };
   }
   if (row.status === "deposit_paid") {
     return { state: "paid", row };
+  }
+  if (row.status === "expired" || (row.expiresAt !== null && row.expiresAt.getTime() < Date.now())) {
+    return { state: "expired", row };
   }
   // sent | viewed | option_selected — the interactive "active" bucket.
   return { state: "active", row };

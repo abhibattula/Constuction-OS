@@ -4,7 +4,7 @@
 import "server-only";
 
 import { randomBytes, randomUUID } from "node:crypto";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, ne, notInArray } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -25,7 +25,7 @@ import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estima
 import { computeEstimateTotals, computeLineAmounts } from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
-import { findContractedProposal } from "./versions";
+import { CONTRACTED_PROPOSAL_STATUSES, findContractedProposal } from "./versions";
 
 /**
  * Proposal domain module (T042, group-I-brief.md binding decision 2):
@@ -362,8 +362,34 @@ async function attemptCreateProposal(
       const nextVersion = existing.reduce((max, row) => Math.max(max, row.version), 0) + 1;
       const newProposalId = randomUUID();
 
+      // Fix round 2, Finding 3: the `findContractedProposal` check above
+      // reads a SNAPSHOT — under READ COMMITTED, a concurrent
+      // `finalizeSignature` could commit `status = 'signed'` on one of
+      // these rows in the window between that SELECT and this UPDATE. A
+      // blind `UPDATE ... SET status = 'superseded' WHERE id = ...` would
+      // not notice and would stomp a just-signed contract back to
+      // `superseded`. The `notInArray(...)` guard closes that: if the row's
+      // CURRENT status (re-evaluated by Postgres at UPDATE time, blocking
+      // on any concurrent in-flight writer to that row first) is now
+      // signed/deposit_paid, this UPDATE matches zero rows instead of
+      // silently overwriting it — `.returning()`'s length is the rowcount
+      // check. On a miss, re-read the row's actual current status for an
+      // honest error and refuse the WHOLE attempt (throwing here rolls
+      // back any earlier supersede in this same loop too — never partially
+      // supersede).
       for (const old of existing) {
-        await tx.update(proposal).set({ status: "superseded" }).where(eq(proposal.id, old.id));
+        const updated = await tx
+          .update(proposal)
+          .set({ status: "superseded" })
+          .where(and(eq(proposal.id, old.id), notInArray(proposal.status, [...CONTRACTED_PROPOSAL_STATUSES])))
+          .returning({ id: proposal.id });
+        if (updated.length === 0) {
+          const [current] = await tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, old.id)).limit(1);
+          throw new ProposalDomainError(
+            `Estimate ${estimateId} already has a ${current?.status ?? "resolved"} contract (proposal ${old.id}) — a new proposal version cannot be created until that contract is resolved.`,
+            "already_contracted",
+          );
+        }
       }
 
       const shareToken = generateShareToken();

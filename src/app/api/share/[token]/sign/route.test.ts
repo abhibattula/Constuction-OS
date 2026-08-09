@@ -105,6 +105,16 @@ describe("POST /api/share/[token]/sign", () => {
     expect((await call("tok", {})).status).toBe(409);
   });
 
+  it("responds 409 for proposal_superseded", async () => {
+    startOrFinalizeSigning.mockRejectedValue(new SignDomainError("superseded", "proposal_superseded"));
+    expect((await call("tok", {})).status).toBe(409);
+  });
+
+  it("responds 429 for rate_limited (fix round 2, Finding 4)", async () => {
+    startOrFinalizeSigning.mockRejectedValue(new SignDomainError("slow down", "rate_limited"));
+    expect((await call("tok", {})).status).toBe(429);
+  });
+
   it("responds 200 with embed info for the embedded provider path", async () => {
     startOrFinalizeSigning.mockResolvedValue({ provider: "embedded", contractId: "c1", embedUrl: "https://embed.test/x", clientId: "cid" });
     const res = await call("tok", {});

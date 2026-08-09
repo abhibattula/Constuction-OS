@@ -49,19 +49,27 @@ export class ShareActionError extends Error {
 /**
  * Rate limit (group-J-brief.md binding decision 4: "simple in-memory or
  * DB-count-based per token per hour — document choice"). Chosen: DB-COUNT-
- * BASED, not in-memory. Counts this proposal's own `option_selected`/
- * `question_asked` `proposal_event` rows in the trailing hour — reuses data
- * these very mutations already write (no new table/column needed) and,
- * unlike a per-process in-memory counter, stays correct across multiple
- * concurrent server instances (a real concern once this deploys to
- * serverless/Vercel) since every instance reads the same durable store. The
- * cost is one extra indexed SELECT per mutation attempt, which is
- * negligible next to the transaction it already runs inside.
+ * BASED, not in-memory. Counts this proposal's own mutating `proposal_event`
+ * rows in the trailing hour — reuses data these very mutations already
+ * write (no new table/column needed) and, unlike a per-process in-memory
+ * counter, stays correct across multiple concurrent server instances (a
+ * real concern once this deploys to serverless/Vercel) since every instance
+ * reads the same durable store. The cost is one extra indexed SELECT per
+ * mutation attempt, which is negligible next to the transaction it already
+ * runs inside.
+ *
+ * SHARED across every mutating public-share-surface entry point (fix round
+ * 2, Finding 4: previously select-option/question/request-refresh called
+ * this, but POST /api/share/[token]/sign — group-K-brief.md's own binding
+ * constraint 5, "rate limits on all new public routes" — did not).
+ * Exported so src/modules/contract/sign.ts's `ensureContract` can apply the
+ * SAME per-proposal-per-hour cap, same key (`proposalId`), same window,
+ * before doing any work.
  */
 const RATE_LIMIT_MAX_PER_HOUR = 20;
 const RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 
-async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: string): Promise<void> {
+export async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: string): Promise<void> {
   const windowStart = new Date(Date.now() - RATE_LIMIT_WINDOW_MS);
   const rows = await tx
     .select({ id: proposalEvent.id })
@@ -69,10 +77,20 @@ async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: string)
     .where(
       and(
         eq(proposalEvent.proposalId, proposalId),
-        // "refresh_requested" (T090) shares this counter rather than getting
-        // its own — one per-proposal-per-hour cap across every mutating
-        // share-surface action is simplest and sufficient at this volume.
-        inArray(proposalEvent.type, ["option_selected", "question_asked", "refresh_requested"]),
+        // "refresh_requested" (T090) and the signing-flow events (T048/T049)
+        // share this ONE counter rather than each getting their own — one
+        // per-proposal-per-hour cap across every mutating share-surface
+        // action is simplest and sufficient at this volume.
+        inArray(proposalEvent.type, [
+          "option_selected",
+          "question_asked",
+          "refresh_requested",
+          "otp_requested",
+          "otp_verified",
+          "signed",
+          "declined",
+          "sign_failed",
+        ]),
         gte(proposalEvent.createdAt, windowStart),
       ),
     );
