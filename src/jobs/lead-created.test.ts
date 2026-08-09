@@ -68,11 +68,15 @@ beforeEach(() => {
   fetchMock.mockResolvedValue({ ok: true, json: async () => ({}) });
 });
 
+let twilioNumberSeq = 0;
+
 async function makeCompany(overrides: Partial<typeof company.$inferInsert> = {}): Promise<string> {
   return withoutTenant(async (tx) => {
     const [row] = await tx
       .insert(company)
-      .values({ name: "Lead Created Test Co", slug: `lead-created-test-${Math.random().toString(36).slice(2)}`, twilioNumber: "+15125559000", ...overrides })
+      .values({ name: "Lead Created Test Co", slug: `lead-created-test-${Math.random().toString(36).slice(2)}`, // Unique per company — company_twilio_number_unique (polish audit C1)
+        // makes a shared sender number a constraint violation.
+        twilioNumber: `+1512555${String(twilioNumberSeq++).padStart(4, "0")}`, ...overrides })
       .returning({ id: company.id });
     return row!.id;
   }, testDb.db);

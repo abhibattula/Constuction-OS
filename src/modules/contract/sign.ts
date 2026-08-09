@@ -301,7 +301,19 @@ export async function startOrFinalizeSigning(input: StartSigningInput, db?: Data
     const embed = await getEmbeddedSignUrl(created.signatureId);
     await withCompany(
       proposalRow.companyId,
-      (tx) => tx.update(contract).set({ signProviderRef: created.signatureRequestId }).where(eq(contract.id, contractRow.id)),
+      async (tx) => {
+        await tx.update(contract).set({ signProviderRef: created.signatureRequestId }).where(eq(contract.id, contractRow.id));
+        // Polish audit M10: a contract mutation on the legal path -- audited
+        // with its pre-image like every other contract write.
+        await writeAudit(tx, {
+          companyId: proposalRow.companyId,
+          entityType: "contract",
+          entityId: contractRow.id,
+          action: "sign_provider_ref_set",
+          previousValue: { signProviderRef: contractRow.signProviderRef },
+          newValue: { signProviderRef: created.signatureRequestId },
+        });
+      },
       db,
     );
     return {
@@ -498,6 +510,20 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           newValue: { verificationMode, signerName: input.signerName },
         });
 
+        // Polish audit I4: the proposal's own status transition gets its
+        // own audit row (previously audited only under entity_type
+        // 'contract', so the proposal's timeline had a hole at the most
+        // important moment of its life).
+        await writeAudit(tx, {
+          companyId,
+          entityType: "proposal",
+          entityId: proposalRow.id,
+          action: "signed",
+          actor: "homeowner",
+          previousValue: { status: proposalRow.status },
+          newValue: { status: "signed", contractId: input.contractId },
+        });
+
         // T056: routes through the same consolidated, deduped
         // signed/deposit_paid/payment_failed notification point
         // src/jobs/payments.ts uses for the other two — see
@@ -554,6 +580,18 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
         action: "declined",
         actor: "homeowner",
         newValue: { declineReason: input.declineReason ?? null },
+      });
+
+      // Polish audit I4: the proposal's own declined transition, audited
+      // under the proposal's id with its pre-image.
+      await writeAudit(tx, {
+        companyId,
+        entityType: "proposal",
+        entityId: proposalRow.id,
+        action: "declined",
+        actor: "homeowner",
+        previousValue: { status: proposalRow.status },
+        newValue: { status: "declined", declineReason: input.declineReason ?? null },
       });
 
       if (estimateRow?.createdBy) {

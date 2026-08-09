@@ -258,6 +258,18 @@ export async function verifyMeasurementReport(
   await withCompany(
     session.companyId,
     async (tx) => {
+      // Polish audit M7: measurement verification is money-provenance
+      // ("who verified these numbers, and did anyone verify them before?")
+      // — record the previous verifier instead of silently replacing them.
+      const [existing] = await tx
+        .select({ verifiedBy: measurementReport.verifiedBy })
+        .from(measurementReport)
+        .where(eq(measurementReport.id, measurementReportId))
+        .limit(1);
+      if (!existing) {
+        throw new Error(`verifyMeasurementReport: measurement report ${measurementReportId} not found`);
+      }
+
       const result = await tx
         .update(measurementReport)
         .set({ verifiedBy: session.userId })
@@ -273,6 +285,8 @@ export async function verifyMeasurementReport(
         entityId: measurementReportId,
         action: "verified",
         actorUserId: session.userId,
+        previousValue: { verifiedBy: existing.verifiedBy },
+        newValue: { verifiedBy: session.userId },
       });
     },
     db,

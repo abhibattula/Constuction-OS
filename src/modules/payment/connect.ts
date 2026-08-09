@@ -74,6 +74,16 @@ async function writeConnectStatus(companyId: string, accountId: string, remote: 
   return withCompany(
     companyId,
     async (tx) => {
+      // Polish audit M10: flipping stripe_charges_enabled gates whether
+      // real deposit charges can start — audit the flip (only when the
+      // flags actually changed; webhook replays re-asserting the same
+      // state stay quiet).
+      const [before] = await tx
+        .select({ chargesEnabled: company.stripeChargesEnabled, detailsSubmitted: company.stripeDetailsSubmitted })
+        .from(company)
+        .where(and(eq(company.id, companyId), eq(company.stripeAccountId, accountId)))
+        .limit(1);
+
       await tx
         .update(company)
         .set({
@@ -82,6 +92,17 @@ async function writeConnectStatus(companyId: string, accountId: string, remote: 
           stripeStatusRefreshedAt: refreshedAt,
         })
         .where(and(eq(company.id, companyId), eq(company.stripeAccountId, accountId)));
+
+      if (before && (before.chargesEnabled !== remote.chargesEnabled || before.detailsSubmitted !== remote.detailsSubmitted)) {
+        await writeAudit(tx, {
+          companyId,
+          entityType: "company",
+          entityId: companyId,
+          action: "stripe_connect_status_changed",
+          previousValue: { stripeChargesEnabled: before.chargesEnabled, stripeDetailsSubmitted: before.detailsSubmitted },
+          newValue: { stripeChargesEnabled: remote.chargesEnabled, stripeDetailsSubmitted: remote.detailsSubmitted, stripeAccountId: accountId },
+        });
+      }
       return { stripeAccountId: accountId, chargesEnabled: remote.chargesEnabled, detailsSubmitted: remote.detailsSubmitted, refreshedAt };
     },
     db,

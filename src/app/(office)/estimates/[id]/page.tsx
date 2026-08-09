@@ -87,7 +87,12 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   }
   const { estimate, lines, totals } = result;
 
-  const [propertyRow, companyRow, assemblies, lineAuthors] = await Promise.all([
+  // Polish audit M2 (minimum fix): `getProposalReadiness` only depends on
+  // `isLocked`, known before this Promise.all — run it here instead of
+  // serialized after (a full collapse into one withCompany transaction is
+  // deferred; each of these helpers still opens its own).
+  const isLockedForReadiness = estimate.status === "approved";
+  const [propertyRow, companyRow, assemblies, lineAuthors, readiness] = await Promise.all([
     withCompany(session.companyId, async (tx) => {
       const [row] = await tx
         .select({ addressLine1: property.addressLine1, city: property.city, state: property.state })
@@ -102,6 +107,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
     }),
     listAssemblies(session),
     withCompany(session.companyId, (tx) => tx.select({ id: appUser.id, name: appUser.name }).from(appUser)),
+    isLockedForReadiness ? getProposalReadiness(session, estimateId) : Promise.resolve(null),
   ]);
 
   const authorNameById = new Map(lineAuthors.map((u) => [u.id, u.name]));
@@ -126,8 +132,8 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   // "Create proposal" (group-I-brief.md binding decision 3): visible only
   // once the estimate is approved AND FR-008-ready — mirrors the SAME gate
   // src/modules/proposal's `createProposal` enforces server-side; this is
-  // only the UI's "should I show the button" reflection of it.
-  const readiness = isLocked ? await getProposalReadiness(session, estimate.id) : null;
+  // only the UI's "should I show the button" reflection of it. (Fetched in
+  // the Promise.all above — polish audit M2.)
   const canCreateProposal = isLocked && (readiness?.ready ?? false);
 
   return (

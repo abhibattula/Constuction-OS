@@ -194,13 +194,31 @@ export async function softDeletePriceBookItem(session: Session, priceBookItemId:
   await withCompany(
     session.companyId,
     async (tx) => {
+      // Polish audit M6: capture the pre-image (unit cost / markup /
+      // baseline flag at deletion time were previously unrecoverable) and
+      // guard against replay — a re-delete must not reset the deletion
+      // timestamp or append a second misleading audit row.
+      const [existing] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, priceBookItemId)).limit(1);
+      if (!existing) {
+        throw new PriceBookDomainError(`softDeletePriceBookItem: price book item ${priceBookItemId} not found`, "not_found");
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(
+          `softDeletePriceBookItem: price book item ${priceBookItemId} is already deleted`,
+          "soft_deleted",
+        );
+      }
+
       const result = await tx
         .update(priceBookItem)
         .set({ deletedAt: new Date() })
-        .where(eq(priceBookItem.id, priceBookItemId))
+        .where(and(eq(priceBookItem.id, priceBookItemId), isNull(priceBookItem.deletedAt)))
         .returning({ id: priceBookItem.id });
       if (result.length === 0) {
-        throw new Error(`softDeletePriceBookItem: price book item ${priceBookItemId} not found`);
+        throw new PriceBookDomainError(
+          `softDeletePriceBookItem: price book item ${priceBookItemId} is already deleted`,
+          "soft_deleted",
+        );
       }
 
       await writeAudit(tx, {
@@ -209,6 +227,7 @@ export async function softDeletePriceBookItem(session: Session, priceBookItemId:
         entityId: priceBookItemId,
         action: "deleted",
         actorUserId: session.userId,
+        previousValue: existing,
       });
     },
     db,

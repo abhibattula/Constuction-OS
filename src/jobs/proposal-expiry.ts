@@ -4,6 +4,7 @@ import { withCompany, withoutTenant } from "@/db";
 import { estimate } from "@/db/schema/estimate";
 import { proposal, proposalEvent, type ProposalStatus } from "@/db/schema/proposal";
 import { captureError } from "@/lib/observability";
+import { writeAudit } from "@/modules/audit";
 import { notify } from "@/modules/notifications";
 import { inngest } from "./client";
 
@@ -136,6 +137,14 @@ export async function runExpireProposals(db?: Database, now: () => Date = () => 
       await withCompany(
         row.companyId,
         async (tx) => {
+          // FOR UPDATE re-read so the audit row's previousValue is the
+          // ACTUAL pre-image, not the (possibly stale) scan snapshot.
+          const [current] = await tx
+            .select({ status: proposal.status })
+            .from(proposal)
+            .where(eq(proposal.id, row.id))
+            .limit(1)
+            .for("update");
           const updated = await tx
             .update(proposal)
             .set({ status: "expired" })
@@ -143,6 +152,16 @@ export async function runExpireProposals(db?: Database, now: () => Date = () => 
             .returning({ id: proposal.id });
           if (updated.length === 0) return; // raced out of the live bucket since the scan — leave it alone
           await tx.insert(proposalEvent).values({ companyId: row.companyId, proposalId: row.id, type: "expired", actor: "system" });
+          // Polish audit I4: the expired transition writes an audit row
+          // with its pre-image like every other proposal transition.
+          await writeAudit(tx, {
+            companyId: row.companyId,
+            entityType: "proposal",
+            entityId: row.id,
+            action: "expired",
+            previousValue: { status: current?.status ?? null },
+            newValue: { status: "expired" },
+          });
         },
         db,
       );

@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, asc, desc, eq, gte, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -147,6 +147,43 @@ export async function createLead(
         .returning({ id: property.id });
       const propertyId = propertyRow!.id;
 
+      // Polish audit I5: the customer + property rows (INCLUDING the TCPA
+      // consent basis captured at this moment — the entire legal basis for
+      // every outbound SMS this number will ever receive) get their own
+      // audit rows, mirroring applyCustomerImportRow's shape exactly so
+      // both creation paths produce the same audit trail.
+      await writeAudit(tx, {
+        companyId,
+        entityType: "customer",
+        entityId: customerId,
+        action: "created",
+        actorUserId: options.actorUserId ?? null,
+        newValue: {
+          primaryName: parsed.customer.primaryName,
+          email: parsed.customer.email ?? null,
+          phone: parsed.customer.phone ?? null,
+          smsConsentBasis: registryOptedOut ? "none" : parsed.customer.smsConsentBasis,
+          smsOptOut: registryOptedOut,
+          registryOptedOut,
+          source: parsed.source,
+          clientIp: options.clientIp ?? null,
+        },
+      });
+      await writeAudit(tx, {
+        companyId,
+        entityType: "property",
+        entityId: propertyId,
+        action: "created",
+        actorUserId: options.actorUserId ?? null,
+        newValue: {
+          customerId,
+          addressLine1: parsed.property.addressLine1,
+          city: parsed.property.city,
+          state: parsed.property.state,
+          zip: parsed.property.zip,
+        },
+      });
+
       const [leadRow] = await tx
         .insert(lead)
         .values({ companyId, customerId, propertyId, source: parsed.source, stage: "new", createdBy: options.actorUserId ?? null })
@@ -164,6 +201,10 @@ export async function createLead(
           customerId,
           propertyId,
           clientIp: options.clientIp ?? null,
+          // M4: the secondary form-rate-limiter key (see
+          // `assertFormNotRateLimited`) — an IP-rotating attacker still
+          // trips the per-contact cap.
+          dedupeFingerprint: fingerprint,
         },
       });
 
@@ -187,12 +228,18 @@ const FORM_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
  * instead of `proposal_event` rows. Call BEFORE `createLead` from the form
  * route.
  */
-export async function assertFormNotRateLimited(companyId: string, clientIp: string, db?: Database): Promise<void> {
+export async function assertFormNotRateLimited(
+  companyId: string,
+  clientIp: string,
+  /** Optional secondary key (polish audit M4): the submitted contact's dedupe fingerprint — caps per-CONTACT submissions so an IP-rotating attacker cannot SMS-bomb one number with ack texts. */
+  contactFingerprint?: string | null,
+  db?: Database,
+): Promise<void> {
   const windowStart = new Date(Date.now() - FORM_RATE_LIMIT_WINDOW_MS);
-  const count = await withCompany(
+  await withCompany(
     companyId,
-    (tx) =>
-      tx
+    async (tx) => {
+      const byIp = await tx
         .select({ id: auditLog.id })
         .from(auditLog)
         .where(
@@ -202,12 +249,30 @@ export async function assertFormNotRateLimited(companyId: string, clientIp: stri
             gte(auditLog.at, windowStart),
             sql`${auditLog.newValue}->>'clientIp' = ${clientIp}`,
           ),
-        ),
+        );
+      if (byIp.length >= FORM_RATE_LIMIT_MAX_PER_HOUR) {
+        throw new LeadDomainError("Too many submissions from this address — try again later.", "rate_limited");
+      }
+
+      if (contactFingerprint) {
+        const byContact = await tx
+          .select({ id: auditLog.id })
+          .from(auditLog)
+          .where(
+            and(
+              eq(auditLog.entityType, "lead"),
+              eq(auditLog.action, "created"),
+              gte(auditLog.at, windowStart),
+              sql`${auditLog.newValue}->>'dedupeFingerprint' = ${contactFingerprint}`,
+            ),
+          );
+        if (byContact.length >= FORM_RATE_LIMIT_MAX_PER_HOUR) {
+          throw new LeadDomainError("Too many submissions for this contact — try again later.", "rate_limited");
+        }
+      }
+    },
     db,
   );
-  if (count.length >= FORM_RATE_LIMIT_MAX_PER_HOUR) {
-    throw new LeadDomainError("Too many submissions from this address — try again later.", "rate_limited");
-  }
 }
 
 // --- auto-advance (data-model.md: "auto-advances ... proposal send, signature, deposit -> won") ---
@@ -585,7 +650,10 @@ export async function listConversationMessages(session: Session, leadId: string,
       }
       const [conv] = await tx.select({ id: conversation.id }).from(conversation).where(eq(conversation.leadId, leadId)).limit(1);
       if (!conv) return [];
-      return tx
+      // Polish audit M1: fetch the NEWEST 200 (indexed, bounded) and
+      // reverse in JS so the UI still renders oldest-first — an SMS thread
+      // grows without bound and the page only ever needs the recent tail.
+      const newest = await tx
         .select({
           id: message.id,
           direction: message.direction,
@@ -598,7 +666,9 @@ export async function listConversationMessages(session: Session, leadId: string,
         })
         .from(message)
         .where(eq(message.conversationId, conv.id))
-        .orderBy(asc(message.createdAt));
+        .orderBy(desc(message.createdAt))
+        .limit(200);
+      return newest.reverse();
     },
     db,
   );

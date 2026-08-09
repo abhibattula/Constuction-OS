@@ -197,14 +197,14 @@ export async function editLine(session: Session, params: EditLineParams, db?: Da
   return withCompany(
     session.companyId,
     async (tx) => {
-      const { existing, totals } = await updateLineInTx(tx, session, {
+      // `updateLineInTx` itself records the `edited` ai_event disposition
+      // for AI-drafted lines now (polish audit I6 — so the BUILDER's own
+      // edit path is covered too, not just this review-screen path); no
+      // second recordDispositionInTx call here.
+      const { totals } = await updateLineInTx(tx, session, {
         estimateLineId: params.estimateLineId,
         patch: { ...params.patch, reviewState: "edited" },
       });
-
-      if (existing.aiEventId) {
-        await recordDispositionInTx(tx, session, existing.aiEventId, "edited");
-      }
 
       return { totals };
     },

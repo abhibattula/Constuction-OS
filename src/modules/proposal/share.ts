@@ -7,6 +7,7 @@ import { and, eq, gte } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { proposal, proposalEvent, type ProposalStatus } from "@/db/schema/proposal";
 import { withoutTenant } from "@/db/tenancy";
+import { writeAudit } from "@/modules/audit";
 import { assembleProposalDocument, type ProposalDocument } from "./render";
 
 /**
@@ -132,10 +133,24 @@ async function recordViewedEventOncePerDay(
     actor: "homeowner",
   });
 
-  await tx
+  const advanced = await tx
     .update(proposal)
     .set({ status: "viewed" })
-    .where(and(eq(proposal.id, proposalRow.id), eq(proposal.status, "sent")));
+    .where(and(eq(proposal.id, proposalRow.id), eq(proposal.status, "sent")))
+    .returning({ id: proposal.id });
+  if (advanced.length > 0) {
+    // Polish audit I4: the sent -> viewed status transition writes an
+    // audit row with its pre-image, like every other proposal transition.
+    await writeAudit(tx, {
+      companyId: proposalRow.companyId,
+      entityType: "proposal",
+      entityId: proposalRow.id,
+      action: "viewed",
+      actor: "homeowner",
+      previousValue: { status: "sent" },
+      newValue: { status: "viewed" },
+    });
+  }
 
   return proposalRow.status === "sent" ? "viewed" : proposalRow.status;
 }

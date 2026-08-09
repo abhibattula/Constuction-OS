@@ -25,6 +25,7 @@ import { appUser } from "@/db/schema/user";
 import type { Role, Session } from "@/lib/auth";
 import { captureError } from "@/lib/observability";
 import { AiUnavailableError } from "@/modules/ai/client";
+import { recordDispositionInTx } from "@/modules/ai/events";
 import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/draft-estimate";
 import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
@@ -77,7 +78,25 @@ async function setDraftStatus(
   draftStatus: EstimateDraftStatus,
   draftError: string | null,
 ): Promise<void> {
+  // Polish audit M10: draft_status transitions from within the job were
+  // the one estimate mutation with no audit row — capture the pre-image
+  // and write one, same shape as requestAiDraft/markAiDraftFailed.
+  const [existing] = await tx
+    .select({ companyId: estimate.companyId, draftStatus: estimate.draftStatus, draftError: estimate.draftError })
+    .from(estimate)
+    .where(eq(estimate.id, estimateId))
+    .limit(1);
   await tx.update(estimate).set({ draftStatus, draftError }).where(eq(estimate.id, estimateId));
+  if (existing) {
+    await writeAudit(tx, {
+      companyId: existing.companyId,
+      entityType: "estimate",
+      entityId: estimateId,
+      action: "ai_draft_status_changed",
+      previousValue: { draftStatus: existing.draftStatus, draftError: existing.draftError },
+      newValue: { draftStatus, draftError },
+    });
+  }
 }
 
 /** Best-effort "mark failed" that never throws — used from top-level catch blocks where the primary error is what actually matters. */
@@ -419,6 +438,37 @@ async function applyPricedLines(
       // explicitly). `ai_event_id IS NOT NULL` is what actually means
       // "this line came from an AI draft run" — only THOSE lines are ever
       // replaced by a fresh draft.
+      // Polish audit I6: the prior run's unreviewed AI lines are about to
+      // be bulk-replaced — record a `rejected` disposition on their
+      // ai_event(s) (constitution VI: no disposition may be skipped) and an
+      // audit row carrying the deleted pre-images, BEFORE the delete
+      // destroys the only copy.
+      const replaced = await tx
+        .select()
+        .from(estimateLine)
+        .where(
+          and(
+            eq(estimateLine.estimateId, estimateId),
+            eq(estimateLine.reviewState, "unreviewed"),
+            isNotNull(estimateLine.aiEventId),
+          ),
+        );
+      if (replaced.length > 0) {
+        const replacedEventIds = [...new Set(replaced.map((l) => l.aiEventId).filter((id): id is string => id !== null))];
+        for (const replacedEventId of replacedEventIds) {
+          await recordDispositionInTx(tx, session, replacedEventId, "rejected");
+        }
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "estimate",
+          entityId: estimateId,
+          action: "ai_draft_lines_replaced",
+          actorUserId: session.userId,
+          previousValue: { replacedLineIds: replaced.map((l) => l.id), replacedAiEventIds: replacedEventIds },
+          newValue: { aiEventId },
+        });
+      }
+
       await tx
         .delete(estimateLine)
         .where(

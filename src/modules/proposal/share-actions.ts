@@ -12,6 +12,7 @@ import { estimate } from "@/db/schema/estimate";
 import { lead } from "@/db/schema/lead";
 import { conversation, message } from "@/db/schema/messaging";
 import { proposal, proposalEvent, proposalOption, PROPOSAL_OPTION_TIERS, type ProposalOptionTier } from "@/db/schema/proposal";
+import { writeAudit } from "@/modules/audit";
 import { notify } from "@/modules/notifications";
 import { resolveShareTokenRow, type ShareState, type ShareTokenRow } from "./share";
 
@@ -184,6 +185,17 @@ export async function selectOption(token: string, input: SelectOptionInput, db?:
 
     if (row.status !== "option_selected") {
       await tx.update(proposal).set({ status: "option_selected" }).where(eq(proposal.id, row.id));
+      // Polish audit I4: status transitions carry an audit row with the
+      // pre-image under the proposal's own id.
+      await writeAudit(tx, {
+        companyId: row.companyId,
+        entityType: "proposal",
+        entityId: row.id,
+        action: "option_selected",
+        actor: "homeowner",
+        previousValue: { status: row.status },
+        newValue: { status: "option_selected", tier },
+      });
     }
 
     await tx.insert(proposalEvent).values({

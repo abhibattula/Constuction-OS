@@ -26,6 +26,7 @@ import { company } from "@/db/schema/company";
 import { eq } from "drizzle-orm";
 import { captureError } from "@/lib/observability";
 import { hasIntegration } from "@/lib/env";
+import { computeDedupeFingerprint } from "@/modules/crm/dedupe";
 import { assertFormNotRateLimited, createLead, LeadDomainError } from "@/modules/crm/leads";
 import { inngest } from "@/jobs/client";
 import { DOMAIN_EVENTS } from "@/jobs/events";
@@ -48,9 +49,22 @@ const leadFormSchema = z.object({
   honeypot: z.string().optional().or(z.literal("")),
 });
 
+/**
+ * Polish audit M4: prefer the PLATFORM-guaranteed header
+ * (`x-vercel-forwarded-for` — set by Vercel's edge, not forgeable by the
+ * client) and otherwise take the LAST `x-forwarded-for` hop (appended by
+ * the closest proxy) rather than the first (client-controlled) entry, so
+ * an attacker rotating the header cannot mint fresh rate-limit keys per
+ * request on a non-Vercel host.
+ */
 function clientIp(request: Request): string {
+  const vercel = request.headers.get("x-vercel-forwarded-for");
+  if (vercel) return vercel.split(",")[0]!.trim();
   const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0]!.trim();
+  if (forwarded) {
+    const hops = forwarded.split(",").map((h) => h.trim()).filter((h) => h.length > 0);
+    if (hops.length > 0) return hops[hops.length - 1]!;
+  }
   return request.headers.get("x-real-ip") ?? "unknown";
 }
 
@@ -80,8 +94,12 @@ export async function POST(request: Request, context: { params: Promise<{ compan
   }
 
   const ip = clientIp(request);
+  // Secondary limiter key (M4): the submitted contact's own fingerprint —
+  // an IP-rotating attacker still cannot SMS-bomb one phone number with
+  // per-lead ack texts.
+  const fingerprint = computeDedupeFingerprint({ phone: input.phone, email: input.email || null });
   try {
-    await assertFormNotRateLimited(companyRow.id, ip);
+    await assertFormNotRateLimited(companyRow.id, ip, fingerprint);
   } catch (error) {
     if (error instanceof LeadDomainError && error.code === "rate_limited") {
       return NextResponse.json({ error: error.message }, { status: 429 });

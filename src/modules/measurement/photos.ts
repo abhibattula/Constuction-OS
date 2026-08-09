@@ -6,6 +6,7 @@ import "server-only";
 import { desc, eq } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
+import { property } from "@/db/schema/property";
 import { propertyPhoto } from "@/db/schema/property-photo";
 import type { Session } from "@/lib/auth";
 import { assertOwnedStorageKey } from "@/lib/storage-keys";
@@ -42,6 +43,15 @@ export async function addPropertyPhoto(
   return withCompany(
     session.companyId,
     async (tx) => {
+      // Polish audit M5: mirror the require* pattern — RLS makes this read
+      // tenant-correct for free, so a foreign propertyId resolves to
+      // nothing and is refused instead of creating a cross-tenant dangling
+      // reference (FK triggers run as the table owner and bypass RLS).
+      const [propertyRow] = await tx.select({ id: property.id }).from(property).where(eq(property.id, params.propertyId)).limit(1);
+      if (!propertyRow) {
+        throw new Error(`addPropertyPhoto: property ${params.propertyId} not found`);
+      }
+
       const [row] = await tx
         .insert(propertyPhoto)
         .values({

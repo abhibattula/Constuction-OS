@@ -231,6 +231,19 @@ export async function mergeCustomers(session: Session, params: MergeCustomersPar
 
       await tx.update(customer).set({ deletedAt: new Date() }).where(eq(customer.id, duplicate.id));
 
+      // Polish audit M10: a row under the DUPLICATE's own id too — querying
+      // the merged-away customer's id must return the record of its merge,
+      // not silence.
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "customer",
+        entityId: duplicate.id,
+        action: "merged_into",
+        actorUserId: session.userId,
+        previousValue: { snapshot: duplicate },
+        newValue: { mergedInto: primary.id },
+      });
+
       await writeAudit(tx, {
         companyId: session.companyId,
         entityType: "customer",

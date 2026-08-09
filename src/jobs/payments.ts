@@ -175,7 +175,23 @@ async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?
       // regresses any other status. src/modules/payment/pay.ts refuses to
       // even start a PaymentIntent unless the proposal is `signed`, so this
       // finds that state in the normal flow; defensive otherwise.
-      await tx.update(proposal).set({ status: "deposit_paid" }).where(and(eq(proposal.id, link.proposalId), eq(proposal.status, "signed")));
+      const proposalAdvanced = await tx
+        .update(proposal)
+        .set({ status: "deposit_paid" })
+        .where(and(eq(proposal.id, link.proposalId), eq(proposal.status, "signed")))
+        .returning({ id: proposal.id });
+      if (proposalAdvanced.length > 0) {
+        // Polish audit I4: every proposal status transition writes an
+        // audit row under the PROPOSAL's own id with the pre-image.
+        await writeAudit(tx, {
+          companyId: paymentRow.companyId,
+          entityType: "proposal",
+          entityId: link.proposalId,
+          action: "deposit_paid",
+          previousValue: { status: "signed" },
+          newValue: { status: "deposit_paid", paymentId: paymentRow.id },
+        });
+      }
 
       await tx.insert(proposalEvent).values({
         companyId: paymentRow.companyId,
@@ -242,6 +258,19 @@ async function handlePaymentIntentProcessing(object: Record<string, unknown>, db
         .where(and(eq(payment.id, paymentRow.id), eq(payment.status, "requires_payment")))
         .returning({ id: payment.id });
       if (updated.length === 0) return { status: "already_processed" };
+
+      // Polish audit I3: this was the ONE payment transition with no audit
+      // row — and ACH deposits sit in `processing` for days, exactly the
+      // window a dispute asks "when did the transfer start?" (constitution
+      // VII names payments explicitly).
+      await writeAudit(tx, {
+        companyId: paymentRow.companyId,
+        entityType: "payment",
+        entityId: paymentRow.id,
+        action: "processing",
+        previousValue: { status: paymentRow.status },
+        newValue: { status: "processing", method },
+      });
       return { status: "processing" };
     },
     db,
@@ -460,6 +489,17 @@ async function markPaymentProcessingStuck(webhookEventId: string, db?: Database)
         if (paymentRow.status === "succeeded" || paymentRow.status === "refunded") return; // already resolved — don't clobber
 
         await tx.update(payment).set({ failureCode: reason }).where(eq(payment.id, paymentRow.id));
+
+        // Polish audit I3: overwriting failure_code on a live money row
+        // from a job-failure path must record what it replaced.
+        await writeAudit(tx, {
+          companyId: paymentRow.companyId,
+          entityType: "payment",
+          entityId: paymentRow.id,
+          action: "processing_stuck",
+          previousValue: { failureCode: paymentRow.failureCode },
+          newValue: { failureCode: reason },
+        });
 
         const link = await loadProposalLinkForContract(tx, paymentRow.contractId);
         if (link) {

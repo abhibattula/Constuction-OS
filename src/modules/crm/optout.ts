@@ -3,7 +3,7 @@
 // aliased to an empty stub — see vitest.config.ts.
 import "server-only";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { DatabaseTransaction } from "@/db";
 import { customer } from "@/db/schema/customer";
 import { smsOptOutRegistry, type SmsOptOutSource } from "@/db/schema/opt-out";
@@ -46,13 +46,30 @@ export async function recordPhoneOptOut(
   phoneFingerprint: string,
   source: SmsOptOutSource,
 ): Promise<void> {
-  await tx
+  // Polish audit M10: the ORIGINAL opted_out_at is the TCPA-relevant
+  // timestamp — a repeat STOP must never overwrite it (updated_at's
+  // auto-bump is the "last seen" signal). The registry row itself gets an
+  // audit entry; xmax = 0 distinguishes a genuinely-new registration from
+  // a conflict-update so replays audit as `re_confirmed`, not a second
+  // `opted_out`.
+  const [registryRow] = await tx
     .insert(smsOptOutRegistry)
     .values({ companyId, phoneFingerprint, source })
     .onConflictDoUpdate({
       target: [smsOptOutRegistry.companyId, smsOptOutRegistry.phoneFingerprint],
-      set: { optedOutAt: new Date(), source },
+      set: { source },
+    })
+    .returning({ id: smsOptOutRegistry.id, optedOutAt: smsOptOutRegistry.optedOutAt, inserted: sql<boolean>`(xmax = 0)` });
+
+  if (registryRow) {
+    await writeAudit(tx, {
+      companyId,
+      entityType: "sms_opt_out_registry",
+      entityId: registryRow.id,
+      action: registryRow.inserted ? "opted_out" : "opt_out_re_confirmed",
+      newValue: { phoneFingerprint, source, optedOutAt: registryRow.optedOutAt },
     });
+  }
 
   const dedupeFingerprint = `phone:${phoneFingerprint}`;
   const updated = await tx

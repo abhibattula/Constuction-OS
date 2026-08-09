@@ -383,6 +383,21 @@ async function attemptCreateProposal(
           .set({ status: "superseded" })
           .where(and(eq(proposal.id, old.id), notInArray(proposal.status, [...CONTRACTED_PROPOSAL_STATUSES])))
           .returning({ id: proposal.id });
+        if (updated.length > 0) {
+          // Polish audit I4 (highest priority): one audit row per
+          // superseded proposal, under ITS OWN id, with the pre-image --
+          // previously `audit_log WHERE entity_id = <superseded id>` said
+          // nothing about a possibly-already-sent document being voided.
+          await writeAudit(tx, {
+            companyId: session.companyId,
+            entityType: "proposal",
+            entityId: old.id,
+            action: "superseded",
+            actorUserId: session.userId,
+            previousValue: { status: old.status },
+            newValue: { status: "superseded", supersededBy: newProposalId },
+          });
+        }
         if (updated.length === 0) {
           const [current] = await tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, old.id)).limit(1);
           throw new ProposalDomainError(
@@ -759,6 +774,11 @@ export async function listProposalEvents(
         if (err instanceof ProposalDomainError) return [];
         throw err;
       }
+      // Polish audit M1: newest-100 cap — the activity feed re-fetches
+      // this every 4 seconds (ActivityFeed's poller), so an old, chatty
+      // proposal must not re-transfer its entire unbounded history ~60
+      // times per page visit. A "load older" affordance is deliberately
+      // deferred to the design group's feed pass.
       return tx
         .select({
           id: proposalEvent.id,
@@ -769,7 +789,8 @@ export async function listProposalEvents(
         })
         .from(proposalEvent)
         .where(eq(proposalEvent.proposalId, proposalId))
-        .orderBy(desc(proposalEvent.createdAt));
+        .orderBy(desc(proposalEvent.createdAt))
+        .limit(100);
     },
     db,
   );

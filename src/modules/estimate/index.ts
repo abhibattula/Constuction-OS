@@ -20,10 +20,12 @@ import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
+import { recordDispositionInTx } from "@/modules/ai/events";
 import { writeAudit } from "@/modules/audit";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
 import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
 import {
+  computeEstimateTotals,
   computeLineAmounts,
   recomputeEstimateTotalsInTx,
   type RecomputeEstimateTotalsResult,
@@ -169,6 +171,20 @@ export async function createEstimate(
   return withCompany(
     session.companyId,
     async (tx) => {
+      // Polish audit M5: mirror the require* pattern for the one
+      // caller-supplied id this function trusts — RLS's WITH CHECK only
+      // validates the new row's own company_id, and FK integrity triggers
+      // run as the table owner (RLS-exempt), so a foreign propertyId would
+      // otherwise silently create a cross-tenant dangling reference.
+      const [propertyRow] = await tx
+        .select({ id: property.id })
+        .from(property)
+        .where(eq(property.id, params.propertyId))
+        .limit(1);
+      if (!propertyRow) {
+        throw new EstimateDomainError(`Property ${params.propertyId} not found`, "not_found");
+      }
+
       const [companyRow] = await tx
         .select({ taxRateBps: company.taxRateBps })
         .from(company)
@@ -255,7 +271,19 @@ export async function getWithLines(
         ...line,
         ...computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps }),
       }));
-      const totals = await recomputeEstimateTotalsInTx(tx, estimateId);
+      // Polish audit M3: totals come from the rows ALREADY in hand via the
+      // pure math (`computeEstimateTotals`), not a recompute helper that
+      // re-selects the estimate + its lines — two redundant queries on the
+      // builder's hottest read path. Same semantics: rejected lines are
+      // excluded from every total (group-H binding decision 5).
+      const countedLines = lines.filter((line) => line.reviewState !== "rejected");
+      const totals: RecomputeEstimateTotalsResult = {
+        ...computeEstimateTotals(
+          countedLines.map((line) => ({ costCents: line.costCents, customerPriceCents: line.customerPriceCents })),
+          row.taxRateBps,
+        ),
+        lineCount: countedLines.length,
+      };
       return { estimate: row, lines, totals };
     },
     db,
@@ -481,6 +509,17 @@ export async function updateLineInTx(
       previousValue: existing,
       newValue: changes,
     });
+
+    // Polish audit I6 (constitution VI: "every AI disposition MUST be
+    // logged, no feature may bypass it"): a human editing an AI-drafted
+    // line from the BUILDER — not just the review screen — is a
+    // disposition. Recorded HERE, in the shared core both updateLine and
+    // dispositions.editLine route through, so no edit path can leave the
+    // linked ai_event `pending` forever and silently bias the SC-002
+    // acceptance gate upward.
+    if (existing.aiEventId) {
+      await recordDispositionInTx(tx, session, existing.aiEventId, "edited");
+    }
   }
 
   const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
@@ -530,6 +569,13 @@ export async function deleteLine(
       assertEditable(estRow.status, existing.estimateId);
 
       await tx.delete(estimateLine).where(eq(estimateLine.id, params.estimateLineId));
+
+      // Polish audit I6: deleting an AI-drafted line from the builder is a
+      // rejection — record the disposition so the ai_event never sits
+      // `pending` for a line a human actively removed.
+      if (existing.aiEventId) {
+        await recordDispositionInTx(tx, session, existing.aiEventId, "rejected");
+      }
 
       await writeAudit(tx, {
         companyId: session.companyId,
