@@ -75,6 +75,34 @@ export const company = pgTable(
     logoUrl: text("logo_url"),
     brandColor: text("brand_color"),
 
+    // --- Stripe Connect (T050, data-model.md "Integration refs: stripe_account_id?") ---
+    /** Standard Connect account id (`acct_...`) — set once by `POST /settings/payments` (src/app/(office)/settings/payments/actions.ts) the first time an owner starts onboarding. Never cleared afterward (a company keeps the same connected account across re-onboarding attempts). */
+    stripeAccountId: text("stripe_account_id"),
+    /**
+     * Cached mirror of the connected account's `charges_enabled`/
+     * `details_submitted` flags (Stripe Account object) — refreshed by
+     * `account.updated` webhook events (src/jobs/payments.ts's
+     * `runAccountUpdated`) and by an explicit "refresh status" action on the
+     * settings page (an Account retrieve call). `stripe_status_refreshed_at`
+     * records when that cache was last known-fresh, so the settings UI can
+     * show "as of ..." rather than implying it is always live. Direct-charge
+     * PaymentIntents (src/modules/payment/pay.ts) require `charges_enabled`
+     * before they will attempt to create one — never inferred from
+     * `stripe_account_id` merely being present, since a Standard account
+     * can exist long before Stripe finishes verifying it.
+     */
+    stripeChargesEnabled: boolean("stripe_charges_enabled").notNull().default(false),
+    stripeDetailsSubmitted: boolean("stripe_details_submitted").notNull().default(false),
+    stripeStatusRefreshedAt: timestamp("stripe_status_refreshed_at", { withTimezone: true }),
+    /**
+     * Basis points of every deposit PaymentIntent's amount the platform
+     * retains as Stripe's direct-charge `application_fee_amount`
+     * (data-model.md payment rules: "0 during founding cohort" — hence the
+     * default). Fed straight into src/modules/payment/deposit.ts's
+     * `computeApplicationFeeCents`.
+     */
+    applicationFeeBps: integer("application_fee_bps").notNull().default(0),
+
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()

@@ -169,6 +169,13 @@
       "when": 1786238010554,
       "tag": "0023_proposal-expiring-soon-notified-flag",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1786241813915,
+      "tag": "0024_company-stripe-connect-columns",
+      "breakpoints": true
     }
   ]
 }
