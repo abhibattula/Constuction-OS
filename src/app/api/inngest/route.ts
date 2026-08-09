@@ -15,6 +15,7 @@ import { inngest } from "@/jobs/client";
 import { leadCreated } from "@/jobs/lead-created";
 import { paymentsWebhook } from "@/jobs/payments";
 import { proposalExpirySweep, proposalExpiringSoon } from "@/jobs/proposal-expiry";
+import { aiDispositionRollup } from "@/jobs/rollup";
 import { signingFinalize } from "@/jobs/signing";
 import { smsInboundReceived } from "@/jobs/sms";
 
@@ -32,5 +33,6 @@ export const { GET, POST, PUT } = serve({
     smsInboundReceived,
     importMapping,
     exportBuild,
+    aiDispositionRollup,
   ],
 });

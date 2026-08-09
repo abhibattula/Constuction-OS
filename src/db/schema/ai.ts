@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, index, integer, jsonb, text, uuid } from "drizzle-orm/pg-core";
+import { check, index, integer, jsonb, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { estimate, estimateLine } from "./estimate";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -69,6 +69,29 @@ export const aiEvent = tenantTable(
       sql`${t.disposition} in ('pending', 'accepted', 'edited', 'rejected')`,
     ),
   ],
+);
+
+/**
+ * Weekly AI-acceptance rollup history (T078, SC-002): one row per company
+ * per `ai/disposition.rollup` run, aggregating `ai_event` kinds
+ * `estimate_draft`/`line_suggest` over the trailing 90 days. Persisted (not
+ * computed on page load) so the acceptance TREND accrues — the /settings/ai
+ * dashboard plots these rows, and `setAiDraftingDefaultOn`
+ * (src/modules/ai/rollup.ts) evaluates the >=80% SC-002 gate against the
+ * LATEST one. `metrics` is jsonb (see `AiAcceptanceMetrics` in
+ * src/modules/ai/rollup.ts for the shape) so the aggregation can grow
+ * fields without a migration per tweak.
+ */
+export const aiAcceptanceRollup = tenantTable(
+  "ai_acceptance_rollup",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    periodStart: timestamp("period_start", { withTimezone: true }).notNull(),
+    periodEnd: timestamp("period_end", { withTimezone: true }).notNull(),
+    metrics: jsonb("metrics").notNull(),
+    computedAt: timestamp("computed_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("ai_acceptance_rollup_company_period_idx").on(t.companyId, t.periodEnd.desc())],
 );
 
 /** `job_actuals.source` — where the actual cost figure came from. */

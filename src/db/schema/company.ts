@@ -145,6 +145,16 @@ export const company = pgTable(
      */
     assignmentRotationCursor: uuid("assignment_rotation_cursor"),
 
+    /**
+     * T078 (SC-002): whether AI drafting is DEFAULT-ON for this company's
+     * eligible estimates. Starts false; may only be enabled once the
+     * company's latest acceptance rollup meets the >=80% SC-002 gate —
+     * enforced in the DOMAIN layer (src/modules/ai/rollup.ts's
+     * `setAiDraftingDefaultOn`), not just the settings UI. Manual "Draft
+     * with AI" stays available regardless of this flag.
+     */
+    aiDraftingDefaultOn: boolean("ai_drafting_default_on").notNull().default(false),
+
     // --- Stripe Connect (T050, data-model.md "Integration refs: stripe_account_id?") ---
     /** Standard Connect account id (`acct_...`) — set once by `POST /settings/payments` (src/app/(office)/settings/payments/actions.ts) the first time an owner starts onboarding. Never cleared afterward (a company keeps the same connected account across re-onboarding attempts). */
     stripeAccountId: text("stripe_account_id"),

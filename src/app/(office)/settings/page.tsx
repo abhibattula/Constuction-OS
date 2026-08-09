@@ -36,6 +36,12 @@ export default function SettingsIndexPage() {
           </Link>
         </li>
         <li>
+          <Link href="/settings/ai" className="block p-4 text-sm hover:bg-muted">
+            <span className="font-medium">AI drafting</span>
+            <p className="text-foreground/70">Acceptance rollups, the SC-002 gate, and the default-on switch.</p>
+          </Link>
+        </li>
+        <li>
           <Link href="/settings/export" className="block p-4 text-sm hover:bg-muted">
             <span className="font-medium">Export your data</span>
             <p className="text-foreground/70">Free, complete, structured export of everything you&apos;ve entered — no fees, no ticket.</p>
