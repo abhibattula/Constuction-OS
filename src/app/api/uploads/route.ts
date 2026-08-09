@@ -27,13 +27,32 @@ const ALLOWED_CONTENT_TYPES = [
 const MAX_SIZE_BYTES = 25 * 1024 * 1024;
 
 const UPLOAD_PURPOSES = ["photo", "import", "logo", "document"] as const;
+type UploadPurpose = (typeof UPLOAD_PURPOSES)[number];
 
-const uploadRequestSchema = z.object({
-  filename: z.string().min(1).max(255),
-  contentType: z.enum(ALLOWED_CONTENT_TYPES),
-  sizeBytes: z.number().int().positive().max(MAX_SIZE_BYTES),
-  purpose: z.enum(UPLOAD_PURPOSES),
-});
+/**
+ * Per-purpose size caps (polish audit I9): a logo does not need 25 MB.
+ * The declared size is ENFORCED, not just validated — it is signed into
+ * the presigned PUT as Content-Length (src/integrations/r2.ts), so the
+ * actual upload must match it byte-for-byte.
+ */
+const MAX_SIZE_BYTES_BY_PURPOSE: Record<UploadPurpose, number> = {
+  photo: MAX_SIZE_BYTES,
+  document: MAX_SIZE_BYTES,
+  import: 10 * 1024 * 1024,
+  logo: 2 * 1024 * 1024,
+};
+
+const uploadRequestSchema = z
+  .object({
+    filename: z.string().min(1).max(255),
+    contentType: z.enum(ALLOWED_CONTENT_TYPES),
+    sizeBytes: z.number().int().positive().max(MAX_SIZE_BYTES),
+    purpose: z.enum(UPLOAD_PURPOSES),
+  })
+  .refine((data) => data.sizeBytes <= MAX_SIZE_BYTES_BY_PURPOSE[data.purpose], {
+    message: "file is too large for this upload purpose",
+    path: ["sizeBytes"],
+  });
 
 /** Keep the key readable but strip anything that could break a URL/path (traversal, spaces, unicode tricks). */
 function sanitizeFilename(filename: string): string {
@@ -67,13 +86,13 @@ export async function POST(request: Request): Promise<Response> {
     );
   }
 
-  const { filename, contentType, purpose } = parsed.data;
+  const { filename, contentType, purpose, sizeBytes } = parsed.data;
   // company-prefixed (contracts/api.md) + purpose + a random id, so
   // concurrent uploads never collide and every object is traceable back to
   // its tenant by key alone.
   const storageKey = `${session.companyId}/${purpose}/${randomUUID()}-${sanitizeFilename(filename)}`;
 
-  const uploadUrl = await presignUpload({ key: storageKey, contentType });
+  const uploadUrl = await presignUpload({ key: storageKey, contentType, sizeBytes });
 
   return NextResponse.json({ uploadUrl, storageKey }, { status: 200 });
 }

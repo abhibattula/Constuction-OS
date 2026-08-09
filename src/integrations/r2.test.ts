@@ -62,7 +62,7 @@ beforeEach(() => {
 
 describe("presignUpload", () => {
   it("throws when R2 is not configured (zero env vars)", async () => {
-    await expect(presignUpload({ key: "k", contentType: "image/jpeg" })).rejects.toThrow(
+    await expect(presignUpload({ key: "k", contentType: "image/jpeg", sizeBytes: 1024 })).rejects.toThrow(
       /R2 is not configured/,
     );
     expect(getSignedUrl).not.toHaveBeenCalled();
@@ -74,7 +74,7 @@ describe("presignUpload", () => {
     mockEnv.R2_SECRET_ACCESS_KEY = "secret";
     mockEnv.R2_BUCKET_NAME = "bucket";
 
-    await presignUpload({ key: "company-1/photo/abc.jpg", contentType: "image/jpeg" });
+    await presignUpload({ key: "company-1/photo/abc.jpg", contentType: "image/jpeg", sizeBytes: 1024 });
 
     expect(s3ClientCtor).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -91,12 +91,15 @@ describe("presignUpload", () => {
     mockEnv.R2_SECRET_ACCESS_KEY = "secret";
     mockEnv.R2_BUCKET_NAME = "my-bucket";
 
-    await presignUpload({ key: "company-1/photo/abc.jpg", contentType: "image/png" });
+    await presignUpload({ key: "company-1/photo/abc.jpg", contentType: "image/png", sizeBytes: 2048 });
 
     expect(putObjectCtor).toHaveBeenCalledWith({
       Bucket: "my-bucket",
       Key: "company-1/photo/abc.jpg",
       ContentType: "image/png",
+      // Polish audit I9: the declared size is SIGNED into the PUT — an
+      // upload of any other size is rejected by R2 itself.
+      ContentLength: 2048,
     });
   });
 
@@ -106,7 +109,7 @@ describe("presignUpload", () => {
     mockEnv.R2_SECRET_ACCESS_KEY = "secret";
     mockEnv.R2_BUCKET_NAME = "bucket";
 
-    const url = await presignUpload({ key: "k", contentType: "image/jpeg" });
+    const url = await presignUpload({ key: "k", contentType: "image/jpeg", sizeBytes: 1024 });
     expect(url).toBe("https://presigned.example/upload");
     expect(getSignedUrl).toHaveBeenCalledWith(
       expect.anything(),
@@ -121,7 +124,7 @@ describe("presignUpload", () => {
     mockEnv.R2_SECRET_ACCESS_KEY = "secret";
     mockEnv.R2_BUCKET_NAME = "bucket";
 
-    await presignUpload({ key: "k", contentType: "image/jpeg", expiresInSeconds: 60 });
+    await presignUpload({ key: "k", contentType: "image/jpeg", sizeBytes: 1024, expiresInSeconds: 60 });
     expect(getSignedUrl).toHaveBeenCalledWith(expect.anything(), expect.anything(), { expiresIn: 60 });
   });
 });

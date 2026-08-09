@@ -104,6 +104,14 @@ describe("POST /api/uploads — validation", () => {
     expect(res.status).toBe(200);
   });
 
+  it("rejects a size over the PER-PURPOSE cap even when under 25MB (polish audit I9: a logo does not need 25MB)", async () => {
+    const res = await POST(
+      req({ filename: "logo.png", contentType: "image/png", sizeBytes: 3 * 1024 * 1024, purpose: "logo" }),
+    );
+    expect(res.status).toBe(422);
+    expect(presignUpload).not.toHaveBeenCalled();
+  });
+
   it("rejects a purpose outside photo|import|logo|document", async () => {
     const res = await POST(
       req({ filename: "a.jpg", contentType: "image/jpeg", sizeBytes: 10, purpose: "avatar" }),
@@ -139,10 +147,10 @@ describe("POST /api/uploads — success shape", () => {
     );
   });
 
-  it("passes the exact contentType through to presignUpload", async () => {
+  it("passes the exact contentType AND the validated sizeBytes through to presignUpload (polish audit I9: the size is signed, not just checked)", async () => {
     await POST(req({ filename: "f.png", contentType: "image/png", sizeBytes: 10, purpose: "logo" }));
     expect(presignUpload).toHaveBeenCalledWith(
-      expect.objectContaining({ contentType: "image/png" }),
+      expect.objectContaining({ contentType: "image/png", sizeBytes: 10 }),
     );
   });
 });

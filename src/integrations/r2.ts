@@ -56,6 +56,16 @@ export interface PresignUploadParams {
   /** Full object key within the bucket — callers are responsible for a company-prefixed, collision-resistant key (see src/app/api/uploads/route.ts). */
   key: string;
   contentType: string;
+  /**
+   * REQUIRED (polish audit I9): signed into the presigned PUT as
+   * `Content-Length`, so the upload must match this size EXACTLY — S3/R2
+   * reject a PUT whose body differs from the signed header. Previously the
+   * route validated `sizeBytes` against its limit and then discarded it,
+   * so the presigned URL imposed no size limit at all and any
+   * authenticated user could PUT arbitrarily large objects on the
+   * platform's storage bill.
+   */
+  sizeBytes: number;
   expiresInSeconds?: number;
 }
 
@@ -71,6 +81,7 @@ export async function presignUpload(params: PresignUploadParams): Promise<string
     Bucket: env.R2_BUCKET_NAME,
     Key: params.key,
     ContentType: params.contentType,
+    ContentLength: params.sizeBytes,
   });
   return getSignedUrl(client, command, {
     expiresIn: params.expiresInSeconds ?? DEFAULT_EXPIRES_IN_SECONDS,
