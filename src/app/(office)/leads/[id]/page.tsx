@@ -82,6 +82,7 @@ export default async function LeadDetailPage({ params, searchParams }: LeadDetai
   const proposalEvents = proposalRow ? await listProposalEvents(session, proposalRow.id) : [];
 
   let sendDisabledReason: string | null = null;
+  let canRecordConsent = false;
   if (!hasIntegration("twilio")) {
     sendDisabledReason = "SMS is not configured for this environment.";
   } else if (!companyRow[0]?.twilioNumber) {
@@ -92,6 +93,10 @@ export default async function LeadDetailPage({ params, searchParams }: LeadDetai
     sendDisabledReason = "This contact has opted out of SMS.";
   } else if (!lead.customerSmsConsentBasis || lead.customerSmsConsentBasis === "none") {
     sendDisabledReason = "No recorded SMS consent for this contact.";
+    // IMPORTANT 8: recoverable ONLY here (not opted out, phone + sender
+    // present) — staff can attest a real consent basis obtained some other
+    // way (see LeadMessages' attestation form).
+    canRecordConsent = true;
   }
 
   return (
@@ -192,7 +197,7 @@ export default async function LeadDetailPage({ params, searchParams }: LeadDetai
 
       <section className="flex flex-col gap-2">
         <h2 className="text-lg font-medium">Messages</h2>
-        <LeadMessages leadId={lead.id} messages={messages} sendDisabledReason={sendDisabledReason} />
+        <LeadMessages leadId={lead.id} messages={messages} sendDisabledReason={sendDisabledReason} canRecordConsent={canRecordConsent} />
       </section>
     </div>
   );

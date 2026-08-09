@@ -10,11 +10,12 @@
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockHasIntegration, sendSmsMock, sendEmailMock, trackMock } = vi.hoisted(() => ({
+const { mockHasIntegration, sendSmsMock, sendEmailMock, trackMock, fetchMock } = vi.hoisted(() => ({
   mockHasIntegration: vi.fn((name: string) => name === "twilio"),
   sendSmsMock: vi.fn(),
   sendEmailMock: vi.fn(),
   trackMock: vi.fn(),
+  fetchMock: vi.fn(),
 }));
 vi.mock("@/lib/env", () => ({ env: {}, hasIntegration: mockHasIntegration }));
 vi.mock("@/integrations/twilio", async () => {
@@ -29,6 +30,15 @@ vi.mock("@/modules/notifications", async () => {
   const actual = await vi.importActual<typeof import("@/modules/notifications")>("@/modules/notifications");
   return { ...actual, sendEmail: sendEmailMock };
 });
+// `notify()`'s own internal Resend fallback (modules/notifications/index.ts's
+// `sendNotificationEmail`) calls `sendEmail` via a same-file LOCAL binding,
+// not a re-import — `vi.mock` above intercepts EXTERNAL imports of
+// `sendEmail` (this file's own `sendCustomerAckEmail` path) but NOT that
+// internal call. Stub global fetch too so notify()'s path (exercised
+// whenever a test enables "resend") never makes a real network call —
+// same convention modules/notifications/index.test.ts uses for its own
+// coverage of that exact function.
+vi.stubGlobal("fetch", fetchMock);
 
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
@@ -55,6 +65,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockHasIntegration.mockImplementation((name: string) => name === "twilio");
   vi.spyOn(inngest, "send").mockResolvedValue({ ids: [] });
+  fetchMock.mockResolvedValue({ ok: true, json: async () => ({}) });
 });
 
 async function makeCompany(overrides: Partial<typeof company.$inferInsert> = {}): Promise<string> {
@@ -184,6 +195,27 @@ describe("runLeadCreated — assignment", () => {
 
     const lead2 = await makeLead(companyId);
     await runLeadCreated({ companyId, leadId: lead2.leadId }, testDb.db);
+    const [row2] = await withCompany(companyId, (tx) => tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(eq(lead.id, lead2.leadId)), testDb.db);
+
+    expect([row1?.assignedUserId, row2?.assignedUserId].sort()).toEqual([salesA, salesB].sort());
+    expect(row1?.assignedUserId).not.toBe(row2?.assignedUserId);
+  });
+
+  it("IMPORTANT 4: two leads created CONCURRENTLY still round-robin to DIFFERENT reps (SELECT ... FOR UPDATE serializes the cursor read-modify-write)", async () => {
+    const companyId = await makeCompany({ assignmentRule: "round_robin" });
+    const salesA = await makeSalesUser(companyId, "concurrent-a@test.local");
+    const salesB = await makeSalesUser(companyId, "concurrent-b@test.local");
+
+    const lead1 = await makeLead(companyId);
+    const lead2 = await makeLead(companyId);
+
+    // Genuinely concurrent: both `runLeadCreated` calls are in flight at
+    // once (each its own `withCompany` transaction) — without the row
+    // lock in src/modules/crm/assignment.ts's `assignLead`, both could read
+    // the SAME stale rotation cursor and land on the SAME rep.
+    await Promise.all([runLeadCreated({ companyId, leadId: lead1.leadId }, testDb.db), runLeadCreated({ companyId, leadId: lead2.leadId }, testDb.db)]);
+
+    const [row1] = await withCompany(companyId, (tx) => tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(eq(lead.id, lead1.leadId)), testDb.db);
     const [row2] = await withCompany(companyId, (tx) => tx.select({ assignedUserId: lead.assignedUserId }).from(lead).where(eq(lead.id, lead2.leadId)), testDb.db);
 
     expect([row1?.assignedUserId, row2?.assignedUserId].sort()).toEqual([salesA, salesB].sort());

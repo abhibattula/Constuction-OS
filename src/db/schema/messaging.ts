@@ -59,6 +59,18 @@ export const message = tenantTable(
      * for every non-failed message.
      */
     errorCode: text("error_code"),
+    /**
+     * Outbound-send purpose (code review fix round 1, IMPORTANT 3) —
+     * `"ack"` | `"reply"` | null (inbound / not applicable). Deliberately a
+     * plain nullable column, not a CHECK enum, same "capability flag, not a
+     * closed state machine" reasoning `channel` already documents — new
+     * kinds (e.g. a future automated nudge) shouldn't need a migration.
+     * Lets `src/jobs/sms.ts`'s `queueOutboundMessageTx` find "is there
+     * already an ack attempt for this conversation" across process
+     * crashes/retries — the durable idempotency marker the Twilio-call
+     * transaction split needs (see that module's docstring).
+     */
+    kind: text("kind"),
   },
   (t) => [
     check("message_direction_check", sql`${t.direction} in ('in', 'out')`),

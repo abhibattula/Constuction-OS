@@ -1,9 +1,14 @@
 /**
  * Hosted lead form intake (T058, contracts/api.md `POST
- * /api/forms/{companySlug}/leads`). Public route (src/middleware.ts's
- * PUBLIC_ROUTES already lists `/forms(.*)`, which covers `/api/forms/*`
- * too since Next's App Router nests both under one segment tree — no
- * middleware change needed). No session exists here; the company is
+ * /api/forms/{companySlug}/leads`). Public route — src/middleware.ts's
+ * PUBLIC_ROUTES lists `/api/forms(.*)` SEPARATELY from `/forms(.*)` (code
+ * review fix round 1, CRITICAL 1: they are two unrelated path prefixes to
+ * the route matcher — a previous version of this docstring incorrectly
+ * claimed `/forms(.*)` alone covered this API route "since Next's App
+ * Router nests both under one segment tree," which is false; every
+ * anonymous submission 404'd on `auth.protect()` in any Clerk-configured
+ * deploy until both prefixes were listed explicitly).
+ * src/middleware.test.ts pins this. No session exists here; the company is
  * resolved from the slug under the SAME sanctioned "system context scoped
  * to the company resolved from the slug" pattern
  * src/modules/proposal/share.ts documents for the share-link surface

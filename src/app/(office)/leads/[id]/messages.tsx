@@ -1,5 +1,5 @@
 import type { ConversationMessageItem } from "@/modules/crm/leads";
-import { sendLeadMessageAction } from "./actions";
+import { recordVerbalConsentAction, sendLeadMessageAction } from "./actions";
 
 const STATUS_BADGE: Record<string, { label: string; className: string }> = {
   queued: { label: "Queued", className: "bg-muted text-foreground/70" },
@@ -18,6 +18,15 @@ interface LeadMessagesProps {
   messages: ConversationMessageItem[];
   /** `null` = sending is allowed; otherwise the reason the send box is disabled (T063 binding decision 7: "consent-gated: disabled with explanation"). */
   sendDisabledReason: string | null;
+  /**
+   * True ONLY when `sendDisabledReason` is specifically "no recorded
+   * consent basis" (never for opt-out / no phone / no sender configured) —
+   * code review fix round 1, IMPORTANT 8: an SMS-origin lead's inbound
+   * text alone is not consent, but staff can attest a REAL basis obtained
+   * some other way (a follow-up call) so the thread isn't permanently
+   * un-repliable. Computed by the server component (page.tsx).
+   */
+  canRecordConsent: boolean;
 }
 
 /**
@@ -28,7 +37,7 @@ interface LeadMessagesProps {
  * this component only renders what it's told, no client-side consent
  * logic duplicated here.
  */
-export function LeadMessages({ leadId, messages, sendDisabledReason }: LeadMessagesProps) {
+export function LeadMessages({ leadId, messages, sendDisabledReason, canRecordConsent }: LeadMessagesProps) {
   return (
     <div className="flex flex-col gap-4">
       {messages.length === 0 ? (
@@ -65,9 +74,26 @@ export function LeadMessages({ leadId, messages, sendDisabledReason }: LeadMessa
       )}
 
       {sendDisabledReason ? (
-        <p role="status" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-          Sending is disabled: {sendDisabledReason}
-        </p>
+        <div className="flex flex-col gap-2">
+          <p role="status" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+            Sending is disabled: {sendDisabledReason}
+          </p>
+          {canRecordConsent && (
+            <form action={recordVerbalConsentAction} className="flex flex-col gap-2 rounded-default border border-muted p-3">
+              <input type="hidden" name="leadId" value={leadId} />
+              <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" name="attested" required className="mt-0.5" />
+                <span>I confirm the homeowner verbally agreed to receive SMS updates (e.g. during a follow-up call).</span>
+              </label>
+              <button
+                type="submit"
+                className="self-start rounded-default border border-muted px-3 py-1.5 text-sm font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+              >
+                Record consent
+              </button>
+            </form>
+          )}
+        </div>
       ) : (
         <form action={sendLeadMessageAction} className="flex flex-col gap-2">
           <input type="hidden" name="leadId" value={leadId} />

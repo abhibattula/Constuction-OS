@@ -6,7 +6,7 @@ import { z } from "zod";
 import { AuthError, requireSession } from "@/lib/auth";
 import { sendOutboundMessage } from "@/jobs/sms";
 import { DedupeError, mergeCustomers } from "@/modules/crm/dedupe";
-import { getLeadDetail } from "@/modules/crm/leads";
+import { getLeadDetail, LeadDomainError, recordVerbalConsent } from "@/modules/crm/leads";
 
 function pathFor(leadId: string): string {
   return `/leads/${leadId}`;
@@ -46,6 +46,49 @@ export async function sendLeadMessageAction(formData: FormData): Promise<void> {
   const result = await sendOutboundMessage({ companyId: session.companyId, leadId: parsed.data.leadId, body: parsed.data.body, kind: "reply" });
   if (result.status === "blocked") {
     redirect(`${pathFor(parsed.data.leadId)}?error=${encodeURIComponent(result.reason)}`);
+  }
+
+  revalidatePath(pathFor(parsed.data.leadId));
+}
+
+const recordConsentSchema = z.object({
+  leadId: z.string().uuid(),
+  attested: z.literal("on"),
+});
+
+/**
+ * Consent-capture attestation (code review fix round 1, IMPORTANT 8): an
+ * SMS-origin lead is created with `sms_consent_basis: "none"` (an inbound
+ * text alone is not marketing consent, FR-003) — permanently blocking
+ * `sendOutboundMessage`'s consent gate unless a human records a REAL
+ * consent basis obtained some other way (e.g. a follow-up call). The
+ * checkbox itself IS the attestation — zod's `z.literal("on")` means an
+ * unchecked box (absent from the FormData entirely) fails validation, so
+ * this can never record consent that wasn't explicitly ticked.
+ */
+export async function recordVerbalConsentAction(formData: FormData): Promise<void> {
+  let session;
+  try {
+    session = await requireSession();
+  } catch (error) {
+    if (error instanceof AuthError) {
+      redirect("/sign-in");
+    }
+    throw error;
+  }
+
+  const parsed = recordConsentSchema.safeParse({ leadId: formData.get("leadId"), attested: formData.get("attested") });
+  if (!parsed.success) {
+    redirect(`${pathFor(String(formData.get("leadId") ?? ""))}?error=${encodeURIComponent("You must confirm the attestation checkbox to record consent.")}`);
+  }
+
+  try {
+    await recordVerbalConsent(session, parsed.data.leadId, true);
+  } catch (error) {
+    if (error instanceof LeadDomainError) {
+      redirect(`${pathFor(parsed.data.leadId)}?error=${encodeURIComponent(error.message)}`);
+    }
+    throw error;
   }
 
   revalidatePath(pathFor(parsed.data.leadId));

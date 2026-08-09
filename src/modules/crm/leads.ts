@@ -15,7 +15,8 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
-import { computeDedupeFingerprint } from "./dedupe";
+import { computeDedupeFingerprint, normalizePhoneDigits } from "./dedupe";
+import { isPhoneOptedOut } from "./optout";
 
 /**
  * CRM lead domain module (T058/T059/T062, group-M-brief.md binding
@@ -43,7 +44,7 @@ import { computeDedupeFingerprint } from "./dedupe";
 export class LeadDomainError extends Error {
   constructor(
     message: string,
-    readonly code: "not_found" | "rate_limited",
+    readonly code: "not_found" | "rate_limited" | "invalid",
   ) {
     super(message);
     this.name = "LeadDomainError";
@@ -103,6 +104,19 @@ export async function createLead(
     async (tx) => {
       const fingerprint = computeDedupeFingerprint({ phone: parsed.customer.phone, email: parsed.customer.email });
 
+      // CRITICAL 2 (code review fix round 1): "STOP always wins" must hold
+      // even for a BRAND-NEW customer row — createLead never reuses an
+      // existing customer (never silent-merge), so a fresh row's own
+      // `sms_opt_out` always starts `false` regardless of history. Consult
+      // the durable, phone-keyed registry HERE, at creation time, and
+      // mirror a registered opt-out onto this new row immediately:
+      // consent basis forced to "none" (opted-out wins over whatever basis
+      // was submitted) and `sms_opt_out` set true. This is what makes "STOP
+      // -> later fresh lead, same number -> no ack" hold — the ack-branch
+      // gate in src/jobs/lead-created.ts reads exactly these two fields.
+      const phoneFingerprint = normalizePhoneDigits(parsed.customer.phone);
+      const registryOptedOut = phoneFingerprint ? await isPhoneOptedOut(tx, companyId, phoneFingerprint) : false;
+
       const [customerRow] = await tx
         .insert(customer)
         .values({
@@ -112,7 +126,8 @@ export async function createLead(
           email: parsed.customer.email ?? null,
           phone: parsed.customer.phone ?? null,
           notes: parsed.notes ?? null,
-          smsConsentBasis: parsed.customer.smsConsentBasis,
+          smsConsentBasis: registryOptedOut ? "none" : parsed.customer.smsConsentBasis,
+          smsOptOut: registryOptedOut,
           dedupeFingerprint: fingerprint,
         })
         .returning({ id: customer.id });
@@ -134,7 +149,7 @@ export async function createLead(
 
       const [leadRow] = await tx
         .insert(lead)
-        .values({ companyId, customerId, propertyId, source: parsed.source, stage: "new" })
+        .values({ companyId, customerId, propertyId, source: parsed.source, stage: "new", createdBy: options.actorUserId ?? null })
         .returning({ id: lead.id });
       const leadId = leadRow!.id;
 
@@ -242,9 +257,18 @@ export async function autoAdvanceLeadStage(tx: DatabaseTransaction, companyId: s
 
 // --- access + reads (T062 board, T063 messages, T064 merge) ----------------------------
 
-/** Same "owner sees all, sales sees only their own" rule as every other domain module — lead has no `created_by` column (data-model.md), so this reduces to assignment-only, same as `scopedToAssignments(session, lead)` degrades to for list queries. */
-export function isLeadAccessible(session: Session, leadRow: { assignedUserId: string | null }): boolean {
-  return session.role === "owner_office" || leadRow.assignedUserId === session.userId;
+/**
+ * Same "owner sees all, sales sees only their own" rule as every other
+ * domain module — `assigned_user_id` OR `created_by` (code review fix
+ * round 1, IMPORTANT 6: without `created_by`, a sales rep who manually
+ * created a lead lost access to it the moment round-robin assignment
+ * handed it to a colleague). `scopedToAssignments(session, lead)` (used by
+ * `listLeads`) picks up the same OR automatically now that `lead` carries
+ * both columns — this function is the per-id equivalent for
+ * `requireLead`/`getLeadDetail`.
+ */
+export function isLeadAccessible(session: Session, leadRow: { assignedUserId: string | null; createdBy: string | null }): boolean {
+  return session.role === "owner_office" || leadRow.assignedUserId === session.userId || leadRow.createdBy === session.userId;
 }
 
 export async function requireLead(tx: DatabaseTransaction, session: Session, leadId: string): Promise<typeof lead.$inferSelect> {
@@ -309,6 +333,7 @@ export interface LeadDetail {
   createdAt: Date;
   assignedUserId: string | null;
   assignedUserName: string | null;
+  createdBy: string | null;
   valueEstimateCents: number | null;
   lostReason: string | null;
   ackSentAt: Date | null;
@@ -341,6 +366,7 @@ export async function getLeadDetail(session: Session, leadId: string, db?: Datab
           createdAt: lead.createdAt,
           assignedUserId: lead.assignedUserId,
           assignedUserName: appUser.name,
+          createdBy: lead.createdBy,
           valueEstimateCents: lead.valueEstimateCents,
           lostReason: lead.lostReason,
           ackSentAt: lead.ackSentAt,
@@ -365,7 +391,7 @@ export async function getLeadDetail(session: Session, leadId: string, db?: Datab
         .leftJoin(appUser, eq(appUser.id, lead.assignedUserId))
         .where(and(eq(lead.id, leadId), isNull(lead.deletedAt)))
         .limit(1);
-      if (!row || !isLeadAccessible(session, { assignedUserId: row.assignedUserId })) {
+      if (!row || !isLeadAccessible(session, { assignedUserId: row.assignedUserId, createdBy: row.createdBy })) {
         return null;
       }
       return row;
@@ -405,6 +431,54 @@ export async function updateLeadStage(session: Session, leadId: string, targetSt
         actorUserId: session.userId,
         previousValue: { stage: row.stage },
         newValue: { stage: targetStage, lostReason: changes.lostReason ?? null },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * Consent-capture attestation (code review fix round 1, IMPORTANT 8):
+ * an SMS-origin lead (inbound text from an unknown number) is created with
+ * `sms_consent_basis: "none"` — an inbound text is NOT marketing consent
+ * (FR-003) — which permanently blocks `sendOutboundMessage`'s consent gate
+ * unless a human records a REAL consent basis obtained some other way
+ * (e.g. a follow-up phone call). This is that recording action: staff must
+ * explicitly attest (`attested: true` — a ticked checkbox, never inferred),
+ * mirroring the manual-lead-creation form's verbal-consent checkbox
+ * (src/app/(office)/leads/new/actions.ts). Refuses when the contact is
+ * opted out (`customer.sms_opt_out`) — STOP always wins; re-subscription
+ * after an explicit opt-out needs fresh, unambiguous consent language this
+ * simple attestation does not provide (out of scope here — see
+ * docs/ops/10dlc.md's re-subscription note). Audited.
+ */
+export async function recordVerbalConsent(session: Session, leadId: string, attested: boolean, db?: Database): Promise<void> {
+  if (!attested) {
+    throw new LeadDomainError("Consent was not attested — nothing recorded.", "invalid");
+  }
+
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const row = await requireLead(tx, session, leadId);
+      const [customerRow] = await tx.select().from(customer).where(eq(customer.id, row.customerId)).limit(1);
+      if (!customerRow) {
+        throw new LeadDomainError(`Lead ${leadId} has no customer record`, "not_found");
+      }
+      if (customerRow.smsOptOut) {
+        throw new LeadDomainError("This contact has opted out of SMS — consent cannot be recorded over an opt-out.", "invalid");
+      }
+
+      await tx.update(customer).set({ smsConsentBasis: "verbal" }).where(eq(customer.id, customerRow.id));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "customer",
+        entityId: customerRow.id,
+        action: "sms_consent_recorded",
+        actorUserId: session.userId,
+        previousValue: { smsConsentBasis: customerRow.smsConsentBasis },
+        newValue: { smsConsentBasis: "verbal", attestedBy: session.userId, leadId },
       });
     },
     db,

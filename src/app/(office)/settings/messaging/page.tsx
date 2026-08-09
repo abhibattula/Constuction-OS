@@ -137,17 +137,18 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
 
         <section className="grid gap-4 sm:grid-cols-2">
           <label className={LABEL_CLASS}>
-            Quiet hours start (non-transactional sends only)
+            Quiet hours start — stop sending at
             <input type="time" name="quietHoursStart" defaultValue={settings.quietHoursStart} required className={FIELD_CLASS} />
           </label>
           <label className={LABEL_CLASS}>
-            Quiet hours end
+            Quiet hours end — resume sending at
             <input type="time" name="quietHoursEnd" defaultValue={settings.quietHoursEnd} required className={FIELD_CLASS} />
           </label>
         </section>
         <p className="text-xs text-foreground/60">
-          Acknowledgment texts (FR-003) are transactional and always send 24/7 regardless of this window — quiet hours
-          apply only to other, non-transactional follow-up messages.
+          Enter the window you do NOT want non-transactional messages sent — e.g. the default 21:00 to 08:00 means
+          &ldquo;don&apos;t text between 9pm and 8am.&rdquo; Acknowledgment texts (FR-003) are transactional and
+          always send 24/7 regardless of this window.
         </p>
 
         <button type="submit" className={PRIMARY_BUTTON_CLASS}>

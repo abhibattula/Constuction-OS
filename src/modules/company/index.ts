@@ -86,6 +86,14 @@ export async function getCompanySettings(session: Session, db?: Database): Promi
 const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 const hhmm = z.string().regex(HHMM_PATTERN, "must be HH:MM (24h)");
 
+/**
+ * `quietHoursStart`/`quietHoursEnd` store TRUE quiet hours (code review
+ * fix round 1, IMPORTANT 5 — see src/db/schema/company.ts's docstring):
+ * the BLOCKED window for non-transactional sends, not the allowed one.
+ * `start > end` (e.g. the default 21:00-08:00) is a valid overnight wrap —
+ * no cross-field ordering is enforced here.
+ */
+
 const updateCompanySettingsSchema = z.object({
   name: z.string().trim().min(1).optional(),
   logoUrl: z.string().trim().nullable().optional(),

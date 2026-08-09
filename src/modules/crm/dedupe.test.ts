@@ -12,6 +12,7 @@ import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { smsOptOutRegistry } from "@/db/schema/opt-out";
 import { computeDedupeFingerprint, DedupeError, findDuplicateCustomers, mergeCustomers, normalizeEmail, normalizePhoneDigits, suggestDuplicatesForCustomer } from "./dedupe";
 
 describe("normalizePhoneDigits", () => {
@@ -209,5 +210,36 @@ describe("mergeCustomers", () => {
     const session: Session = { userId: salesId, companyId, role: "sales" };
     const result = await mergeCustomers(session, { primaryCustomerId: a.customerId, duplicateCustomerId: b.customerId }, testDb.db);
     expect(result.mergedCustomerId).toBe(b.customerId);
+  });
+
+  it("CRITICAL 2 (code review fix round 1): merging a non-opted-out primary with an opted-out duplicate leaves the SURVIVING row opted out ('opted-out wins')", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const primary = await makeCustomerWithLead(companyId, { primaryName: "Primary", phone: "+15125550142", smsOptOut: false, smsConsentBasis: "web_form" });
+    const duplicate = await makeCustomerWithLead(companyId, { primaryName: "Duplicate", phone: "+15125550143", smsOptOut: true, smsConsentBasis: "verbal" });
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await mergeCustomers(session, { primaryCustomerId: primary.customerId, duplicateCustomerId: duplicate.customerId }, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ smsOptOut: customer.smsOptOut, smsConsentBasis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, primary.customerId)), testDb.db);
+    expect(row).toEqual({ smsOptOut: true, smsConsentBasis: "verbal" }); // opted-out wins; basis downgraded to the weaker (verbal < web_form)
+
+    // The duplicate's OWN phone number is also registered opted-out, so a
+    // future lead from THAT number is blocked too.
+    const [registryRow] = await withoutTenant((tx) => tx.select().from(smsOptOutRegistry).where(eq(smsOptOutRegistry.phoneFingerprint, "5125550143")), testDb.db);
+    expect(registryRow).toMatchObject({ companyId, source: "manual" });
+  });
+
+  it("consent basis is downgraded to the weaker of the two even when neither side is opted out", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const primary = await makeCustomerWithLead(companyId, { primaryName: "Primary", smsConsentBasis: "web_form" });
+    const duplicate = await makeCustomerWithLead(companyId, { primaryName: "Duplicate", smsConsentBasis: "none" });
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await mergeCustomers(session, { primaryCustomerId: primary.customerId, duplicateCustomerId: duplicate.customerId }, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ smsOptOut: customer.smsOptOut, smsConsentBasis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, primary.customerId)), testDb.db);
+    expect(row).toEqual({ smsOptOut: false, smsConsentBasis: "none" });
   });
 });

@@ -197,6 +197,13 @@
       "when": 1786248741482,
       "tag": "0027_group-m-crm-messaging-schema",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1786252174818,
+      "tag": "0028_group-m-fix-round-1-schema",
+      "breakpoints": true
     }
   ]
 }

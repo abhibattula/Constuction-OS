@@ -23,3 +23,4 @@ export * from "./otp";
 export * from "./ai";
 export * from "./webhook-events";
 export * from "./notification";
+export * from "./opt-out";

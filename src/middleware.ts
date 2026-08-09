@@ -4,11 +4,20 @@
  *
  * - Clerk keys present: clerkMiddleware protects everything except the
  *   public surface — `/`, `/sign-in`, `/share/*`, `/api/share/*`,
- *   `/forms/*`, `/api/webhooks/*`, `/api/inngest`. `/api/share/*` (T047:
- *   select-option, question) is listed alongside `/share/*` because BOTH
- *   are the same token-capability-only homeowner surface — no Clerk session
- *   ever exists there (src/modules/proposal/share-actions.ts's docstring).
- *   `/` is listed DELIBERATELY (it is
+ *   `/forms/*`, `/api/forms/*`, `/api/webhooks/*`, `/api/inngest`.
+ *   `/api/share/*` (T047: select-option, question) is listed alongside
+ *   `/share/*` because BOTH are the same token-capability-only homeowner
+ *   surface — no Clerk session ever exists there (src/modules/proposal/
+ *   share-actions.ts's docstring). `/api/forms/*` (T058's hosted lead form
+ *   POST route) is listed SEPARATELY from `/forms/*` — despite looking
+ *   like the same feature, `/forms(.*)` and `/api/forms(.*)` are two
+ *   UNRELATED path prefixes to the route matcher (code review fix round 1,
+ *   CRITICAL 1: this repo previously listed only `/forms(.*)`, which does
+ *   NOT match `/api/forms/...` — every anonymous homeowner form submission
+ *   404'd on `auth.protect()` in any Clerk-configured deploy; caught only
+ *   because this sandbox has no Clerk keys, so the bug was invisible
+ *   locally). `src/middleware.test.ts` pins both prefixes independently so
+ *   this can't regress silently again. `/` is listed DELIBERATELY (it is
  *   now the office dashboard, src/app/(office)/page.tsx): this app
  *   implements its own sign-in UX (src/app/sign-in — dual Clerk/dev-mode
  *   rendering) rather than Clerk's default hosted redirect, so `/`'s auth
@@ -34,12 +43,14 @@
 import { NextResponse } from "next/server";
 import type { NextFetchEvent, NextRequest } from "next/server";
 
-const PUBLIC_ROUTES = [
+/** Exported for src/middleware.test.ts — pins the exact public/private split against Clerk's own route matcher (CRITICAL 1 regression guard). */
+export const PUBLIC_ROUTES = [
   "/",
   "/sign-in(.*)",
   "/share(.*)",
   "/api/share(.*)",
   "/forms(.*)",
+  "/api/forms(.*)",
   "/api/webhooks(.*)",
   "/api/inngest(.*)",
 ];

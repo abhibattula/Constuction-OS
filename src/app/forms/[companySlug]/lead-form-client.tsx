@@ -149,7 +149,24 @@ export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps
         <input type="checkbox" name="smsConsent" className="mt-0.5" />
         <span>
           By checking this box, you agree to receive SMS messages from {companyName} about your roofing inquiry.
-          Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help.
+          Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help. See
+          our{" "}
+          {/* Placeholder link targets (code review fix round 1, IMPORTANT 7)
+              — docs/ops/10dlc.md:80's suggested copy requires these two
+              links; this app has no per-company privacy-policy/terms URL
+              field yet, so these point at company-neutral, documented
+              placeholder routes. FOUNDER ACTION before public launch: wire
+              real destinations (either real pages at these paths, or swap
+              in per-company URLs once that settings field exists) — see
+              docs/ops/10dlc.md's status tracker. */}
+          <a href="/privacy-policy" className="underline underline-offset-2">
+            Privacy Policy
+          </a>{" "}
+          and{" "}
+          <a href="/terms" className="underline underline-offset-2">
+            Terms
+          </a>
+          .
         </span>
       </label>
 

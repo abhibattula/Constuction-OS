@@ -6,11 +6,12 @@ import "server-only";
 import { and, eq, inArray, isNull, ne } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
-import { customer } from "@/db/schema/customer";
+import { customer, type CustomerSmsConsentBasis } from "@/db/schema/customer";
 import { lead } from "@/db/schema/lead";
 import { property } from "@/db/schema/property";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
+import { recordPhoneOptOut } from "./optout";
 
 /**
  * CRM dedupe suggestion engine + human-confirmed merge flow (T064,
@@ -106,6 +107,23 @@ export async function suggestDuplicatesForCustomer(
   );
 }
 
+/**
+ * Consent-basis strength order for merge (code review fix round 1,
+ * CRITICAL 2): `none` < `verbal` < `web_form`. A merge takes the WEAKER of
+ * the two records' bases (never the stronger) — the two rows are, by
+ * definition, being treated as "the same person" only now, at merge time;
+ * inflating confidence by picking whichever side happens to claim the
+ * stronger basis would let a duplicate row with NO real consent silently
+ * borrow the primary's. Conservative by design.
+ */
+const CONSENT_BASIS_STRENGTH: Record<CustomerSmsConsentBasis, number> = { none: 0, verbal: 1, web_form: 2 };
+
+function weakerConsentBasis(a: CustomerSmsConsentBasis | null, b: CustomerSmsConsentBasis | null): CustomerSmsConsentBasis {
+  const basisA = a ?? "none";
+  const basisB = b ?? "none";
+  return CONSENT_BASIS_STRENGTH[basisA] <= CONSENT_BASIS_STRENGTH[basisB] ? basisA : basisB;
+}
+
 // --- Merge (human-confirmed, audited) ---------------------------------------------------
 
 export class DedupeError extends Error {
@@ -185,6 +203,32 @@ export async function mergeCustomers(session: Session, params: MergeCustomersPar
       if (duplicateLeads.length > 0) {
         await tx.update(lead).set({ customerId: primary.id }).where(eq(lead.customerId, duplicate.id));
       }
+
+      // CRITICAL 2 (code review fix round 1): "opted-out wins" — the
+      // surviving PRIMARY row must end up opted out if EITHER side was,
+      // never silently un-opt someone by merging with a non-opted-out
+      // duplicate. Consent basis is downgraded to the WEAKER of the two
+      // (see `weakerConsentBasis` above) — conservative, never inflated.
+      const mergedSmsOptOut = primary.smsOptOut || duplicate.smsOptOut;
+      const mergedConsentBasis = weakerConsentBasis(primary.smsConsentBasis, duplicate.smsConsentBasis);
+      if (mergedSmsOptOut !== primary.smsOptOut || mergedConsentBasis !== primary.smsConsentBasis) {
+        await tx.update(customer).set({ smsOptOut: mergedSmsOptOut, smsConsentBasis: mergedConsentBasis }).where(eq(customer.id, primary.id));
+      }
+
+      // Belt-and-suspenders registry sync: ensure the durable opt-out
+      // registry (src/modules/crm/optout.ts) reflects EVERY phone number
+      // that was actually opted out on either side of this merge, so a
+      // FUTURE lead from either historical number is still blocked — never
+      // relies solely on this merge's own in-memory OR above.
+      for (const side of [primary, duplicate]) {
+        if (side.smsOptOut) {
+          const phoneFingerprint = normalizePhoneDigits(side.phone);
+          if (phoneFingerprint) {
+            await recordPhoneOptOut(tx, session.companyId, phoneFingerprint, "manual");
+          }
+        }
+      }
+
       await tx.update(customer).set({ deletedAt: new Date() }).where(eq(customer.id, duplicate.id));
 
       await writeAudit(tx, {
@@ -199,7 +243,7 @@ export async function mergeCustomers(session: Session, params: MergeCustomersPar
           repointedPropertyIds: duplicateProperties.map((p) => p.id),
           repointedLeadIds: duplicateLeads.map((l) => l.id),
         },
-        newValue: { mergedFrom: duplicate.id },
+        newValue: { mergedFrom: duplicate.id, smsOptOut: mergedSmsOptOut, smsConsentBasis: mergedConsentBasis },
       });
 
       return {

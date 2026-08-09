@@ -13,7 +13,7 @@ import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, updateLeadStage } from "./leads";
+import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, recordVerbalConsent, updateLeadStage } from "./leads";
 
 let testDb: TestDb;
 
@@ -207,5 +207,78 @@ describe("listLeads / getLeadDetail (FR-021 scoping)", () => {
 
     expect(await getLeadDetail(salesSession, theirs.leadId, testDb.db)).toBeNull();
     expect(await getLeadDetail(salesSession, mine.leadId, testDb.db)).not.toBeNull();
+  });
+
+  it("IMPORTANT 6 (code review fix round 1): a sales rep who CREATED a lead keeps access after it is assigned to a DIFFERENT colleague", async () => {
+    const companyId = await makeCompany();
+    const creatorId = await makeUser(companyId, "sales");
+    const colleagueId = await makeUser(companyId, "sales");
+    const unrelatedId = await makeUser(companyId, "sales");
+
+    const created = await createLead(
+      companyId,
+      { source: "manual", customer: { primaryName: "Created By Rep", smsConsentBasis: "none" }, property: VALID_PROPERTY },
+      { actorUserId: creatorId },
+      testDb.db,
+    );
+    const [row] = await withCompany(companyId, (tx) => tx.select({ createdBy: lead.createdBy }).from(lead).where(eq(lead.id, created.leadId)), testDb.db);
+    expect(row?.createdBy).toBe(creatorId);
+
+    // Round-robin (or a manual reassignment) hands it to a DIFFERENT rep.
+    await withCompany(companyId, (tx) => tx.update(lead).set({ assignedUserId: colleagueId }).where(eq(lead.id, created.leadId)), testDb.db);
+
+    const creatorSession: Session = { userId: creatorId, companyId, role: "sales" };
+    const colleagueSession: Session = { userId: colleagueId, companyId, role: "sales" };
+    const unrelatedSession: Session = { userId: unrelatedId, companyId, role: "sales" };
+
+    expect(await getLeadDetail(creatorSession, created.leadId, testDb.db)).not.toBeNull();
+    expect(await getLeadDetail(colleagueSession, created.leadId, testDb.db)).not.toBeNull();
+    expect(await getLeadDetail(unrelatedSession, created.leadId, testDb.db)).toBeNull();
+
+    const creatorList = await listLeads(creatorSession, testDb.db);
+    expect(creatorList.map((l) => l.id)).toContain(created.leadId);
+    const unrelatedList = await listLeads(unrelatedSession, testDb.db);
+    expect(unrelatedList.map((l) => l.id)).not.toContain(created.leadId);
+  });
+
+  it("a system-created lead (public form / inbound SMS, no actorUserId) has createdBy null and is visible only via assignment", async () => {
+    const companyId = await makeCompany();
+    const salesId = await makeUser(companyId, "sales");
+    const created = await createLead(companyId, { source: "web_form", customer: { primaryName: "System Created", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ createdBy: lead.createdBy }).from(lead).where(eq(lead.id, created.leadId)), testDb.db);
+    expect(row?.createdBy).toBeNull();
+
+    const session: Session = { userId: salesId, companyId, role: "sales" };
+    expect(await getLeadDetail(session, created.leadId, testDb.db)).toBeNull(); // not assigned, no creator match
+
+    await withCompany(companyId, (tx) => tx.update(lead).set({ assignedUserId: salesId }).where(eq(lead.id, created.leadId)), testDb.db);
+    expect(await getLeadDetail(session, created.leadId, testDb.db)).not.toBeNull();
+  });
+});
+
+describe("recordVerbalConsent (IMPORTANT 8, code review fix round 1)", () => {
+  it("requires the attestation to be explicitly true, records verbal consent, and audits it", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const created = await createLead(companyId, { source: "sms", customer: { primaryName: "SMS Origin", phone: "+15125550142", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await expect(recordVerbalConsent(session, created.leadId, false, testDb.db)).rejects.toMatchObject({ code: "invalid" });
+
+    await recordVerbalConsent(session, created.leadId, true, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ basis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, created.customerId)), testDb.db);
+    expect(row?.basis).toBe("verbal");
+  });
+
+  it("refuses to record consent over an existing opt-out", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const created = await createLead(companyId, { source: "sms", customer: { primaryName: "Opted Out", phone: "+15125550142", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(customer).set({ smsOptOut: true }).where(eq(customer.id, created.customerId)), testDb.db);
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await expect(recordVerbalConsent(session, created.leadId, true, testDb.db)).rejects.toMatchObject({ code: "invalid" });
   });
 });

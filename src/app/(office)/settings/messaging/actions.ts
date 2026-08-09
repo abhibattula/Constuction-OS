@@ -21,6 +21,16 @@ async function requireOwnerOrRedirect() {
 
 const HHMM_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+/**
+ * `quietHoursStart`/`quietHoursEnd` store TRUE quiet hours — the window
+ * during which non-transactional sends are BLOCKED (code review fix round
+ * 1, IMPORTANT 5; see src/db/schema/company.ts's `quietHoursStart`
+ * docstring for the full rationale). No cross-field ordering constraint is
+ * enforced here on purpose: `start > end` is a VALID overnight-wrap window
+ * (the default, 21:00-08:00) — `src/jobs/sms.ts`'s `isWithinQuietHours`
+ * handles the wrap; only `start === end` degenerates to "never quiet,"
+ * which is an accepted, harmless configuration (not rejected).
+ */
 const messagingFormSchema = z.object({
   ackMessageTemplate: z.string().optional(),
   twilioNumber: z.string().optional(),

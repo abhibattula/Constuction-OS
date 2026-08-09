@@ -79,18 +79,34 @@ export const company = pgTable(
     /** Per-company Twilio sender number (E.164), set once by Settings > Messaging (T061) — research.md D6 / docs/ops/10dlc.md: "one platform campaign for the beta with per-company sender numbers." `sendOutboundMessage` (src/jobs/sms.ts) refuses to send without this set. */
     twilioNumber: text("twilio_number"),
     /**
-     * Non-transactional-send quiet-hours window, "HH:MM" 24h local-time
-     * strings (group-M-brief.md binding decision 5) — default 08:00-21:00.
-     * KNOWN LIMITATION (documented, not silently assumed): this slice has no
-     * per-company timezone column, so src/jobs/sms.ts interprets these
+     * TRUE quiet hours — the window during which NON-transactional sends
+     * are BLOCKED — "HH:MM" 24h local-time strings (group-M-brief.md
+     * binding decision 5). Default 21:00-08:00 (an overnight wrap, the
+     * TCPA-conventional "don't text at night" window — src/jobs/sms.ts's
+     * `isWithinQuietHours` handles the wrap).
+     *
+     * Code review fix round 1, IMPORTANT 5: this column previously stored
+     * the ALLOWED-to-send window (inverted from what "quiet hours" means
+     * everywhere else — TCPA/CTIA usage, this codebase's own docs/ops/
+     * 10dlc.md, and the Settings > Messaging UI's own labels) — a company
+     * naturally entering "21:00 to 08:00" meaning "don't text me then"
+     * would have been silently interpreted as the OPPOSITE: "only send
+     * between 9pm and 8am." Flipped storage + `isWithinQuietHours`'s sense
+     * so the column name, the UI label, and the behavior all agree — the
+     * safer fix for TCPA-adjacent behavior, since it holds even if a caller
+     * never reads the corrected UI copy. See the migration for the
+     * accompanying backfill of any row still holding the OLD literal
+     * default (08:00/21:00 under the old, inverted meaning).
+     *
+     * KNOWN LIMITATION (documented, not silently assumed): this slice has
+     * no per-company timezone column, so src/jobs/sms.ts interprets these
      * strings against UTC, not a real local timezone — acceptable for the
-     * beta (quiet-hours is a courtesy gate on NON-transactional sends only;
-     * ack SMS, FR-003's 2-minute SLA, is transactional/24-7 and never
-     * checks this). A future slice should add `company.timezone` and
-     * interpret these properly.
+     * beta (quiet hours gate NON-transactional sends only; ack SMS, FR-003's
+     * 2-minute SLA, is transactional/24-7 and never checks this). A future
+     * slice should add `company.timezone` and interpret these properly.
      */
-    quietHoursStart: text("quiet_hours_start").notNull().default("08:00"),
-    quietHoursEnd: text("quiet_hours_end").notNull().default("21:00"),
+    quietHoursStart: text("quiet_hours_start").notNull().default("21:00"),
+    quietHoursEnd: text("quiet_hours_end").notNull().default("08:00"),
     /**
      * `assignment_rule = 'fixed'`'s target user (group-M-brief.md binding
      * decision 3: "'fixed' = company default assignee column, add if
