@@ -445,6 +445,7 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
       entityType: "payment",
       entityId: reservation.paymentId,
       action: "created",
+      actor: "homeowner",
       newValue: { contractId: reservation.contractId, amountCents: reservation.depositDueCents, stripePaymentIntent: intent.id },
     });
   }, db);

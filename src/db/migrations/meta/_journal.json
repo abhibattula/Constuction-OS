@@ -232,6 +232,13 @@
       "when": 1786265678652,
       "tag": "0032_performance-indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1786266736952,
+      "tag": "0033_audit-actor-column",
+      "breakpoints": true
     }
   ]
 }

@@ -18,6 +18,15 @@ export interface WriteAuditParams {
   action: string;
   /** Omit for system-initiated actions with no human actor. */
   actorUserId?: string | null;
+  /**
+   * Who acted (polish audit M8), in `proposal_event.actor`'s vocabulary:
+   * `"homeowner" | "system" | "user:<id>"`. Usually omitted — it defaults
+   * to `user:<actorUserId>` when one is given, else `"system"`. Pass
+   * `"homeowner"` explicitly from the share-surface call sites (contract
+   * signed/declined, payment created, ...), which have no `app_user` to
+   * point at but are emphatically NOT system actions.
+   */
+  actor?: "homeowner" | "system" | `user:${string}`;
   previousValue?: unknown;
   newValue?: unknown;
 }
@@ -40,6 +49,7 @@ export async function writeAudit(tx: DatabaseTransaction, params: WriteAuditPara
     entityId: params.entityId,
     action: params.action,
     actorUserId: params.actorUserId ?? null,
+    actor: params.actor ?? (params.actorUserId ? `user:${params.actorUserId}` : "system"),
     previousValue: params.previousValue ?? null,
     newValue: params.newValue ?? null,
   });

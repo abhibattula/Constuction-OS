@@ -194,6 +194,7 @@ async function ensureContract(
           entityType: "contract",
           entityId: existing.id,
           action: "repriced",
+          actor: "homeowner",
           previousValue: {
             selectedOptionTier: existing.selectedOptionTier,
             contractPriceCents: existing.contractPriceCents,
@@ -235,6 +236,7 @@ async function ensureContract(
       entityType: "contract",
       entityId: contractRow.id,
       action: "created",
+      actor: "homeowner",
       newValue: {
         proposalId: proposalRow.id,
         selectedOptionTier: selectedOption.tier,
@@ -492,6 +494,7 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           entityType: "contract",
           entityId: input.contractId,
           action: "signed",
+          actor: "homeowner",
           newValue: { verificationMode, signerName: input.signerName },
         });
 
@@ -549,6 +552,7 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
         entityType: "contract",
         entityId: input.contractId,
         action: "declined",
+        actor: "homeowner",
         newValue: { declineReason: input.declineReason ?? null },
       });
 

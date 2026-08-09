@@ -1,4 +1,5 @@
-import { index, jsonb, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { check, index, jsonb, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -41,11 +42,24 @@ export const auditLog = tenantTable(
     entityId: uuid("entity_id").notNull(),
     action: text("action").notNull(),
     actorUserId: uuid("actor_user_id").references(() => appUser.id),
+    /**
+     * Who acted, in `proposal_event.actor`'s own vocabulary
+     * (`homeowner|system|user:<id>`) — polish audit M8: `actor_user_id`
+     * alone cannot express a HOMEOWNER actor, so contract signed/declined
+     * and payment rows landed as null, indistinguishable from cron/webhook
+     * work, on exactly the records where "who" matters most (constitution
+     * VII). Populated by `writeAudit` on every new row (defaults to
+     * `user:<actorUserId>` / `system`); nullable only because pre-M8 rows
+     * cannot be backfilled — audit_log is append-only at the DB layer, so
+     * UPDATEs are structurally impossible (see migration 0004).
+     */
+    actor: text("actor"),
     previousValue: jsonb("previous_value"),
     newValue: jsonb("new_value"),
     at: timestamp("at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
+    check("audit_log_actor_check", sql`${t.actor} is null or ${t.actor} ~ '^(homeowner|system|user:.+)$'`),
     // Polish audit C6: btree indexes for the real query shapes + every FK
     // column (Postgres does not auto-index FK referencing columns) — see
     // src/db/index-coverage.test.ts for the catalog-derived invariant.

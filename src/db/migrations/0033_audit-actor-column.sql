@@ -1,0 +1,2 @@
+ALTER TABLE "audit_log" ADD COLUMN "actor" text;--> statement-breakpoint
+ALTER TABLE "audit_log" ADD CONSTRAINT "audit_log_actor_check" CHECK ("audit_log"."actor" is null or "audit_log"."actor" ~ '^(homeowner|system|user:.+)$');
