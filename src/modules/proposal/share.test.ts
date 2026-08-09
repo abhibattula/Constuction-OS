@@ -1,16 +1,19 @@
 /**
- * Share-token resolution (T040 — completes the T021 stub), on real Postgres
- * (pglite, zero env vars): proves the token-only lookup (no session),
- * per-state resolution (not_found/draft-not-yet-sent/superseded/expired/
- * active), and that the assembled document never leaks another tenant's
- * data even when two companies coexist in the same database.
+ * Share-token resolution (T040 — completes the T021 stub; T046 extends the
+ * state ladder), on real Postgres (pglite, zero env vars): proves the
+ * token-only lookup (no session), per-state resolution
+ * (not_found/draft-not-yet-sent/superseded/expired/declined/signed/paid/
+ * active), that the assembled document never leaks another tenant's data
+ * even when two companies coexist in the same database, and the T046
+ * `viewed` event dedupe (deduped per calendar day, opt-in via
+ * `recordView`).
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
-import { proposal, proposalOption } from "@/db/schema/proposal";
+import { proposal, proposalEvent, proposalOption } from "@/db/schema/proposal";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db/tenancy";
@@ -244,4 +247,111 @@ describe("resolveShareToken", () => {
       expect(includedDescriptions).toContain("(line removed)");
     },
   );
+});
+
+/**
+ * T046: the three states data-model.md's proposal status machine defines
+ * beyond draft/sent/viewed/option_selected/expired/superseded — each must
+ * render its OWN distinct, correct state (closing the Group I deferred
+ * minor for `declined`, which previously fell through to the generic
+ * "active" branch and rendered as if still actionable).
+ */
+describe("resolveShareToken: declined / signed / paid states", () => {
+  it("resolves declined (with no document) for a proposal whose status is 'declined' — never 'active'", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "declined" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    await expect(resolveShareToken(shareToken, testDb.db)).resolves.toEqual({ state: "declined" });
+  });
+
+  it("resolves signed WITH the assembled document for a proposal whose status is 'signed'", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const resolved = await resolveShareToken(shareToken, testDb.db);
+    expect(resolved.state).toBe("signed");
+    if (resolved.state !== "signed") throw new Error("expected signed");
+    expect(resolved.document.options).toHaveLength(1);
+  });
+
+  it("resolves paid WITH the assembled document for a proposal whose status is 'deposit_paid'", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "deposit_paid" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const resolved = await resolveShareToken(shareToken, testDb.db);
+    expect(resolved.state).toBe("paid");
+    if (resolved.state !== "paid") throw new Error("expected paid");
+    expect(resolved.document.options).toHaveLength(1);
+  });
+
+  it("a declined proposal past its expires_at still resolves declined, not expired — declined is checked first", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant(
+      (tx) => tx.update(proposal).set({ status: "declined", expiresAt: new Date(Date.now() - 1000) }).where(eq(proposal.id, proposalId)),
+      testDb.db,
+    );
+
+    await expect(resolveShareToken(shareToken, testDb.db)).resolves.toEqual({ state: "declined" });
+  });
+});
+
+/**
+ * T046 binding decision 4: "'viewed' proposal_event logged server-side on
+ * active render, deduped per day per token (not per session — no sessions
+ * exist)". Only the `recordView: true` call site (the share page itself)
+ * should ever log — verified separately here at the module level so a
+ * future route/mutation that calls `resolveShareToken` for a pure
+ * capability check can never accidentally start logging views too.
+ */
+describe("resolveShareToken: viewed event logging (recordView option)", () => {
+  it("logs NO viewed event by default (recordView omitted)", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await resolveShareToken(shareToken, testDb.db);
+
+    const rows = await withoutTenant(
+      (tx) => tx.select({ id: proposalEvent.id }).from(proposalEvent).where(and(eq(proposalEvent.proposalId, proposalId), eq(proposalEvent.type, "viewed"))),
+      testDb.db,
+    );
+    expect(rows).toHaveLength(0);
+  });
+
+  it("logs exactly one viewed event across repeated calls with recordView:true on the same day (deduped)", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+
+    await resolveShareToken(shareToken, testDb.db, { recordView: true });
+    await resolveShareToken(shareToken, testDb.db, { recordView: true });
+    await resolveShareToken(shareToken, testDb.db, { recordView: true });
+
+    const rows = await withoutTenant(
+      (tx) => tx.select({ actor: proposalEvent.actor }).from(proposalEvent).where(and(eq(proposalEvent.proposalId, proposalId), eq(proposalEvent.type, "viewed"))),
+      testDb.db,
+    );
+    expect(rows).toEqual([{ actor: "homeowner" }]);
+  });
+
+  it("does not log a viewed event for non-active states (e.g. superseded)", async () => {
+    const { estimateId, lineId } = await createReadyEstimate();
+    const session = await ownerSession();
+    const first = await createProposal(
+      session,
+      estimateId,
+      { options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }], paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }] },
+      testDb.db,
+    );
+    await createProposal(
+      session,
+      estimateId,
+      { options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }], paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }] },
+      testDb.db,
+    );
+
+    const resolved = await resolveShareToken(first.shareToken, testDb.db, { recordView: true });
+    expect(resolved.state).toBe("superseded");
+
+    const rows = await withoutTenant(
+      (tx) => tx.select({ id: proposalEvent.id }).from(proposalEvent).where(and(eq(proposalEvent.proposalId, first.id), eq(proposalEvent.type, "viewed"))),
+      testDb.db,
+    );
+    expect(rows).toHaveLength(0);
+  });
 });

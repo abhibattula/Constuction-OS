@@ -1,5 +1,8 @@
-import { resolveShareToken } from "@/modules/proposal/share";
+import type { ReactNode } from "react";
+import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
+import { QuestionForm } from "./question-form";
+import { SelectOptionButton } from "./select-option-button";
 
 interface SharePageProps {
   params: Promise<{ token: string }>;
@@ -12,50 +15,116 @@ function formatCents(cents: number): string {
 
 const TIER_LABELS: Record<string, string> = { good: "Good", better: "Better", best: "Best" };
 
+/** The states that never carry a document — a plain "not available" message, mobile-first single column (src/app/share/[token]/layout.tsx). */
+type UnavailableState = Extract<ShareState, "not_found" | "expired" | "superseded" | "declined">;
+
 /**
- * Homeowner share-link landing (T040/T042 — completes the T021 stub).
- * `resolveShareToken` returns a discriminated state so this page renders
- * distinct, honest copy for each unavailable case without ever leaking
- * WHICH tenant or proposal a mistyped/expired/superseded token almost
- * matched. Read-only for this slice (US1): no option-selection, sign, or
- * pay actions — those land in US2. A "viewed" `proposal_event` per visit is
- * explicitly OUT of scope here (group-I-brief.md binding decision 3: "US2
- * scope — for now render only, no event, document") — this page does not
- * write anything.
+ * Homeowner share-link landing (T040/T042/T046 — completes the T021 stub;
+ * T046 is the real interactive surface). `resolveShareToken` returns a
+ * discriminated state so this page renders distinct, honest copy/behavior
+ * for every shape a homeowner might hit, per data-model.md's proposal
+ * status machine collapsed to the share-surface ladder:
+ *   - `not_found` / `expired` / `superseded` / `declined`: terminal,
+ *     read-nothing views (closes the Group I deferred minor — `declined`
+ *     used to fall through to the generic "active" branch and render as if
+ *     still actionable).
+ *   - `signed` / `paid`: terminal but INFORMATIVE — the homeowner can still
+ *     see what they signed/paid, just with no further actions (OTP/sign/pay
+ *     CTAs land in T048/T049/T051, out of this task's scope).
+ *   - `active` (proposal.status sent|viewed|option_selected): the real
+ *     interactive surface — option cards with a working "select" button
+ *     (T047) and a question form (T047). `recordView: true` here is what
+ *     logs the deduped `viewed` proposal_event — the ONLY call site in the
+ *     app that passes it (see share.ts's docstring on why route handlers
+ *     never do).
  */
 export default async function SharePage({ params }: SharePageProps) {
   const { token } = await params;
-  const resolved = await resolveShareToken(token);
+  const resolved = await resolveShareToken(token, undefined, { recordView: true });
 
-  if (resolved.state !== "active") {
+  if (
+    resolved.state === "not_found" ||
+    resolved.state === "expired" ||
+    resolved.state === "superseded" ||
+    resolved.state === "declined"
+  ) {
+    return <UnavailableView state={resolved.state} />;
+  }
+
+  if (resolved.state === "signed") {
     return (
-      <main className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
-        <h1 className="text-lg font-semibold">{unavailableHeading(resolved.state)}</h1>
-        <p className="text-sm text-foreground/70">{unavailableCopy(resolved.state)}</p>
-      </main>
+      <ProposalView token={token} document={resolved.document} interactive={false}>
+        <StatusBanner tone="info">
+          Signed — your deposit hasn&apos;t been collected yet. Your contractor will follow up with next steps.
+        </StatusBanner>
+      </ProposalView>
     );
   }
 
-  return <ProposalView document={resolved.document} />;
+  if (resolved.state === "paid") {
+    return (
+      <ProposalView token={token} document={resolved.document} interactive={false}>
+        <StatusBanner tone="success">Deposit received — thank you! Your contractor has been notified.</StatusBanner>
+      </ProposalView>
+    );
+  }
+
+  // resolved.state === "active"
+  return <ProposalView token={token} document={resolved.document} interactive />;
 }
 
-function unavailableHeading(state: "expired" | "superseded" | "not_found"): string {
+function UnavailableView({ state }: { state: UnavailableState }) {
+  return (
+    <main className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
+      <h1 className="text-lg font-semibold">{unavailableHeading(state)}</h1>
+      <p className="text-sm text-foreground/70">{unavailableCopy(state)}</p>
+    </main>
+  );
+}
+
+function unavailableHeading(state: UnavailableState): string {
   if (state === "expired") return "This link has expired";
   if (state === "superseded") return "This proposal has been updated";
+  if (state === "declined") return "This proposal was declined";
   return "This link is not available";
 }
 
-function unavailableCopy(state: "expired" | "superseded" | "not_found"): string {
+function unavailableCopy(state: UnavailableState): string {
   if (state === "expired") {
     return "This proposal's review window has closed. Contact your contractor for a fresh link.";
   }
   if (state === "superseded") {
     return "Your contractor sent an updated version of this proposal. Check your messages for the newest link, or contact your contractor.";
   }
+  if (state === "declined") {
+    return "You previously declined this proposal. Contact your contractor if you'd like to revisit it.";
+  }
   return "It may have expired, been superseded, or the address may have been mistyped. Contact your contractor for a fresh link.";
 }
 
-function ProposalView({ document }: { document: ProposalDocument }) {
+function StatusBanner({ tone, children }: { tone: "info" | "success"; children: ReactNode }) {
+  const toneClass =
+    tone === "success"
+      ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+      : "border-accent/40 bg-accent/5 text-foreground";
+  return (
+    <p role="status" className={`rounded-default border p-3 text-sm ${toneClass}`}>
+      {children}
+    </p>
+  );
+}
+
+function ProposalView({
+  token,
+  document,
+  interactive,
+  children,
+}: {
+  token: string;
+  document: ProposalDocument;
+  interactive: boolean;
+  children?: ReactNode;
+}) {
   return (
     <main className="flex flex-1 flex-col gap-6 py-4">
       <header className="flex flex-col gap-1">
@@ -71,9 +140,11 @@ function ProposalView({ document }: { document: ProposalDocument }) {
         </p>
       </header>
 
+      {children}
+
       <section className="flex flex-col gap-4">
         {document.options.map((option) => (
-          <OptionCard key={option.id} option={option} />
+          <OptionCard key={option.id} token={token} option={option} interactive={interactive} />
         ))}
       </section>
 
@@ -86,11 +157,25 @@ function ProposalView({ document }: { document: ProposalDocument }) {
         <h2 className="text-sm font-medium">Terms</h2>
         <p className="whitespace-pre-wrap text-xs text-foreground/70">{document.termsSnapshot}</p>
       </section>
+
+      {interactive && (
+        <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
+          <QuestionForm token={token} />
+        </section>
+      )}
     </main>
   );
 }
 
-function OptionCard({ option }: { option: ProposalDocumentOption }) {
+function OptionCard({
+  token,
+  option,
+  interactive,
+}: {
+  token: string;
+  option: ProposalDocumentOption;
+  interactive: boolean;
+}) {
   return (
     <article className="flex flex-col gap-2 rounded-default border border-muted p-4">
       <div className="flex items-center justify-between gap-2">
@@ -115,6 +200,15 @@ function OptionCard({ option }: { option: ProposalDocumentOption }) {
             </span>
           ))}
         </div>
+      )}
+      {interactive ? (
+        <div className="mt-2">
+          <SelectOptionButton token={token} tier={option.tier} selected={option.selected} />
+        </div>
+      ) : (
+        option.selected && (
+          <span className="mt-2 self-start rounded-default bg-accent px-3 py-1 text-xs font-medium text-white">Selected</span>
+        )
       )}
     </article>
   );

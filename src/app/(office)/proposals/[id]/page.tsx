@@ -3,7 +3,13 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { PROPOSAL_OPTION_TIERS, getProposalBuilderData, type ProposalOptionTier } from "@/modules/proposal";
+import {
+  PROPOSAL_OPTION_TIERS,
+  getProposalBuilderData,
+  listProposalEvents,
+  type ProposalEventListItem,
+  type ProposalOptionTier,
+} from "@/modules/proposal";
 import { approveAndSendAction, saveOptionsAction } from "./actions";
 import { CopyLinkButton } from "./copy-link-button";
 
@@ -82,6 +88,10 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
   }
   const { proposal, estimate, options, lines } = data;
   const isDraft = proposal.status === "draft";
+  // Minimal contractor visibility into homeowner activity (T046/T047, group-
+  // J-brief.md binding decision 4) — a draft has never been shared, so
+  // there is nothing to show yet; full activity-feed styling is T053.
+  const events = isDraft ? [] : await listProposalEvents(session, proposalId);
 
   return (
     <div className="flex flex-col gap-8">
@@ -118,6 +128,13 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
             Sent {new Date(proposal.sentAt).toLocaleString()}
             {proposal.expiresAt && <> &middot; expires {new Date(proposal.expiresAt).toLocaleDateString()}</>}
           </p>
+        </section>
+      )}
+
+      {!isDraft && (
+        <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
+          <h2 className="text-sm font-medium">Activity</h2>
+          <EventList events={events} />
         </section>
       )}
 
@@ -328,5 +345,37 @@ function SendConfirmation({ proposalId, confirming }: { proposalId: string; conf
         </Link>
       </div>
     </div>
+  );
+}
+
+const EVENT_LABELS: Record<string, string> = {
+  sent: "Sent to homeowner",
+  viewed: "Viewed",
+  option_selected: "Selected an option",
+  question_asked: "Asked a question",
+  otp_requested: "Verification code requested",
+  otp_verified: "Verification code confirmed",
+  signed: "Signed",
+  payment_started: "Payment started",
+  payment_succeeded: "Deposit paid",
+  payment_failed: "Payment failed",
+  expired: "Link expired",
+  declined: "Declined",
+};
+
+/** Minimal activity list — plain reverse-chronological rows, no icons/grouping/live updates (full activity-feed styling is T053). */
+function EventList({ events }: { events: ProposalEventListItem[] }) {
+  if (events.length === 0) {
+    return <p className="text-sm text-foreground/60">No activity yet.</p>;
+  }
+  return (
+    <ul className="flex flex-col gap-1 text-sm">
+      {events.map((event) => (
+        <li key={event.id} className="flex items-center justify-between gap-2 border-b border-muted py-1 last:border-0">
+          <span>{EVENT_LABELS[event.type] ?? event.type}</span>
+          <span className="text-xs text-foreground/60">{new Date(event.createdAt).toLocaleString()}</span>
+        </li>
+      ))}
+    </ul>
   );
 }

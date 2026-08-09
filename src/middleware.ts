@@ -3,8 +3,12 @@
  * requires middleware.ts alongside app/).
  *
  * - Clerk keys present: clerkMiddleware protects everything except the
- *   public surface — `/`, `/sign-in`, `/share/*`, `/forms/*`,
- *   `/api/webhooks/*`, `/api/inngest`. `/` is listed DELIBERATELY (it is
+ *   public surface — `/`, `/sign-in`, `/share/*`, `/api/share/*`,
+ *   `/forms/*`, `/api/webhooks/*`, `/api/inngest`. `/api/share/*` (T047:
+ *   select-option, question) is listed alongside `/share/*` because BOTH
+ *   are the same token-capability-only homeowner surface — no Clerk session
+ *   ever exists there (src/modules/proposal/share-actions.ts's docstring).
+ *   `/` is listed DELIBERATELY (it is
  *   now the office dashboard, src/app/(office)/page.tsx): this app
  *   implements its own sign-in UX (src/app/sign-in — dual Clerk/dev-mode
  *   rendering) rather than Clerk's default hosted redirect, so `/`'s auth
@@ -30,7 +34,15 @@
 import { NextResponse } from "next/server";
 import type { NextFetchEvent, NextRequest } from "next/server";
 
-const PUBLIC_ROUTES = ["/", "/sign-in(.*)", "/share(.*)", "/forms(.*)", "/api/webhooks(.*)", "/api/inngest(.*)"];
+const PUBLIC_ROUTES = [
+  "/",
+  "/sign-in(.*)",
+  "/share(.*)",
+  "/api/share(.*)",
+  "/forms(.*)",
+  "/api/webhooks(.*)",
+  "/api/inngest(.*)",
+];
 
 function clerkConfigured(): boolean {
   return Boolean(process.env.CLERK_PUBLISHABLE_KEY && process.env.CLERK_SECRET_KEY);

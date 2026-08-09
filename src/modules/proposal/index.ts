@@ -12,8 +12,10 @@ import { company } from "@/db/schema/company";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import {
   proposal,
+  proposalEvent,
   proposalOption,
   PROPOSAL_OPTION_TIERS,
+  type ProposalEventType,
   type ProposalOptionTier,
   type ProposalStatus,
 } from "@/db/schema/proposal";
@@ -632,6 +634,54 @@ export async function listProposals(session: Session, db?: Database): Promise<Pr
         .innerJoin(property, eq(property.id, estimate.propertyId))
         .where(and(ne(proposal.status, "superseded"), scopedToAssignments(session, estimate)))
         .orderBy(desc(proposal.updatedAt)),
+    db,
+  );
+}
+
+export interface ProposalEventListItem {
+  id: string;
+  type: ProposalEventType;
+  actor: string;
+  metadata: unknown;
+  createdAt: Date;
+}
+
+/**
+ * Minimal contractor-facing activity list (group-J-brief.md binding
+ * decision 4: "Update contractor real-time visibility minimally: proposal
+ * page shows event list — full activity feed styling is T053"). Newest
+ * first; access follows `requireProposalWithEstimate`'s same visibility
+ * rule as every other per-id proposal read (owner_office sees all, sales
+ * sees only proposals on estimates they created) — returns `[]` rather than
+ * throwing for a nonexistent/inaccessible id, same "quietly nothing" shape
+ * `getProposalBuilderData` uses.
+ */
+export async function listProposalEvents(
+  session: Session,
+  proposalId: string,
+  db?: Database,
+): Promise<ProposalEventListItem[]> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      try {
+        await requireProposalWithEstimate(tx, session, proposalId);
+      } catch (err) {
+        if (err instanceof ProposalDomainError) return [];
+        throw err;
+      }
+      return tx
+        .select({
+          id: proposalEvent.id,
+          type: proposalEvent.type,
+          actor: proposalEvent.actor,
+          metadata: proposalEvent.metadata,
+          createdAt: proposalEvent.createdAt,
+        })
+        .from(proposalEvent)
+        .where(eq(proposalEvent.proposalId, proposalId))
+        .orderBy(desc(proposalEvent.createdAt));
+    },
     db,
   );
 }
