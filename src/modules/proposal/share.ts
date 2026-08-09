@@ -5,7 +5,7 @@ import "server-only";
 
 import { and, eq, gte } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
-import { proposal, proposalEvent } from "@/db/schema/proposal";
+import { proposal, proposalEvent, type ProposalStatus } from "@/db/schema/proposal";
 import { withoutTenant } from "@/db/tenancy";
 import { assembleProposalDocument, type ProposalDocument } from "./render";
 
@@ -57,12 +57,14 @@ export interface ResolveShareTokenOptions {
    * When true AND the resolved state is `"active"`, logs a `viewed`
    * `proposal_event` (deduped per calendar UTC day — see
    * `recordViewedEventOncePerDay`) as part of the SAME transaction as the
-   * resolve. Only the share page's own top-level render should ever pass
-   * `true` (group-J-brief.md binding decision 4: "'viewed' proposal_event
-   * logged server-side on active render") — `share-actions.ts`'s mutation
-   * routes call `resolveShareTokenRow` directly (which never logs a view)
-   * precisely so a select-option/question POST never double-counts a page
-   * view it isn't.
+   * resolve, and — the first time this happens for a proposal — advances
+   * `proposal.status` from `sent` to `viewed` (fix round 1, Finding 3).
+   * Only the share page's own top-level render should ever pass `true`
+   * (group-J-brief.md binding decision 4: "'viewed' proposal_event logged
+   * server-side on active render") — `share-actions.ts`'s mutation routes
+   * call `resolveShareTokenRow` directly (which never logs a view or
+   * touches status this way) precisely so a select-option/question POST
+   * never double-counts a page view it isn't.
    */
   recordView?: boolean;
 }
@@ -89,11 +91,24 @@ export type ShareTokenRow =
  * first-visits landing in the same instant (at most one extra `viewed` row
  * on the rare day that happens) is an acceptable cost for staying inside a
  * single transaction with no new migration.
+ *
+ * Code review fix round 1, Finding 3: whenever this actually inserts a
+ * fresh `viewed` event (i.e. NOT a same-day dedupe no-op), it ALSO advances
+ * `proposal.status` from `sent` to `viewed`, in the SAME transaction —
+ * nothing else in the app ever performed this transition, which left the
+ * office status chip stuck on `sent` forever and made the `|| row.status
+ * === "viewed"` half of share-actions.ts's status-advance condition
+ * permanently dead code. The UPDATE is guarded `WHERE status = 'sent'`, so
+ * it is a no-op on every call after the very first (status is no longer
+ * `sent` by then) and can NEVER regress a later status
+ * (option_selected/signed/deposit_paid/declined) back toward `viewed`.
+ * Returns the resulting status so the caller can keep an in-hand
+ * `ProposalDocument`'s `status` field accurate without a second read.
  */
 async function recordViewedEventOncePerDay(
   tx: DatabaseTransaction,
   proposalRow: typeof proposal.$inferSelect,
-): Promise<void> {
+): Promise<ProposalStatus> {
   const utcDayStart = new Date();
   utcDayStart.setUTCHours(0, 0, 0, 0);
 
@@ -108,7 +123,7 @@ async function recordViewedEventOncePerDay(
       ),
     )
     .limit(1);
-  if (existing.length > 0) return;
+  if (existing.length > 0) return proposalRow.status;
 
   await tx.insert(proposalEvent).values({
     companyId: proposalRow.companyId,
@@ -116,6 +131,13 @@ async function recordViewedEventOncePerDay(
     type: "viewed",
     actor: "homeowner",
   });
+
+  await tx
+    .update(proposal)
+    .set({ status: "viewed" })
+    .where(and(eq(proposal.id, proposalRow.id), eq(proposal.status, "sent")));
+
+  return proposalRow.status === "sent" ? "viewed" : proposalRow.status;
 }
 
 /**
@@ -177,10 +199,17 @@ export async function resolveShareToken(
         return { state: resolved.state, document };
       }
       case "active": {
-        const document = await assembleProposalDocument(tx, resolved.row);
+        let row = resolved.row;
         if (options.recordView) {
-          await recordViewedEventOncePerDay(tx, resolved.row);
+          const statusAfter = await recordViewedEventOncePerDay(tx, row);
+          // Keep the row (and therefore the assembled document's `status`
+          // field) accurate for the transition that may have JUST happened
+          // in this same transaction, without a redundant re-read.
+          if (statusAfter !== row.status) {
+            row = { ...row, status: statusAfter };
+          }
         }
+        const document = await assembleProposalDocument(tx, row);
         return { state: "active", document };
       }
     }

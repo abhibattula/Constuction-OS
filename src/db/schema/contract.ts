@@ -35,6 +35,22 @@ export type { ProposalOptionTier };
  * matching `signature_record` row is found, so pre-signature updates keep
  * working. DELETE is unconditionally revoked/blocked — a contract, signed or
  * not, is never deleted. See src/db/schema/contract.test.ts.
+ *
+ * LOCK-ORDERING CONTRACT (code review fix round 1, Finding 2 — binding for
+ * Group K, which builds the real T049 signing flow on this schema): the
+ * 0018 UPDATE-trigger's `EXISTS`-check alone has a READ COMMITTED race
+ * against a concurrent, not-yet-committed `signature_record` INSERT for the
+ * same contract (the FK's automatic `FOR KEY SHARE` lock does not conflict
+ * with an ordinary contract UPDATE's `FOR NO KEY UPDATE`). Migration
+ * `0019_signature-record-insert-lock.sql` closes this: every
+ * `signature_record` INSERT takes an explicit `SELECT ... FOR UPDATE` on its
+ * parent `contract` row FIRST, via a `BEFORE INSERT` trigger — this is
+ * AUTOMATIC (no application code needs to take the lock itself). The one
+ * thing every code path that signs a contract MUST still do: insert
+ * `signature_record` and any accompanying `contract` UPDATE in the SAME
+ * transaction — never split across two transactions, which would defeat the
+ * lock's protection entirely. See migration 0019's own comment for the full
+ * race analysis and why pglite can only prove part of it.
  */
 export const contract = tenantTable(
   "contract",

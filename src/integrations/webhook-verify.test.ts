@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { verifySignSignature, verifyStripeSignature, verifyTwilioSignature } from "./webhook-verify";
+import { deriveSignWebhookEventId, verifySignSignature, verifyStripeSignature, verifyTwilioSignature } from "./webhook-verify";
 
 describe("verifyStripeSignature", () => {
   const secret = "whsec_test_123";
@@ -155,5 +155,26 @@ describe("verifySignSignature", () => {
     expect(verifySignSignature({ eventHash: null, eventTime, eventType, apiKey })).toBe(false);
     expect(verifySignSignature({ eventHash: sign(), eventTime: null, eventType, apiKey })).toBe(false);
     expect(verifySignSignature({ eventHash: sign(), eventTime, eventType: null, apiKey })).toBe(false);
+  });
+});
+
+describe("deriveSignWebhookEventId (code review fix round 1, Finding 1)", () => {
+  it("combines event_hash + signature_request_id", () => {
+    expect(deriveSignWebhookEventId({ eventHash: "h1", signatureRequestId: "sr_1" })).toBe("h1:sr_1");
+  });
+
+  it("two different signature_request_ids sharing the SAME event_hash (a real same-second, same-type collision) produce DIFFERENT ids", () => {
+    const idA = deriveSignWebhookEventId({ eventHash: "h1", signatureRequestId: "sr_a" });
+    const idB = deriveSignWebhookEventId({ eventHash: "h1", signatureRequestId: "sr_b" });
+    expect(idA).not.toBe(idB);
+  });
+
+  it("returns null when signature_request_id is absent — never dedupes on an incomplete key", () => {
+    expect(deriveSignWebhookEventId({ eventHash: "h1", signatureRequestId: null })).toBeNull();
+    expect(deriveSignWebhookEventId({ eventHash: "h1", signatureRequestId: undefined })).toBeNull();
+  });
+
+  it("returns null when event_hash is absent", () => {
+    expect(deriveSignWebhookEventId({ eventHash: null, signatureRequestId: "sr_1" })).toBeNull();
   });
 });

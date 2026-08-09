@@ -114,6 +114,19 @@ export interface VerifySignSignatureParams {
  * comparing to the payload's own `event_hash` — this function does exactly
  * that; the caller (src/app/api/webhooks/sign/route.ts) is responsible for
  * extracting those three fields from the parsed JSON body first.
+ *
+ * TRUST BOUNDARY WARNING for T049 (deferred here — logged, no behavior
+ * change in this task): a valid `verifySignSignature` result proves the
+ * CALLBACK BODY was authentically produced by Dropbox Sign at some point —
+ * it says nothing about whether the signature request it describes is
+ * STILL in that state right now (a stale retry, an out-of-order delivery,
+ * or a payload describing a signature request that has since been
+ * superseded/voided are all still validly-signed). T049's contract-
+ * finalization logic must treat this callback as a "go check" trigger, not
+ * as the source of truth for what happened: re-fetch the signature
+ * request's current state from the Dropbox Sign API before writing
+ * `signature_record`/finalizing `contract`, rather than trusting
+ * `is_complete`/`is_declined`/etc. straight out of the callback body.
  */
 export function verifySignSignature(params: VerifySignSignatureParams): boolean {
   const { eventHash, eventTime, eventType, apiKey } = params;
@@ -121,4 +134,45 @@ export function verifySignSignature(params: VerifySignSignatureParams): boolean 
 
   const expected = createHmac("sha256", apiKey).update(eventTime + eventType, "utf8").digest("hex");
   return safeEqual(eventHash, expected);
+}
+
+export interface SignWebhookEventIdFields {
+  eventHash: string | null | undefined;
+  /** `signature_request.signature_request_id` from the callback payload. */
+  signatureRequestId: string | null | undefined;
+}
+
+/**
+ * Derives the `(source, eventId)` dedupe key for a VALIDLY-signed Dropbox
+ * Sign event (code review fix round 1, Finding 1). `event_hash` ALONE is
+ * NOT a safe dedupe key: it is `HMAC(api_key, event_time + event_type)` (see
+ * `verifySignSignature` above) — deterministic on second-granularity time +
+ * event type under one API key, so two GENUINE, DIFFERENT signature-request
+ * events of the same type landing in the same second produce the IDENTICAL
+ * `event_hash`. Deduping on `event_hash` alone would silently drop the
+ * second event forever (`ingestWebhookEvent`'s `ON CONFLICT DO NOTHING`
+ * would treat it as a replay of the first).
+ *
+ * Fix: fold in `signature_request.signature_request_id` — Dropbox Sign's
+ * own per-request identifier, which differs between two distinct signature
+ * requests even when their `event_hash` collides. The combined key is
+ * `${event_hash}:${signature_request_id}`. When `signature_request_id` is
+ * absent from the payload (should not happen for a real Dropbox Sign
+ * callback, but a caller must not assume the shape), this returns `null` —
+ * the SAME "never dedupe on an incomplete key" discipline the invalid-
+ * signature path already follows (src/db/schema/webhook-events.ts): a null
+ * event id is never deduped, so an under-identified event is simply
+ * persisted as its own row rather than risking a false collision.
+ *
+ * Lives here, next to `verifySignSignature`, rather than in
+ * src/app/api/webhooks/sign/route.ts: Next's App Router route-module type
+ * contract only permits a fixed set of named exports (HTTP method handlers
+ * + a few config values) from a `route.ts` file — this is application logic
+ * the route calls, not a route export.
+ */
+export function deriveSignWebhookEventId(fields: SignWebhookEventIdFields): string | null {
+  if (!fields.eventHash || !fields.signatureRequestId) {
+    return null;
+  }
+  return `${fields.eventHash}:${fields.signatureRequestId}`;
 }

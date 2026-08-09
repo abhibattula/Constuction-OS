@@ -112,7 +112,12 @@ export interface SelectOptionResult {
  * `option_selected` `proposal_event` and, the first time a homeowner picks
  * an option, advances `proposal.status` to `option_selected` (re-picking a
  * different tier afterward is a no-op on `status`, still logged as its own
- * event for the activity feed).
+ * event for the activity feed). The advance condition is `status !==
+ * "option_selected"` rather than an enumerated `"sent" || "viewed"` allowlist
+ * (fix round 1, Finding 3 repair): `requireActiveRow` above already
+ * guarantees `row.status` is one of exactly `sent|viewed|option_selected`
+ * here (share.ts's "active" bucket), so "not already option_selected" is the
+ * same set with one less place that has to be kept in sync with that bucket.
  */
 export async function selectOption(token: string, input: SelectOptionInput, db?: Database): Promise<SelectOptionResult> {
   const { tier } = selectOptionInputSchema.parse(input);
@@ -134,7 +139,7 @@ export async function selectOption(token: string, input: SelectOptionInput, db?:
     await tx.update(proposalOption).set({ selected: false }).where(eq(proposalOption.proposalId, row.id));
     await tx.update(proposalOption).set({ selected: true }).where(eq(proposalOption.id, target.id));
 
-    if (row.status === "sent" || row.status === "viewed") {
+    if (row.status !== "option_selected") {
       await tx.update(proposal).set({ status: "option_selected" }).where(eq(proposal.id, row.id));
     }
 

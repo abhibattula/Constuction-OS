@@ -20,12 +20,24 @@
  * webhooks, real Postgres via pglite) classify/dedupe/enqueue them
  * correctly end to end, for both `signature_request_signed` and
  * `signature_request_declined`.
+ *
+ * The "intake module" describe block below dedupes on
+ * `deriveSignWebhookEventId(...)` — the REAL route's `event_hash:
+ * signature_request_id` combined key (code review fix round 1, Finding 1),
+ * imported directly from webhook-verify.ts (where the route itself imports
+ * it from — Next's App Router route-module type contract forbids extra
+ * named exports from route.ts) rather than re-derived here: unlike
+ * `referenceEventHash` (an independent re-implementation of Dropbox Sign's
+ * own public HMAC formula, used to build fixtures), the dedupe-key shape is
+ * OUR OWN application decision, not a spec to verify independently against —
+ * importing it is what makes this a genuine end-to-end proof of the route's
+ * actual dedupe behavior, not a copy that could silently drift from it.
  */
 import { createHmac } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ingestWebhookEvent, isWebhookEventEnqueued, markWebhookEventEnqueued } from "@/modules/webhooks";
 import { createTestDb, type TestDb } from "@/test/db";
-import { verifySignSignature } from "./webhook-verify";
+import { deriveSignWebhookEventId, verifySignSignature } from "./webhook-verify";
 
 const API_KEY = "sign-test-api-key";
 
@@ -34,8 +46,13 @@ function referenceEventHash(apiKey: string, eventTime: string, eventType: string
   return createHmac("sha256", apiKey).update(eventTime + eventType, "utf8").digest("hex");
 }
 
-/** A realistic Dropbox Sign event callback payload shape. */
-function fixture(eventType: string, eventTime: string, signatureRequestFields: Record<string, unknown> = {}) {
+/** A realistic Dropbox Sign event callback payload shape. `signatureRequestId` defaults to a fixed value but is a real parameter — the Finding 1 collision test below constructs two fixtures sharing everything EXCEPT this. */
+function fixture(
+  eventType: string,
+  eventTime: string,
+  signatureRequestFields: Record<string, unknown> = {},
+  signatureRequestId = "sr_abc123def456",
+) {
   return {
     event: {
       event_type: eventType,
@@ -49,11 +66,19 @@ function fixture(eventType: string, eventTime: string, signatureRequestFields: R
       },
     },
     signature_request: {
-      signature_request_id: "sr_abc123def456",
+      signature_request_id: signatureRequestId,
       test_mode: true,
       ...signatureRequestFields,
     },
   };
+}
+
+/** Derives the same dedupe key the real route would for a fixture built above. */
+function eventIdFor(f: ReturnType<typeof fixture>): string | null {
+  return deriveSignWebhookEventId({
+    eventHash: f.event.event_hash,
+    signatureRequestId: f.signature_request.signature_request_id,
+  });
 }
 
 let testDb: TestDb;
@@ -150,7 +175,7 @@ describe("verifySignSignature (real Dropbox Sign event_hash scheme)", () => {
 });
 
 describe("intake module: classify/dedupe/enqueue real-shaped signed/declined fixtures (pglite)", () => {
-  it("persists a valid signature_request_signed event, deduped by event_hash on a retried delivery", async () => {
+  it("persists a valid signature_request_signed event, deduped by event_hash:signature_request_id on a retried delivery", async () => {
     const f = fixture("signature_request_signed", "1700000400", { is_complete: true });
     const valid = verifySignSignature({
       eventHash: f.event.event_hash,
@@ -161,16 +186,17 @@ describe("intake module: classify/dedupe/enqueue real-shaped signed/declined fix
     expect(valid).toBe(true);
 
     const first = await ingestWebhookEvent(
-      { source: "sign", eventId: f.event.event_hash, payload: f, signatureValid: true },
+      { source: "sign", eventId: eventIdFor(f), payload: f, signatureValid: true },
       testDb.db,
     );
     expect(first.alreadyEnqueued).toBe(false);
     await markWebhookEventEnqueued(first.id, testDb.db);
 
-    // A provider retry of the EXACT same event (same event_hash) dedupes to
-    // the same row and is already enqueued — no double-processing.
+    // A provider retry of the EXACT same event (same event_hash AND same
+    // signature_request_id) dedupes to the same row and is already
+    // enqueued — no double-processing.
     const retry = await ingestWebhookEvent(
-      { source: "sign", eventId: f.event.event_hash, payload: f, signatureValid: true },
+      { source: "sign", eventId: eventIdFor(f), payload: f, signatureValid: true },
       testDb.db,
     );
     expect(retry.id).toBe(first.id);
@@ -192,11 +218,63 @@ describe("intake module: classify/dedupe/enqueue real-shaped signed/declined fix
     expect(valid).toBe(true);
 
     const result = await ingestWebhookEvent(
-      { source: "sign", eventId: f.event.event_hash, payload: f, signatureValid: true },
+      { source: "sign", eventId: eventIdFor(f), payload: f, signatureValid: true },
       testDb.db,
     );
     expect(result.alreadyEnqueued).toBe(false);
   });
+
+  it(
+    "code review fix round 1, Finding 1: two GENUINELY DIFFERENT signature requests of the same type landing in the " +
+      "same second (identical event_hash) both persist and enqueue as separate rows; an identical replay of either " +
+      "one still dedupes correctly",
+    async () => {
+      const eventTime = "1700000550";
+      const eventType = "signature_request_signed";
+      const alpha = fixture(eventType, eventTime, { is_complete: true }, "sr_alpha");
+      const beta = fixture(eventType, eventTime, { is_complete: true }, "sr_beta");
+
+      // Same event_hash (deterministic on time + type alone) — the exact
+      // collision Finding 1 describes.
+      expect(alpha.event.event_hash).toBe(beta.event.event_hash);
+      // ...but DIFFERENT dedupe keys, because signature_request_id differs.
+      expect(eventIdFor(alpha)).not.toBe(eventIdFor(beta));
+
+      const alphaResult = await ingestWebhookEvent(
+        { source: "sign", eventId: eventIdFor(alpha), payload: alpha, signatureValid: true },
+        testDb.db,
+      );
+      const betaResult = await ingestWebhookEvent(
+        { source: "sign", eventId: eventIdFor(beta), payload: beta, signatureValid: true },
+        testDb.db,
+      );
+
+      // BOTH persisted as distinct rows and BOTH need enqueueing — beta was
+      // NOT silently dropped as a "duplicate" of alpha.
+      expect(alphaResult.id).not.toBe(betaResult.id);
+      expect(alphaResult.alreadyEnqueued).toBe(false);
+      expect(betaResult.alreadyEnqueued).toBe(false);
+
+      await markWebhookEventEnqueued(alphaResult.id, testDb.db);
+      await markWebhookEventEnqueued(betaResult.id, testDb.db);
+
+      // An identical replay of EITHER event still dedupes correctly against
+      // its own row (not the other one).
+      const alphaReplay = await ingestWebhookEvent(
+        { source: "sign", eventId: eventIdFor(alpha), payload: alpha, signatureValid: true },
+        testDb.db,
+      );
+      expect(alphaReplay.id).toBe(alphaResult.id);
+      expect(alphaReplay.alreadyEnqueued).toBe(true);
+
+      const betaReplay = await ingestWebhookEvent(
+        { source: "sign", eventId: eventIdFor(beta), payload: beta, signatureValid: true },
+        testDb.db,
+      );
+      expect(betaReplay.id).toBe(betaResult.id);
+      expect(betaReplay.alreadyEnqueued).toBe(true);
+    },
+  );
 
   it("an invalid hash is NEVER persisted under the payload's real event_hash — so it can't poison the dedupe slot a later, correctly-signed retry needs", async () => {
     const eventTime = "1700000600";
@@ -224,8 +302,9 @@ describe("intake module: classify/dedupe/enqueue real-shaped signed/declined fix
       event: { event_type: eventType, event_time: eventTime, event_hash: correctHash },
       signature_request: { signature_request_id: "sr_bad" },
     };
+    const validEventId = deriveSignWebhookEventId({ eventHash: correctHash, signatureRequestId: "sr_bad" });
     const validResult = await ingestWebhookEvent(
-      { source: "sign", eventId: correctHash, payload: validPayload, signatureValid: true },
+      { source: "sign", eventId: validEventId, payload: validPayload, signatureValid: true },
       testDb.db,
     );
     expect(validResult.id).not.toBe(invalidResult.id);

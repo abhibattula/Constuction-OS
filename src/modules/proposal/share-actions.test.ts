@@ -156,6 +156,20 @@ describe("selectOption", () => {
     expect(events.filter((e) => e.type === "option_selected")).toHaveLength(2);
   });
 
+  it(
+    "code review fix round 1, Finding 3: a proposal already at status 'viewed' (now reachable via share.ts's " +
+      "recordView, previously dead) still advances correctly to option_selected",
+    async () => {
+      const { shareToken, proposalId } = await createSentProposalNoLead();
+      await withoutTenant((tx) => tx.update(proposal).set({ status: "viewed" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+      await selectOption(shareToken, { tier: "good" }, testDb.db);
+
+      const [row] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+      expect(row).toEqual({ status: "option_selected" });
+    },
+  );
+
   it("rejects a tier the proposal has no option for (invalid_option)", async () => {
     const { shareToken } = await createSentProposalNoLead();
     await expect(selectOption(shareToken, { tier: "best" }, testDb.db)).rejects.toMatchObject({ code: "invalid_option" });

@@ -134,6 +134,13 @@
       "when": 1786231591000,
       "tag": "0018_contract-immutable-after-signature",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1786231592000,
+      "tag": "0019_signature-record-insert-lock",
+      "breakpoints": true
     }
   ]
 }

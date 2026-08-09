@@ -13,6 +13,12 @@
  * `payment` carries no such trigger — it is a normal mutable tenant table
  * (status legitimately transitions as webhook events land), proven here by
  * a plain in-place UPDATE succeeding.
+ *
+ * Also covers migration 0019_signature-record-insert-lock.sql (code review
+ * fix round 1, Finding 2): the `BEFORE INSERT` lock trigger that closes a
+ * READ COMMITTED race in the immutability check above — see the final
+ * describe block for what pglite's single-connection model can and cannot
+ * prove about it.
  */
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -403,5 +409,101 @@ describe("payment: normal mutable tenant table (no append-only/immutability trig
 
     const [row] = await withCompany(companyId, (tx) => tx.select({ status: payment.status, receiptUrl: payment.receiptUrl }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
     expect(row).toEqual({ status: "succeeded", receiptUrl: "https://example.test/r.pdf" });
+  });
+});
+
+/**
+ * Code review fix round 1, Finding 2: migration
+ * 0019_signature-record-insert-lock.sql closes a READ COMMITTED race the
+ * 0018 UPDATE-trigger's `EXISTS` check alone has against a concurrent,
+ * uncommitted `signature_record` INSERT (the FK's automatic `FOR KEY SHARE`
+ * lock does not conflict with an ordinary contract UPDATE's `FOR NO KEY
+ * UPDATE`) — see src/db/schema/contract.ts's "LOCK-ORDERING CONTRACT" and
+ * the migration's own comment for the full analysis.
+ *
+ * pglite is a SINGLE, non-concurrent connection — it cannot exercise the
+ * actual race (two genuinely concurrent transactions blocking on each
+ * other's lock). What IS provable here, and is proven below: the trigger
+ * exists and is wired to `signature_record` BEFORE INSERT; a normal,
+ * uncontended `signature_record` insert still acquires the lock and
+ * succeeds (the trigger doesn't break the happy path); and the pre-existing
+ * post-signature contract UPDATE rejection (proven in the describe block
+ * above) still holds with the new trigger installed alongside it.
+ */
+describe("signature_record BEFORE INSERT lock trigger (fix round 1, Finding 2)", () => {
+  it("the trigger is installed on signature_record", async () => {
+    const rows = await testDb.db.execute(
+      sql`select tgname from pg_trigger where tgname = 'signature_record_lock_contract' and tgrelid = 'signature_record'::regclass`,
+    );
+    expect(rows.rows).toEqual([{ tgname: "signature_record_lock_contract" }]);
+  });
+
+  it("an uncontended signature_record insert still acquires the parent-contract lock and succeeds", async () => {
+    const proposalId = await createProposalFixture("lock-trigger-token-1");
+    const contractId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(contract)
+          .values({ companyId, proposalId, selectedOptionTier: "good", contractPriceCents: 100_000, depositDueCents: 10_000 })
+          .returning({ id: contract.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+
+    const signatureId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(signatureRecord)
+          .values({ companyId, contractId, signerName: "Homer Owner", signerContact: "homer@example.com", signedAt: new Date(), verificationMode: "stub", documentHash: "deadbeef" })
+          .returning({ id: signatureRecord.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+    expect(signatureId).toBeTruthy();
+
+    // The lock trigger did not block/alter the insert's own visible effect.
+    const [row] = await withCompany(companyId, (tx) => tx.select({ signerName: signatureRecord.signerName }).from(signatureRecord).where(eq(signatureRecord.id, signatureId)), testDb.db);
+    expect(row).toEqual({ signerName: "Homer Owner" });
+  });
+
+  it("the post-signature contract UPDATE rejection still holds with the lock trigger installed", async () => {
+    const proposalId = await createProposalFixture("lock-trigger-token-2");
+    const contractId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(contract)
+          .values({ companyId, proposalId, selectedOptionTier: "good", contractPriceCents: 100_000, depositDueCents: 10_000 })
+          .returning({ id: contract.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx.insert(signatureRecord).values({
+          companyId,
+          contractId,
+          signerName: "Homer Owner",
+          signerContact: "homer@example.com",
+          signedAt: new Date(),
+          verificationMode: "stub",
+          documentHash: "deadbeef",
+        }),
+      testDb.db,
+    );
+
+    let thrown: unknown;
+    try {
+      await withCompany(companyId, (tx) => tx.update(contract).set({ documentUrl: "https://example.test/tampered.pdf" }).where(eq(contract.id, contractId)), testDb.db);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(errorChain(thrown)).toMatch(/immutable once signed/i);
   });
 });

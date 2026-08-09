@@ -355,3 +355,63 @@ describe("resolveShareToken: viewed event logging (recordView option)", () => {
     expect(rows).toHaveLength(0);
   });
 });
+
+/**
+ * Code review fix round 1, Finding 3: `recordView` also advances
+ * `proposal.status` `sent` -> `viewed` (nothing else in the app ever did
+ * this, so the office status chip was stuck on `sent` forever). Guarded
+ * `WHERE status = 'sent'`, so it fires exactly once and never regresses a
+ * LATER status back toward `viewed`.
+ */
+describe("resolveShareToken: recordView advances proposal.status sent -> viewed exactly once", () => {
+  it("the first view flips a sent proposal to viewed, and the returned document reflects it immediately", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+
+    const [before] = await withoutTenant((tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(before).toEqual({ status: "sent" });
+
+    const resolved = await resolveShareToken(shareToken, testDb.db, { recordView: true });
+    expect(resolved.state).toBe("active");
+    if (resolved.state !== "active") throw new Error("expected active");
+    expect(resolved.document.status).toBe("viewed"); // reflects the transition from THIS same call, no stale read
+
+    const [after] = await withoutTenant((tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(after).toEqual({ status: "viewed" });
+  });
+
+  it("a second same-day view (deduped event) leaves status at 'viewed' — the transition is idempotent, not repeated", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await resolveShareToken(shareToken, testDb.db, { recordView: true });
+
+    await resolveShareToken(shareToken, testDb.db, { recordView: true });
+
+    const [row] = await withoutTenant((tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(row).toEqual({ status: "viewed" });
+  });
+
+  it("does NOT regress option_selected back to viewed on a later view", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    // Simulate the homeowner having already selected an option (T047's
+    // selectOption sets this) before this particular view happens.
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "option_selected" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const resolved = await resolveShareToken(shareToken, testDb.db, { recordView: true });
+    expect(resolved.state).toBe("active");
+    if (resolved.state !== "active") throw new Error("expected active");
+    expect(resolved.document.status).toBe("option_selected"); // untouched by the sent->viewed guard
+
+    const [row] = await withoutTenant((tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(row).toEqual({ status: "option_selected" });
+  });
+
+  it("does NOT touch status for a signed (terminal) proposal even with recordView:true", async () => {
+    const { shareToken, proposalId } = await createSentProposal();
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, proposalId)), testDb.db);
+
+    const resolved = await resolveShareToken(shareToken, testDb.db, { recordView: true });
+    expect(resolved.state).toBe("signed");
+
+    const [row] = await withoutTenant((tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, proposalId)), testDb.db);
+    expect(row).toEqual({ status: "signed" });
+  });
+});
