@@ -518,7 +518,12 @@ export interface RunExportBuildResult {
  * async job in this codebase follows).
  */
 export async function runExportBuild(params: RunExportBuildParams): Promise<RunExportBuildResult> {
-  const { companyId, exportJobId, db, uploadFn = uploadObject, presignFn = presignDownload } = params;
+  const { companyId, exportJobId, db } = params;
+  // Default R2 calls carry the tenant id so the R2 boundary's own prefix
+  // assertion applies (polish audit C2); injected test fns keep their
+  // original narrower signatures.
+  const uploadFn = params.uploadFn ?? ((p: { key: string; body: Buffer; contentType: string }) => uploadObject({ ...p, companyId }));
+  const presignFn = params.presignFn ?? ((p: { key: string; expiresInSeconds?: number }) => presignDownload({ ...p, companyId }));
 
   const job = await withCompany(
     companyId,

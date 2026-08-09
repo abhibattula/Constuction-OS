@@ -70,7 +70,7 @@ describe("addPropertyPhoto / listPropertyPhotos", () => {
   });
 
   it("writes an audit row on attach", async () => {
-    const { id } = await addPropertyPhoto(session, { propertyId, storageKey: "photo/two.jpg" }, testDb.db);
+    const { id } = await addPropertyPhoto(session, { propertyId, storageKey: `${session.companyId}/photo/two.jpg` }, testDb.db);
     const audits = await withCompany(
       session.companyId,
       (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
@@ -79,9 +79,19 @@ describe("addPropertyPhoto / listPropertyPhotos", () => {
     expect(audits.some((a) => a.action === "created" && a.entityType === "property_photo")).toBe(true);
   });
 
+  it("rejects a storage key outside the calling tenant's own photo/ prefix (polish audit C2)", async () => {
+    await expect(
+      addPropertyPhoto(session, { propertyId, storageKey: "00000000-0000-4000-8000-00000000beef/photo/theirs.jpg" }, testDb.db),
+    ).rejects.toThrow(/does not belong/);
+    // Same tenant but a different purpose segment is refused too.
+    await expect(
+      addPropertyPhoto(session, { propertyId, storageKey: `${session.companyId}/import/sneaky.csv` }, testDb.db),
+    ).rejects.toThrow(/does not belong/);
+  });
+
   it("lists photos newest first", async () => {
-    const { id: firstId } = await addPropertyPhoto(session, { propertyId, storageKey: "photo/first.jpg" }, testDb.db);
-    const { id: secondId } = await addPropertyPhoto(session, { propertyId, storageKey: "photo/second.jpg" }, testDb.db);
+    const { id: firstId } = await addPropertyPhoto(session, { propertyId, storageKey: `${session.companyId}/photo/first.jpg` }, testDb.db);
+    const { id: secondId } = await addPropertyPhoto(session, { propertyId, storageKey: `${session.companyId}/photo/second.jpg` }, testDb.db);
     const photos = await listPropertyPhotos(session, propertyId, testDb.db);
     const firstIndex = photos.findIndex((p) => p.id === firstId);
     const secondIndex = photos.findIndex((p) => p.id === secondId);

@@ -56,7 +56,7 @@ describe("import -> apply -> export round trip", () => {
   it("an imported price book row is byte-faithfully present in the export bundle", async () => {
     const priceBookCsv = "Name,Kind,Unit,Unit Cost,Markup,SKU\nRound Trip Shingle Bundle,material,bundle,42.50,12.5,RT-SHINGLE-1\n";
 
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const fetchPriceBookCsv = async () => priceBookCsv;
     await runPriceBookMapping(session, batchId, testDb.db, fetchPriceBookCsv);
     await confirmPriceBookMapping(
@@ -105,7 +105,7 @@ describe("import -> apply -> export round trip", () => {
 
   it("an imported customer row (TCPA-safe: sms_consent_basis 'none') is byte-faithfully present in the export bundle", async () => {
     const customerCsv = "Name,Phone,Email\nRound Trip Customer,512-555-0177,roundtrip@example.test\n";
-    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const fetchCustomerCsv = async () => customerCsv;
     await runCustomerMapping(session, batchId, testDb.db, fetchCustomerCsv);
     await confirmCustomerMapping(session, batchId, { name: "Name", phone: "Phone", email: "Email" }, testDb.db);

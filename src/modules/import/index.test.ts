@@ -158,7 +158,7 @@ describe("createImportBatch", () => {
         session,
         {
           type: "price_book",
-          fileUrl: "k",
+          fileUrl: `${session.companyId}/import/file.csv`,
           contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         },
         testDb.db,
@@ -166,10 +166,23 @@ describe("createImportBatch", () => {
     ).rejects.toThrow(/only CSV import is supported/);
   });
 
+  it("rejects a storage key outside the calling tenant's own import/ prefix (polish audit C2)", async () => {
+    // A key lifted from ANOTHER tenant's export bundle (keys are published
+    // there verbatim) must never be accepted — runMapping would read it
+    // straight out of the shared bucket, outside RLS.
+    await expect(
+      createImportBatch(session, { type: "price_book", fileUrl: "00000000-0000-4000-8000-00000000beef/import/theirs.csv", contentType: "text/csv" }, testDb.db),
+    ).rejects.toMatchObject({ code: "forbidden" });
+    // Same-tenant key but a non-import purpose is refused too.
+    await expect(
+      createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/document/contract.pdf`, contentType: "text/csv" }, testDb.db),
+    ).rejects.toMatchObject({ code: "forbidden" });
+  });
+
   it("creates a batch in 'uploaded' status", async () => {
     const { batchId } = await createImportBatch(
       session,
-      { type: "price_book", fileUrl: "company/import/x.csv", contentType: "text/csv" },
+      { type: "price_book", fileUrl: `${session.companyId}/import/x.csv`, contentType: "text/csv" },
       testDb.db,
     );
     const row = await getImportBatch(session, batchId, testDb.db);
@@ -182,7 +195,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
   it("parses the CSV, proposes a heuristic mapping, and records row_count (fetchText injected)", async () => {
     const { batchId } = await createImportBatch(
       session,
-      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" },
       testDb.db,
     );
 
@@ -198,7 +211,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
   it("fails the batch with a readable message when the file can't be fetched (e.g. R2 not configured)", async () => {
     const { batchId } = await createImportBatch(
       session,
-      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" },
       testDb.db,
     );
     // Default fetchText (getObjectText) throws because R2 is not configured (zero env vars).
@@ -211,7 +224,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
   it("fails with an honest message for a zip/xlsx-shaped payload sneaking past the content-type check", async () => {
     const { batchId } = await createImportBatch(
       session,
-      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" },
       testDb.db,
     );
     const { runMapping } = await import("./index");
@@ -230,7 +243,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
     const { runMapping } = await import("./index");
     const { batchId } = await createImportBatch(
       session,
-      { type: "price_book", fileUrl: "k", contentType: "text/csv" },
+      { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" },
       testDb.db,
     );
     const csv = "Name,Kind,Unit,Unit Cost,SKU\nShingle Bundle,material,bundle,35.00,SH-1\n";
@@ -247,7 +260,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
 
   it("code review fix round 1, IMPORTANT 3: is a no-op (never overwrites) when the batch has already moved past 'uploaded' — simulates a late/duplicate Inngest delivery arriving after a human already confirmed the mapping", async () => {
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const originalCsv = "Name,Unit,Cost\nOriginal Row,ea,1\n";
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => originalCsv, db: testDb.db });
     await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
@@ -273,7 +286,7 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
   it("is also a no-op against an already-'applied' batch", async () => {
     const { runMapping } = await import("./index");
     const csv = "Name,Unit,Cost\nApplied Row,ea,1\n";
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
     await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);
     await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, async () => csv);
@@ -289,14 +302,14 @@ describe("runMapping (uploaded -> mapping | failed)", () => {
 describe("confirmMapping (mapping -> review)", () => {
   it("refuses when a required field is left unmapped", async () => {
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name\nShingle\n", db: testDb.db });
 
     await expect(confirmPriceBookMapping(session, batchId, { name: "Name" }, testDb.db)).rejects.toThrow(/Map every required field/);
   });
 
   it("refuses when the batch is not in 'mapping' status", async () => {
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     // Still "uploaded" — runMapping never ran.
     await expect(confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db)).rejects.toThrow(
       /must be in "mapping" status/,
@@ -305,7 +318,7 @@ describe("confirmMapping (mapping -> review)", () => {
 
   it("advances to 'review' with a valid mapping", async () => {
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runMapping({
       session,
       batchId,
@@ -323,7 +336,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
   /** Builds a batch through uploaded->mapping->review with `csv`'s Name/Unit/Cost (and, if present, Kind) columns mapped. Returns the batch id AND an equivalent fetchText, since `applyPriceBookImportBatch` re-fetches+re-parses the same file at apply time (src/modules/import/index.ts's docstring). */
   async function makeReviewBatch(csv: string, includeKind = false): Promise<{ batchId: string; fetchText: () => Promise<string> }> {
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const fetchText = async () => csv;
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText, db: testDb.db });
     const mapping: Record<string, string | null> = { name: "Name", unit: "Unit", unitCost: "Cost" };
@@ -334,7 +347,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
 
   it("refuses to apply a batch still in 'mapping' status (never applies unreviewed)", async () => {
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name,Unit,Cost\nA,ea,1\n", db: testDb.db });
 
     const { applyImportBatch, applyPriceBookImportRow } = await import("./index");
@@ -503,7 +516,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
   describe("markup parsing (code review fix round 1, IMPORTANT 6)", () => {
     it("a non-blank, unparseable markup still APPLIES the row (name/unit/cost were fine) but records an issue rather than silently discarding it", async () => {
       const { runMapping } = await import("./index");
-      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
       const csv = "Name,Unit,Cost,Markup\nMarkup Test Item,ea,10,not-a-percent\n";
       await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
       await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost", markup: "Markup" }, testDb.db);
@@ -533,7 +546,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
 
     it("a valid markup parses and applies with no issue", async () => {
       const { runMapping } = await import("./index");
-      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+      const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
       const csv = "Name,Unit,Cost,Markup\nGood Markup Item,ea,10,15\n";
       await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => csv, db: testDb.db });
       await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost", markup: "Markup" }, testDb.db);
@@ -584,7 +597,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
   it("code review fix round 1, IMPORTANT 2: a mid-chunk failure reports the TRUE (committed-only) applied count — earlier rows in the SAME chunk that were mutated in-memory before the throw must not be counted, since the whole chunk's transaction rolled back with them", async () => {
     const csv = "Name,Unit,Cost\nRow One,ea,1\nRow Two BOOM,ea,2\nRow Three,ea,3\n";
     const { runMapping } = await import("./index");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const fetchText = async () => csv;
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText, db: testDb.db });
     await confirmPriceBookMapping(session, batchId, { name: "Name", unit: "Unit", unitCost: "Cost" }, testDb.db);

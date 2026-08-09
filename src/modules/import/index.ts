@@ -26,6 +26,7 @@ import {
 import { getObjectText } from "@/integrations/r2";
 import type { Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
 import { captureError } from "@/lib/observability";
 import { AiUnavailableError, aiCall } from "@/modules/ai/client";
 import { recordDispositionInTx } from "@/modules/ai/events";
@@ -339,6 +340,20 @@ export async function createImportBatch(session: Session, params: CreateImportBa
     );
   }
 
+  // Polish audit C2: `fileUrl` is a CLIENT-SUPPLIED R2 key that runMapping
+  // will later dereference (`getObjectText`) and surface parsed content
+  // from — it MUST sit under this tenant's own `import/` prefix, or a key
+  // lifted from another tenant's export bundle becomes a cross-tenant read
+  // straight through the mapping preview, entirely outside RLS.
+  try {
+    assertOwnedStorageKey(session.companyId, params.fileUrl, ["import"]);
+  } catch (error) {
+    if (error instanceof StorageKeyError) {
+      throw new ImportDomainError("This file reference does not belong to your company.", "forbidden");
+    }
+    throw error;
+  }
+
   return withCompany(
     session.companyId,
     async (tx) => {
@@ -516,7 +531,11 @@ export interface RunMappingResult {
  * silent no-op that pretends to have succeeded.
  */
 export async function runMapping(params: RunMappingParams): Promise<RunMappingResult> {
-  const { session, batchId, targetFields, fetchText = getObjectText, db } = params;
+  // Default fetch is tenant-scoped at the R2 boundary too (polish audit C2)
+  // — the persisted key was validated at createImportBatch time, but the
+  // dereference itself re-asserts the prefix so a legacy/hand-edited row
+  // can never read outside this tenant.
+  const { session, batchId, targetFields, fetchText = (fileUrl: string) => getObjectText(fileUrl, params.session.companyId), db } = params;
 
   const batch = await withCompany(session.companyId, (tx) => requireImportBatch(tx, batchId), db);
   if (batch.status !== "uploaded") {
@@ -742,7 +761,8 @@ export interface ApplyImportBatchParams<TOptions> {
  * silently stuck in `review`.
  */
 export async function applyImportBatch<TOptions>(params: ApplyImportBatchParams<TOptions>): Promise<ApplyImportBatchResult> {
-  const { session, batchId, targetFields, applyRow, options, fetchText = getObjectText, db } = params;
+  // Same tenant-scoped default fetch as runMapping (polish audit C2).
+  const { session, batchId, targetFields, applyRow, options, fetchText = (fileUrl: string) => getObjectText(fileUrl, params.session.companyId), db } = params;
 
   if (session.role !== "owner_office") {
     throw new ImportDomainError("Only an owner/office user can apply an import.", "forbidden");

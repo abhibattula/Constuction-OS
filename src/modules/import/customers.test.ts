@@ -30,7 +30,7 @@ let testDb: TestDb;
 let session: Session;
 
 async function makeReviewCustomerBatch(csv: string, type: "customers" | "history" = "customers") {
-  const { batchId } = await createImportBatch(session, { type, fileUrl: "k", contentType: "text/csv" }, testDb.db);
+  const { batchId } = await createImportBatch(session, { type, fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
   const fetchText = async () => csv;
   await runCustomerMapping(session, batchId, testDb.db, fetchText);
   const finalMapping: Record<string, string | null> = {};
@@ -221,7 +221,7 @@ describe("applyCustomerImportRow (via applyCustomerImportBatch)", () => {
   });
 
   it("never applies a customer batch before it reaches 'review' (US4-AS1)", async () => {
-    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runCustomerMapping(session, batchId, testDb.db, async () => "Name\nA\n");
     await expect(applyCustomerImportBatch(session, batchId, {}, testDb.db, async () => "Name\nA\n")).rejects.toThrow(
       /must be in "review" status/,

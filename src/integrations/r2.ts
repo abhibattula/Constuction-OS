@@ -6,6 +6,23 @@ import "server-only";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { env, hasIntegration } from "@/lib/env";
+import { StorageKeyError } from "@/lib/storage-keys";
+
+/**
+ * Tenant boundary at the R2 edge (polish audit C2): every object
+ * read/write/presign below requires the calling tenant's `companyId` and
+ * refuses any key outside that tenant's own prefix. The shared bucket has
+ * no RLS — the key prefix IS the isolation — so this belt-and-suspenders
+ * check means a future call site that forgets the domain-layer
+ * `assertOwnedStorageKey` still cannot dereference another tenant's
+ * objects. (Purpose-segment validation stays at the domain layer, which
+ * knows which purpose it expects; this edge check is prefix-only.)
+ */
+function assertKeyWithinTenantPrefix(companyId: string, key: string): void {
+  if (!companyId || !key.startsWith(`${companyId}/`)) {
+    throw new StorageKeyError(`r2: key does not belong to company ${companyId}`);
+  }
+}
 
 /** Presigned upload URLs expire in 15 minutes by default — long enough for a slow mobile upload, short enough to not linger as a live credential. */
 const DEFAULT_EXPIRES_IN_SECONDS = 15 * 60;
@@ -69,7 +86,9 @@ export async function presignUpload(params: PresignUploadParams): Promise<string
  * inside a job/domain-error path that turns a thrown error into a `failed`
  * status, same discipline `presignUpload` follows.
  */
-export async function getObjectText(key: string): Promise<string> {
+export async function getObjectText(key: string, companyId: string): Promise<string> {
+  // Polish audit C2: the key must sit under the calling tenant's own prefix.
+  assertKeyWithinTenantPrefix(companyId, key);
   const client = buildClient();
   const response = await client.send(new GetObjectCommand({ Bucket: env.R2_BUCKET_NAME, Key: key }));
   if (!response.Body) {
@@ -82,6 +101,8 @@ export interface UploadObjectParams {
   key: string;
   body: Buffer | Uint8Array;
   contentType: string;
+  /** The owning tenant — the key must sit under `${companyId}/` (polish audit C2). */
+  companyId: string;
 }
 
 /**
@@ -91,6 +112,7 @@ export interface UploadObjectParams {
  * with no browser leg involved.
  */
 export async function uploadObject(params: UploadObjectParams): Promise<void> {
+  assertKeyWithinTenantPrefix(params.companyId, params.key);
   const client = buildClient();
   await client.send(
     new PutObjectCommand({
@@ -105,6 +127,8 @@ export async function uploadObject(params: UploadObjectParams): Promise<void> {
 export interface PresignDownloadParams {
   key: string;
   expiresInSeconds?: number;
+  /** The owning tenant — the key must sit under `${companyId}/` (polish audit C2). */
+  companyId: string;
 }
 
 /**
@@ -112,6 +136,7 @@ export interface PresignDownloadParams {
  * defaults to a 7-day expiry (see `DEFAULT_DOWNLOAD_EXPIRES_IN_SECONDS`).
  */
 export async function presignDownload(params: PresignDownloadParams): Promise<string> {
+  assertKeyWithinTenantPrefix(params.companyId, params.key);
   const client = buildClient();
   const command = new GetObjectCommand({ Bucket: env.R2_BUCKET_NAME, Key: params.key });
   return getSignedUrl(client, command, {

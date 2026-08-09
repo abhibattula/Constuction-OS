@@ -6,6 +6,7 @@ import { z } from "zod";
 import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES } from "@/db/schema/company";
 import { AuthError, requireRole } from "@/lib/auth";
 import { env } from "@/lib/env";
+import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
 import { updateCompanySettings } from "@/modules/company";
 
 const PATH = "/settings/company";
@@ -113,6 +114,18 @@ const setLogoSchema = z.object({ storageKey: z.string().trim().min(1) });
 export async function setLogoAction(storageKey: string): Promise<void> {
   const session = await requireOwnerOrRedirect();
   const parsed = setLogoSchema.parse({ storageKey });
+
+  // Polish audit C2: the storage key is CLIENT-SUPPLIED — reject anything
+  // outside this tenant's own `logo/` prefix before it becomes a company
+  // logo_url rendered on the share page and print view.
+  try {
+    assertOwnedStorageKey(session.companyId, parsed.storageKey, ["logo"]);
+  } catch (error) {
+    if (error instanceof StorageKeyError) {
+      redirect(`${PATH}?error=${encodeURIComponent("That uploaded file does not belong to your company.")}`);
+    }
+    throw error;
+  }
 
   const logoUrl = env.R2_PUBLIC_URL ? `${env.R2_PUBLIC_URL}/${parsed.storageKey}` : parsed.storageKey;
 

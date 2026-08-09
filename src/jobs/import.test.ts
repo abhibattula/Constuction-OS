@@ -46,7 +46,7 @@ afterAll(async () => {
 
 describe("runImportMapping", () => {
   it("resolves 'skipped-not-found' for a nonexistent requester", async () => {
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const result = await runImportMapping(
       { companyId: session.companyId, batchId, requestedBy: { userId: "00000000-0000-0000-0000-000000000000", role: "owner_office" } },
       testDb.db,
@@ -63,7 +63,7 @@ describe("runImportMapping", () => {
   });
 
   it("dispatches a 'customers' batch to the customer field set (proof: mapping proposes customer-shaped fields, not price-book fields)", async () => {
-    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "customers", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     // runImportMapping's default fetchText hits real R2 (unconfigured) and
     // fails the batch — but the failure message + a re-derived session
     // prove the dispatch/identity-reconstruction path ran correctly before
@@ -82,7 +82,7 @@ describe("runImportMapping", () => {
 
 describe("requestAndEnqueueImportMapping", () => {
   it("marks the batch 'failed' (never silently stuck) when inngest.send throws", async () => {
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const sendSpy = vi.spyOn(inngest, "send").mockRejectedValueOnce(new Error("network blip"));
 
     await expect(requestAndEnqueueImportMapping(session, batchId, testDb.db)).resolves.toBeUndefined();
@@ -95,7 +95,7 @@ describe("requestAndEnqueueImportMapping", () => {
   });
 
   it("leaves the batch 'uploaded' and calls inngest.send when the send succeeds", async () => {
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     const sendSpy = vi.spyOn(inngest, "send").mockResolvedValueOnce({ ids: ["evt_1"] });
 
     await requestAndEnqueueImportMapping(session, batchId, testDb.db);
@@ -114,7 +114,7 @@ describe("requestAndEnqueueImportMapping", () => {
 describe("import_batch mapping JSON round-trips through the DB as ImportMappingRecord", () => {
   it("stores the expected shape after a successful mapping run", async () => {
     const { runMapping, PRICE_BOOK_IMPORT_FIELDS } = await import("@/modules/import");
-    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: "k", contentType: "text/csv" }, testDb.db);
+    const { batchId } = await createImportBatch(session, { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" }, testDb.db);
     await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText: async () => "Name,Unit,Cost\nA,ea,1\n", db: testDb.db });
     const row = await withCompany(session.companyId, (tx) => tx.select().from(importBatch).where(eq(importBatch.id, batchId)), testDb.db);
     const mapping = row[0]!.mapping as ImportMappingRecord;

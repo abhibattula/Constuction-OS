@@ -8,6 +8,7 @@ import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import { propertyPhoto } from "@/db/schema/property-photo";
 import type { Session } from "@/lib/auth";
+import { assertOwnedStorageKey } from "@/lib/storage-keys";
 import { writeAudit } from "@/modules/audit";
 
 /**
@@ -32,6 +33,12 @@ export async function addPropertyPhoto(
   params: AddPropertyPhotoParams,
   db?: Database,
 ): Promise<PropertyPhotoResult> {
+  // Polish audit C2: the storage key is CLIENT-SUPPLIED — reject anything
+  // outside this tenant's own `photo/` prefix before persisting it (the
+  // shared R2 bucket has no RLS; the key prefix IS the tenant boundary).
+  // Throws StorageKeyError, surfaced by the action's generic error path.
+  assertOwnedStorageKey(session.companyId, params.storageKey, ["photo"]);
+
   return withCompany(
     session.companyId,
     async (tx) => {

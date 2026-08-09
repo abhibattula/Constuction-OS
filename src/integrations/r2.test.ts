@@ -135,14 +135,20 @@ function configureR2(): void {
 
 describe("getObjectText", () => {
   it("throws when R2 is not configured (zero env vars)", async () => {
-    await expect(getObjectText("company-1/import/batch.csv")).rejects.toThrow(/R2 is not configured/);
+    await expect(getObjectText("company-1/import/batch.csv", "company-1")).rejects.toThrow(/R2 is not configured/);
+  });
+
+  it("refuses a key outside the calling tenant's prefix BEFORE touching R2 (polish audit C2)", async () => {
+    configureR2();
+    await expect(getObjectText("company-OTHER/import/batch.csv", "company-1")).rejects.toThrow(/does not belong/);
+    expect(s3Send).not.toHaveBeenCalled();
   });
 
   it("reads the object body back as UTF-8 text via GetObjectCommand", async () => {
     configureR2();
     s3Send.mockResolvedValueOnce({ Body: { transformToString: vi.fn().mockResolvedValue("name,cost\nShingle,12.50\n") } });
 
-    const text = await getObjectText("company-1/import/batch.csv");
+    const text = await getObjectText("company-1/import/batch.csv", "company-1");
 
     expect(getObjectCtor).toHaveBeenCalledWith({ Bucket: "my-bucket", Key: "company-1/import/batch.csv" });
     expect(text).toBe("name,cost\nShingle,12.50\n");
@@ -151,22 +157,30 @@ describe("getObjectText", () => {
   it("throws a clear error when the object has no body", async () => {
     configureR2();
     s3Send.mockResolvedValueOnce({ Body: undefined });
-    await expect(getObjectText("missing-key")).rejects.toThrow(/no body/);
+    await expect(getObjectText("company-1/import/missing.csv", "company-1")).rejects.toThrow(/no body/);
   });
 });
 
 describe("uploadObject", () => {
   it("throws when R2 is not configured (zero env vars)", async () => {
-    await expect(uploadObject({ key: "k", body: Buffer.from("x"), contentType: "application/zip" })).rejects.toThrow(
+    await expect(uploadObject({ key: "company-1/export/x.zip", body: Buffer.from("x"), contentType: "application/zip", companyId: "company-1" })).rejects.toThrow(
       /R2 is not configured/,
     );
+  });
+
+  it("refuses a key outside the calling tenant's prefix (polish audit C2)", async () => {
+    configureR2();
+    await expect(
+      uploadObject({ key: "company-OTHER/export/x.zip", body: Buffer.from("x"), contentType: "application/zip", companyId: "company-1" }),
+    ).rejects.toThrow(/does not belong/);
+    expect(s3Send).not.toHaveBeenCalled();
   });
 
   it("PUTs the buffer directly (no presigning) via PutObjectCommand", async () => {
     configureR2();
     s3Send.mockResolvedValueOnce({});
 
-    await uploadObject({ key: "company-1/export/bundle.zip", body: Buffer.from("zip-bytes"), contentType: "application/zip" });
+    await uploadObject({ key: "company-1/export/bundle.zip", body: Buffer.from("zip-bytes"), contentType: "application/zip", companyId: "company-1" });
 
     expect(putObjectCtor).toHaveBeenCalledWith({
       Bucket: "my-bucket",
@@ -180,12 +194,18 @@ describe("uploadObject", () => {
 
 describe("presignDownload", () => {
   it("throws when R2 is not configured (zero env vars)", async () => {
-    await expect(presignDownload({ key: "k" })).rejects.toThrow(/R2 is not configured/);
+    await expect(presignDownload({ key: "company-1/export/bundle.zip", companyId: "company-1" })).rejects.toThrow(/R2 is not configured/);
+  });
+
+  it("refuses a key outside the calling tenant's prefix (polish audit C2)", async () => {
+    configureR2();
+    await expect(presignDownload({ key: "company-OTHER/export/bundle.zip", companyId: "company-1" })).rejects.toThrow(/does not belong/);
+    expect(getSignedUrl).not.toHaveBeenCalled();
   });
 
   it("defaults the expiry to 7 days", async () => {
     configureR2();
-    const url = await presignDownload({ key: "company-1/export/bundle.zip" });
+    const url = await presignDownload({ key: "company-1/export/bundle.zip", companyId: "company-1" });
     expect(url).toBe("https://presigned.example/upload");
     expect(getObjectCtor).toHaveBeenCalledWith({ Bucket: "my-bucket", Key: "company-1/export/bundle.zip" });
     expect(getSignedUrl).toHaveBeenCalledWith(expect.anything(), expect.anything(), { expiresIn: 7 * 24 * 60 * 60 });
@@ -193,7 +213,7 @@ describe("presignDownload", () => {
 
   it("honors a custom expiresInSeconds", async () => {
     configureR2();
-    await presignDownload({ key: "k", expiresInSeconds: 120 });
+    await presignDownload({ key: "company-1/export/bundle.zip", expiresInSeconds: 120, companyId: "company-1" });
     expect(getSignedUrl).toHaveBeenCalledWith(expect.anything(), expect.anything(), { expiresIn: 120 });
   });
 });
