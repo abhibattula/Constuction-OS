@@ -46,6 +46,21 @@ describe("webhook_events immutability (M9)", () => {
     expect(row?.enqueuedAt).not.toBeNull();
   });
 
+  it("allows the reserved write-once processed_at (finding 11), then refuses revising it", async () => {
+    await withoutTenant((tx) => tx.update(webhookEvent).set({ processedAt: new Date("2026-01-01T00:00:00Z") }).where(eq(webhookEvent.id, eventId)), testDb.db);
+    const [row] = await withoutTenant((tx) => tx.select({ processedAt: webhookEvent.processedAt }).from(webhookEvent).where(eq(webhookEvent.id, eventId)), testDb.db);
+    expect(row?.processedAt).not.toBeNull();
+
+    let thrown: unknown;
+    try {
+      await withoutTenant((tx) => tx.update(webhookEvent).set({ processedAt: new Date("2026-02-02T00:00:00Z") }).where(eq(webhookEvent.id, eventId)), testDb.db);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(errorChain(thrown)).toMatch(/write-once/i);
+  });
+
   it("rejects mutating the payload even as the privileged connection role", async () => {
     let thrown: unknown;
     try {

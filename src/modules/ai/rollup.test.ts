@@ -19,6 +19,7 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import {
   AI_ACCEPTANCE_GATE,
+  AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES,
   AiRollupDomainError,
   computeAcceptanceMetricsInTx,
   getAiAcceptanceDashboard,
@@ -212,9 +213,21 @@ describe("setAiDraftingDefaultOn — the SC-002 gate, enforced in the domain lay
     expect(row?.flag).toBe(false);
   });
 
+  it("refuses to enable on a 100%-accepted but UNDER-SAMPLED rollup (fix round 1, review finding 14: one accepted line must not clear a population claim)", async () => {
+    const fixture = await makeCompanyFixture("under-sample");
+    await seedDraftRun(fixture, ["accepted"]); // rate 1.0, sample 1
+    await runDispositionRollup(testDb.db);
+    await expect(setAiDraftingDefaultOn(fixture.session, true, testDb.db)).rejects.toMatchObject({ code: "gate_not_met" });
+    await expect(setAiDraftingDefaultOn(fixture.session, true, testDb.db)).rejects.toThrow(/at least 20 reviewed lines/);
+  });
+
   it("enables at/above the gate, audits with gate evidence, and always allows disabling", async () => {
     const fixture = await makeCompanyFixture("at-gate");
-    await seedDraftRun(fixture, ["accepted", "accepted", "accepted", "accepted", "edited"]); // exactly 80%
+    // Exactly 80% on exactly the minimum sample: 16 accepted / 4 edited.
+    await seedDraftRun(fixture, [
+      ...Array.from({ length: 16 }, () => "accepted" as const),
+      ...Array.from({ length: 4 }, () => "edited" as const),
+    ]);
     await runDispositionRollup(testDb.db);
 
     await setAiDraftingDefaultOn(fixture.session, true, testDb.db);
@@ -246,10 +259,43 @@ describe("setAiDraftingDefaultOn — the SC-002 gate, enforced in the domain lay
   });
 });
 
+describe("ai_acceptance_rollup is append-only (fix round 1, review finding 14 / migration 0036)", () => {
+  it("rejects UPDATE and DELETE at both the GRANT layer (app_user) and the trigger layer (owner role)", async () => {
+    const fixture = await makeCompanyFixture("append-only");
+    await seedDraftRun(fixture, ["accepted"]);
+    await runDispositionRollup(testDb.db);
+
+    const { sql } = await import("drizzle-orm");
+    const errorChain = (error: unknown): string => {
+      const parts: string[] = [];
+      let current: unknown = error;
+      while (current instanceof Error) {
+        parts.push(current.message);
+        current = current.cause;
+      }
+      return parts.join(" | ");
+    };
+    const expectRejection = async (run: () => Promise<unknown>, pattern: RegExp) => {
+      let thrown: unknown;
+      try {
+        await run();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBeInstanceOf(Error);
+      expect(errorChain(thrown)).toMatch(pattern);
+    };
+    await expectRejection(() => withCompany(fixture.companyId, (tx) => tx.execute(sql`update ai_acceptance_rollup set metrics = '{}'::jsonb`), testDb.db), /permission denied/i);
+    await expectRejection(() => withCompany(fixture.companyId, (tx) => tx.execute(sql`delete from ai_acceptance_rollup`), testDb.db), /permission denied/i);
+    await expectRejection(() => withoutTenant((tx) => tx.execute(sql`update ai_acceptance_rollup set metrics = '{}'::jsonb`), testDb.db), /append-only/i);
+    await expectRejection(() => withoutTenant((tx) => tx.execute(sql`delete from ai_acceptance_rollup`), testDb.db), /append-only/i);
+  });
+});
+
 describe("getAiAcceptanceDashboard / isGateMet", () => {
   it("reports latest + history newest-first and evaluates the gate", async () => {
     const fixture = await makeCompanyFixture("dashboard");
-    await seedDraftRun(fixture, ["accepted", "accepted", "accepted", "accepted", "accepted"]);
+    await seedDraftRun(fixture, Array.from({ length: AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES }, () => "accepted" as const));
     await runDispositionRollup(testDb.db);
 
     const dashboard = await getAiAcceptanceDashboard(fixture.session, testDb.db);
@@ -259,10 +305,12 @@ describe("getAiAcceptanceDashboard / isGateMet", () => {
     expect(dashboard.history.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("isGateMet is false for null metrics, null rate, and sub-gate rates", () => {
+  it("isGateMet is false for null metrics, null rate, sub-gate rates, and under-sampled rollups", () => {
+    const sample = AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES;
     expect(isGateMet(null)).toBe(false);
-    expect(isGateMet({ acceptanceRate: null } as AiAcceptanceMetrics)).toBe(false);
-    expect(isGateMet({ acceptanceRate: AI_ACCEPTANCE_GATE - 0.01 } as AiAcceptanceMetrics)).toBe(false);
-    expect(isGateMet({ acceptanceRate: AI_ACCEPTANCE_GATE } as AiAcceptanceMetrics)).toBe(true);
+    expect(isGateMet({ acceptanceRate: null, dispositionedLines: 0 } as AiAcceptanceMetrics)).toBe(false);
+    expect(isGateMet({ acceptanceRate: AI_ACCEPTANCE_GATE - 0.01, dispositionedLines: sample } as AiAcceptanceMetrics)).toBe(false);
+    expect(isGateMet({ acceptanceRate: 1, dispositionedLines: sample - 1 } as AiAcceptanceMetrics)).toBe(false); // finding 14
+    expect(isGateMet({ acceptanceRate: AI_ACCEPTANCE_GATE, dispositionedLines: sample } as AiAcceptanceMetrics)).toBe(true);
   });
 });

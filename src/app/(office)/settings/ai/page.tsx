@@ -1,6 +1,6 @@
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { AI_ACCEPTANCE_GATE, getAiAcceptanceDashboard, type AiAcceptanceRollupRow } from "@/modules/ai/rollup";
+import { AI_ACCEPTANCE_GATE, AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES, getAiAcceptanceDashboard, type AiAcceptanceRollupRow } from "@/modules/ai/rollup";
 import { setAiDraftingDefaultOnAction } from "./actions";
 
 interface AiSettingsPageProps {
@@ -72,7 +72,9 @@ export default async function AiSettingsPage({ searchParams }: AiSettingsPagePro
               <dd className="font-medium">{formatRate(latestMetrics?.acceptanceRate ?? null)}</dd>
             </div>
             <div>
-              <dt className="text-foreground/60">Gate (≥ {AI_ACCEPTANCE_GATE * 100}%)</dt>
+              <dt className="text-foreground/60">
+                Gate (≥ {AI_ACCEPTANCE_GATE * 100}%, min {AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES} reviewed lines)
+              </dt>
               <dd className="font-medium">{dashboard.gateMet ? "Met" : "Not met"}</dd>
             </div>
             <div>

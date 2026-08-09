@@ -253,6 +253,13 @@
       "when": 1786268007583,
       "tag": "0035_ai-acceptance-rollup",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1786268008583,
+      "tag": "0036_governance-guard-refinements",
+      "breakpoints": true
     }
   ]
 }

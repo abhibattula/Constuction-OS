@@ -49,6 +49,18 @@ import { writeAudit } from "@/modules/audit";
 /** SC-002: >=80% of drafted lines survive human review unedited. */
 export const AI_ACCEPTANCE_GATE = 0.8;
 
+/**
+ * Minimum dispositioned lines before the gate can be met (fix round 1,
+ * review finding 14): SC-002 is a population claim, and without a floor a
+ * single accepted line reported acceptanceRate = 1 and cleared it. Twenty
+ * dispositioned lines is roughly two fully-reviewed drafted estimates
+ * (~10 lines each — evals/golden's scenarios run 5-9 lines, real roofs
+ * trend higher), and it is the smallest sample where one mis-scored line
+ * moves the rate by <=5 percentage points, i.e. a single line can no
+ * longer flip an 80% verdict on its own.
+ */
+export const AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES = 20;
+
 /** Trailing window each rollup aggregates. */
 export const ROLLUP_WINDOW_DAYS = 90;
 
@@ -241,9 +253,14 @@ export async function getAiAcceptanceDashboard(session: Session, db?: Database):
   );
 }
 
-/** True when metrics exist, at least one line was dispositioned, and the acceptance rate meets AI_ACCEPTANCE_GATE. */
+/** True when metrics exist, the sample clears `AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES`, and the acceptance rate meets AI_ACCEPTANCE_GATE. */
 export function isGateMet(metrics: AiAcceptanceMetrics | null): boolean {
-  return metrics !== null && metrics.acceptanceRate !== null && metrics.acceptanceRate >= AI_ACCEPTANCE_GATE;
+  return (
+    metrics !== null &&
+    metrics.acceptanceRate !== null &&
+    metrics.dispositionedLines >= AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES &&
+    metrics.acceptanceRate >= AI_ACCEPTANCE_GATE
+  );
 }
 
 /**
@@ -270,10 +287,13 @@ export async function setAiDraftingDefaultOn(session: Session, enabled: boolean,
 
       if (enabled && !isGateMet(latestMetrics)) {
         const rate = latestMetrics?.acceptanceRate;
+        const sample = latestMetrics?.dispositionedLines ?? 0;
         throw new AiRollupDomainError(
           rate == null
             ? "AI drafting can't be default-on yet — there is no reviewed drafting history to evaluate the 80% acceptance gate (SC-002) against."
-            : `AI drafting can't be default-on yet — the current acceptance rate is ${(rate * 100).toFixed(1)}%, below the 80% gate (SC-002).`,
+            : sample < AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES
+              ? `AI drafting can't be default-on yet — only ${sample} drafted line(s) have been reviewed; the 80% gate (SC-002) needs at least ${AI_ACCEPTANCE_MIN_DISPOSITIONED_LINES} reviewed lines before it is a meaningful population claim.`
+              : `AI drafting can't be default-on yet — the current acceptance rate is ${(rate * 100).toFixed(1)}%, below the 80% gate (SC-002).`,
           "gate_not_met",
         );
       }
