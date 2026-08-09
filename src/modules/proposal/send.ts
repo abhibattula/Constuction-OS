@@ -10,6 +10,7 @@ import { company } from "@/db/schema/company";
 import { proposal, proposalEvent } from "@/db/schema/proposal";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
+import { autoAdvanceLeadStage } from "@/modules/crm/leads";
 import { notify } from "@/modules/notifications";
 import { trackFunnelEvent } from "@/lib/observability";
 import { ProposalDomainError, requireProposalWithEstimate } from "./index";
@@ -95,6 +96,15 @@ export async function approveAndSend(session: Session, proposalId: string, db?: 
         previousValue: { status: proposalRow.status },
         newValue: { status: "sent", approvedBy: session.userId, expiresAt },
       });
+
+      // US3 auto-advance (data-model.md: "auto-advances where the system
+      // knows: proposal send, signature, deposit -> won") — forward-only,
+      // never touches a terminal (won/lost) lead. `leadId` can be null for a
+      // proposal not linked to a lead (defensive; the normal create path
+      // always copies it — see src/modules/proposal/index.ts).
+      if (proposalRow.leadId) {
+        await autoAdvanceLeadStage(tx, session.companyId, proposalRow.leadId, "proposal_sent");
+      }
 
       trackFunnelEvent("sc001_address_to_proposal", "finish", { proposalId, estimateId: estRow.id }, session.userId);
 

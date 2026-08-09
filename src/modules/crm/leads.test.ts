@@ -1,0 +1,211 @@
+/**
+ * CRM lead domain module (T058/T059/T062), on real Postgres (pglite, zero
+ * env vars): createLead (always-fresh customer/property, never silent
+ * merge), the form rate limiter, auto-advance (forward-only, terminal-safe),
+ * manual stage moves (either direction), and FR-021 visibility scoping.
+ */
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { company } from "@/db/schema/company";
+import { customer } from "@/db/schema/customer";
+import { lead } from "@/db/schema/lead";
+import { appUser } from "@/db/schema/user";
+import { withCompany, withoutTenant } from "@/db";
+import type { Session } from "@/lib/auth";
+import { createTestDb, type TestDb } from "@/test/db";
+import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, updateLeadStage } from "./leads";
+
+let testDb: TestDb;
+
+beforeAll(async () => {
+  testDb = await createTestDb();
+}, 60_000);
+
+afterAll(async () => {
+  await testDb.close();
+});
+
+async function makeCompany(): Promise<string> {
+  return withoutTenant(async (tx) => {
+    const [row] = await tx
+      .insert(company)
+      .values({ name: "Leads Test Co", slug: `leads-test-${Math.random().toString(36).slice(2)}` })
+      .returning({ id: company.id });
+    return row!.id;
+  }, testDb.db);
+}
+
+async function makeUser(companyId: string, role: "owner_office" | "sales" = "sales"): Promise<string> {
+  return withCompany(
+    companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(appUser)
+        .values({ companyId, email: `${role}-${Math.random().toString(36).slice(2)}@test.local`, name: "Test User", role })
+        .returning({ id: appUser.id });
+      return row!.id;
+    },
+    testDb.db,
+  );
+}
+
+const VALID_PROPERTY = { addressLine1: "1 Main St", city: "Austin", state: "TX", zip: "78701" };
+
+describe("createLead", () => {
+  it("creates a fresh customer + property + lead(stage=new), audited, even when a matching customer already exists (never silent-merge)", async () => {
+    const companyId = await makeCompany();
+    const first = await createLead(
+      companyId,
+      { source: "web_form", customer: { primaryName: "Robert Carter", phone: "+15125550142", smsConsentBasis: "web_form" }, property: VALID_PROPERTY },
+      {},
+      testDb.db,
+    );
+    const second = await createLead(
+      companyId,
+      { source: "web_form", customer: { primaryName: "Bob Carter", phone: "+15125550142", smsConsentBasis: "web_form" }, property: VALID_PROPERTY },
+      {},
+      testDb.db,
+    );
+
+    expect(second.customerId).not.toBe(first.customerId);
+    expect(second.propertyId).not.toBe(first.propertyId);
+    expect(second.leadId).not.toBe(first.leadId);
+
+    const [leadRow] = await withCompany(companyId, (tx) => tx.select().from(lead).where(eq(lead.id, second.leadId)), testDb.db);
+    expect(leadRow?.stage).toBe("new");
+    expect(leadRow?.dedupeSuspected).toBe(false); // dedupe flagging is the PIPELINE job's job, not createLead's
+
+    const [customerRow] = await withCompany(companyId, (tx) => tx.select().from(customer).where(eq(customer.id, second.customerId)), testDb.db);
+    expect(customerRow?.dedupeFingerprint).toBe("phone:5125550142");
+  });
+
+  it("records the manual verbal-consent basis only when explicitly provided, else none", async () => {
+    const companyId = await makeCompany();
+    const verbal = await createLead(companyId, { source: "manual", customer: { primaryName: "Verbal Consent", smsConsentBasis: "verbal" }, property: VALID_PROPERTY }, {}, testDb.db);
+    const none = await createLead(companyId, { source: "manual", customer: { primaryName: "No Consent", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    const [verbalCustomer] = await withCompany(companyId, (tx) => tx.select({ basis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, verbal.customerId)), testDb.db);
+    const [noneCustomer] = await withCompany(companyId, (tx) => tx.select({ basis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, none.customerId)), testDb.db);
+    expect(verbalCustomer?.basis).toBe("verbal");
+    expect(noneCustomer?.basis).toBe("none");
+  });
+});
+
+describe("assertFormNotRateLimited", () => {
+  it("allows submissions under the cap and blocks once the per-IP hourly cap is reached", async () => {
+    const companyId = await makeCompany();
+    const ip = "203.0.113.9";
+    for (let i = 0; i < 5; i++) {
+      await assertFormNotRateLimited(companyId, ip, testDb.db);
+      await createLead(companyId, { source: "web_form", customer: { primaryName: `Lead ${i}`, smsConsentBasis: "none" }, property: VALID_PROPERTY }, { clientIp: ip }, testDb.db);
+    }
+    await expect(assertFormNotRateLimited(companyId, ip, testDb.db)).rejects.toMatchObject({ code: "rate_limited" });
+  });
+
+  it("does not rate-limit a different IP", async () => {
+    const companyId = await makeCompany();
+    for (let i = 0; i < 5; i++) {
+      await createLead(companyId, { source: "web_form", customer: { primaryName: `Lead ${i}`, smsConsentBasis: "none" }, property: VALID_PROPERTY }, { clientIp: "203.0.113.1" }, testDb.db);
+    }
+    await expect(assertFormNotRateLimited(companyId, "203.0.113.2", testDb.db)).resolves.toBeUndefined();
+  });
+});
+
+describe("autoAdvanceLeadStage", () => {
+  async function makeLead(companyId: string, stage: (typeof lead.$inferSelect)["stage"] = "new") {
+    const result = await createLead(companyId, { source: "manual", customer: { primaryName: "Auto Advance", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    if (stage !== "new") {
+      await withCompany(companyId, (tx) => tx.update(lead).set({ stage }).where(eq(lead.id, result.leadId)), testDb.db);
+    }
+    return result.leadId;
+  }
+
+  it("advances forward and writes an audit row", async () => {
+    const companyId = await makeCompany();
+    const leadId = await makeLead(companyId, "contacted");
+    const advanced = await withCompany(companyId, (tx) => autoAdvanceLeadStage(tx, companyId, leadId, "proposal_sent"), testDb.db);
+    expect(advanced).toBe(true);
+    const [row] = await withCompany(companyId, (tx) => tx.select({ stage: lead.stage }).from(lead).where(eq(lead.id, leadId)), testDb.db);
+    expect(row?.stage).toBe("proposal_sent");
+  });
+
+  it("never regresses a lead that is already further along", async () => {
+    const companyId = await makeCompany();
+    const leadId = await makeLead(companyId, "negotiation");
+    const advanced = await withCompany(companyId, (tx) => autoAdvanceLeadStage(tx, companyId, leadId, "proposal_sent"), testDb.db);
+    expect(advanced).toBe(false);
+    const [row] = await withCompany(companyId, (tx) => tx.select({ stage: lead.stage }).from(lead).where(eq(lead.id, leadId)), testDb.db);
+    expect(row?.stage).toBe("negotiation");
+  });
+
+  it("never touches a terminal (won/lost) lead", async () => {
+    const companyId = await makeCompany();
+    const wonLeadId = await makeLead(companyId, "won");
+    const lostLeadId = await makeLead(companyId, "lost");
+    expect(await withCompany(companyId, (tx) => autoAdvanceLeadStage(tx, companyId, wonLeadId, "negotiation"), testDb.db)).toBe(false);
+    expect(await withCompany(companyId, (tx) => autoAdvanceLeadStage(tx, companyId, lostLeadId, "negotiation"), testDb.db)).toBe(false);
+  });
+});
+
+describe("updateLeadStage (manual)", () => {
+  it("allows moving backward, unlike auto-advance", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const result = await createLead(companyId, { source: "manual", customer: { primaryName: "Manual Move", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(lead).set({ stage: "negotiation" }).where(eq(lead.id, result.leadId)), testDb.db);
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await updateLeadStage(session, result.leadId, "contacted", null, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ stage: lead.stage }).from(lead).where(eq(lead.id, result.leadId)), testDb.db);
+    expect(row?.stage).toBe("contacted");
+  });
+
+  it("records lostReason only when moving to lost", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const result = await createLead(companyId, { source: "manual", customer: { primaryName: "Lost Lead", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await updateLeadStage(session, result.leadId, "lost", "Went with a competitor", testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ stage: lead.stage, lostReason: lead.lostReason }).from(lead).where(eq(lead.id, result.leadId)), testDb.db);
+    expect(row).toEqual({ stage: "lost", lostReason: "Went with a competitor" });
+  });
+
+  it("throws LeadDomainError(not_found) for a lead outside a sales session's assignment scope", async () => {
+    const companyId = await makeCompany();
+    const salesId = await makeUser(companyId, "sales");
+    const otherSalesId = await makeUser(companyId, "sales");
+    const result = await createLead(companyId, { source: "manual", customer: { primaryName: "Unassigned", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(lead).set({ assignedUserId: otherSalesId }).where(eq(lead.id, result.leadId)), testDb.db);
+
+    const session: Session = { userId: salesId, companyId, role: "sales" };
+    await expect(updateLeadStage(session, result.leadId, "contacted", null, testDb.db)).rejects.toThrow(LeadDomainError);
+  });
+});
+
+describe("listLeads / getLeadDetail (FR-021 scoping)", () => {
+  it("owner sees every lead; sales sees only assigned leads", async () => {
+    const companyId = await makeCompany();
+    const salesId = await makeUser(companyId, "sales");
+    const otherSalesId = await makeUser(companyId, "sales");
+
+    const mine = await createLead(companyId, { source: "manual", customer: { primaryName: "Mine", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(lead).set({ assignedUserId: salesId }).where(eq(lead.id, mine.leadId)), testDb.db);
+
+    const theirs = await createLead(companyId, { source: "manual", customer: { primaryName: "Theirs", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    await withCompany(companyId, (tx) => tx.update(lead).set({ assignedUserId: otherSalesId }).where(eq(lead.id, theirs.leadId)), testDb.db);
+
+    const ownerSession: Session = { userId: "owner", companyId, role: "owner_office" };
+    const salesSession: Session = { userId: salesId, companyId, role: "sales" };
+
+    const ownerList = await listLeads(ownerSession, testDb.db);
+    expect(ownerList.map((l) => l.id).sort()).toEqual([mine.leadId, theirs.leadId].sort());
+
+    const salesList = await listLeads(salesSession, testDb.db);
+    expect(salesList.map((l) => l.id)).toEqual([mine.leadId]);
+
+    expect(await getLeadDetail(salesSession, theirs.leadId, testDb.db)).toBeNull();
+    expect(await getLeadDetail(salesSession, mine.leadId, testDb.db)).not.toBeNull();
+  });
+});

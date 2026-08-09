@@ -14,6 +14,7 @@ import { proposal, proposalEvent, proposalOption } from "@/db/schema/proposal";
 import { env, hasIntegration } from "@/lib/env";
 import { notifySalesOnProposalEvent, SALES_NOTIFICATION_KINDS } from "@/jobs/notify-sales";
 import { writeAudit } from "@/modules/audit";
+import { autoAdvanceLeadStage } from "@/modules/crm/leads";
 import { notify } from "@/modules/notifications";
 import { computeDepositCents } from "@/modules/payment/deposit";
 import { assembleProposalDocument } from "@/modules/proposal/render";
@@ -459,6 +460,14 @@ export async function finalizeSignature(input: FinalizeSignatureInput, db?: Data
           title: "Proposal signed",
           body: "The homeowner signed the proposal.",
         });
+
+        // US3 auto-advance (data-model.md: "... signature ... -> won") —
+        // "negotiation" is the last non-terminal stage before won/lost;
+        // deposit -> "won" is src/jobs/payments.ts's own existing inline
+        // transition. Forward-only, never touches a terminal lead.
+        if (proposalRow.leadId) {
+          await autoAdvanceLeadStage(tx, companyId, proposalRow.leadId, "negotiation");
+        }
 
         return { status: "signed" };
       }
