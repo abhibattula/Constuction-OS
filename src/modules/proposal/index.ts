@@ -25,6 +25,7 @@ import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estima
 import { computeEstimateTotals, computeLineAmounts } from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
+import { findContractedProposal } from "./versions";
 
 /**
  * Proposal domain module (T042, group-I-brief.md binding decision 2):
@@ -48,7 +49,8 @@ export class ProposalDomainError extends Error {
       | "invalid_payment_schedule"
       | "not_draft"
       | "already_sent"
-      | "concurrent_creation",
+      | "concurrent_creation"
+      | "already_contracted",
     readonly blockers?: ProposalBlocker[],
   ) {
     super(message);
@@ -340,9 +342,23 @@ async function attemptCreateProposal(
       // `superseded_by` untouched/null), THEN insert the new row, THEN a
       // second pass fills in `superseded_by` now that the FK target exists.
       const existing = await tx
-        .select({ id: proposal.id, version: proposal.version })
+        .select({ id: proposal.id, version: proposal.version, status: proposal.status })
         .from(proposal)
         .where(and(eq(proposal.estimateId, estimateId), ne(proposal.status, "superseded")));
+
+      // T055 version guard (group-K-brief.md binding decision 3): a
+      // signed/deposit_paid live proposal is a legally binding contract —
+      // it must NEVER be silently superseded. expired/declined live
+      // proposals remain freely supersedable (the "request a fresh link"
+      // path, T090). See src/modules/proposal/versions.ts.
+      const contracted = findContractedProposal(existing);
+      if (contracted) {
+        throw new ProposalDomainError(
+          `Estimate ${estimateId} already has a ${contracted.status} contract (proposal ${contracted.id}) — a new proposal version cannot be created until that contract is resolved.`,
+          "already_contracted",
+        );
+      }
+
       const nextVersion = existing.reduce((max, row) => Math.max(max, row.version), 0) + 1;
       const newProposalId = randomUUID();
 

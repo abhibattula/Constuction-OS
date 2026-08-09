@@ -341,6 +341,66 @@ describe("createProposal", () => {
   });
 });
 
+describe("T055 version guard: signed/deposit_paid live proposals can never be superseded", () => {
+  it("blocks createProposal with 'already_contracted' when the live proposal is signed", async () => {
+    const session = await ownerSession();
+    const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+    const optionsParam = { options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] };
+    const first = await createProposal(session, estimateId, optionsParam, testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "signed" }).where(eq(proposal.id, first.id)), testDb.db);
+
+    await expect(createProposal(session, estimateId, optionsParam, testDb.db)).rejects.toMatchObject({ code: "already_contracted" });
+
+    // The signed proposal itself is untouched — still 'signed', not superseded.
+    const [row] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status, supersededBy: proposal.supersededBy }).from(proposal).where(eq(proposal.id, first.id)), testDb.db);
+    expect(row).toEqual({ status: "signed", supersededBy: null });
+  });
+
+  it("blocks createProposal with 'already_contracted' when the live proposal is deposit_paid", async () => {
+    const session = await ownerSession();
+    const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+    const optionsParam = { options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] };
+    const first = await createProposal(session, estimateId, optionsParam, testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "deposit_paid" }).where(eq(proposal.id, first.id)), testDb.db);
+
+    await expect(createProposal(session, estimateId, optionsParam, testDb.db)).rejects.toMatchObject({ code: "already_contracted" });
+  });
+
+  it.each(["expired", "declined"] as const)(
+    "still allows createProposal to supersede a live proposal that is %s (the 'request a fresh link' path)",
+    async (status) => {
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+      const optionsParam = { options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] };
+      const first = await createProposal(session, estimateId, optionsParam, testDb.db);
+      await withoutTenant((tx) => tx.update(proposal).set({ status }).where(eq(proposal.id, first.id)), testDb.db);
+
+      const second = await createProposal(session, estimateId, optionsParam, testDb.db);
+
+      const [firstRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status, supersededBy: proposal.supersededBy }).from(proposal).where(eq(proposal.id, first.id)), testDb.db);
+      expect(firstRow).toEqual({ status: "superseded", supersededBy: second.id });
+
+      // Superseded tokens keep resolving to their own distinct state — not
+      // silently reachable/actionable as if they were the new live version.
+      const [secondRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status, version: proposal.version }).from(proposal).where(eq(proposal.id, second.id)), testDb.db);
+      expect(secondRow).toMatchObject({ status: "draft", version: 2 });
+    },
+  );
+
+  it("still allows createProposal to supersede a live 'sent'/'viewed'/'option_selected' proposal (unchanged prior behavior)", async () => {
+    const session = await ownerSession();
+    const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+    const optionsParam = { options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] };
+    const first = await createProposal(session, estimateId, optionsParam, testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "option_selected" }).where(eq(proposal.id, first.id)), testDb.db);
+
+    const second = await createProposal(session, estimateId, optionsParam, testDb.db);
+    const [firstRow] = await withCompany(companyId, (tx) => tx.select({ status: proposal.status }).from(proposal).where(eq(proposal.id, first.id)), testDb.db);
+    expect(firstRow).toEqual({ status: "superseded" });
+    expect(second.id).not.toBe(first.id);
+  });
+});
+
 describe("updateProposalOptions", () => {
   it("replaces a draft proposal's options and payment schedule", async () => {
     const session = await ownerSession();
