@@ -29,11 +29,18 @@ vi.mock("@/lib/env", async (importOriginal) => {
     hasIntegration: (name: string, source?: unknown) => (name === "stripe" ? mockEnv.STRIPE_CONFIGURED : actual.hasIntegration(name as never, source as never)),
   };
 });
-vi.mock("@/integrations/stripe", () => ({
-  createDepositPaymentIntent: createDepositPaymentIntentMock,
-  retrieveDepositPaymentIntent: retrieveDepositPaymentIntentMock,
-  cancelDepositPaymentIntent: cancelDepositPaymentIntentMock,
-}));
+vi.mock("@/integrations/stripe", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/integrations/stripe")>();
+  return {
+    // Keep the REAL error class: pay.ts branches on `instanceof
+    // StripeRequestError` (finding 4's 409 mapping), which must work under
+    // this mock too.
+    StripeRequestError: actual.StripeRequestError,
+    createDepositPaymentIntent: createDepositPaymentIntentMock,
+    retrieveDepositPaymentIntent: retrieveDepositPaymentIntentMock,
+    cancelDepositPaymentIntent: cancelDepositPaymentIntentMock,
+  };
+});
 
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
@@ -355,12 +362,43 @@ describe("Finding 1: payment_contract_id_live_unique — DB-enforced, not just c
     // phase for the same reserved payment row carry the IDENTICAL
     // deterministic idempotency key `dep_${contractId}_${paymentId}`, so
     // Stripe returns the SAME PaymentIntent to both — a second wire call is
-    // possible, a second charge is not. Assert every create call used one
-    // and the same key.
-    expect(createDepositPaymentIntentMock).toHaveBeenCalled();
+    // possible, a second charge is not. Reviewer ruling (fix round 1): pin
+    // that BOTH racers really do reach the create phase — without it the
+    // same-key assertions would be vacuous by construction if a future
+    // change made the loser resume instead.
+    expect(createDepositPaymentIntentMock.mock.calls.length).toBe(2);
     const idempotencyKeys = new Set(createDepositPaymentIntentMock.mock.calls.map((c) => (c[0] as { idempotencyKey: string }).idempotencyKey));
     expect(idempotencyKeys.size).toBe(1);
     expect([...idempotencyKeys][0]).toMatch(/^dep_/);
+
+    // Phase-3 idempotency (fix round 1, review finding 4): the attach-guard
+    // rowcount decides who logs — a converged race records exactly ONE
+    // payment_started event and ONE payment/created audit row.
+    const { auditLog } = await import("@/db/schema/audit");
+    const startedEvents = await withCompany(
+      companyId,
+      (tx) => tx.select({ id: proposalEvent.id }).from(proposalEvent).where(eq(proposalEvent.type, "payment_started")),
+      testDb.db,
+    );
+    expect(startedEvents).toHaveLength(1);
+    const createdAudits = await withCompany(
+      companyId,
+      (tx) => tx.select({ id: auditLog.id }).from(auditLog).where(eq(auditLog.entityId, rows[0]!.id)),
+      testDb.db,
+    );
+    expect(createdAudits).toHaveLength(1);
+  });
+
+  it("maps Stripe's idempotency_key_in_use 409 to the retryable concurrent_attempt PayDomainError, never a 500 (fix round 1, review finding 4)", async () => {
+    mockEnv.STRIPE_CONFIGURED = true;
+    const companyId = await makeCompany({ stripeAccountId: "acct_409", stripeChargesEnabled: true });
+    const { shareToken } = await makeSignedProposal(companyId);
+    const { StripeRequestError } = await import("@/integrations/stripe");
+    createDepositPaymentIntentMock.mockRejectedValueOnce(
+      new StripeRequestError("stripeRequest /payment_intents: idempotency key in use", 409, "idempotency_key_in_use"),
+    );
+
+    await expect(createOrResumeDepositIntent(shareToken, testDb.db)).rejects.toMatchObject({ code: "concurrent_attempt" });
   });
 });
 

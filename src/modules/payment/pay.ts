@@ -4,7 +4,7 @@
 // stub — see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
@@ -14,7 +14,7 @@ import { proposalEvent } from "@/db/schema/proposal";
 import type { Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { captureError } from "@/lib/observability";
-import { cancelDepositPaymentIntent, createDepositPaymentIntent, retrieveDepositPaymentIntent } from "@/integrations/stripe";
+import { cancelDepositPaymentIntent, createDepositPaymentIntent, retrieveDepositPaymentIntent, StripeRequestError } from "@/integrations/stripe";
 import { writeAudit } from "@/modules/audit";
 import { computeApplicationFeeCents } from "@/modules/payment/deposit";
 import { ProposalDomainError, requireProposalWithEstimate } from "@/modules/proposal";
@@ -188,11 +188,20 @@ function isLivePaymentUniqueViolation(error: unknown): boolean {
  * (src/db/schema/payment.ts), a partial unique index enforced by Postgres
  * regardless of transaction interleaving. `createOrResumeDepositIntent`
  * (the exported wrapper below) catches the loser's unique-violation and
- * retries ONCE — the retry's own read now sees the winner's committed (and,
- * because Postgres blocks the loser's INSERT until the winner's whole
- * transaction finishes, by then fully Stripe-provisioned) row and resumes
- * it — mirroring src/modules/proposal/index.ts's `createProposal`
- * retry-once pattern for its own live-row unique index.
+ * retries ONCE, mirroring `createProposal`'s retry-once pattern.
+ *
+ * SINCE THE I2 THREE-PHASE SPLIT the loser's INSERT only blocks until the
+ * winner's PHASE-1 transaction commits — which happens BEFORE the winner's
+ * Stripe call — so the retry (and any concurrent caller) can legitimately
+ * find the winner's row still intent-less and race it to Stripe. That race
+ * is safe by construction: both carry the identical deterministic
+ * idempotency key, so Stripe either returns the SAME intent to both or
+ * answers the second with HTTP 409 `idempotency_key_in_use` while the
+ * first is in flight — which is mapped to the retryable
+ * `PayDomainError("concurrent_attempt")` (409), never a 500 (fix round 1,
+ * review finding 4). Phase 3's attach-guard rowcount then decides which
+ * racer records the proposal_event + audit row, so a converged race logs
+ * exactly once.
  *
  * Also cancels the previous FAILED attempt's Stripe PaymentIntent (best
  * effort) before creating a genuinely new one (Finding 4) — a `failed`
@@ -402,28 +411,55 @@ async function attemptCreateOrResumeDepositIntent(token: string, db: Database | 
     applicationFeeBps: reservation.applicationFeeBps,
   });
 
-  const intent = await createDepositPaymentIntent({
-    accountId: reservation.accountId,
-    amountCents: reservation.depositDueCents,
-    applicationFeeCents,
-    idempotencyKey: `dep_${reservation.contractId}_${reservation.paymentId}`,
-    metadata: { proposalId: reservation.proposalId, contractId: reservation.contractId, companyId: reservation.companyId, paymentId: reservation.paymentId },
-  });
+  let intent;
+  try {
+    intent = await createDepositPaymentIntent({
+      accountId: reservation.accountId,
+      amountCents: reservation.depositDueCents,
+      applicationFeeCents,
+      idempotencyKey: `dep_${reservation.contractId}_${reservation.paymentId}`,
+      metadata: { proposalId: reservation.proposalId, contractId: reservation.contractId, companyId: reservation.companyId, paymentId: reservation.paymentId },
+    });
+  } catch (error) {
+    // Fix round 1, review finding 4: a concurrent caller (pay-panel.tsx
+    // auto-POSTs on mount, so two tabs is the ORDINARY case) can hold the
+    // same idempotency key in flight at Stripe — that answers 409
+    // `idempotency_key_in_use`. Retryable concurrency outcome, not a bug:
+    // 409 to the client, whose next attempt resumes the winner's intent.
+    if (error instanceof StripeRequestError && (error.stripeCode === "idempotency_key_in_use" || error.status === 409)) {
+      throw new PayDomainError(
+        "Another payment attempt for this contract is in flight — try again in a moment.",
+        "concurrent_attempt",
+      );
+    }
+    throw error;
+  }
 
   // --- Phase 3: attach + record, in a fresh transaction -------------------
+  // IDEMPOTENT (fix round 1, review finding 4): the attach-guard's
+  // rowcount decides which racer records the proposal_event + audit row.
+  // Only the caller whose UPDATE flips stripe_payment_intent from NULL
+  // logs; a racer that finds the SAME intent already attached (identical
+  // idempotency key -> identical intent) skips logging — one payment, one
+  // payment_started event, one `payment/created` audit row, no matter how
+  // many concurrent mounts raced. A DIFFERENT attached intent means a
+  // genuinely conflicting attempt and is refused.
   await withoutTenant(async (tx) => {
-    // Guarded attach: only ever fills an empty slot (or re-affirms the SAME
-    // intent — two racers with the same idempotency key get identical
-    // intents from Stripe). A DIFFERENT intent landing here would mean a
-    // genuinely conflicting concurrent attempt — refuse rather than
-    // silently overwrite which intent the payment row points at.
     const attached = await tx
       .update(payment)
       .set({ stripePaymentIntent: intent.id })
-      .where(and(eq(payment.id, reservation.paymentId), or(isNull(payment.stripePaymentIntent), eq(payment.stripePaymentIntent, intent.id))))
+      .where(and(eq(payment.id, reservation.paymentId), isNull(payment.stripePaymentIntent)))
       .returning({ id: payment.id });
     if (attached.length === 0) {
-      throw new PayDomainError("A payment attempt was created for this contract at the same moment — try again.", "concurrent_attempt");
+      const [current] = await tx
+        .select({ stripePaymentIntent: payment.stripePaymentIntent })
+        .from(payment)
+        .where(eq(payment.id, reservation.paymentId))
+        .limit(1);
+      if (current?.stripePaymentIntent !== intent.id) {
+        throw new PayDomainError("A payment attempt was created for this contract at the same moment — try again.", "concurrent_attempt");
+      }
+      return; // the other racer attached the same intent and owns the logging
     }
 
     await tx.insert(proposalEvent).values({

@@ -24,6 +24,18 @@ import { env, hasIntegration } from "@/lib/env";
 const API_BASE = "https://api.stripe.com/v1";
 const TIMEOUT_MS = 10_000;
 
+/** A non-2xx Stripe API response, carrying the HTTP status and Stripe's own `error.code` so callers can branch on machine-readable outcomes (fix round 1, review finding 4). */
+export class StripeRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly stripeCode: string | null,
+  ) {
+    super(message);
+    this.name = "StripeRequestError";
+  }
+}
+
 export class StripeUnavailableError extends Error {
   constructor(message = "Stripe is not configured (STRIPE_SECRET_KEY absent).") {
     super(message);
@@ -72,10 +84,15 @@ async function stripeRequest<T>(
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
 
-  const payload = (await response.json().catch(() => null)) as (T & { error?: { message?: string } }) | null;
+  const payload = (await response.json().catch(() => null)) as (T & { error?: { message?: string; code?: string } }) | null;
   if (!response.ok) {
     const message = payload?.error?.message ?? `Stripe responded ${response.status}`;
-    throw new Error(`stripeRequest ${path}: ${message}`);
+    // Structured (fix round 1, review finding 4): callers need Stripe's
+    // machine-readable error code — `idempotency_key_in_use` (HTTP 409,
+    // two requests carrying the same in-flight idempotency key) is an
+    // ORDINARY concurrency outcome on the deposit path, not a bug, and
+    // must be distinguishable from a genuine failure.
+    throw new StripeRequestError(`stripeRequest ${path}: ${message}`, response.status, payload?.error?.code ?? null);
   }
   if (payload === null) {
     throw new Error(`stripeRequest ${path}: malformed (non-JSON) Stripe response`);

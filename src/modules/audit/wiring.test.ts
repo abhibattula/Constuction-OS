@@ -52,12 +52,16 @@ vi.mock("@/lib/env", async (importOriginal) => {
       name === "stripe" ? mockEnv.STRIPE_CONFIGURED : actual.hasIntegration(name as never, source as never),
   };
 });
-vi.mock("@/integrations/stripe", () => ({
-  createDepositPaymentIntent: createDepositPaymentIntentMock,
-  retrieveDepositPaymentIntent: retrieveDepositPaymentIntentMock,
-  cancelDepositPaymentIntent: cancelDepositPaymentIntentMock,
-  retrieveCharge: retrieveChargeMock,
-}));
+vi.mock("@/integrations/stripe", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/integrations/stripe")>();
+  return {
+    StripeRequestError: actual.StripeRequestError,
+    createDepositPaymentIntent: createDepositPaymentIntentMock,
+    retrieveDepositPaymentIntent: retrieveDepositPaymentIntentMock,
+    cancelDepositPaymentIntent: cancelDepositPaymentIntentMock,
+    retrieveCharge: retrieveChargeMock,
+  };
+});
 
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
