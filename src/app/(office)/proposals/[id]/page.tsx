@@ -7,10 +7,11 @@ import {
   PROPOSAL_OPTION_TIERS,
   getProposalBuilderData,
   listProposalEvents,
-  type ProposalEventListItem,
   type ProposalOptionTier,
 } from "@/modules/proposal";
+import { getLatestPaymentStatusForProposal } from "@/modules/payment/pay";
 import { approveAndSendAction, saveOptionsAction } from "./actions";
+import { ActivityFeed } from "./activity";
 import { CopyLinkButton } from "./copy-link-button";
 
 interface ProposalPageProps {
@@ -92,6 +93,12 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
   // J-brief.md binding decision 4) — a draft has never been shared, so
   // there is nothing to show yet; full activity-feed styling is T053.
   const events = isDraft ? [] : await listProposalEvents(session, proposalId);
+  // T052 binding decision 3: "processing ... visible ... on share + office"
+  // — `proposal_event` has no distinct "processing" row to show in the
+  // activity feed above, so this reads the payment table directly. Only
+  // fetched while `signed` (the only status a contract-with-payment-
+  // attempts can be in without having already resolved to deposit_paid).
+  const latestPayment = proposal.status === "signed" ? await getLatestPaymentStatusForProposal(session, proposalId) : null;
 
   return (
     <div className="flex flex-col gap-8">
@@ -117,6 +124,20 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
         </p>
       )}
 
+      {latestPayment?.status === "processing" && (
+        <p role="status" className="rounded-default border border-accent/40 bg-accent/5 p-3 text-sm text-foreground">
+          Bank transfer processing — the homeowner&apos;s ACH deposit is in progress and can take a few business days to
+          clear.
+        </p>
+      )}
+
+      {latestPayment?.status === "failed" && (
+        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
+          The homeowner&apos;s last deposit attempt failed{latestPayment.failureCode ? ` (${latestPayment.failureCode})` : ""} — they can retry from their
+          share link.
+        </p>
+      )}
+
       {!isDraft && proposal.sentAt && (
         <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
           <h2 className="text-sm font-medium">Share link</h2>
@@ -134,7 +155,7 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
       {!isDraft && (
         <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
           <h2 className="text-sm font-medium">Activity</h2>
-          <EventList events={events} />
+          <ActivityFeed status={proposal.status} events={events} />
         </section>
       )}
 
@@ -348,36 +369,3 @@ function SendConfirmation({ proposalId, confirming }: { proposalId: string; conf
   );
 }
 
-const EVENT_LABELS: Record<string, string> = {
-  sent: "Sent to homeowner",
-  viewed: "Viewed",
-  option_selected: "Selected an option",
-  question_asked: "Asked a question",
-  otp_requested: "Verification code requested",
-  otp_verified: "Verification code confirmed",
-  signed: "Signed",
-  sign_failed: "Signing needs attention",
-  payment_started: "Payment started",
-  payment_succeeded: "Deposit paid",
-  payment_failed: "Payment failed",
-  expired: "Link expired",
-  declined: "Declined",
-  refresh_requested: "Homeowner requested a fresh link",
-};
-
-/** Minimal activity list — plain reverse-chronological rows, no icons/grouping/live updates (full activity-feed styling is T053). */
-function EventList({ events }: { events: ProposalEventListItem[] }) {
-  if (events.length === 0) {
-    return <p className="text-sm text-foreground/60">No activity yet.</p>;
-  }
-  return (
-    <ul className="flex flex-col gap-1 text-sm">
-      {events.map((event) => (
-        <li key={event.id} className="flex items-center justify-between gap-2 border-b border-muted py-1 last:border-0">
-          <span>{EVENT_LABELS[event.type] ?? event.type}</span>
-          <span className="text-xs text-foreground/60">{new Date(event.createdAt).toLocaleString()}</span>
-        </li>
-      ))}
-    </ul>
-  );
-}
