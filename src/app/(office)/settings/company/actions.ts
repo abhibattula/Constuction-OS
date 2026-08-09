@@ -5,7 +5,6 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES, COMPANY_SIGN_VERIFICATION_MODES } from "@/db/schema/company";
 import { AuthError, requireRole } from "@/lib/auth";
-import { env } from "@/lib/env";
 import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
 import { updateCompanySettings } from "@/modules/company";
 
@@ -108,12 +107,12 @@ const setLogoSchema = z.object({ storageKey: z.string().trim().min(1) });
  * Called by the client logo uploader (T088: "branding/logo ... via existing
  * uploads presign purpose 'logo'") immediately after the direct-to-R2 PUT
  * succeeds — same three-step flow as
- * src/app/(office)/properties/[id]/measurement/photo-uploader.tsx. Resolves
- * the storage key to a publicly-fetchable URL (when `R2_PUBLIC_URL` is
- * configured — see src/app/(office)/properties/[id]/measurement/page.tsx's
- * same fallback) ONCE, here, since `company.logo_url` is read downstream as
- * an already-usable URL (the share page and print view render it directly
- * in an `<img src>`, with no R2_PUBLIC_URL awareness of their own).
+ * src/app/(office)/properties/[id]/measurement/photo-uploader.tsx.
+ *
+ * Fix round 1 (review finding 1): `company.logo_url` stores the raw
+ * STORAGE KEY, never a public URL — the bucket is private by design (see
+ * src/integrations/r2.ts). Every renderer presigns at render time via
+ * `presignMediaUrl`.
  */
 export async function setLogoAction(storageKey: string): Promise<void> {
   const session = await requireOwnerOrRedirect();
@@ -131,9 +130,7 @@ export async function setLogoAction(storageKey: string): Promise<void> {
     throw error;
   }
 
-  const logoUrl = env.R2_PUBLIC_URL ? `${env.R2_PUBLIC_URL}/${parsed.storageKey}` : parsed.storageKey;
-
-  await updateCompanySettings(session, { logoUrl });
+  await updateCompanySettings(session, { logoUrl: parsed.storageKey });
 
   revalidatePath(PATH);
 }

@@ -14,6 +14,7 @@ import {
 } from "@/db/schema/measurement";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
+import { assertOwnedStorageKey } from "@/lib/storage-keys";
 import { writeAudit } from "@/modules/audit";
 
 /**
@@ -72,6 +73,13 @@ export async function createMeasurementReport(
   params: CreateMeasurementReportParams,
   db?: Database,
 ): Promise<MeasurementReportResult> {
+  // Fix round 1, review finding 17: `reportDocumentUrl` is a storage key
+  // that the export bundle publishes as a media reference — it is the
+  // fourth member of the client-supplied-key class C2 enumerated, and gets
+  // the same tenant-prefix guard as import files / photos / logos.
+  if (params.reportDocumentUrl) {
+    assertOwnedStorageKey(session.companyId, params.reportDocumentUrl, ["document"]);
+  }
   return withCompany(
     session.companyId,
     async (tx) => {

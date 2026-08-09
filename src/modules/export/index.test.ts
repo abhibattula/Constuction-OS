@@ -150,6 +150,18 @@ describe("buildExportBundle", () => {
     expect(names).toContain("price_book_items/price_book_items.json");
     expect(names).toContain("media/manifest.json");
 
+    // Fix round 1 (review finding 1): the manifest must identify media
+    // WITHOUT publishing raw bucket paths — keys are what the private
+    // bucket's tenant prefix protects. Opaque ref + filename only.
+    const manifestEntry = entries.find((e) => e.name === "media/manifest.json")!;
+    const manifest = JSON.parse(manifestEntry.data.toString("utf-8")) as Record<string, unknown>[];
+    for (const entry of manifest) {
+      expect(Object.keys(entry)).not.toContain("storageKey");
+      expect(entry).toHaveProperty("ref");
+      expect(entry).toHaveProperty("filename");
+      expect(String(entry.filename)).not.toContain("/");
+    }
+
     const customersJson = JSON.parse(entries.find((e) => e.name === "customers/customers.json")!.data.toString("utf-8"));
     expect(customersJson.some((c: { primaryName: string }) => c.primaryName === "Export Test Customer")).toBe(true);
 

@@ -1,6 +1,7 @@
 import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES, COMPANY_SIGN_VERIFICATION_MODES } from "@/db/schema/company";
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import { presignMediaUrl } from "@/integrations/r2";
 import { getCompanySettings } from "@/modules/company";
 import { updateSettingsAction } from "./actions";
 import { LogoUploader } from "./logo-uploader";
@@ -48,6 +49,8 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
 
   const settings = await getCompanySettings(session);
   const termsConfigured = Boolean(settings.termsText?.trim());
+  // Private bucket (review finding 1): logo_url stores the storage key.
+  const logoSrc = await presignMediaUrl(session.companyId, settings.logoUrl);
 
   return (
     <div className="flex flex-col gap-8">
@@ -71,9 +74,9 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
 
       <section className="flex flex-col gap-3 rounded-default border border-muted p-4">
         <h2 className="text-lg font-medium">Branding</h2>
-        {settings.logoUrl && (
+        {logoSrc && (
           // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
-          <img src={settings.logoUrl} alt="Current logo" className="h-12 w-auto object-contain" />
+          <img src={logoSrc} alt="Current logo" className="h-12 w-auto object-contain" />
         )}
         <LogoUploader />
       </section>

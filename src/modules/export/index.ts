@@ -4,6 +4,7 @@
 // see vitest.config.ts.
 import "server-only";
 
+import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, gte, inArray } from "drizzle-orm";
 import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
@@ -282,11 +283,51 @@ function toJson(value: unknown): string {
 
 // --- Bundle assembly -----------------------------------------------------------
 
+/**
+ * Fix round 1 (review finding 1): the manifest identifies media WITHOUT
+ * publishing raw bucket paths. Storage keys are cross-tenant-readable the
+ * moment any read path trusts a key (that is C2's whole attack), so the
+ * bundle carries an opaque per-object `ref` (a digest of the key — stable
+ * across exports, so two bundles can be diffed) plus the human-meaningful
+ * `filename` (the key's basename, which includes the original upload name)
+ * and an extension-inferred `contentType`. `size` is deliberately absent:
+ * object sizes are not persisted anywhere and fetching them would add one
+ * R2 HEAD round trip per object to every export; a media-metadata column
+ * can add it later. The follow-up "media export via keys + presigned
+ * batch" (binding decision 5) will resolve refs server-side.
+ */
 export interface MediaManifestEntry {
+  /** Opaque, stable identifier: sha256(storage key), truncated. NOT the key. */
+  ref: string;
   entityType: string;
   entityId: string;
-  storageKey: string;
+  filename: string;
+  contentType: string | null;
   description: string;
+}
+
+const MEDIA_CONTENT_TYPES: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+  heic: "image/heic",
+  pdf: "application/pdf",
+  csv: "text/csv",
+  zip: "application/zip",
+};
+
+function mediaManifestEntry(entityType: string, entityId: string, storageKey: string, description: string): MediaManifestEntry {
+  const filename = storageKey.split("/").pop() ?? storageKey;
+  const extension = filename.includes(".") ? filename.split(".").pop()!.toLowerCase() : "";
+  return {
+    ref: createHash("sha256").update(storageKey).digest("hex").slice(0, 24),
+    entityType,
+    entityId,
+    filename,
+    contentType: MEDIA_CONTENT_TYPES[extension] ?? null,
+    description,
+  };
 }
 
 export interface ExportBundleResult {
@@ -340,7 +381,7 @@ function exportEntities(): ExportEntitySpec[] {
       ...simple("company", company),
       collectMedia: (row, media) => {
         if (row.logoUrl) {
-          media.push({ entityType: "company", entityId: row.id, storageKey: String(row.logoUrl), description: "Company logo" });
+          media.push(mediaManifestEntry("company", row.id, String(row.logoUrl), "Company logo"));
         }
       },
     },
@@ -377,7 +418,7 @@ function exportEntities(): ExportEntitySpec[] {
       ...simple("measurement_reports", measurementReport),
       collectMedia: (row, media) => {
         if (row.reportDocumentUrl) {
-          media.push({ entityType: "measurement_report", entityId: row.id, storageKey: String(row.reportDocumentUrl), description: "Measurement report document" });
+          media.push(mediaManifestEntry("measurement_report", row.id, String(row.reportDocumentUrl), "Measurement report document"));
         }
       },
     },
@@ -390,7 +431,7 @@ function exportEntities(): ExportEntitySpec[] {
       ...simple("contracts", contract),
       collectMedia: (row, media) => {
         if (row.documentUrl) {
-          media.push({ entityType: "contract", entityId: row.id, storageKey: String(row.documentUrl), description: "Signed contract document" });
+          media.push(mediaManifestEntry("contract", row.id, String(row.documentUrl), "Signed contract document"));
         }
       },
     },
@@ -407,12 +448,7 @@ function exportEntities(): ExportEntitySpec[] {
       ...simple("property_photos", propertyPhoto),
       mediaOnly: true,
       collectMedia: (row, media) => {
-        media.push({
-          entityType: "property_photo",
-          entityId: row.id,
-          storageKey: String(row.storageKey),
-          description: `Property photo (property ${String(row.propertyId)})`,
-        });
+        media.push(mediaManifestEntry("property_photo", row.id, String(row.storageKey), `Property photo (property ${String(row.propertyId)})`));
       },
     },
     simple("import_batches", importBatch),

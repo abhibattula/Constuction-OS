@@ -4,11 +4,12 @@ import { notFound } from "next/navigation";
 import { withCompany } from "@/db";
 import { property } from "@/db/schema/property";
 import { AuthError, requireSession } from "@/lib/auth";
-import { env, hasIntegration } from "@/lib/env";
+import { hasIntegration } from "@/lib/env";
 import {
   listMeasurementReportsForPropertyWithNames,
   type MeasurementReportWithNames,
 } from "@/modules/measurement";
+import { presignMediaUrl } from "@/integrations/r2";
 import { listPropertyPhotos } from "@/modules/measurement/photos";
 import { createMeasurementAction, updateQuantitiesAction, verifyMeasurementAction } from "./actions";
 import { ConfirmSubmitButton } from "./confirm-submit-button";
@@ -137,6 +138,10 @@ export default async function MeasurementPage({ params, searchParams }: Measurem
     listPropertyPhotos(session, propertyId),
   ]);
 
+  // Private bucket (fix round 1, review finding 1): photos render through
+  // short-lived presigned GETs minted at render time, never a public URL.
+  const photosWithSrc = await Promise.all(photos.map(async (photo) => ({ photo, src: await presignMediaUrl(session.companyId, photo.storageKey) })));
+
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-1">
@@ -162,12 +167,12 @@ export default async function MeasurementPage({ params, searchParams }: Measurem
           <p className="text-sm text-foreground/70">No photos yet.</p>
         ) : (
           <ul className="flex flex-wrap gap-3">
-            {photos.map((photo) => (
+            {photosWithSrc.map(({ photo, src }) => (
               <li key={photo.id} className="w-32">
-                {env.R2_PUBLIC_URL ? (
+                {src ? (
                   // eslint-disable-next-line @next/next/no-img-element -- external R2 object, not a local/optimizable asset
                   <img
-                    src={`${env.R2_PUBLIC_URL}/${photo.storageKey}`}
+                    src={src}
                     alt=""
                     className="h-32 w-32 rounded-default border border-muted object-cover"
                   />

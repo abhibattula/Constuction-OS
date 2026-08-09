@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import { presignMediaUrl } from "@/integrations/r2";
 import { renderProposalDocument } from "@/modules/proposal/render";
 
 interface PrintPageProps {
@@ -41,6 +42,8 @@ export default async function ProposalPrintPage({ params }: PrintPageProps) {
   if (!document) {
     notFound();
   }
+  // Private bucket (review finding 1): presign the logo key at render time.
+  document.company.logoUrl = await presignMediaUrl(document.company.companyId, document.company.logoUrl);
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-6 bg-background p-8 text-foreground print:p-0">

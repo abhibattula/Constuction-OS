@@ -49,6 +49,8 @@ export interface ProposalDocumentOption {
 
 export interface ProposalDocumentCompany {
   name: string;
+  /** The owning tenant — needed by renderers to presign `logoUrl` (a raw storage key) at render time; never displayed. */
+  companyId: string;
   logoUrl: string | null;
   brandColor: string | null;
   /** T054: gates the Wisetack financing section on the share page — see src/app/share/[token]/financing-section.tsx. */
@@ -136,6 +138,7 @@ export async function assembleProposalDocument(
     version: proposalRow.version,
     company: {
       name: companyRow?.name ?? "",
+      companyId: proposalRow.companyId,
       logoUrl: companyRow?.logoUrl ?? null,
       brandColor: companyRow?.brandColor ?? null,
       financingEnabled: companyRow?.financingEnabled ?? false,

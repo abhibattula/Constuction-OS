@@ -6,7 +6,21 @@ import "server-only";
 import { GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { env, hasIntegration } from "@/lib/env";
+import { captureError } from "@/lib/observability";
 import { StorageKeyError } from "@/lib/storage-keys";
+
+/**
+ * THE BUCKET IS PRIVATE BY DESIGN (fix round 1, review finding 1 — do not
+ * regress this). One shared bucket holds EVERY tenant's objects with the
+ * `companyId/` key prefix as the only isolation, and storage keys are not
+ * secrets (they appear in audit rows and, pre-redaction, appeared in export
+ * bundles). R2's public-access feature is per BUCKET, so any public URL
+ * base would turn every known key into an anonymous cross-tenant read of
+ * photos, CSVs, signed contracts, and export bundles — C2's exact attack.
+ * There is therefore no R2_PUBLIC_URL anywhere: every read path is either
+ * a server-side SDK GET or a SHORT-LIVED presigned GET minted at render
+ * time (`presignMediaUrl` below), both of which assert the tenant prefix.
+ */
 
 /**
  * Tenant boundary at the R2 edge (polish audit C2): every object
@@ -133,6 +147,36 @@ export async function uploadObject(params: UploadObjectParams): Promise<void> {
       ContentType: params.contentType,
     }),
   );
+}
+
+/** TTL for render-time media links (logos on the public share page / lead form, property photos). Short — a page's imgs load right after render; a leaked URL should die quickly. */
+export const MEDIA_URL_TTL_SECONDS = 15 * 60;
+
+/**
+ * Render-time media URL for an R2 storage key (fix round 1, review finding
+ * 1): a SHORT-LIVED presigned GET, minted server-side by the page that
+ * renders the `<img>` — including the sessionless public surfaces (share
+ * page, hosted lead form), which are server-rendered and know the owning
+ * company from the row they already resolved. Returns `null` (render no
+ * image) when:
+ *   - the key is empty,
+ *   - R2 is unconfigured (zero-env dev),
+ *   - the value is a legacy absolute URL from the removed R2_PUBLIC_URL
+ *     era (the bucket is private now, so those URLs are dead — re-upload
+ *     the asset to fix; refusing to presign them keeps the tenant-prefix
+ *     assertion meaningful), or
+ *   - presigning fails (captured, never crashes a public page).
+ */
+export async function presignMediaUrl(companyId: string, key: string | null | undefined): Promise<string | null> {
+  if (!key) return null;
+  if (/^https?:\/\//i.test(key)) return null;
+  if (!hasIntegration("r2")) return null;
+  try {
+    return await presignDownload({ key, companyId, expiresInSeconds: MEDIA_URL_TTL_SECONDS });
+  } catch (error) {
+    captureError(error, { stage: "presign-media-url", companyId });
+    return null;
+  }
 }
 
 export interface PresignDownloadParams {

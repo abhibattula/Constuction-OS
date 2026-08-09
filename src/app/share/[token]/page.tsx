@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import Link from "next/link";
+import { presignMediaUrl } from "@/integrations/r2";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
 import { ExpiredView } from "./expired";
@@ -55,6 +56,12 @@ export default async function SharePage({ params }: SharePageProps) {
   if (resolved.state === "expired") {
     return <ExpiredView token={token} />;
   }
+
+  // Fix round 1 (review finding 1): `document.company.logoUrl` is a raw
+  // storage key — the bucket is private, so swap in a short-lived presigned
+  // GET (or nothing) before it reaches an <img src>. Server-rendered, so
+  // this works with no session on the public surface.
+  resolved.document.company.logoUrl = await presignMediaUrl(resolved.document.company.companyId, resolved.document.company.logoUrl);
 
   if (resolved.state === "signed") {
     return (

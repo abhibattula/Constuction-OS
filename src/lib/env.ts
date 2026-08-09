@@ -71,11 +71,18 @@ export const envSchema = z.object({
   ANTHROPIC_API_KEY: z.string().optional(),
 
   // --- Cloudflare R2 (photos/documents/report PDFs) ------------------------
+  // NOTE (fix round 1, review finding 1): there is deliberately NO
+  // R2_PUBLIC_URL and the bucket MUST stay private. It holds every
+  // tenant's photos, imports, logos, signed-contract documents, and export
+  // bundles under nothing but a companyId/ key prefix — a public bucket
+  // would make any known key an anonymous cross-tenant read (C2's exact
+  // attack). All reads go through short-lived presigned GETs
+  // (src/integrations/r2.ts `presignMediaUrl`/`presignDownload`), which
+  // assert the tenant prefix.
   R2_ACCOUNT_ID: z.string().optional(),
   R2_ACCESS_KEY_ID: z.string().optional(),
   R2_SECRET_ACCESS_KEY: z.string().optional(),
   R2_BUCKET_NAME: z.string().optional(),
-  R2_PUBLIC_URL: z.string().optional(),
 
   // --- Google Maps (geocoding) ---------------------------------------------
   GOOGLE_MAPS_KEY: z.string().optional(),
