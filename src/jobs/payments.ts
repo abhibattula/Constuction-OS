@@ -202,18 +202,22 @@ async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?
       });
 
       if (link.leadId) {
-        const leadUpdate = await tx
-          .update(lead)
-          .set({ stage: "won" })
-          .where(eq(lead.id, link.leadId))
-          .returning({ id: lead.id, previousStage: lead.stage });
-        if (leadUpdate.length > 0 && leadUpdate[0]!.previousStage !== "won") {
+        // T089's wiring proof caught this: RETURNING yields the row's NEW
+        // values, so the old `.returning({ previousStage: lead.stage })`
+        // always read back "won" — the `previousStage !== "won"` audit
+        // condition was permanently false and the deposit->won transition
+        // was never audited (with a wrong pre-image had it fired). Read the
+        // ACTUAL pre-image first (FOR UPDATE, so it can't move under us),
+        // then transition + audit.
+        const [currentLead] = await tx.select({ stage: lead.stage }).from(lead).where(eq(lead.id, link.leadId)).limit(1).for("update");
+        if (currentLead && currentLead.stage !== "won") {
+          await tx.update(lead).set({ stage: "won" }).where(eq(lead.id, link.leadId));
           await writeAudit(tx, {
             companyId: paymentRow.companyId,
             entityType: "lead",
             entityId: link.leadId,
             action: "stage_auto_advanced",
-            previousValue: { stage: leadUpdate[0]!.previousStage },
+            previousValue: { stage: currentLead.stage },
             newValue: { stage: "won" },
           });
         }
