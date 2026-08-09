@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { customer } from "./customer";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
@@ -52,6 +52,26 @@ export const lead = tenantTable(
     valueEstimateCents: integer("value_estimate_cents"),
     lostReason: text("lost_reason"),
     ackSentAt: timestamp("ack_sent_at", { withTimezone: true }),
+    /**
+     * FR-003's OTHER branch (group-M-brief.md binding decision 3): set the
+     * moment a lead is flagged for immediate manual follow-up (no textable
+     * number / no recorded consent) — mutually exclusive with `ackSentAt`
+     * within the pipeline job's single ack-branch decision (src/jobs/
+     * lead-created.ts), and read by src/modules/crm/metrics.ts (T065) as the
+     * completion timestamp for the `sc004_flagged_manual` latency measure,
+     * same role `ackSentAt` plays for `sc004_ack_sent`.
+     */
+    needsFirstTouchAt: timestamp("needs_first_touch_at", { withTimezone: true }),
+    /**
+     * Live duplicate-suspect flag (group-M-brief.md binding decision 3:
+     * "dedupe fingerprint ... -> set lead.dedupe flag ... if match"), set by
+     * src/jobs/lead-created.ts from a fingerprint match against
+     * `customer.dedupe_fingerprint` (FR-017). NEVER auto-merges — this only
+     * drives the pipeline board's "possible duplicate" badge and points a
+     * human at src/modules/crm/dedupe.ts's (T064) merge flow; the actual
+     * candidate set is re-derived live at merge-review time, not stored here.
+     */
+    dedupeSuspected: boolean("dedupe_suspected").notNull().default(false),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [

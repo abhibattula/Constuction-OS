@@ -75,6 +75,45 @@ export const company = pgTable(
     logoUrl: text("logo_url"),
     brandColor: text("brand_color"),
 
+    // --- Messaging (T059/T060/T061, data-model.md "Integration refs: twilio_number?") ---
+    /** Per-company Twilio sender number (E.164), set once by Settings > Messaging (T061) — research.md D6 / docs/ops/10dlc.md: "one platform campaign for the beta with per-company sender numbers." `sendOutboundMessage` (src/jobs/sms.ts) refuses to send without this set. */
+    twilioNumber: text("twilio_number"),
+    /**
+     * Non-transactional-send quiet-hours window, "HH:MM" 24h local-time
+     * strings (group-M-brief.md binding decision 5) — default 08:00-21:00.
+     * KNOWN LIMITATION (documented, not silently assumed): this slice has no
+     * per-company timezone column, so src/jobs/sms.ts interprets these
+     * strings against UTC, not a real local timezone — acceptable for the
+     * beta (quiet-hours is a courtesy gate on NON-transactional sends only;
+     * ack SMS, FR-003's 2-minute SLA, is transactional/24-7 and never
+     * checks this). A future slice should add `company.timezone` and
+     * interpret these properly.
+     */
+    quietHoursStart: text("quiet_hours_start").notNull().default("08:00"),
+    quietHoursEnd: text("quiet_hours_end").notNull().default("21:00"),
+    /**
+     * `assignment_rule = 'fixed'`'s target user (group-M-brief.md binding
+     * decision 3: "'fixed' = company default assignee column, add if
+     * missing"). Deliberately a BARE uuid, no `.references()` FK — company
+     * is a foundational table nearly everything else depends on, and adding
+     * a forward reference to `app_user` here would create a real import
+     * cycle (company -> user -> tenant -> company, since `tenantTable`
+     * lives in tenant.ts which company.ts itself defines); the same
+     * reasoning `COMPANY_SIGN_VERIFICATION_MODES`'s docstring above gives
+     * for not importing contract.ts. Validity is an application-layer
+     * concern (settings/messaging's action validates the selected user is a
+     * `sales`/`owner_office` member of this company before saving).
+     */
+    defaultAssigneeUserId: uuid("default_assignee_user_id"),
+    /**
+     * Round-robin rotation cursor (group-M-brief.md binding decision 3:
+     * "persist rotation cursor on company") — the last-assigned user's id.
+     * `src/modules/crm/assignment.ts` picks the NEXT active sales user after
+     * this one (ordered, wrapping) on every new lead. Bare uuid, same
+     * no-FK reasoning as `defaultAssigneeUserId` above.
+     */
+    assignmentRotationCursor: uuid("assignment_rotation_cursor"),
+
     // --- Stripe Connect (T050, data-model.md "Integration refs: stripe_account_id?") ---
     /** Standard Connect account id (`acct_...`) — set once by `POST /settings/payments` (src/app/(office)/settings/payments/actions.ts) the first time an owner starts onboarding. Never cleared afterward (a company keeps the same connected account across re-onboarding attempts). */
     stripeAccountId: text("stripe_account_id"),

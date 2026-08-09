@@ -50,6 +50,15 @@ export const message = tenantTable(
     twilioSid: text("twilio_sid"),
     status: text("status", { enum: MESSAGE_STATUSES }).notNull().default("queued"),
     consentBasis: text("consent_basis"),
+    /**
+     * Twilio's `ErrorCode` from a `failed`/`undelivered` status callback
+     * (T060, events.md failure contract: "message.status=failed ... the UI
+     * always shows what is stuck and why"). Also used for a locally-refused
+     * send (consent/quiet-hours/no-sender-configured) that never reaches
+     * Twilio at all — see src/jobs/sms.ts's `sendOutboundMessageTx`. Null
+     * for every non-failed message.
+     */
+    errorCode: text("error_code"),
   },
   (t) => [
     check("message_direction_check", sql`${t.direction} in ('in', 'out')`),
