@@ -113,16 +113,16 @@ signed-paid states and a working payment retry path.
 
 ### Tests for User Story 2 (constitution: golden-workflow e2e + TDD on payment math + integration contract tests)
 
-- [ ] T044 [P] [US2] Failing Playwright golden-path spec (lead → proposal → share-link → OTP 0000 → sign → deposit paid) in e2e/golden-path.spec.ts
-- [ ] T083 [P] [US2] Failing-first unit tests for deposit/fee money math (flat vs percent deposit, cents rounding, application_fee_amount) in src/modules/payment/deposit.test.ts — implementation lands in T051's module
-- [ ] T084 [P] [US2] Stripe contract tests: webhook event fixtures (payment_intent succeeded/failed incl. ACH delayed failure, charge.refunded) against sandbox in src/integrations/stripe.contract.test.ts
-- [ ] T085 [P] [US2] Dropbox Sign contract tests: callback signature verification + signed/declined fixtures in src/integrations/sign.contract.test.ts
+- [X] T044 [P] [US2] Failing Playwright golden-path spec (lead → proposal → share-link → OTP 0000 → sign → deposit paid) in e2e/golden-path.spec.ts
+- [X] T083 [P] [US2] Failing-first unit tests for deposit/fee money math (flat vs percent deposit, cents rounding, application_fee_amount) in src/modules/payment/deposit.test.ts — implementation lands in T051's module
+- [X] T084 [P] [US2] Stripe contract tests: webhook event fixtures (payment_intent succeeded/failed incl. ACH delayed failure, charge.refunded) against sandbox in src/integrations/stripe.contract.test.ts
+- [X] T085 [P] [US2] Dropbox Sign contract tests: callback signature verification + signed/declined fixtures in src/integrations/sign.contract.test.ts
 
 ### Implementation for User Story 2
 
-- [ ] T045 [P] [US2] proposal_event, contract, signature_record, payment schema in src/db/schema/{proposal-events,contract,payment}.ts
-- [ ] T046 [US2] Share proposal page (mobile-first; states active|expired|superseded|signed|paid; viewed events deduped) in src/app/share/[token]/page.tsx
-- [ ] T047 [US2] Option selection + homeowner question routes in src/app/api/share/[token]/{select-option,question}/route.ts
+- [X] T045 [P] [US2] proposal_event, contract, signature_record, payment schema in src/db/schema/{proposal-events,contract,payment}.ts
+- [X] T046 [US2] Share proposal page (mobile-first; states active|expired|superseded|signed|paid; viewed events deduped) in src/app/share/[token]/page.tsx
+- [X] T047 [US2] Option selection + homeowner question routes in src/app/api/share/[token]/{select-option,question}/route.ts
 - [ ] T048 [US2] OTP provision: request/verify routes, stub mode `0000`, short-lived signing grant, verification_mode audit-flagged (FR-013a) in src/modules/contract/otp.ts, src/app/api/share/[token]/otp/
 - [ ] T049 [US2] Dropbox Sign embedded signing + webhook finalize → immutable contract + signature_record bound to document version; stuck/failed finalization surfaces a visible state on the proposal with responsible-user notification (events.md failure contract) in src/integrations/sign.ts, src/app/api/share/[token]/sign/route.ts, src/jobs/signing.ts
 - [ ] T050 [US2] Stripe Connect Standard onboarding for companies in src/app/(office)/settings/payments/page.tsx, src/integrations/stripe.ts
