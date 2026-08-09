@@ -7,9 +7,11 @@
  */
 import { serve } from "inngest/next";
 import { estimateDraft } from "@/jobs/estimate-draft";
-import { inngest } from "@/jobs/client";
+import { exportBuild } from "@/jobs/export";
 import { geocodeProperty } from "@/jobs/geocode";
 import { healthCheck } from "@/jobs/health";
+import { importMapping } from "@/jobs/import";
+import { inngest } from "@/jobs/client";
 import { leadCreated } from "@/jobs/lead-created";
 import { paymentsWebhook } from "@/jobs/payments";
 import { proposalExpirySweep, proposalExpiringSoon } from "@/jobs/proposal-expiry";
@@ -28,5 +30,7 @@ export const { GET, POST, PUT } = serve({
     proposalExpirySweep,
     leadCreated,
     smsInboundReceived,
+    importMapping,
+    exportBuild,
   ],
 });

@@ -62,6 +62,15 @@ export default defineConfig({
       ...(process.env.E2E_DATABASE_URL ? { DATABASE_URL: process.env.E2E_DATABASE_URL } : {}),
       ...(process.env.DEV_COMPANY_ID ? { DEV_COMPANY_ID: process.env.DEV_COMPANY_ID } : {}),
       DEV_USER_EMAIL: process.env.DEV_USER_EMAIL ?? "owner@demo.local",
+      // e2e/export.spec.ts (T072): same "E2E_-prefixed, deliberately
+      // distinct from whatever's already in the shell" pattern as
+      // E2E_DATABASE_URL above — only mapped when explicitly provided, so
+      // a shell that already exports plain R2_* (e.g. for local `pnpm dev`)
+      // keeps working unchanged via the `...process.env` spread.
+      ...(process.env.E2E_R2_ACCOUNT_ID ? { R2_ACCOUNT_ID: process.env.E2E_R2_ACCOUNT_ID } : {}),
+      ...(process.env.E2E_R2_ACCESS_KEY_ID ? { R2_ACCESS_KEY_ID: process.env.E2E_R2_ACCESS_KEY_ID } : {}),
+      ...(process.env.E2E_R2_SECRET_ACCESS_KEY ? { R2_SECRET_ACCESS_KEY: process.env.E2E_R2_SECRET_ACCESS_KEY } : {}),
+      ...(process.env.E2E_R2_BUCKET_NAME ? { R2_BUCKET_NAME: process.env.E2E_R2_BUCKET_NAME } : {}),
     },
   },
   projects: [
