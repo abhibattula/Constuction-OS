@@ -271,6 +271,48 @@ describe("line CRUD", () => {
   });
 });
 
+/** One AI draft-run event + one AI-drafted line worth exactly $1,000 (the reviewer's repro shape), overridable per test. */
+async function seedAiLine(
+  estimateId: string,
+  overrides: Partial<typeof estimateLine.$inferInsert> = {},
+): Promise<{ lineId: string; aiEventId: string }> {
+  return withCompany(
+    ownerSession.companyId,
+    async (tx) => {
+      const [event] = await tx
+        .insert(aiEvent)
+        .values({
+          companyId: ownerSession.companyId,
+          kind: "estimate_draft",
+          model: "claude-opus-5",
+          inputHash: `hash-${Math.random().toString(36).slice(2)}`,
+          disposition: "pending",
+        })
+        .returning({ id: aiEvent.id });
+      const [line] = await tx
+        .insert(estimateLine)
+        .values({
+          companyId: ownerSession.companyId,
+          estimateId,
+          position: 1,
+          description: "AI tear-off",
+          quantity: 1,
+          unit: "ea",
+          unitCostCents: 100000,
+          markupBps: 0,
+          source: "ai_inference",
+          reviewState: "unreviewed",
+          aiEventId: event!.id,
+          updatedBy: ownerSession.userId,
+          ...overrides,
+        })
+        .returning({ id: estimateLine.id });
+      return { lineId: line!.id, aiEventId: event!.id };
+    },
+    testDb.db,
+  );
+}
+
 /**
  * Fix round 2 (review N1/N2/N5). An AI-drafted line is SOFT-deleted
  * (`review_state = 'rejected'`) so it stays in the SC-002 denominator — which
@@ -278,44 +320,6 @@ describe("line CRUD", () => {
  * REAL domain functions the builder's Save and Delete buttons call.
  */
 describe("a deleted AI line stays deleted", () => {
-  /** One AI draft-run event + one AI-drafted line worth exactly $1,000 (the reviewer's repro shape). */
-  async function seedAiLine(estimateId: string): Promise<{ lineId: string; aiEventId: string }> {
-    return withCompany(
-      ownerSession.companyId,
-      async (tx) => {
-        const [event] = await tx
-          .insert(aiEvent)
-          .values({
-            companyId: ownerSession.companyId,
-            kind: "estimate_draft",
-            model: "claude-opus-5",
-            inputHash: `hash-${Math.random().toString(36).slice(2)}`,
-            disposition: "pending",
-          })
-          .returning({ id: aiEvent.id });
-        const [line] = await tx
-          .insert(estimateLine)
-          .values({
-            companyId: ownerSession.companyId,
-            estimateId,
-            position: 1,
-            description: "AI tear-off",
-            quantity: 1,
-            unit: "ea",
-            unitCostCents: 100000,
-            markupBps: 0,
-            source: "ai_inference",
-            reviewState: "unreviewed",
-            aiEventId: event!.id,
-            updatedBy: ownerSession.userId,
-          })
-          .returning({ id: estimateLine.id });
-        return { lineId: line!.id, aiEventId: event!.id };
-      },
-      testDb.db,
-    );
-  }
-
   it("delete-then-save from the builder does not put the money back (review N1: subtotal 100000 -> 0 -> 0)", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
     const { lineId, aiEventId } = await seedAiLine(estimateId);
@@ -410,6 +414,115 @@ describe("a deleted AI line stays deleted", () => {
     const revision = await getWithLines(ownerSession, revisionId, testDb.db);
     expect(revision!.lines.map((l) => l.description)).toEqual(["Kept manual line"]);
     expect(revision!.lines.every((l) => l.aiEventId === null)).toBe(true);
+  });
+});
+
+/**
+ * Fix round 3 (review N7). The builder form posts all five inputs on every
+ * Save, and `updateLineInTx` promotes an AI line to `edited` whenever it
+ * writes — so unless a patch is compared against the row, opening 20
+ * accepted lines and pressing Save without typing anything drove SC-002's
+ * acceptance rate from 1.0 to 0.0. A no-op Save must be a no-op.
+ */
+describe("a Save that changes nothing changes nothing", () => {
+  /** Exactly what updateLineAction posts: all five builder fields, re-sent unchanged. */
+  function builderPatch(line: { description: string; quantity: number; unit: string; unitCostCents: number; markupBps: number }) {
+    return {
+      description: line.description,
+      quantity: line.quantity,
+      unit: line.unit,
+      unitCostCents: line.unitCostCents,
+      markupBps: line.markupBps,
+    };
+  }
+
+  it("re-Saving an ACCEPTED AI line with identical values leaves it accepted, writes no audit row, and does not touch the ai_event", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId, aiEventId } = await seedAiLine(estimateId, { reviewState: "accepted", quantity: 12.5, markupBps: 3000 });
+    await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.update(aiEvent).set({ disposition: "accepted" }).where(eq(aiEvent.id, aiEventId)),
+      testDb.db,
+    );
+
+    const before = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    await updateLine(ownerSession, { estimateLineId: lineId, patch: builderPatch(before) }, testDb.db);
+
+    const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    expect(after.reviewState).toBe("accepted"); // NOT demoted to `edited`
+    expect(after.quantity).toBe(12.5); // the decimal round-trip is not a "change"
+    expect(after.updatedAt.getTime()).toBe(before.updatedAt.getTime()); // no write at all
+
+    const [event] = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select({ disposition: aiEvent.disposition }).from(aiEvent).where(eq(aiEvent.id, aiEventId)),
+      testDb.db,
+    );
+    expect(event?.disposition).toBe("accepted");
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    // An audit row whose previousValue equals its newValue is noise in a
+    // trail that exists to show what changed.
+    expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
+  });
+
+  it("treats a jsonb cost breakdown as unchanged when only its key ORDER differs, and a nullable confidence as unchanged when both are null", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId, {
+      reviewState: "accepted",
+      confidence: null,
+      costBreakdown: { materialCents: 500, laborCents: 250 },
+    });
+
+    await updateLine(
+      ownerSession,
+      {
+        estimateLineId: lineId,
+        patch: { confidence: null, costBreakdown: { laborCents: 250, materialCents: 500 } },
+      },
+      testDb.db,
+    );
+
+    const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    expect(after.reviewState).toBe("accepted");
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
+  });
+
+  it("still promotes and audits when ONE field genuinely differs — the predicate has not been turned off", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId, { reviewState: "accepted", quantity: 12.5 });
+
+    const before = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    await updateLine(
+      ownerSession,
+      { estimateLineId: lineId, patch: { ...builderPatch(before), quantity: 12.75 } },
+      testDb.db,
+    );
+
+    const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    expect(after.reviewState).toBe("edited");
+    expect(after.quantity).toBe(12.75);
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    // Only the field that moved is recorded as new — the other four are not
+    // restated as if they had been rewritten.
+    expect(Object.keys(updates[0]!.newValue as Record<string, unknown>).sort()).toEqual(
+      ["quantity", "reviewState", "updatedBy"].sort(),
+    );
   });
 });
 

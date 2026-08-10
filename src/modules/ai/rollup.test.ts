@@ -223,6 +223,53 @@ describe("gate visibility of a rewrite AFTER acceptance (fix round 2, review N1 
   });
 });
 
+describe("a no-op Save cannot drive the gate down (fix round 3, review N7)", () => {
+  it("re-Saving every accepted line with IDENTICAL values leaves the acceptance rate at 1.0", async () => {
+    const { updateLine } = await import("@/modules/estimate");
+    const { acceptLine } = await import("@/modules/estimate/dispositions");
+    const fixture = await makeCompanyFixture("noop-save");
+    await seedDraftRun(fixture, Array.from({ length: 20 }, () => "unreviewed" as const));
+    const lineRows = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, fixture.estimateId)),
+      testDb.db,
+    );
+
+    for (const row of lineRows) {
+      await acceptLine(fixture.session, { estimateLineId: row.id }, testDb.db);
+    }
+    const accepted = await withCompany(fixture.companyId, (tx) => computeAcceptanceMetricsInTx(tx), testDb.db);
+    expect(accepted.acceptanceRate).toBe(1);
+    expect(isGateMet(accepted)).toBe(true);
+
+    // Open each line in the builder and press Save without typing anything.
+    // The form posts all five fields every time, so before N7's fix this
+    // demoted all 20 to `edited` and took the rate to 0.0 — a gate that a
+    // person could fail by doing nothing.
+    for (const row of lineRows) {
+      await updateLine(
+        fixture.session,
+        {
+          estimateLineId: row.id,
+          patch: {
+            description: row.description,
+            quantity: row.quantity,
+            unit: row.unit,
+            unitCostCents: row.unitCostCents,
+            markupBps: row.markupBps,
+          },
+        },
+        testDb.db,
+      );
+    }
+
+    const after = await withCompany(fixture.companyId, (tx) => computeAcceptanceMetricsInTx(tx), testDb.db);
+    expect(after).toMatchObject({ totalDraftedLines: 20, acceptedLines: 20, editedLines: 0, dispositionedLines: 20 });
+    expect(after.acceptanceRate).toBe(1);
+    expect(isGateMet(after)).toBe(true);
+  });
+});
+
 describe("runDispositionRollup", () => {
   it("persists one rollup row per company so history accrues", async () => {
     const fixture = await makeCompanyFixture("persist");

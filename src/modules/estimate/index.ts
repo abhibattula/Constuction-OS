@@ -460,6 +460,45 @@ export interface UpdateLineInTxResult extends LineMutationResult {
   existing: typeof estimateLine.$inferSelect;
 }
 
+/** Structural equality for a `jsonb` column's value (`cost_breakdown`) — key ORDER is not a change. */
+function jsonEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((item, index) => jsonEquals(item, b[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every((key) => key in right && jsonEquals(left[key], right[key]));
+}
+
+/**
+ * Does a patched value genuinely differ from the one already on the row
+ * (fix round 3, review N7)? `undefined` means "this key is not in the patch"
+ * — never a change. The comparison is type-aware on purpose, because a naive
+ * `!==` would read a no-op as a change for the column types actually in
+ * play: `quantity` is `numeric(12,3)`, which Drizzle maps to a JS number but
+ * which a driver may hand back as the decimal STRING `"20.000"` (so compare
+ * numerically whenever either side is a number); `cost_breakdown` is `jsonb`
+ * (so compare structurally, not by reference or key order); `confidence` is
+ * nullable (so an absent key and an explicit `null` stay distinguishable).
+ */
+function isChanged<T>(existing: unknown, next: T): next is Exclude<T, undefined> {
+  if (next === undefined) return false;
+  if (existing === next) return false;
+  if (existing === null || existing === undefined) return true;
+  if (typeof existing === "number" || typeof next === "number") {
+    const a = Number(existing);
+    const b = Number(next);
+    return !(Number.isFinite(a) && Number.isFinite(b) && a === b);
+  }
+  if (typeof existing === "object" && typeof next === "object") return !jsonEquals(existing, next);
+  return true;
+}
+
 /**
  * Core of `updateLine`, on an ALREADY-OPEN transaction — split out
  * (mirroring totals.ts's `recomputeEstimateTotals`/`InTx` split) so
@@ -502,16 +541,24 @@ export async function updateLineInTx(
     );
   }
 
+  // Fix round 3 (review N7): a field only counts as a change when its
+  // patched value genuinely DIFFERS from the row's. The builder form posts
+  // all five inputs on every Save, so without this every re-Save of an
+  // untouched row was a "change": it demoted `accepted -> edited`, flipped
+  // ai_event.disposition, and appended an `estimate_line/updated` audit row
+  // whose previousValue equalled its newValue. Twenty accepted lines could
+  // be driven from a 100% acceptance rate to 0% by opening each one and
+  // pressing Save without typing anything.
   const changes: Partial<typeof estimateLine.$inferInsert> = {};
-  if (parsedPatch.description !== undefined) changes.description = parsedPatch.description;
-  if (parsedPatch.quantity !== undefined) changes.quantity = parsedPatch.quantity;
-  if (parsedPatch.unit !== undefined) changes.unit = parsedPatch.unit;
-  if (parsedPatch.unitCostCents !== undefined) changes.unitCostCents = parsedPatch.unitCostCents;
-  if (parsedPatch.markupBps !== undefined) changes.markupBps = parsedPatch.markupBps;
-  if (parsedPatch.source !== undefined) changes.source = parsedPatch.source;
-  if (parsedPatch.confidence !== undefined) changes.confidence = parsedPatch.confidence;
-  if (parsedPatch.reviewState !== undefined) changes.reviewState = parsedPatch.reviewState;
-  if (parsedPatch.costBreakdown !== undefined) changes.costBreakdown = parsedPatch.costBreakdown;
+  if (isChanged(existing.description, parsedPatch.description)) changes.description = parsedPatch.description;
+  if (isChanged(existing.quantity, parsedPatch.quantity)) changes.quantity = parsedPatch.quantity;
+  if (isChanged(existing.unit, parsedPatch.unit)) changes.unit = parsedPatch.unit;
+  if (isChanged(existing.unitCostCents, parsedPatch.unitCostCents)) changes.unitCostCents = parsedPatch.unitCostCents;
+  if (isChanged(existing.markupBps, parsedPatch.markupBps)) changes.markupBps = parsedPatch.markupBps;
+  if (isChanged(existing.source, parsedPatch.source)) changes.source = parsedPatch.source;
+  if (isChanged(existing.confidence, parsedPatch.confidence)) changes.confidence = parsedPatch.confidence;
+  if (isChanged(existing.reviewState, parsedPatch.reviewState)) changes.reviewState = parsedPatch.reviewState;
+  if (isChanged(existing.costBreakdown, parsedPatch.costBreakdown)) changes.costBreakdown = parsedPatch.costBreakdown;
 
   if (Object.keys(changes).length > 0) {
     // Fix round 1, review finding 2: an AI-drafted line edited WITHOUT an
@@ -566,7 +613,10 @@ export async function updateLineInTx(
  * check; `updated_by` always becomes the calling session's user. An
  * all-undefined patch is a no-op write (recomputes/returns totals, but
  * touches no columns and writes no audit row), matching the same-shaped fix
- * applied to `updatePriceBookItem`.
+ * applied to `updatePriceBookItem` — and so is a patch whose every value
+ * already equals the row's (fix round 3, review N7): the builder posts all
+ * five inputs on every Save, so "Save without typing anything" must write
+ * nothing, disposition nothing, and audit nothing.
  */
 export async function updateLine(
   session: Session,
