@@ -2,8 +2,9 @@ import Link from "next/link";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { listEstimates } from "@/modules/estimate";
-
-const dateFormatter = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
+import { dateTimeFormatter } from "@/app/_ui/format";
+import { IconNext } from "@/app/_ui/icons";
+import { Blanks, Chip, Masthead, TicketFrame } from "@/app/_ui/ticket";
 
 /**
  * Estimates list (T036): company-scoped (FR-021 — sales sees only their
@@ -27,42 +28,45 @@ export default async function EstimatesPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <header className="flex items-center justify-between gap-4">
-        <h1 className="text-2xl font-semibold">Estimates</h1>
-        <Link
-          href="/properties"
-          className="text-sm text-accent underline underline-offset-2 hover:no-underline"
-        >
-          Start one from a property &rarr;
-        </Link>
-      </header>
+      <Masthead
+        title="Estimates"
+        meta={`${estimates.length} on the pad`}
+        actions={
+          <Link href="/properties" className="t-btn inline-flex items-center gap-2">
+            Start one from a property
+            <IconNext className="h-3.5 w-3.5" />
+          </Link>
+        }
+      />
 
       {estimates.length === 0 ? (
-        <p className="rounded-default border border-muted p-6 text-sm text-foreground/70">No estimates yet.</p>
+        <Blanks lines={4}>No estimates yet. Every estimate starts from a property.</Blanks>
       ) : (
-        <ul className="flex flex-col divide-y divide-muted rounded-default border border-muted">
-          {estimates.map((est) => (
-            <li key={est.id}>
-              <Link
-                href={`/estimates/${est.id}`}
-                className="flex flex-wrap items-center justify-between gap-2 p-4 text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-[-2px]"
-              >
-                <span className="flex flex-col">
-                  <span className="font-medium">
-                    {est.propertyAddressLine1}, {est.propertyCity} {est.propertyState}
+        <TicketFrame title="All estimates" note={`${estimates.length} line${estimates.length === 1 ? "" : "s"}`}>
+          <ul className="ruled" data-density="ledger">
+            {estimates.map((est) => (
+              <li key={est.id}>
+                <Link
+                  href={`/estimates/${est.id}`}
+                  className="ruled-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2 hover:bg-ground-sunk"
+                >
+                  <span className="flex min-w-0 flex-col">
+                    <span className="text-sm font-medium text-ink">
+                      {est.propertyAddressLine1}, {est.propertyCity} {est.propertyState}
+                    </span>
+                    <span className="t-data text-xs text-ink-soft">
+                      {est.jobType} · rev {est.revision}
+                    </span>
                   </span>
-                  <span className="text-foreground/60">
-                    {est.jobType} &middot; revision {est.revision}
+                  <span className="flex items-center gap-3">
+                    <Chip tone={est.status === "approved" ? "ink" : "pencil"}>{est.status}</Chip>
+                    <span className="t-data text-xs text-ink-soft">{dateTimeFormatter.format(est.updatedAt)}</span>
                   </span>
-                </span>
-                <span className="flex flex-col items-end text-xs text-foreground/60">
-                  <span className="rounded-default bg-muted px-2 py-0.5 font-medium capitalize">{est.status}</span>
-                  <span>{dateFormatter.format(est.updatedAt)}</span>
-                </span>
-              </Link>
-            </li>
-          ))}
-        </ul>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </TicketFrame>
       )}
     </div>
   );

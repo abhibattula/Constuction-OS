@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import Link from "next/link";
 import { eq } from "drizzle-orm";
 import { notFound } from "next/navigation";
@@ -10,6 +11,9 @@ import { hasIntegration } from "@/lib/env";
 import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { getProposalReadiness } from "@/modules/estimate/dispositions";
 import { listAssemblies } from "@/modules/pricebook";
+import { money, percentFromBps, relativeTime, ticketNo } from "@/app/_ui/format";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Chip, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { createProposalFromEstimateAction } from "../../proposals/actions";
 import {
   addLineAction,
@@ -27,41 +31,14 @@ interface EstimatePageProps {
   searchParams: Promise<{ error?: string }>;
 }
 
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-2 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const LABEL_CLASS = "flex flex-col gap-1 text-xs text-foreground/70";
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
-const SECONDARY_BUTTON_CLASS =
-  "self-start rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const DANGER_LINK_CLASS = "text-xs font-medium text-red-700 hover:underline";
-
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-function formatCents(cents: number): string {
-  return currency.format(cents / 100);
-}
-
-const relativeFormatter = new Intl.RelativeTimeFormat("en-US", { numeric: "auto" });
-const RELATIVE_THRESHOLDS: [number, Intl.RelativeTimeFormatUnit][] = [
-  [60, "second"],
-  [60, "minute"],
-  [24, "hour"],
-  [30, "day"],
-  [12, "month"],
-  [Number.POSITIVE_INFINITY, "year"],
-];
-function formatRelative(date: Date): string {
-  let diffSeconds = (date.getTime() - Date.now()) / 1000;
-  let unit: Intl.RelativeTimeFormatUnit = "second";
-  for (const [limit, nextUnit] of RELATIVE_THRESHOLDS) {
-    if (Math.abs(diffSeconds) < limit) {
-      unit = nextUnit;
-      break;
-    }
-    diffSeconds /= limit;
-  }
-  return relativeFormatter.format(Math.round(diffSeconds), unit);
-}
+/** Human names for the five editable blanks — used verbatim inside each input's accessible name (polish audit C8). */
+const LINE_FIELD_LABELS = {
+  description: "Description",
+  quantity: "Quantity",
+  unit: "Unit",
+  unitCostDollars: "Unit cost",
+  markupPercent: "Markup",
+} as const;
 
 export default async function EstimatePage({ params, searchParams }: EstimatePageProps) {
   let session;
@@ -114,11 +91,15 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   // Fix round 2 (review N1): a `rejected` line is a DELETED line here — the
   // totals below already exclude it (getWithLines), so rendering it as an
   // ordinary editable row made the table disagree with its own subtotal, and
-  // its live Save silently put the money back. The AI draft review screen is
-  // the surface that owns rejected lines (it groups and strikes them through,
-  // and its Accept button is the explicit, audited restore).
-  const editableLines = lines.filter((line) => line.reviewState !== "rejected");
-  const deletedLineCount = lines.length - editableLines.length;
+  // its live Save silently put the money back.
+  //
+  // Group P (inherited UX defect 2): rather than hiding those lines behind a
+  // footnote, the ticket now prints them as what they are — a STRUCK line,
+  // voided, priced at nothing, with no live control on it and a route back to
+  // the review screen that owns the audited restore. The table and its
+  // subtotal agree, and a contractor can see exactly what was taken off.
+  const liveLines = lines.filter((line) => line.reviewState !== "rejected");
+  const voidedLines = lines.filter((line) => line.reviewState === "rejected");
   const isLocked = estimate.status === "approved";
   // Same predicate as the domain layer's access gate (owner_office, or the
   // estimate's creator) — matches src/modules/estimate/index.ts's
@@ -143,215 +124,252 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   // only the UI's "should I show the button" reflection of it. (Fetched in
   // the Promise.all above — polish audit M2.)
   const canCreateProposal = isLocked && (readiness?.ready ?? false);
+  const unreviewedCount = liveLines.filter((line) => line.reviewState === "unreviewed").length;
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <Link
-          href={`/properties/${estimate.propertyId}`}
-          className="text-sm text-accent underline underline-offset-2 hover:no-underline"
-        >
-          &larr; {propertyRow ? `${propertyRow.addressLine1}, ${propertyRow.city} ${propertyRow.state}` : "Property"}
-        </Link>
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 className="text-2xl font-semibold">
-            Estimate &middot; {estimate.jobType} &middot; revision {estimate.revision}
-          </h1>
-          <span className="rounded-default bg-muted px-2 py-0.5 text-xs font-medium capitalize">{estimate.status}</span>
-          {estimate.draftStatus !== "none" && (
-            <Link
-              href={`/estimates/${estimate.id}/review`}
-              className="rounded-default bg-muted px-2 py-0.5 text-xs font-medium capitalize underline underline-offset-2"
-            >
-              AI draft: {estimate.draftStatus}
-            </Link>
-          )}
-        </div>
-      </header>
+    <div className="flex flex-col gap-6">
+      <Masthead
+        backHref={`/properties/${estimate.propertyId}`}
+        backLabel={propertyRow ? `${propertyRow.addressLine1}, ${propertyRow.city} ${propertyRow.state}` : "Property"}
+        title={`Estimate · ${estimate.jobType}`}
+        meta={
+          <span className="flex flex-wrap items-center gap-x-3">
+            <span>{ticketNo(estimate.id)}</span>
+            <span aria-hidden="true">·</span>
+            <span>REV {estimate.revision}</span>
+          </span>
+        }
+        chips={
+          <>
+            <Stamp tone={isLocked ? "ink" : "pencil"}>{estimate.status}</Stamp>
+            {estimate.draftStatus !== "none" && (
+              <Link href={`/estimates/${estimate.id}/review`} className="t-link text-sm">
+                AI draft: {estimate.draftStatus}
+              </Link>
+            )}
+            {unreviewedCount > 0 && (
+              <Chip tone="pencil">
+                {unreviewedCount} in pencil
+              </Chip>
+            )}
+          </>
+        }
+      />
 
-      {canRequestAiDraft && (
-        <form action={requestAiDraftAction} className="flex flex-wrap items-center gap-3 rounded-default border border-accent/40 bg-accent/5 p-4">
-          <div className="flex flex-col gap-0.5">
-            <span className="text-sm font-medium">Draft this estimate with AI</span>
-            <span className="text-xs text-foreground/70">
-              Proposes line items from the linked measurement and your price book. Every line lands unreviewed — you verify each one before it counts.
-            </span>
-          </div>
-          <input type="hidden" name="estimateId" value={estimate.id} />
-          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-            Draft with AI
-          </button>
-        </form>
-      )}
-
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
 
       {taxNotConfigured && (
-        <p role="alert" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-          No tax rate configured — this estimate is untaxed.{" "}
-          <Link href="/settings/company" className="underline underline-offset-2">
+        <Notice tone="pencil" heading="Tax rate not filled in" role="status">
+          This estimate is untaxed until a rate is set.{" "}
+          <Link href="/settings/company" className="t-link">
             Configure it in Settings
           </Link>
           .
-        </p>
+        </Notice>
       )}
 
       {isLocked && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-default border border-muted bg-muted p-4 text-sm">
-          <span>Approved — create a new revision to edit its lines.</span>
-          <form action={newRevisionAction}>
-            <input type="hidden" name="estimateId" value={estimate.id} />
-            <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-              Create new revision
-            </button>
-          </form>
-        </div>
+        <TicketBlock title="Approved" tone="stock">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-ink">Approved — create a new revision to edit its lines.</p>
+            <form action={newRevisionAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className="t-btn">
+                Create new revision
+              </button>
+            </form>
+          </div>
+        </TicketBlock>
       )}
 
       {isLocked && !canCreateProposal && readiness && readiness.blockers.length > 0 && (
-        <p role="alert" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+        <Notice tone="pencil" heading="Still in pencil" role="status">
           {readiness.blockers.length} line{readiness.blockers.length === 1 ? "" : "s"} still need review (unreviewed or
           industry-baseline) before a proposal can be created.
-        </p>
+        </Notice>
+      )}
+
+      {canRequestAiDraft && (
+        <TicketBlock title="Draft this estimate with AI" tone="pencil">
+          <form action={requestAiDraftAction} className="flex flex-wrap items-center justify-between gap-4">
+            <p className="max-w-[52ch] text-sm text-ink-soft">
+              Proposes line items from the linked measurement and your price book. Every line lands{" "}
+              <span className="pencil-mark">in pencil</span> — you re-ink each one before it counts.
+            </p>
+            <input type="hidden" name="estimateId" value={estimate.id} />
+            <button type="submit" className="t-btn">
+              Draft with AI
+            </button>
+          </form>
+        </TicketBlock>
       )}
 
       {canCreateProposal && (
-        <form action={createProposalFromEstimateAction} className="flex flex-wrap items-center gap-3 rounded-default border border-accent/40 bg-accent/5 p-4">
-          <div className="flex flex-col gap-0.5">
-            <span className="text-sm font-medium">Ready for a proposal</span>
-            <span className="text-xs text-foreground/70">
+        <TicketBlock title="Ready for the customer's copy" tone="canary">
+          <form action={createProposalFromEstimateAction} className="flex flex-wrap items-center justify-between gap-4">
+            <p className="max-w-[52ch] text-sm text-ink">
               Creates a starter Good option from every line here — refine tiers, upgrades, and pricing in the builder.
-            </span>
-          </div>
-          <input type="hidden" name="estimateId" value={estimate.id} />
-          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-            Create proposal
-          </button>
-        </form>
+            </p>
+            <input type="hidden" name="estimateId" value={estimate.id} />
+            <button type="submit" className="t-btn-stamp">
+              Create proposal
+            </button>
+          </form>
+        </TicketBlock>
       )}
 
-      <section className="flex flex-col gap-3">
-        <h2 className="text-lg font-medium">Lines</h2>
-        <div className="overflow-x-auto rounded-default border border-muted">
-          <table className="w-full min-w-[720px] text-left text-sm">
-            <thead className="border-b border-muted bg-muted text-xs uppercase text-foreground/60">
-              <tr>
-                <th className="p-2">Description</th>
-                <th className="p-2">Qty</th>
-                <th className="p-2">Unit</th>
-                <th className="p-2">Unit cost</th>
-                <th className="p-2">Markup</th>
-                <th className="p-2">Price</th>
-                <th className="p-2">Source</th>
-                <th className="p-2">Updated</th>
-                {!isLocked && <th className="p-2" />}
-              </tr>
-            </thead>
-            <tbody>
-              {editableLines.length === 0 ? (
-                <tr>
-                  <td colSpan={9} className="p-4 text-center text-foreground/60">
-                    No lines yet.
-                  </td>
-                </tr>
-              ) : (
-                editableLines.map((line) => (
-                  <EstimateLineRow key={line.id} line={line} estimateId={estimate.id} isLocked={isLocked} authorNameById={authorNameById} />
-                ))
-              )}
-            </tbody>
-          </table>
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_16rem] xl:items-start">
+        <div className="flex min-w-0 flex-col gap-4">
+          <TicketFrame
+            title="Lines"
+            note={`${liveLines.length} live${voidedLines.length > 0 ? ` · ${voidedLines.length} void` : ""}`}
+          >
+            <div className="overflow-x-auto" data-density="ledger">
+              <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+                <thead className="border-b border-ink bg-ground-sunk">
+                  <tr>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Description
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Qty
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Unit
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Unit cost
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Markup
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Price
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Source
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Updated
+                    </th>
+                    {!isLocked && (
+                      <th scope="col" className="px-2 py-2">
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveLines.length === 0 && voidedLines.length === 0 ? (
+                    <tr>
+                      <td colSpan={isLocked ? 8 : 9} className="ruled-blank px-4 py-6 text-sm text-ink-soft">
+                        No lines yet — add one below, or draft the ticket with AI.
+                      </td>
+                    </tr>
+                  ) : (
+                    <>
+                      {liveLines.map((line, index) => (
+                        <EstimateLineRow
+                          key={line.id}
+                          line={line}
+                          index={index}
+                          estimateId={estimate.id}
+                          isLocked={isLocked}
+                          authorNameById={authorNameById}
+                        />
+                      ))}
+                      {voidedLines.map((line) => (
+                        <VoidedLineRow key={line.id} line={line} estimateId={estimate.id} isLocked={isLocked} />
+                      ))}
+                    </>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </TicketFrame>
+
+          {voidedLines.length > 0 && (
+            <p className="text-sm text-ink-soft">
+              Struck lines count for nothing in the totals.{" "}
+              <Link href={`/estimates/${estimate.id}/review`} className="t-link">
+                Put one back from AI draft review
+              </Link>
+              .
+            </p>
+          )}
+
+          {!isLocked && (
+            <TicketBlock title="Write a line" tone="stock">
+              <form action={addLineAction} className="flex flex-wrap items-end gap-3">
+                <input type="hidden" name="estimateId" value={estimate.id} />
+                <Field label="Description" className="min-w-[14rem] flex-1">
+                  <input type="text" name="description" required className="t-field" />
+                </Field>
+                <Field label="Qty" className="w-24">
+                  <input type="number" step="0.001" name="quantity" required className="t-field" />
+                </Field>
+                <Field label="Unit" className="w-20">
+                  <input type="text" name="unit" required className="t-field" />
+                </Field>
+                <Field label="Unit cost ($)" className="w-28">
+                  <input type="number" step="0.01" name="unitCostDollars" required className="t-field" />
+                </Field>
+                <Field label="Markup (%)" className="w-24">
+                  <input type="number" step="0.01" name="markupPercent" defaultValue={0} className="t-field" />
+                </Field>
+                <button type="submit" className="t-btn">
+                  Add line
+                </button>
+              </form>
+            </TicketBlock>
+          )}
+
+          {!isLocked && (
+            <TicketBlock title="Insert an assembly" tone="stock">
+              <form action={insertAssemblyAction} className="flex flex-wrap items-end gap-3">
+                <input type="hidden" name="estimateId" value={estimate.id} />
+                <Field
+                  label="Assembly"
+                  className="min-w-[16rem] flex-1"
+                  hint={!estimate.measurementReportId ? "Link a measurement to this estimate to insert assemblies." : undefined}
+                >
+                  <select name="assemblyId" required className="t-field" disabled={!estimate.measurementReportId}>
+                    <option value="">Choose an assembly&hellip;</option>
+                    {assemblies.map((asm) => (
+                      <option key={asm.id} value={asm.id}>
+                        {asm.name} ({asm.jobType})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <button type="submit" className="t-btn" disabled={!estimate.measurementReportId}>
+                  Insert
+                </button>
+              </form>
+            </TicketBlock>
+          )}
         </div>
 
-        {deletedLineCount > 0 && (
-          <p className="text-xs text-foreground/60">
-            {deletedLineCount} deleted line{deletedLineCount === 1 ? "" : "s"} hidden — they count for nothing here.{" "}
-            <Link href={`/estimates/${estimate.id}/review`} className="underline underline-offset-2">
-              Restore one from AI draft review
-            </Link>
-            .
-          </p>
-        )}
-
-        {!isLocked && (
-          <form action={addLineAction} className="flex flex-wrap items-end gap-3 rounded-default border border-muted p-4">
-            <input type="hidden" name="estimateId" value={estimate.id} />
-            <label className={LABEL_CLASS}>
-              Description
-              <input type="text" name="description" required className={FIELD_CLASS} />
-            </label>
-            <label className={LABEL_CLASS}>
-              Qty
-              <input type="number" step="0.001" name="quantity" required className={`${FIELD_CLASS} w-24`} />
-            </label>
-            <label className={LABEL_CLASS}>
-              Unit
-              <input type="text" name="unit" required className={`${FIELD_CLASS} w-20`} />
-            </label>
-            <label className={LABEL_CLASS}>
-              Unit cost ($)
-              <input type="number" step="0.01" name="unitCostDollars" required className={`${FIELD_CLASS} w-28`} />
-            </label>
-            <label className={LABEL_CLASS}>
-              Markup (%)
-              <input type="number" step="0.01" name="markupPercent" defaultValue={0} className={`${FIELD_CLASS} w-24`} />
-            </label>
-            <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-              Add line
-            </button>
-          </form>
-        )}
-
-        {!isLocked && (
-          <form action={insertAssemblyAction} className="flex flex-wrap items-end gap-3 rounded-default border border-muted p-4">
-            <input type="hidden" name="estimateId" value={estimate.id} />
-            <label className={LABEL_CLASS}>
-              Insert assembly
-              <select name="assemblyId" required className={FIELD_CLASS} disabled={!estimate.measurementReportId}>
-                <option value="">Choose an assembly&hellip;</option>
-                {assemblies.map((asm) => (
-                  <option key={asm.id} value={asm.id}>
-                    {asm.name} ({asm.jobType})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <button type="submit" className={SECONDARY_BUTTON_CLASS} disabled={!estimate.measurementReportId}>
-              Insert
-            </button>
-            {!estimate.measurementReportId && (
-              <p className="text-xs text-foreground/60">Link a measurement to this estimate to insert assemblies.</p>
-            )}
-          </form>
-        )}
-      </section>
-
-      <section className="grid max-w-sm grid-cols-2 gap-x-6 gap-y-2 rounded-default border border-muted p-4 text-sm">
-        <h2 className="col-span-2 text-lg font-medium">Totals</h2>
-        <span className="text-foreground/70">Subtotal</span>
-        <span className="text-right font-medium">{formatCents(totals.subtotalCents)}</span>
-        <span className="text-foreground/70">Tax</span>
-        <span className="text-right font-medium">{formatCents(totals.taxCents)}</span>
-        <span className="text-foreground/70">Total</span>
-        <span className="text-right font-medium">{formatCents(totals.totalCents)}</span>
-        <span className="text-foreground/70">Cost</span>
-        <span className="text-right font-medium">{formatCents(totals.totalCostCents)}</span>
-        <span className="text-foreground/70">Gross profit</span>
-        <span className="text-right font-medium">{formatCents(totals.grossProfitCents)}</span>
-        <span className="text-foreground/70">Margin</span>
-        <span className="text-right font-medium">{(totals.marginBps / 100).toFixed(1)}%</span>
-      </section>
+        <Tape
+          title="Totals"
+          rows={[
+            { label: "Subtotal", value: money(totals.subtotalCents) },
+            { label: "Tax", value: money(totals.taxCents) },
+            { label: "Cost", value: money(totals.totalCostCents), muted: true },
+            { label: "Gross profit", value: money(totals.grossProfitCents), muted: true },
+            { label: "Margin", value: percentFromBps(totals.marginBps), muted: true },
+          ]}
+          total={{ label: "Total", value: money(totals.totalCents) }}
+          stamp={isLocked ? <Stamp size="lg">Approved</Stamp> : null}
+        />
+      </div>
 
       {(canSubmitForReview || canTransitionStatus) && (
-        <div className="flex flex-wrap gap-3">
+        <div className="flex flex-wrap gap-3 border-t-[3px] border-double border-ink pt-4">
           {canSubmitForReview && (
             <form action={submitForReviewAction}>
               <input type="hidden" name="estimateId" value={estimate.id} />
-              <button type="submit" className={SECONDARY_BUTTON_CLASS}>
+              <button type="submit" className="t-btn">
                 Submit for review
               </button>
             </form>
@@ -359,7 +377,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
           {canTransitionStatus && (
             <form action={approveAction}>
               <input type="hidden" name="estimateId" value={estimate.id} />
-              <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+              <button type="submit" className="t-btn-stamp">
                 Approve
               </button>
             </form>
@@ -370,20 +388,40 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   );
 }
 
+/**
+ * One ruled line of the estimate.
+ *
+ * Polish audit C8: every one of the five blanks now carries an accessible name
+ * built from the field and the line it belongs to, so a screen reader user
+ * hears "Unit cost for Ridge cap, edit" rather than five identical "edit,
+ * blank"s on a figure that drives what the customer is charged.
+ */
 function EstimateLineRow({
   line,
+  index,
   estimateId,
   isLocked,
   authorNameById,
 }: {
   line: EstimateLineWithAmounts;
+  index: number;
   estimateId: string;
   isLocked: boolean;
   authorNameById: Map<string, string>;
 }) {
+  const formId = `line-${line.id}`;
+  // Pencil is AI's hand: a line the model drafted that no human has re-inked.
+  // Marked by graphite, by a dotted stroke under the value, AND by the word in
+  // the margin — never by color alone.
+  const inPencil = line.reviewState === "unreviewed";
+  const valueClass = `t-data ${inPencil ? "pencil-mark" : "text-ink"}`;
+
   return (
-    <tr className="border-b border-muted last:border-0">
-      <td className="p-2">
+    <tr
+      className="feeds-in ruled-row border-b border-rule align-middle last:border-0"
+      style={{ "--feed-index": index } as CSSProperties}
+    >
+      <td className="px-2 py-1.5">
         {/*
          * Empty `<form>` with the row's inputs/buttons wired to it via the
          * HTML `form="line-<id>"` attribute rather than DOM nesting — a
@@ -396,89 +434,163 @@ function EstimateLineRow({
          */}
         {!isLocked && (
           <>
-            <form action={updateLineAction} id={`line-${line.id}`} />
-            <input type="hidden" name="estimateId" value={estimateId} form={`line-${line.id}`} />
-            <input type="hidden" name="estimateLineId" value={line.id} form={`line-${line.id}`} />
+            <form action={updateLineAction} id={formId} />
+            <input type="hidden" name="estimateId" value={estimateId} form={formId} />
+            <input type="hidden" name="estimateLineId" value={line.id} form={formId} />
           </>
         )}
         {isLocked ? (
-          line.description
+          <span className="flex flex-col gap-0.5">
+            <span className={inPencil ? "pencil-mark" : "text-ink"}>{line.description}</span>
+            {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+          </span>
         ) : (
-          <input
-            type="text"
-            name="description"
-            defaultValue={line.description}
-            form={`line-${line.id}`}
-            className={FIELD_CLASS}
-          />
+          <span className="flex flex-col gap-0.5">
+            <input
+              type="text"
+              name="description"
+              defaultValue={line.description}
+              form={formId}
+              aria-label={`${LINE_FIELD_LABELS.description} for ${line.description}`}
+              className="t-field min-w-[12rem]"
+            />
+            {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+          </span>
         )}
       </td>
-      <td className="p-2">
+      <td className="px-2 py-1.5 text-right">
         {isLocked ? (
-          line.quantity
+          <span className={valueClass}>{line.quantity}</span>
         ) : (
           <input
             type="number"
             step="0.001"
             name="quantity"
             defaultValue={line.quantity}
-            form={`line-${line.id}`}
-            className={`${FIELD_CLASS} w-20`}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.quantity} for ${line.description}`}
+            className="t-field w-24 text-right"
           />
         )}
       </td>
-      <td className="p-2">
+      <td className="px-2 py-1.5">
         {isLocked ? (
-          line.unit
+          <span className={valueClass}>{line.unit}</span>
         ) : (
-          <input type="text" name="unit" defaultValue={line.unit} form={`line-${line.id}`} className={`${FIELD_CLASS} w-16`} />
+          <input
+            type="text"
+            name="unit"
+            defaultValue={line.unit}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.unit} for ${line.description}`}
+            className="t-field w-20"
+          />
         )}
       </td>
-      <td className="p-2">
+      <td className="px-2 py-1.5 text-right">
         {isLocked ? (
-          formatCents(line.unitCostCents)
+          <span className={valueClass}>{money(line.unitCostCents)}</span>
         ) : (
           <input
             type="number"
             step="0.01"
             name="unitCostDollars"
             defaultValue={(line.unitCostCents / 100).toFixed(2)}
-            form={`line-${line.id}`}
-            className={`${FIELD_CLASS} w-24`}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.unitCostDollars} for ${line.description}`}
+            className="t-field w-28 text-right"
           />
         )}
       </td>
-      <td className="p-2">
+      <td className="px-2 py-1.5 text-right">
         {isLocked ? (
-          `${(line.markupBps / 100).toFixed(1)}%`
+          <span className={valueClass}>{percentFromBps(line.markupBps)}</span>
         ) : (
           <input
             type="number"
             step="0.01"
             name="markupPercent"
             defaultValue={(line.markupBps / 100).toFixed(2)}
-            form={`line-${line.id}`}
-            className={`${FIELD_CLASS} w-20`}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.markupPercent} for ${line.description}`}
+            className="t-field w-24 text-right"
           />
         )}
       </td>
-      <td className="p-2 font-medium">{formatCents(line.customerPriceCents)}</td>
-      <td className="p-2 text-xs text-foreground/60">{line.source}</td>
-      <td className="p-2 text-xs text-foreground/60">
-        {authorNameById.get(line.updatedBy) ?? "unknown"} &middot; {formatRelative(line.updatedAt)}
+      <td className={`px-2 py-1.5 text-right ${inPencil ? "" : "font-bold"}`}>
+        <span className={valueClass}>{money(line.customerPriceCents)}</span>
+      </td>
+      <td className="px-2 py-1.5 text-xs text-ink-soft">{line.source}</td>
+      <td className="t-data px-2 py-1.5 text-xs text-ink-soft">
+        {authorNameById.get(line.updatedBy) ?? "unknown"} · {relativeTime(line.updatedAt)}
       </td>
       {!isLocked && (
-        <td className="flex items-center gap-3 p-2">
-          <button type="submit" form={`line-${line.id}`} className={SECONDARY_BUTTON_CLASS}>
-            Save
-          </button>
-          <form action={deleteLineAction} className="contents">
-            <input type="hidden" name="estimateId" value={estimateId} />
-            <input type="hidden" name="estimateLineId" value={line.id} />
-            <button type="submit" className={DANGER_LINK_CLASS}>
-              Delete
+        // Polish audit C8: this cell used to be `<td className="flex …">`,
+        // which overrides `display: table-cell` and strips the implicit `cell`
+        // role in every major browser — the row then exposed 8 cells against a
+        // 9-column header and table navigation derailed from there down,
+        // dropping exactly the cell holding Save and Delete. The flexbox moved
+        // inward.
+        <td className="px-2 py-1.5">
+          <div className="flex items-center gap-3">
+            <button type="submit" form={formId} className="t-btn" aria-label={`Save ${line.description}`}>
+              Save
             </button>
-          </form>
+            <form action={deleteLineAction} className="contents">
+              <input type="hidden" name="estimateId" value={estimateId} />
+              <input type="hidden" name="estimateLineId" value={line.id} />
+              <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
+                Strike
+              </button>
+            </form>
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+}
+
+/**
+ * A struck line: deleted from the estimate, still on the ticket.
+ *
+ * Inherited UX defect 2. A rejected line is excluded from every total, so it
+ * must not look editable and live — it carries no input, no Save, no price.
+ * Printing it struck rather than hiding it is the honest version: the
+ * contractor sees what came off, and the table agrees with its own subtotal.
+ */
+function VoidedLineRow({
+  line,
+  estimateId,
+  isLocked,
+}: {
+  line: EstimateLineWithAmounts;
+  estimateId: string;
+  isLocked: boolean;
+}) {
+  return (
+    <tr className="border-b border-rule bg-ground-sunk align-middle last:border-0">
+      <th scope="row" className="px-2 py-1.5 text-left font-normal">
+        <span className="flex flex-col gap-0.5">
+          <span className="text-pencil line-through">{line.description}</span>
+          <Stamp tone="red" className="w-fit">
+            Void
+          </Stamp>
+        </span>
+      </th>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{line.quantity}</td>
+      <td className="t-data px-2 py-1.5 text-pencil line-through">{line.unit}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{money(line.unitCostCents)}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{percentFromBps(line.markupBps)}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil">
+        &mdash;<span className="sr-only">counts nothing</span>
+      </td>
+      <td className="px-2 py-1.5 text-xs text-pencil">{line.source}</td>
+      <td className="px-2 py-1.5 text-xs text-pencil">struck</td>
+      {!isLocked && (
+        <td className="px-2 py-1.5">
+          <Link href={`/estimates/${estimateId}/review`} className="t-link text-sm">
+            Put back
+          </Link>
         </td>
       )}
     </tr>

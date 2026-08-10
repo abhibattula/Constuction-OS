@@ -1,3 +1,4 @@
+import type { CSSProperties } from "react";
 import Link from "next/link";
 import { inArray } from "drizzle-orm";
 import { notFound } from "next/navigation";
@@ -7,6 +8,9 @@ import { AuthError, requireSession, type Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { estimateDraftOutputSchema } from "@/modules/ai/prompts/estimate";
 import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { money, ticketNo } from "@/app/_ui/format";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Chip, Masthead, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { acceptAllHighConfidenceAction, acceptLineAction, editLineAction, rejectLineAction } from "./actions";
 import { DraftStatusPoller } from "./draft-status-poller";
 
@@ -15,32 +19,32 @@ interface ReviewPageProps {
   searchParams: Promise<{ error?: string }>;
 }
 
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-2 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
-const SECONDARY_BUTTON_CLASS =
-  "self-start rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const DANGER_BUTTON_CLASS =
-  "self-start rounded-default border border-red-300 px-3 py-1.5 text-xs font-medium text-red-700 hover:bg-red-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-function formatCents(cents: number): string {
-  return currency.format(cents / 100);
-}
-
-const CONFIDENCE_CHIP_CLASS: Record<string, string> = {
-  high: "bg-emerald-100 text-emerald-900 font-semibold",
-  medium: "bg-amber-100 text-amber-900 font-medium",
-  low: "bg-red-100 text-red-900 font-medium",
+/**
+ * Confidence is an inspection tag, not a vibe: the word is the label, and the
+ * tone only reinforces what the word already says. Low confidence gets the same
+ * stamp red as everything else on this ticket that needs a human.
+ */
+const CONFIDENCE_TONE: Record<string, "ink" | "pencil" | "red"> = {
+  high: "ink",
+  medium: "pencil",
+  low: "red",
 };
 
 const REVIEW_STATE_SECTIONS = [
-  { key: "unreviewed", label: "Needs review" },
-  { key: "accepted", label: "Accepted" },
-  { key: "edited", label: "Edited" },
-  { key: "rejected", label: "Rejected" },
+  { key: "unreviewed", label: "In pencil", blurb: "Drafted by AI. Nothing here counts until you re-ink it." },
+  { key: "accepted", label: "Inked", blurb: null },
+  { key: "edited", label: "Inked — you changed it", blurb: null },
+  { key: "rejected", label: "Struck", blurb: "Deleted lines. They count for nothing in the estimate — put one back to restore it." },
 ] as const;
+
+/** The one sentence the persistent live region carries through every draft phase. */
+const DRAFT_PHASE_SENTENCE: Record<string, string> = {
+  queued: "Your AI draft is queued…",
+  drafting: "Drafting line items from the linked measurement and price book…",
+  ready: "The draft is ready — every line landed in pencil and is waiting for your review.",
+  failed: "The AI draft failed. The estimate is untouched and fully editable.",
+  none: "",
+};
 
 /**
  * Map each AI-drafted line to the rationale the model gave for it. One
@@ -75,6 +79,21 @@ async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAm
   return result;
 }
 
+/**
+ * THE SIGNATURE MOMENT — "the estimate assembles itself."
+ *
+ * The ticket prints. While the draft is queued or drafting, the roll advances
+ * over blank ruled lines waiting to be filled — real state, polled, not a fake
+ * progress bar. When it lands, the lines feed in one at a time IN PENCIL, each
+ * with its confidence tag and source note in the margin, and every "Ink it" is
+ * a real server round trip that re-inks exactly one line pencil -> ink. When no
+ * line is left in pencil, a REVIEWED stamp hits the ticket.
+ *
+ * Nothing here is decorative: the stagger is the arrival of data that genuinely
+ * arrived together, pencil is a review state the domain layer stores, and under
+ * `prefers-reduced-motion` (globals.css) the whole composition appears settled
+ * with every state intact.
+ */
 export default async function EstimateReviewPage({ params, searchParams }: ReviewPageProps) {
   let session;
   try {
@@ -103,76 +122,95 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   const rationaleByLineId = estimate.draftStatus === "ready" ? await loadRationaleByLineId(session, lines) : new Map();
 
   const hasUnreviewedHighConfidence = lines.some((line) => line.reviewState === "unreviewed" && line.confidence === "high");
+  const pencilCount = lines.filter((line) => line.reviewState === "unreviewed").length;
+  const inkedCount = lines.filter((line) => line.reviewState === "accepted" || line.reviewState === "edited").length;
+  const printing = estimate.draftStatus === "queued" || estimate.draftStatus === "drafting";
 
   // Fix round 3 (review N8): the REJECTED section — the only surface that
   // can restore a soft-deleted line — is not gated on a draft being `ready`.
-  // The builder filters rejected lines out and links here, so gating this
-  // behind `draft_status = 'ready'` left lines with no surface at all
-  // whenever a later re-draft was queued, drafting or failed: deleted from
+  // The builder filters rejected lines out of its live rows and links here, so
+  // gating this behind `draft_status = 'ready'` left lines with no surface at
+  // all whenever a later re-draft was queued, drafting or failed: struck on
   // the builder, invisible here, and the builder's restore link led nowhere.
-  // Restoring a line the contractor deleted has nothing to do with whether a
+  // Restoring a line the contractor struck has nothing to do with whether a
   // NEW draft succeeded. The rest of the review workflow stays gated.
   const visibleSections = REVIEW_STATE_SECTIONS.filter(
     (section) => estimate.draftStatus === "ready" || section.key === "rejected",
   );
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <Link
-          href={`/estimates/${estimate.id}`}
-          className="text-sm text-accent underline underline-offset-2 hover:no-underline"
-        >
-          &larr; Back to builder
-        </Link>
-        <h1 className="text-2xl font-semibold">AI draft review</h1>
-      </header>
+    <div className="flex flex-col gap-6">
+      <Masthead
+        backHref={`/estimates/${estimate.id}`}
+        backLabel="Back to builder"
+        title="AI draft review"
+        meta={ticketNo(estimate.id)}
+        chips={
+          <>
+            {pencilCount > 0 ? (
+              <Chip tone="pencil">{pencilCount} in pencil</Chip>
+            ) : inkedCount > 0 && estimate.draftStatus === "ready" ? (
+              <Stamp>Reviewed</Stamp>
+            ) : null}
+            {inkedCount > 0 && <Chip>{inkedCount} inked</Chip>}
+          </>
+        }
+        lede="AI drafts in pencil. A line counts only once a human re-inks it — that approval is the product's spine, and it is recorded against the draft that produced it."
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
 
-      {(estimate.draftStatus === "queued" || estimate.draftStatus === "drafting") && (
-        <div className="flex flex-col gap-2 rounded-default border border-muted bg-muted p-4 text-sm">
-          <div className="flex items-center gap-3">
-            <span aria-hidden className="inline-block h-3 w-3 animate-pulse rounded-full bg-accent" />
-            <span>
-              {estimate.draftStatus === "queued" ? "Your AI draft is queued…" : "Drafting line items from the linked measurement and price book…"}
-            </span>
+      {/* One live region at a stable position, filled as the draft's real state
+          changes under the poller (polish audit I14) — never a fresh status
+          paragraph mounted alongside its own text. */}
+      <div role="status" aria-live="polite" aria-atomic="true">
+        {DRAFT_PHASE_SENTENCE[estimate.draftStatus] ? (
+          <p className="text-sm text-ink-soft">{DRAFT_PHASE_SENTENCE[estimate.draftStatus]}</p>
+        ) : null}
+      </div>
+
+      {printing && (
+        <TicketBlock title="The ticket is printing" tone="pencil">
+          <div className="flex flex-col gap-3">
+            {/* The roll advancing — bounded, transform-only, and gone the
+                moment the poller stops. */}
+            <div aria-hidden="true" className="advancing relative h-1 overflow-hidden bg-ground-sunk" />
+            {/* Blank ruled lines waiting to be filled. */}
+            <div aria-hidden="true" className="ruled-blank h-32 border border-dashed border-pencil" />
+            <DraftStatusPoller estimateId={estimate.id} updatedAt={estimate.updatedAt.toISOString()} />
           </div>
-          <DraftStatusPoller estimateId={estimate.id} updatedAt={estimate.updatedAt.toISOString()} />
-        </div>
+        </TicketBlock>
       )}
 
       {estimate.draftStatus === "none" && (
-        <div className="rounded-default border border-muted p-4 text-sm text-foreground/70">
-          No AI draft has been requested for this estimate yet.{" "}
-          <Link href={`/estimates/${estimate.id}`} className="text-accent underline underline-offset-2">
-            Go to the builder
-          </Link>{" "}
-          to draft one.
-        </div>
+        <TicketBlock title="No draft requested" tone="pencil">
+          <p className="text-sm text-ink-soft">
+            No AI draft has been requested for this estimate yet.{" "}
+            <Link href={`/estimates/${estimate.id}`} className="t-link">
+              Go to the builder
+            </Link>{" "}
+            to draft one.
+          </p>
+        </TicketBlock>
       )}
 
       {estimate.draftStatus === "failed" && (
-        <div className="flex flex-col gap-3 rounded-default border border-red-300 bg-red-50 p-4 text-sm text-red-900">
-          <p>
-            <strong>The AI draft failed.</strong> {estimate.draftError ?? "An unexpected error occurred."}
-          </p>
-          <p>The estimate is untouched and fully editable — build it manually instead.</p>
-          <Link href={`/estimates/${estimate.id}`} className={`${PRIMARY_BUTTON_CLASS} inline-block`}>
-            Build manually
-          </Link>
-        </div>
+        <TicketBlock title="Draft failed" tone="stamp">
+          <div className="flex flex-col items-start gap-3">
+            <p className="text-sm text-ink">{estimate.draftError ?? "An unexpected error occurred."}</p>
+            <p className="text-sm text-ink">The estimate is untouched and fully editable — build it manually instead.</p>
+            <Link href={`/estimates/${estimate.id}`} className="t-btn-stamp">
+              Build manually
+            </Link>
+          </div>
+        </TicketBlock>
       )}
 
       {estimate.draftStatus === "ready" && hasUnreviewedHighConfidence && !isLocked && (
         <form action={acceptAllHighConfidenceAction}>
           <input type="hidden" name="estimateId" value={estimate.id} />
-          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-            Accept all high-confidence lines
+          <button type="submit" className="t-btn-stamp">
+            Ink every high-confidence line
           </button>
         </form>
       )}
@@ -181,32 +219,45 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         const sectionLines = lines.filter((line) => line.reviewState === section.key);
         if (sectionLines.length === 0) return null;
         return (
-          <section key={section.key} className="flex flex-col gap-3">
-            <h2 className="text-lg font-medium">
-              {section.label} <span className="text-sm font-normal text-foreground/60">({sectionLines.length})</span>
-            </h2>
-            {section.key === "rejected" && (
-              <p className="text-sm text-foreground/70">
-                Deleted lines. They count for nothing in the estimate — accept one to put it back.
-              </p>
-            )}
-            <div className="overflow-x-auto rounded-default border border-muted">
-              <table className="w-full min-w-[820px] text-left text-sm">
-                <thead className="border-b border-muted bg-muted text-xs uppercase text-foreground/60">
+          <TicketFrame
+            key={section.key}
+            title={section.label}
+            note={`${sectionLines.length} line${sectionLines.length === 1 ? "" : "s"}`}
+            tone={section.key === "rejected" ? "stock" : section.key === "unreviewed" ? "pencil" : "stock"}
+          >
+            {section.blurb && <p className="border-b border-rule px-4 py-2 text-sm text-ink-soft">{section.blurb}</p>}
+            <div className="overflow-x-auto" data-density="ledger">
+              <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+                <thead className="border-b border-ink bg-ground-sunk">
                   <tr>
-                    <th className="p-2">Line</th>
-                    <th className="p-2">Confidence</th>
-                    <th className="p-2">Qty</th>
-                    <th className="p-2">Unit cost</th>
-                    <th className="p-2">Price</th>
-                    {!isLocked && <th className="p-2">Actions</th>}
+                    <th scope="col" className="t-label px-2 py-2">
+                      Line
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Confidence
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Qty
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Unit cost
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Price
+                    </th>
+                    {!isLocked && (
+                      <th scope="col" className="t-label px-2 py-2">
+                        Actions
+                      </th>
+                    )}
                   </tr>
                 </thead>
                 <tbody>
-                  {sectionLines.map((line) => (
+                  {sectionLines.map((line, index) => (
                     <ReviewLineRow
                       key={line.id}
                       line={line}
+                      index={index}
                       estimateId={estimate.id}
                       isLocked={isLocked}
                       rationale={rationaleByLineId.get(line.id)}
@@ -215,7 +266,7 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
                 </tbody>
               </table>
             </div>
-          </section>
+          </TicketFrame>
         );
       })}
     </div>
@@ -224,58 +275,76 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
 
 function ReviewLineRow({
   line,
+  index,
   estimateId,
   isLocked,
   rationale,
 }: {
   line: EstimateLineWithAmounts;
+  index: number;
   estimateId: string;
   isLocked: boolean;
   rationale?: string;
 }) {
   const isAiLine = line.aiEventId !== null;
   const isRejected = line.reviewState === "rejected";
+  const inPencil = line.reviewState === "unreviewed";
+  const struck = isRejected ? "line-through text-pencil" : "";
+  const valueClass = `t-data ${inPencil ? "pencil-mark" : isRejected ? "text-pencil" : "text-ink"}`;
 
   return (
-    <tr className="border-b border-muted align-top last:border-0">
-      <td className={`p-2 ${isRejected ? "line-through opacity-60" : ""}`}>
-        <div className="flex flex-col gap-1">
-          <span className="font-medium">{line.description}</span>
-          <span className="text-xs text-foreground/60">
+    <tr
+      className="feeds-in ruled-row border-b border-rule align-top last:border-0"
+      style={{ "--feed-index": index } as CSSProperties}
+    >
+      <th scope="row" className="px-2 py-2 text-left font-normal">
+        <span className="flex flex-col gap-1">
+          <span className={`font-medium ${inPencil ? "pencil-mark" : isRejected ? "text-pencil" : "text-ink"} ${struck}`}>
+            {line.description}
+          </span>
+          {/* The margin note: whose hand wrote this line, and what it was
+              priced from. */}
+          <span className="t-data text-xs text-ink-soft">
             {isAiLine ? "AI suggested" : "Manual"}
             {line.source ? ` · ${line.source}` : ""}
           </span>
           {rationale && (
-            <details className="text-xs text-foreground/70">
-              <summary className="cursor-pointer select-none">Why?</summary>
-              <p className="mt-1">{rationale}</p>
+            <details className="text-xs text-ink-soft">
+              <summary className="t-label w-fit cursor-pointer select-none text-ink-soft">Why?</summary>
+              <p className="mt-1 max-w-[52ch] leading-relaxed">{rationale}</p>
             </details>
           )}
-        </div>
-      </td>
-      <td className="p-2">
+        </span>
+      </th>
+      <td className="px-2 py-2">
         {line.confidence ? (
-          <span className={`rounded-default px-2 py-0.5 text-xs capitalize ${CONFIDENCE_CHIP_CLASS[line.confidence] ?? ""}`}>
-            {line.confidence}
-          </span>
+          <Chip tone={CONFIDENCE_TONE[line.confidence] ?? "ink"}>{line.confidence}</Chip>
         ) : (
-          <span className="text-xs text-foreground/40">—</span>
+          <span className="t-data text-xs text-ink-soft">
+            &mdash;<span className="sr-only">no confidence recorded</span>
+          </span>
         )}
       </td>
-      <td className={`p-2 ${isRejected ? "line-through opacity-60" : ""}`}>
-        {line.quantity} {line.unit}
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={valueClass}>
+          {line.quantity} {line.unit}
+        </span>
       </td>
-      <td className={`p-2 ${isRejected ? "line-through opacity-60" : ""}`}>{formatCents(line.unitCostCents)}</td>
-      <td className={`p-2 font-medium ${isRejected ? "line-through opacity-60" : ""}`}>{formatCents(line.customerPriceCents)}</td>
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={valueClass}>{money(line.unitCostCents)}</span>
+      </td>
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={`${valueClass} ${isRejected || inPencil ? "" : "font-bold"}`}>{money(line.customerPriceCents)}</span>
+      </td>
       {!isLocked && (
-        <td className="p-2">
+        <td className="px-2 py-2">
           <div className="flex flex-wrap items-start gap-2">
             {line.reviewState !== "accepted" && (
               <form action={acceptLineAction} className="contents">
                 <input type="hidden" name="estimateId" value={estimateId} />
                 <input type="hidden" name="estimateLineId" value={line.id} />
-                <button type="submit" className={SECONDARY_BUTTON_CLASS}>
-                  Accept
+                <button type="submit" className="t-btn" aria-label={`${isRejected ? "Put back" : "Ink"} ${line.description}`}>
+                  {isRejected ? "Put back" : "Ink it"}
                 </button>
               </form>
             )}
@@ -283,34 +352,40 @@ function ReviewLineRow({
               <form action={rejectLineAction} className="contents">
                 <input type="hidden" name="estimateId" value={estimateId} />
                 <input type="hidden" name="estimateLineId" value={line.id} />
-                <button type="submit" className={DANGER_BUTTON_CLASS}>
-                  Reject
+                <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
+                  Strike
                 </button>
               </form>
             )}
             {!isRejected && (
               <details className="w-full">
-                <summary className="cursor-pointer select-none rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted">
-                  Edit
-                </summary>
+                <summary className="t-btn w-fit cursor-pointer select-none">Change it</summary>
                 <form action={editLineAction} className="mt-2 flex flex-wrap items-end gap-2">
                   <input type="hidden" name="estimateId" value={estimateId} />
                   <input type="hidden" name="estimateLineId" value={line.id} />
-                  <label className="flex flex-col gap-1 text-xs text-foreground/70">
-                    Qty
-                    <input type="number" step="0.001" name="quantity" defaultValue={line.quantity} className={`${FIELD_CLASS} w-20`} />
+                  <label className="flex flex-col gap-1">
+                    <span className="t-label text-ink-soft">Qty</span>
+                    <input
+                      type="number"
+                      step="0.001"
+                      name="quantity"
+                      defaultValue={line.quantity}
+                      aria-label={`Quantity for ${line.description}`}
+                      className="t-field w-24 text-right"
+                    />
                   </label>
-                  <label className="flex flex-col gap-1 text-xs text-foreground/70">
-                    Unit cost ($)
+                  <label className="flex flex-col gap-1">
+                    <span className="t-label text-ink-soft">Unit cost ($)</span>
                     <input
                       type="number"
                       step="0.01"
                       name="unitCostDollars"
                       defaultValue={(line.unitCostCents / 100).toFixed(2)}
-                      className={`${FIELD_CLASS} w-24`}
+                      aria-label={`Unit cost for ${line.description}`}
+                      className="t-field w-28 text-right"
                     />
                   </label>
-                  <button type="submit" className={SECONDARY_BUTTON_CLASS}>
+                  <button type="submit" className="t-btn" aria-label={`Save ${line.description}`}>
                     Save
                   </button>
                 </form>

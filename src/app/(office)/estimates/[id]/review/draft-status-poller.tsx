@@ -32,6 +32,11 @@ interface DraftStatusPollerProps {
  * uses to allow a re-request — see draft-staleness.ts), this GIVES UP:
  * stops auto-refreshing and shows a "taking too long" message with a
  * manual "check status" affordance instead of silently spinning.
+ *
+ * The live phase sentence lives in the page's persistent status region
+ * (polish audit I14); this component owns only the give-up affordance, which
+ * IS newly-mounted content and therefore keeps its own `role="alert"` — a
+ * stuck draft is something the user must be told about, not a phase.
  */
 export function DraftStatusPoller({ estimateId, updatedAt }: DraftStatusPollerProps) {
   const router = useRouter();
@@ -51,17 +56,13 @@ export function DraftStatusPoller({ estimateId, updatedAt }: DraftStatusPollerPr
 
   if (tooSlow) {
     return (
-      <p role="status" className="text-sm text-amber-900">
+      <p role="alert" className="border border-stamp bg-stamp-wash px-3 py-2.5 text-sm text-ink">
         This is taking longer than expected.{" "}
-        <button
-          type="button"
-          onClick={() => router.refresh()}
-          className="underline underline-offset-2 hover:no-underline"
-        >
+        <button type="button" onClick={() => router.refresh()} className="t-link">
           Check status
         </button>
         , or go back to the{" "}
-        <Link href={`/estimates/${estimateId}`} className="underline underline-offset-2 hover:no-underline">
+        <Link href={`/estimates/${estimateId}`} className="t-link">
           builder
         </Link>{" "}
         to request the draft again.
