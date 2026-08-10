@@ -218,14 +218,14 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
         </TicketBlock>
       )}
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_16rem] xl:items-start">
+      <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_16rem] 2xl:items-start">
         <div className="flex min-w-0 flex-col gap-4">
           <TicketFrame
             title="Lines"
             note={`${liveLines.length} live${voidedLines.length > 0 ? ` · ${voidedLines.length} void` : ""}`}
           >
             <div className="overflow-x-auto" data-density="ledger">
-              <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+              <table className="w-full min-w-[820px] border-collapse text-left text-sm">
                 <thead className="border-b border-ink bg-ground-sunk">
                   <tr>
                     <th scope="col" className="t-label px-2 py-2">
@@ -421,7 +421,7 @@ function EstimateLineRow({
       className="feeds-in ruled-row border-b border-rule align-middle last:border-0"
       style={{ "--feed-index": index } as CSSProperties}
     >
-      <td className="px-2 py-1.5">
+      <td className="px-2 py-1">
         {/*
          * Empty `<form>` with the row's inputs/buttons wired to it via the
          * HTML `form="line-<id>"` attribute rather than DOM nesting — a
@@ -452,13 +452,13 @@ function EstimateLineRow({
               defaultValue={line.description}
               form={formId}
               aria-label={`${LINE_FIELD_LABELS.description} for ${line.description}`}
-              className="t-field min-w-[12rem]"
+              className="t-field w-full min-w-[10rem]"
             />
             {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
           </span>
         )}
       </td>
-      <td className="px-2 py-1.5 text-right">
+      <td className="px-2 py-1 text-right">
         {isLocked ? (
           <span className={valueClass}>{line.quantity}</span>
         ) : (
@@ -469,11 +469,11 @@ function EstimateLineRow({
             defaultValue={line.quantity}
             form={formId}
             aria-label={`${LINE_FIELD_LABELS.quantity} for ${line.description}`}
-            className="t-field w-24 text-right"
+            className="t-field w-20 text-right"
           />
         )}
       </td>
-      <td className="px-2 py-1.5">
+      <td className="px-2 py-1">
         {isLocked ? (
           <span className={valueClass}>{line.unit}</span>
         ) : (
@@ -483,11 +483,11 @@ function EstimateLineRow({
             defaultValue={line.unit}
             form={formId}
             aria-label={`${LINE_FIELD_LABELS.unit} for ${line.description}`}
-            className="t-field w-20"
+            className="t-field w-16"
           />
         )}
       </td>
-      <td className="px-2 py-1.5 text-right">
+      <td className="px-2 py-1 text-right">
         {isLocked ? (
           <span className={valueClass}>{money(line.unitCostCents)}</span>
         ) : (
@@ -498,11 +498,11 @@ function EstimateLineRow({
             defaultValue={(line.unitCostCents / 100).toFixed(2)}
             form={formId}
             aria-label={`${LINE_FIELD_LABELS.unitCostDollars} for ${line.description}`}
-            className="t-field w-28 text-right"
+            className="t-field w-24 text-right"
           />
         )}
       </td>
-      <td className="px-2 py-1.5 text-right">
+      <td className="px-2 py-1 text-right">
         {isLocked ? (
           <span className={valueClass}>{percentFromBps(line.markupBps)}</span>
         ) : (
@@ -513,15 +513,15 @@ function EstimateLineRow({
             defaultValue={(line.markupBps / 100).toFixed(2)}
             form={formId}
             aria-label={`${LINE_FIELD_LABELS.markupPercent} for ${line.description}`}
-            className="t-field w-24 text-right"
+            className="t-field w-20 text-right"
           />
         )}
       </td>
-      <td className={`px-2 py-1.5 text-right ${inPencil ? "" : "font-bold"}`}>
+      <td className={`px-2 py-1 text-right ${inPencil ? "" : "font-bold"}`}>
         <span className={valueClass}>{money(line.customerPriceCents)}</span>
       </td>
-      <td className="px-2 py-1.5 text-xs text-ink-soft">{line.source}</td>
-      <td className="t-data px-2 py-1.5 text-xs text-ink-soft">
+      <td className="px-2 py-1 text-xs text-ink-soft">{line.source}</td>
+      <td className="t-data px-2 py-1 text-xs text-ink-soft">
         {authorNameById.get(line.updatedBy) ?? "unknown"} · {relativeTime(line.updatedAt)}
       </td>
       {!isLocked && (
@@ -531,7 +531,7 @@ function EstimateLineRow({
         // 9-column header and table navigation derailed from there down,
         // dropping exactly the cell holding Save and Delete. The flexbox moved
         // inward.
-        <td className="px-2 py-1.5">
+        <td className="px-2 py-1">
           <div className="flex items-center gap-3">
             <button type="submit" form={formId} className="t-btn" aria-label={`Save ${line.description}`}>
               Save
@@ -584,10 +584,10 @@ function VoidedLineRow({
       <td className="t-data px-2 py-1.5 text-right text-pencil">
         &mdash;<span className="sr-only">counts nothing</span>
       </td>
-      <td className="px-2 py-1.5 text-xs text-pencil">{line.source}</td>
-      <td className="px-2 py-1.5 text-xs text-pencil">struck</td>
+      <td className="px-2 py-1 text-xs text-pencil">{line.source}</td>
+      <td className="px-2 py-1 text-xs text-pencil">struck</td>
       {!isLocked && (
-        <td className="px-2 py-1.5">
+        <td className="px-2 py-1">
           <Link href={`/estimates/${estimateId}/review`} className="t-link text-sm">
             Put back
           </Link>

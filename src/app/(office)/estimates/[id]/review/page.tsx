@@ -338,7 +338,7 @@ function ReviewLineRow({
       </td>
       {!isLocked && (
         <td className="px-2 py-2">
-          <div className="flex flex-wrap items-start gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {line.reviewState !== "accepted" && (
               <form action={acceptLineAction} className="contents">
                 <input type="hidden" name="estimateId" value={estimateId} />

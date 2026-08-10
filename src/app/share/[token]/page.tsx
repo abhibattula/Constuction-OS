@@ -227,8 +227,13 @@ function ProposalView({
 
       {interactive && <FinancingSection financingEnabled={document.company.financingEnabled} priceCents={financingIllustrationPriceCents(document)} />}
 
-      <section aria-labelledby="share-schedule" className="border border-edge bg-ground-raised">
-        <h2 id="share-schedule" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+      {/* The schedule and the terms are part of the DOCUMENT, so they stay on
+          canary with the letterhead and the options — everything the homeowner
+          is agreeing to is printed on their own copy. The question form below
+          is not part of the document (it is a message back to the office), so
+          it stays on plain stock. */}
+      <section aria-labelledby="share-schedule" className="border border-edge bg-canary-wash">
+        <h2 id="share-schedule" className="t-label border-b border-edge bg-canary px-4 py-2 text-[#23211C]">
           Payment schedule
         </h2>
         <div className="px-4 py-3">
@@ -236,8 +241,8 @@ function ProposalView({
         </div>
       </section>
 
-      <section aria-labelledby="share-terms" className="border border-edge bg-ground-raised">
-        <h2 id="share-terms" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+      <section aria-labelledby="share-terms" className="border border-edge bg-canary-wash">
+        <h2 id="share-terms" className="t-label border-b border-edge bg-canary px-4 py-2 text-[#23211C]">
           Terms
         </h2>
         <p className="whitespace-pre-wrap px-4 py-3 text-xs leading-relaxed text-ink-soft">{document.termsSnapshot}</p>

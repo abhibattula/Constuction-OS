@@ -216,6 +216,14 @@ body {
     --rule-pitch: 2rem;
   }
 
+  /* At ledger pitch the blanks tighten with the rules — an estimator scanning
+     forty lines should get forty lines on screen, not twenty. */
+  [data-density="ledger"] .t-field {
+    min-height: 1.85rem;
+    padding: 0.2rem 0.4rem;
+    font-size: 0.8125rem;
+  }
+
   /* Blank ruled lines waiting to be filled — an empty ticket, not an empty box. */
   .ruled-blank {
     background-image: repeating-linear-gradient(
@@ -239,18 +247,16 @@ body {
     position: absolute;
     left: 0;
     right: 0;
-    height: 1px;
-    background-image: repeating-linear-gradient(
-      to right,
-      var(--edge) 0 4px,
-      transparent 4px 9px
-    );
+    height: 3px;
+    background-image: radial-gradient(circle at 3px 1.5px, var(--edge) 0 1.6px, transparent 1.7px);
+    background-size: 9px 3px;
+    background-repeat: repeat-x;
   }
   .perforated-top::before {
-    top: -1px;
+    top: -2px;
   }
   .perforated-bottom::after {
-    bottom: -1px;
+    bottom: -2px;
   }
 
   /* ── Marks ──────────────────────────────────────────────────────────────── */
@@ -404,7 +410,9 @@ body {
     border: 0;
     border-bottom: 1px solid currentColor;
     padding: 0.1rem 0;
-    min-height: 1.5rem;
+    /* Matches `.t-btn` so a struck-line action sits on the same baseline as
+       the ink action beside it. */
+    min-height: 2.25rem;
     cursor: pointer;
   }
   .t-btn-void:hover {
