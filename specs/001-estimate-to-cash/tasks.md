@@ -194,11 +194,11 @@ exact rates with citations, then run a full export and verify completeness.
 - [ ] T075 [P] Performance budget audit: p75 <100ms interactions, prefetch, skeleton discipline (>300ms only), virtualized tables — measured via PostHog + Lighthouse; fixes applied
 - [ ] T076 [P] Accessibility pass: WCAG AA contrast, visible focus, reduced motion, 360px responsive across office + share surfaces
 - [ ] T077 Security hardening review: rate limits on all public/tokenized routes, share-token entropy, RLS isolation checklist in docs/ops/security-review.md; then run /security-review on the branch
-- [ ] T078 [P] Weekly ai/disposition.rollup job + per-company acceptance dashboard (SC-002 default-on evaluation) in src/jobs/rollup.ts, src/app/(office)/settings/ai/page.tsx
+- [X] T078 [P] Weekly ai/disposition.rollup job + per-company acceptance dashboard (SC-002 default-on evaluation) in src/jobs/rollup.ts, src/app/(office)/settings/ai/page.tsx
 - [ ] T079 [P] Grow golden eval set during US1–US2 design-partner sessions toward 30–50 cases (≥30 is a public-launch gate; obtain explicit partner consent for eval use in the design-partner agreement — constitution VII) in evals/golden/
 - [ ] T080 [P] Ops runbooks: webhook replay, 10DLC status, measurement-provider BD tracker (gates T087) in docs/ops/
 - [ ] T081 Quickstart validation: fresh-clone walkthrough of quickstart.md; fix drift
-- [ ] T089 Cross-cutting audit-trail wiring + test: every mutation of estimates, estimate lines, proposals, contracts, signatures, payments, lead stage transitions, merges, and exports writes an audit row with previous_value; DB-level append-only enforcement (no UPDATE/DELETE + guard trigger) in src/modules/audit/wiring.test.ts, src/db/migrations/ (implemented alongside US1–US2, verified here)
+- [X] T089 Cross-cutting audit-trail wiring + test: every mutation of estimates, estimate lines, proposals, contracts, signatures, payments, lead stage transitions, merges, and exports writes an audit row with previous_value; DB-level append-only enforcement (no UPDATE/DELETE + guard trigger) in src/modules/audit/wiring.test.ts, src/db/migrations/ (implemented alongside US1–US2, verified here)
 - [ ] T082 Public-launch gate checklist in docs/ops/launch-gates.md: real OTP delivery replaces stub (FR-013a), 10DLC approved, Stripe live mode, SC-002 ≥80% acceptance gate met, golden eval set ≥30 verified cases, audit-trail wiring verified (T089), export guarantee verified, Dropbox Sign test_mode flipped to false (hardcoded true during beta — non-binding signatures if forgotten)
 
 ---
