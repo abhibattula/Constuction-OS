@@ -520,12 +520,15 @@ export async function updateLineInTx(
     // line-level review_state, so leaving it `unreviewed` removed the
     // commonest human rejection from the gate's denominator entirely
     // (recordDispositionInTx below only fixed the EVENT-level record).
-    // Fix round 2 (review N1): the promotion is `unreviewed -> edited` ONLY.
-    // Any already-dispositioned state is a decision a human made on the
-    // review screen; a field save is not an implicit re-disposition of it,
-    // and for `rejected` it would put the line's money back into the
-    // estimate (that case is refused outright above).
-    if (existing.aiEventId && parsedPatch.reviewState === undefined && existing.reviewState === "unreviewed") {
+    // Fix round 2 (review N1): every state EXCEPT `rejected` lands on
+    // `edited`. SC-002 measures whether AI-drafted lines survive human
+    // review UNEDITED — a line a human rewrote did not survive unedited, no
+    // matter when the rewrite happened, so leaving an already-`accepted`
+    // line `accepted` after a builder rewrite inflates the acceptance rate
+    // by the same mechanism review finding 2 was raised about. `rejected` is
+    // the one state a field save may not move: that is a deletion, and
+    // undoing it is an explicit act (refused outright above).
+    if (existing.aiEventId && parsedPatch.reviewState === undefined) {
       changes.reviewState = "edited";
     }
     changes.updatedBy = session.userId;

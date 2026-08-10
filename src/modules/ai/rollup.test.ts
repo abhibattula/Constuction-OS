@@ -180,6 +180,49 @@ describe("gate visibility of builder-surface rejections (fix round 1, review fin
   });
 });
 
+describe("gate visibility of a rewrite AFTER acceptance (fix round 2, review N1 ruling)", () => {
+  it("an accepted AI line rewritten from the builder becomes `edited` and the acceptance rate falls", async () => {
+    const { updateLine } = await import("@/modules/estimate");
+    const { acceptLine } = await import("@/modules/estimate/dispositions");
+    const fixture = await makeCompanyFixture("accept-then-rewrite");
+    await seedDraftRun(fixture, Array.from({ length: 20 }, () => "unreviewed" as const));
+    const lineRows = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select({ id: estimateLine.id }).from(estimateLine).where(eq(estimateLine.estimateId, fixture.estimateId)),
+      testDb.db,
+    );
+
+    // Every line accepted on the review screen: a clean 100%.
+    for (const row of lineRows) {
+      await acceptLine(fixture.session, { estimateLineId: row.id }, testDb.db);
+    }
+    const accepted = await withCompany(fixture.companyId, (tx) => computeAcceptanceMetricsInTx(tx), testDb.db);
+    expect(accepted.acceptanceRate).toBe(1);
+    expect(isGateMet(accepted)).toBe(true);
+
+    // Then four of them are rewritten from the BUILDER form (no explicit
+    // reviewState). SC-002 asks whether AI lines survive review UNEDITED —
+    // a line a human rewrote did not, whenever the rewrite happened, so
+    // leaving these `accepted` would inflate the rate exactly the way
+    // review finding 2's `unreviewed` case did.
+    for (const row of lineRows.slice(0, 4)) {
+      await updateLine(fixture.session, { estimateLineId: row.id, patch: { unitCostCents: 4321 } }, testDb.db);
+    }
+
+    const rewritten = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select({ reviewState: estimateLine.reviewState }).from(estimateLine).where(eq(estimateLine.id, lineRows[0]!.id)),
+      testDb.db,
+    );
+    expect(rewritten[0]?.reviewState).toBe("edited");
+
+    const after = await withCompany(fixture.companyId, (tx) => computeAcceptanceMetricsInTx(tx), testDb.db);
+    expect(after).toMatchObject({ totalDraftedLines: 20, acceptedLines: 16, editedLines: 4, dispositionedLines: 20 });
+    expect(after.acceptanceRate).toBeCloseTo(0.8);
+    expect(after.acceptanceRate!).toBeLessThan(accepted.acceptanceRate!);
+  });
+});
+
 describe("runDispositionRollup", () => {
   it("persists one rollup row per company so history accrues", async () => {
     const fixture = await makeCompanyFixture("persist");
