@@ -20,6 +20,7 @@ import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
+import { isChanged } from "@/lib/patch";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { writeAudit } from "@/modules/audit";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
@@ -460,45 +461,6 @@ export interface UpdateLineInTxResult extends LineMutationResult {
   existing: typeof estimateLine.$inferSelect;
 }
 
-/** Structural equality for a `jsonb` column's value (`cost_breakdown`) — key ORDER is not a change. */
-function jsonEquals(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a) || Array.isArray(b)) {
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    return a.every((item, index) => jsonEquals(item, b[index]));
-  }
-  const left = a as Record<string, unknown>;
-  const right = b as Record<string, unknown>;
-  const leftKeys = Object.keys(left);
-  if (leftKeys.length !== Object.keys(right).length) return false;
-  return leftKeys.every((key) => key in right && jsonEquals(left[key], right[key]));
-}
-
-/**
- * Does a patched value genuinely differ from the one already on the row
- * (fix round 3, review N7)? `undefined` means "this key is not in the patch"
- * — never a change. The comparison is type-aware on purpose, because a naive
- * `!==` would read a no-op as a change for the column types actually in
- * play: `quantity` is `numeric(12,3)`, which Drizzle maps to a JS number but
- * which a driver may hand back as the decimal STRING `"20.000"` (so compare
- * numerically whenever either side is a number); `cost_breakdown` is `jsonb`
- * (so compare structurally, not by reference or key order); `confidence` is
- * nullable (so an absent key and an explicit `null` stay distinguishable).
- */
-function isChanged<T>(existing: unknown, next: T): next is Exclude<T, undefined> {
-  if (next === undefined) return false;
-  if (existing === next) return false;
-  if (existing === null || existing === undefined) return true;
-  if (typeof existing === "number" || typeof next === "number") {
-    const a = Number(existing);
-    const b = Number(next);
-    return !(Number.isFinite(a) && Number.isFinite(b) && a === b);
-  }
-  if (typeof existing === "object" && typeof next === "object") return !jsonEquals(existing, next);
-  return true;
-}
-
 /**
  * Core of `updateLine`, on an ALREADY-OPEN transaction — split out
  * (mirroring totals.ts's `recomputeEstimateTotals`/`InTx` split) so
@@ -549,6 +511,14 @@ export async function updateLineInTx(
   // whose previousValue equalled its newValue. Twenty accepted lines could
   // be driven from a 100% acceptance rate to 0% by opening each one and
   // pressing Save without typing anything.
+  //
+  // The predicate itself lives in @/lib/patch (review N9) — it is shared
+  // with the other guarded updates and is subtle enough to be worth one
+  // tested definition. It covers exactly the shapes in play here:
+  // `cost_breakdown` is `jsonb` (compared structurally, not by reference or
+  // key order, and never numerically coerced), `confidence` is nullable (an
+  // absent key and an explicit `null` stay distinguishable), and `quantity`
+  // is `numeric(12,3)` in `mode: "number"` (a JS number on both sides).
   const changes: Partial<typeof estimateLine.$inferInsert> = {};
   if (isChanged(existing.description, parsedPatch.description)) changes.description = parsedPatch.description;
   if (isChanged(existing.quantity, parsedPatch.quantity)) changes.quantity = parsedPatch.quantity;

@@ -497,6 +497,34 @@ describe("a Save that changes nothing changes nothing", () => {
     expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
   });
 
+  /**
+   * Review N9. `cost_breakdown` is `jsonb` on the column and `z.unknown()`
+   * in the patch schema, so nothing pins its type to a number — and the
+   * predicate's numeric branch used to fire when EITHER side was a number
+   * and coerce the other with `Number()`. `Number(null)` is `0`, so this
+   * genuine edit was silently dropped: the column kept its old value and no
+   * audit row recorded the attempt. The branch only compares numbers to
+   * numbers now.
+   */
+  it("records a jsonb cost breakdown cleared from a number to null (review N9)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId, { reviewState: "accepted", costBreakdown: 0 });
+
+    await updateLine(ownerSession, { estimateLineId: lineId, patch: { costBreakdown: null } }, testDb.db);
+
+    const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
+    expect(after.costBreakdown).toBeNull();
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    expect((updates[0]!.previousValue as { costBreakdown: unknown }).costBreakdown).toBe(0);
+  });
+
   it("still promotes and audits when ONE field genuinely differs — the predicate has not been turned off", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
     const { lineId } = await seedAiLine(estimateId, { reviewState: "accepted", quantity: 12.5 });
