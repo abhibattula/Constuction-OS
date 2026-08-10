@@ -24,10 +24,14 @@ interface ActivityFeedProps {
  * signed-awaiting-payment) — it stops on every terminal state
  * (deposit_paid/expired/declined/superseded), matching "stops on terminal."
  *
- * Also mounted (compact, no poller) on the lead detail page's activity
- * summary once that page exists — src/app/(office)/leads/[id]/ is US3
- * scope (T058-T066), not yet built as of this task; this component is
- * written variant-ready for that integration rather than deferred entirely.
+ * Polish audit I14: the list itself is the live region. `aria-live="polite"`
+ * with `aria-relevant="additions"` means a homeowner's action landing in the
+ * feed is announced when it arrives, and only the new line is announced —
+ * previously the poller mutated this list in complete silence.
+ *
+ * VISUALLY it is the record copy: pink-tinted, ruled, actor and time typed in
+ * the margin. Anything the HOMEOWNER did carries the canary tag, so a
+ * contractor can see at a glance which lines came from the customer's side.
  */
 export function ActivityFeed({ status, events, variant = "full" }: ActivityFeedProps) {
   const router = useRouter();
@@ -46,27 +50,27 @@ export function ActivityFeed({ status, events, variant = "full" }: ActivityFeedP
   const visibleEvents = variant === "compact" ? events.slice(0, 3) : events;
 
   if (visibleEvents.length === 0) {
-    return <p className="text-sm text-foreground/60">No activity yet.</p>;
+    return <p className="text-sm text-ink-soft">No activity yet.</p>;
   }
 
   return (
-    <ul className="flex flex-col gap-2 text-sm">
+    <ul className="ruled" aria-live="polite" aria-relevant="additions">
       {visibleEvents.map((event) => {
-        const badge = TYPE_BADGE[event.type] ?? DEFAULT_BADGE;
+        const tone = TYPE_TONE[event.type] ?? "ink";
         const summary = metadataSummary(event.type, event.metadata);
         return (
-          <li key={event.id} className="flex items-start justify-between gap-3 border-b border-muted pb-2 last:border-0 last:pb-0">
-            <div className="flex flex-col gap-0.5">
-              <div className="flex items-center gap-2">
-                <span className={`rounded-default px-1.5 py-0.5 text-[10px] font-medium uppercase ${badge.className}`}>{badge.label}</span>
-                <span className="font-medium">{EVENT_LABELS[event.type] ?? event.type}</span>
+          <li key={event.id} className="flex items-start justify-between gap-3 py-2">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`t-chip ${TONE_CLASS[tone]}`}>{TYPE_BADGE[event.type] ?? "Event"}</span>
+                <span className="text-sm font-medium text-ink">{EVENT_LABELS[event.type] ?? event.type}</span>
               </div>
-              <span className="text-xs text-foreground/60">
+              <span className="t-data text-xs text-ink-soft">
                 {formatActor(event.actor)}
                 {summary ? ` · ${summary}` : ""}
               </span>
             </div>
-            <span className="shrink-0 text-xs text-foreground/50">{formatRelativeTime(new Date(event.createdAt))}</span>
+            <span className="t-data shrink-0 text-xs text-ink-soft">{formatRelativeTime(new Date(event.createdAt))}</span>
           </li>
         );
       })}
@@ -96,28 +100,52 @@ export const EVENT_LABELS: Record<string, string> = {
   refresh_requested: "Homeowner requested a fresh link",
 };
 
-interface Badge {
-  label: string;
-  className: string;
-}
+/**
+ * The tone is the copy grammar, not decoration: canary means it happened on
+ * the customer's copy, ink means it is settled, red means it needs a human,
+ * pencil means it is still in flight.
+ */
+type Tone = "ink" | "red" | "pencil" | "canary";
 
-const DEFAULT_BADGE: Badge = { label: "Event", className: "bg-muted text-foreground/70" };
+const TONE_CLASS: Record<Tone, string> = {
+  ink: "text-ink",
+  red: "text-stamp-text",
+  pencil: "text-pencil border-dashed",
+  canary: "bg-canary text-[#23211C] border-edge",
+};
 
-const TYPE_BADGE: Record<string, Badge> = {
-  sent: { label: "Sent", className: "bg-muted text-foreground/70" },
-  viewed: { label: "Viewed", className: "bg-muted text-foreground/70" },
-  option_selected: { label: "Option", className: "bg-accent/10 text-accent" },
-  question_asked: { label: "Question", className: "bg-accent/10 text-accent" },
-  otp_requested: { label: "OTP", className: "bg-muted text-foreground/70" },
-  otp_verified: { label: "OTP", className: "bg-emerald-100 text-emerald-800" },
-  signed: { label: "Signed", className: "bg-emerald-100 text-emerald-800" },
-  sign_failed: { label: "Failed", className: "bg-red-100 text-red-800" },
-  payment_started: { label: "Payment", className: "bg-muted text-foreground/70" },
-  payment_succeeded: { label: "Paid", className: "bg-emerald-100 text-emerald-800" },
-  payment_failed: { label: "Failed", className: "bg-red-100 text-red-800" },
-  expired: { label: "Expired", className: "bg-amber-100 text-amber-900" },
-  declined: { label: "Declined", className: "bg-red-100 text-red-800" },
-  refresh_requested: { label: "Refresh", className: "bg-muted text-foreground/70" },
+const TYPE_TONE: Record<string, Tone> = {
+  sent: "canary",
+  viewed: "canary",
+  option_selected: "canary",
+  question_asked: "canary",
+  refresh_requested: "canary",
+  otp_requested: "pencil",
+  payment_started: "pencil",
+  otp_verified: "ink",
+  signed: "ink",
+  payment_succeeded: "ink",
+  sign_failed: "red",
+  payment_failed: "red",
+  expired: "red",
+  declined: "red",
+};
+
+const TYPE_BADGE: Record<string, string> = {
+  sent: "Sent",
+  viewed: "Viewed",
+  option_selected: "Option",
+  question_asked: "Question",
+  otp_requested: "OTP",
+  otp_verified: "OTP",
+  signed: "Signed",
+  sign_failed: "Failed",
+  payment_started: "Payment",
+  payment_succeeded: "Paid",
+  payment_failed: "Failed",
+  expired: "Expired",
+  declined: "Declined",
+  refresh_requested: "Refresh",
 };
 
 function formatActor(actor: string): string {

@@ -3,14 +3,10 @@ import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { presignMediaUrl } from "@/integrations/r2";
 import { renderProposalDocument, type ProposalDocument } from "@/modules/proposal/render";
+import { money } from "@/app/_ui/format";
 
 interface PrintPageProps {
   params: Promise<{ id: string }>;
-}
-
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-function formatCents(cents: number): string {
-  return currency.format(cents / 100);
 }
 
 /**
@@ -20,6 +16,14 @@ function formatCents(cents: number): string {
  * reuses `renderProposalDocument`'s access-checked path rather than a
  * token. `print:` utility classes hide chrome the browser's own "Print" /
  * "Save as PDF" affordance doesn't need — no PDF library involved.
+ *
+ * Polish audit I18: the print view had the same missing-`<h1>` defect as the
+ * share page — the first heading in DOM order was an option `<h2>`, so the
+ * document had no top-level title at all. It is now a real heading naming
+ * whose proposal this is, with the logo inside it as decoration.
+ *
+ * This is the ticket's natural output: `@media print` in globals.css swaps the
+ * palette to true black on white, which is what a counter ticket is anyway.
  */
 export default async function ProposalPrintPage({ params }: PrintPageProps) {
   let session;
@@ -52,69 +56,79 @@ export default async function ProposalPrintPage({ params }: PrintPageProps) {
   };
 
   return (
-    <div className="mx-auto flex max-w-2xl flex-col gap-6 bg-background p-8 text-foreground print:p-0">
-      <header className="flex items-center justify-between gap-4 border-b border-muted pb-4">
-        <div>
+    <div className="mx-auto flex max-w-2xl flex-col gap-6 bg-ground p-8 text-ink print:p-0">
+      <header className="ticket-head flex items-end justify-between gap-4 pb-4">
+        <h1 className="flex min-w-0 flex-col gap-1">
           {document.company.logoUrl ? (
             // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo
-            <img src={document.company.logoUrl} alt={document.company.name} className="h-12 w-auto object-contain" />
-          ) : (
-            <span className="text-xl font-semibold">{document.company.name}</span>
-          )}
-        </div>
-        <div className="text-right text-xs text-foreground/60">
-          <p>Proposal v{document.version}</p>
-          <p className="capitalize">{document.status.replace("_", " ")}</p>
+            <img src={document.company.logoUrl} alt="" className="h-12 w-auto object-contain" />
+          ) : null}
+          <span className="t-display text-2xl">{document.company.name}</span>
+          <span className="t-label font-normal text-ink-soft">Roofing proposal</span>
+        </h1>
+        <div className="t-data shrink-0 text-right text-xs text-ink-soft">
+          <p>V{document.version}</p>
+          <p className="uppercase">{document.status.replace("_", " ")}</p>
           {document.expiresAt && <p>Expires {new Date(document.expiresAt).toLocaleDateString()}</p>}
         </div>
       </header>
 
-      <section className="flex flex-col gap-4">
+      <section aria-labelledby="print-options" className="flex flex-col gap-4">
+        <h2 id="print-options" className="t-label border-b border-ink pb-1">
+          Options
+        </h2>
         {document.options.map((option) => (
-          <article key={option.id} className="rounded-default border border-muted p-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-medium capitalize">
-                {option.tier} &middot; {option.title}
-              </h2>
-              <span className="text-lg font-semibold">{formatCents(option.totalPriceCents)}</span>
+          <article key={option.id} className="border border-edge">
+            <div className="flex items-baseline justify-between gap-3 border-b border-rule bg-ground-sunk px-3 py-2">
+              <h3 className="t-display text-lg">
+                {option.tier} · {option.title}
+              </h3>
+              <span className="t-data text-lg font-bold">{money(option.totalPriceCents)}</span>
             </div>
-            {option.description && <p className="mt-1 text-sm text-foreground/70">{option.description}</p>}
-            <table className="mt-2 w-full text-left text-sm">
-              <tbody>
-                {option.includedLines.map((line) => (
-                  <tr key={line.id} className="border-t border-muted">
-                    <td className="py-1">{line.description}</td>
-                    <td className="py-1 text-right text-foreground/60">
-                      {line.quantity} {line.unit}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {option.upgradeLines.length > 0 && (
-              <div className="mt-2 border-t border-muted pt-2 text-sm text-foreground/60">
-                <p className="text-xs font-medium uppercase">Available upgrades</p>
-                {option.upgradeLines.map((line) => (
-                  <p key={line.id}>
-                    {line.description} ({line.quantity} {line.unit})
-                  </p>
-                ))}
-              </div>
-            )}
+            <div className="px-3 py-2">
+              {option.description && <p className="mb-2 text-sm text-ink-soft">{option.description}</p>}
+              <table className="w-full text-left text-sm">
+                <caption className="sr-only">Included in the {option.tier} option</caption>
+                <tbody className="ruled">
+                  {option.includedLines.map((line) => (
+                    <tr key={line.id}>
+                      <td className="py-1">{line.description}</td>
+                      <td className="t-data py-1 text-right text-ink-soft">
+                        {line.quantity} {line.unit}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {option.upgradeLines.length > 0 && (
+                <div className="mt-2 border-t border-rule pt-2 text-sm text-ink-soft">
+                  <p className="t-label">Available upgrades</p>
+                  {option.upgradeLines.map((line) => (
+                    <p key={line.id} className="t-data text-xs">
+                      {line.description} ({line.quantity} {line.unit})
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
           </article>
         ))}
       </section>
 
-      <section>
-        <h2 className="text-sm font-medium">Payment schedule</h2>
+      <section aria-labelledby="print-schedule">
+        <h2 id="print-schedule" className="t-label border-b border-ink pb-1">
+          Payment schedule
+        </h2>
         {Array.isArray(document.paymentSchedule) && (
-          <ul className="mt-1 text-sm">
+          <ul className="ruled mt-1 text-sm">
             {document.paymentSchedule.map((row, i) => {
               const r = row as { label?: string; percentBps?: number; amountCents?: number };
               return (
-                <li key={i} className="flex justify-between border-t border-muted py-1">
+                <li key={i} className="flex justify-between py-1">
                   <span>{r.label}</span>
-                  <span>{r.percentBps != null ? `${(r.percentBps / 100).toFixed(1)}%` : r.amountCents != null ? formatCents(r.amountCents) : "—"}</span>
+                  <span className="t-data font-bold">
+                    {r.percentBps != null ? `${(r.percentBps / 100).toFixed(1)}%` : r.amountCents != null ? money(r.amountCents) : "—"}
+                  </span>
                 </li>
               );
             })}
@@ -122,9 +136,11 @@ export default async function ProposalPrintPage({ params }: PrintPageProps) {
         )}
       </section>
 
-      <section>
-        <h2 className="text-sm font-medium">Terms</h2>
-        <p className="whitespace-pre-wrap text-xs text-foreground/70">{document.termsSnapshot}</p>
+      <section aria-labelledby="print-terms">
+        <h2 id="print-terms" className="t-label border-b border-ink pb-1">
+          Terms
+        </h2>
+        <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-ink-soft">{document.termsSnapshot}</p>
       </section>
     </div>
   );

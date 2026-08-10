@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { IconCheck, IconCopy } from "@/app/_ui/icons";
 
 /**
  * Client "Copy" affordance for the share URL (T041: "Approve & Send button
@@ -8,6 +9,9 @@ import { useState } from "react";
  * URL itself is always rendered server-side as plain text/link first — this
  * button is a convenience on top, not the only way to get the link (works
  * with JS disabled, just without the one-click copy).
+ *
+ * The confirmation is announced rather than only shown: a copy that silently
+ * did nothing is indistinguishable from one that worked.
  */
 export function CopyLinkButton({ url }: { url: string }) {
   const [copied, setCopied] = useState(false);
@@ -24,12 +28,9 @@ export function CopyLinkButton({ url }: { url: string }) {
   }
 
   return (
-    <button
-      type="button"
-      onClick={handleClick}
-      className="rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-    >
-      {copied ? "Copied!" : "Copy link"}
+    <button type="button" onClick={handleClick} className="t-btn">
+      {copied ? <IconCheck className="h-3.5 w-3.5" /> : <IconCopy className="h-3.5 w-3.5" />}
+      <span aria-live="polite">{copied ? "Copied" : "Copy link"}</span>
     </button>
   );
 }
