@@ -10,11 +10,15 @@ import { and, eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
+import { contract } from "@/db/schema/contract";
 import { customer } from "@/db/schema/customer";
+import { estimate } from "@/db/schema/estimate";
 import { exportJob } from "@/db/schema/export";
+import { measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
 import { priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
+import { proposal } from "@/db/schema/proposal";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -33,6 +37,13 @@ import {
 let testDb: TestDb;
 let session: Session;
 let salesSession: Session;
+
+/** The raw R2 storage keys seeded below — none of these strings may appear anywhere in a bundle (review N3). */
+const MEDIA_KEYS = {
+  logo: (companyId: string) => `${companyId}/logo/export-test-logo.png`,
+  measurement: (companyId: string) => `${companyId}/document/export-test-measurement.pdf`,
+  contract: (companyId: string) => `${companyId}/document/export-test-contract.pdf`,
+};
 
 beforeAll(async () => {
   testDb = await createTestDb();
@@ -54,8 +65,47 @@ beforeAll(async () => {
         .values({ companyId, email: "sales@oscar-roofing.test", name: "Sales", role: "sales" })
         .returning({ id: appUser.id });
       const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Export Test Customer", phone: "512-555-0111" }).returning({ id: customer.id });
-      await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "1 Export Ln", city: "Testville", state: "TX", zip: "78700" });
+      const [prop] = await tx
+        .insert(property)
+        .values({ companyId, customerId: cust!.id, addressLine1: "1 Export Ln", city: "Testville", state: "TX", zip: "78700" })
+        .returning({ id: property.id });
       await tx.insert(priceBookItem).values({ companyId, kind: "material", name: "Export Test Shingle", unit: "ea", unitCostCents: 500, origin: "manual", baselineLabeled: false });
+
+      // One row per storage-key-bearing column in the bundle (review N3):
+      // company.logo_url, measurement_report.report_document_url and
+      // contract.document_url. Without these seeded, a "no raw keys in the
+      // bundle" assertion passes vacuously.
+      await tx.update(company).set({ logoUrl: MEDIA_KEYS.logo(companyId) }).where(eq(company.id, companyId));
+      await tx.insert(measurementReport).values({
+        companyId,
+        propertyId: prop!.id,
+        provenance: "manual",
+        status: "complete",
+        reportDocumentUrl: MEDIA_KEYS.measurement(companyId),
+        enteredBy: owner!.id,
+      });
+      const [est] = await tx
+        .insert(estimate)
+        .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement" })
+        .returning({ id: estimate.id });
+      const [proposalRow] = await tx
+        .insert(proposal)
+        .values({
+          companyId,
+          estimateId: est!.id,
+          shareToken: "export-test-share-token",
+          termsSnapshot: "Terms.",
+          paymentSchedule: { depositPct: 50 },
+        })
+        .returning({ id: proposal.id });
+      await tx.insert(contract).values({
+        companyId,
+        proposalId: proposalRow!.id,
+        selectedOptionTier: "good",
+        contractPriceCents: 100000,
+        depositDueCents: 50000,
+        documentUrl: MEDIA_KEYS.contract(companyId),
+      });
       return { ownerId: owner!.id, salesId: sales!.id };
     },
     testDb.db,
@@ -164,6 +214,35 @@ describe("buildExportBundle", () => {
 
     const customersJson = JSON.parse(entries.find((e) => e.name === "customers/customers.json")!.data.toString("utf-8"));
     expect(customersJson.some((c: { primaryName: string }) => c.primaryName === "Export Test Customer")).toBe(true);
+
+    // Fix round 2 (review N3): the round-1 assertion inspected ONLY the
+    // manifest — the file that had been fixed — while company.json,
+    // contracts.json and measurement_reports.json still shipped the same raw
+    // keys. Assert over the WHOLE bundle instead of one file: no entry, of
+    // any entity, in either format, may contain a raw storage key.
+    const rawKeys = [
+      MEDIA_KEYS.logo(session.companyId),
+      MEDIA_KEYS.measurement(session.companyId),
+      MEDIA_KEYS.contract(session.companyId),
+    ];
+    for (const entry of entries) {
+      const text = entry.data.toString("utf-8");
+      for (const key of rawKeys) {
+        expect(text, `${entry.name} must not contain the raw storage key ${key}`).not.toContain(key);
+      }
+    }
+
+    // ...and each redacted column carries the SAME opaque ref its media
+    // manifest entry does, so a consumer can still join row -> media.
+    const refByFilename = new Map(manifest.map((m) => [String(m.filename), String(m.ref)]));
+    const companyJson = JSON.parse(entries.find((e) => e.name === "company/company.json")!.data.toString("utf-8"));
+    expect(companyJson[0].logoUrl).toBe(refByFilename.get("export-test-logo.png"));
+    const contractsJson = JSON.parse(entries.find((e) => e.name === "contracts/contracts.json")!.data.toString("utf-8"));
+    expect(contractsJson[0].documentUrl).toBe(refByFilename.get("export-test-contract.pdf"));
+    const measurementsJson = JSON.parse(
+      entries.find((e) => e.name === "measurement_reports/measurement_reports.json")!.data.toString("utf-8"),
+    );
+    expect(measurementsJson[0].reportDocumentUrl).toBe(refByFilename.get("export-test-measurement.pdf"));
 
     const usersJson = JSON.parse(entries.find((e) => e.name === "users/users.json")!.data.toString("utf-8"));
     // "users (sans clerk ids)" — clerk_id must never appear.

@@ -317,17 +317,37 @@ const MEDIA_CONTENT_TYPES: Record<string, string> = {
   zip: "application/zip",
 };
 
+/** The manifest's opaque per-object identifier — a truncated digest of the storage key, never the key. */
+function mediaRef(storageKey: string): string {
+  return createHash("sha256").update(storageKey).digest("hex").slice(0, 24);
+}
+
 function mediaManifestEntry(entityType: string, entityId: string, storageKey: string, description: string): MediaManifestEntry {
   const filename = storageKey.split("/").pop() ?? storageKey;
   const extension = filename.includes(".") ? filename.split(".").pop()!.toLowerCase() : "";
   return {
-    ref: createHash("sha256").update(storageKey).digest("hex").slice(0, 24),
+    ref: mediaRef(storageKey),
     entityType,
     entityId,
     filename,
     contentType: MEDIA_CONTENT_TYPES[extension] ?? null,
     description,
   };
+}
+
+/**
+ * Fix round 2 (review N3): the round-1 redaction covered `media/manifest.json`
+ * and stopped there — `company.json` still shipped `logo_url`,
+ * `contracts.json` `document_url` and `measurement_reports.json`
+ * `report_document_url`, i.e. the very keys the manifest had just been
+ * scrubbed of. Every key-bearing column is replaced with the SAME opaque
+ * `ref` the manifest uses, so a bundle consumer can still join a row to its
+ * media entry (and diff two bundles) without ever holding a bucket path.
+ */
+function redactStorageKeyColumn(row: ExportRow, column: string): ExportRow {
+  const value = row[column];
+  if (!value) return row;
+  return { ...row, [column]: mediaRef(String(value)) };
 }
 
 export interface ExportBundleResult {
@@ -350,6 +370,8 @@ interface ExportEntitySpec {
   fetchPage: (tx: DatabaseTransaction, afterId: string | null) => Promise<ExportRow[]>;
   /** Harvest media-manifest entries while this entity's rows are in hand (so no second pass re-materializes them). */
   collectMedia?: (row: ExportRow, media: MediaManifestEntry[]) => void;
+  /** Rewrite a row before it is serialized into the bundle's JSON/CSV — runs AFTER `collectMedia`, which needs the raw key. See `redactStorageKeyColumn`. */
+  redact?: (row: ExportRow) => ExportRow;
   /** True -> rows feed ONLY the media manifest; no folder/CSV/JSON/count is emitted. */
   mediaOnly?: boolean;
 }
@@ -384,6 +406,7 @@ function exportEntities(): ExportEntitySpec[] {
           media.push(mediaManifestEntry("company", row.id, String(row.logoUrl), "Company logo"));
         }
       },
+      redact: (row) => redactStorageKeyColumn(row, "logoUrl"),
     },
     {
       // "users (sans clerk ids)" (binding decision 5) — clerk_id is a
@@ -421,6 +444,7 @@ function exportEntities(): ExportEntitySpec[] {
           media.push(mediaManifestEntry("measurement_report", row.id, String(row.reportDocumentUrl), "Measurement report document"));
         }
       },
+      redact: (row) => redactStorageKeyColumn(row, "reportDocumentUrl"),
     },
     simple("estimates", estimate),
     simple("estimate_lines", estimateLine),
@@ -434,6 +458,7 @@ function exportEntities(): ExportEntitySpec[] {
           media.push(mediaManifestEntry("contract", row.id, String(row.documentUrl), "Signed contract document"));
         }
       },
+      redact: (row) => redactStorageKeyColumn(row, "documentUrl"),
     },
     simple("signature_records", signatureRecord),
     simple("payments", payment),
@@ -460,7 +485,7 @@ function exportEntities(): ExportEntitySpec[] {
  * Assembles the full export bundle for `companyId` — CSV + JSON per entity
  * (binding decision 5's list, plus `import_batch`/`export_job` themselves
  * for genuine completeness — the enumerated list predates T067/T071
- * creating those tables) — and `media/manifest.json` (storage keys +
+ * creating those tables) — and `media/manifest.json` (opaque refs +
  * human-readable descriptions for every stored media reference this
  * company has: property photos, measurement report documents, signed
  * contract documents, the company logo — NEVER the binary bytes; binding
@@ -521,8 +546,12 @@ export async function buildExportBundle(companyId: string, db?: Database, now: D
               }, new Set<string>()),
             );
           }
-          for (const row of page) {
-            if (entity.collectMedia) entity.collectMedia(row, media);
+          for (const rawRow of page) {
+            // collectMedia needs the REAL key (it digests it into the
+            // manifest ref); everything written into the bundle sees the
+            // redacted row (review N3).
+            if (entity.collectMedia) entity.collectMedia(rawRow, media);
+            const row = entity.redact ? entity.redact(rawRow) : rawRow;
             if (!entity.mediaOnly) {
               // Matches JSON.stringify(rows, null, 2)'s per-element layout so
               // the emitted file is parse- and format-identical to the
