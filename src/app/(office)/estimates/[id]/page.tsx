@@ -111,6 +111,14 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   ]);
 
   const authorNameById = new Map(lineAuthors.map((u) => [u.id, u.name]));
+  // Fix round 2 (review N1): a `rejected` line is a DELETED line here — the
+  // totals below already exclude it (getWithLines), so rendering it as an
+  // ordinary editable row made the table disagree with its own subtotal, and
+  // its live Save silently put the money back. The AI draft review screen is
+  // the surface that owns rejected lines (it groups and strikes them through,
+  // and its Accept button is the explicit, audited restore).
+  const editableLines = lines.filter((line) => line.reviewState !== "rejected");
+  const deletedLineCount = lines.length - editableLines.length;
   const isLocked = estimate.status === "approved";
   // Same predicate as the domain layer's access gate (owner_office, or the
   // estimate's creator) — matches src/modules/estimate/index.ts's
@@ -244,20 +252,30 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
               </tr>
             </thead>
             <tbody>
-              {lines.length === 0 ? (
+              {editableLines.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="p-4 text-center text-foreground/60">
                     No lines yet.
                   </td>
                 </tr>
               ) : (
-                lines.map((line) => (
+                editableLines.map((line) => (
                   <EstimateLineRow key={line.id} line={line} estimateId={estimate.id} isLocked={isLocked} authorNameById={authorNameById} />
                 ))
               )}
             </tbody>
           </table>
         </div>
+
+        {deletedLineCount > 0 && (
+          <p className="text-xs text-foreground/60">
+            {deletedLineCount} deleted line{deletedLineCount === 1 ? "" : "s"} hidden — they count for nothing here.{" "}
+            <Link href={`/estimates/${estimate.id}/review`} className="underline underline-offset-2">
+              Restore one from AI draft review
+            </Link>
+            .
+          </p>
+        )}
 
         {!isLocked && (
           <form action={addLineAction} className="flex flex-wrap items-end gap-3 rounded-default border border-muted p-4">

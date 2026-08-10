@@ -6,10 +6,11 @@
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
+import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate } from "@/db/schema/estimate";
+import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
@@ -267,6 +268,148 @@ describe("line CRUD", () => {
       testDb.db,
     );
     expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
+  });
+});
+
+/**
+ * Fix round 2 (review N1/N2/N5). An AI-drafted line is SOFT-deleted
+ * (`review_state = 'rejected'`) so it stays in the SC-002 denominator — which
+ * means "deleted" is now a state a row can be talked out of. These drive the
+ * REAL domain functions the builder's Save and Delete buttons call.
+ */
+describe("a deleted AI line stays deleted", () => {
+  /** One AI draft-run event + one AI-drafted line worth exactly $1,000 (the reviewer's repro shape). */
+  async function seedAiLine(estimateId: string): Promise<{ lineId: string; aiEventId: string }> {
+    return withCompany(
+      ownerSession.companyId,
+      async (tx) => {
+        const [event] = await tx
+          .insert(aiEvent)
+          .values({
+            companyId: ownerSession.companyId,
+            kind: "estimate_draft",
+            model: "claude-opus-5",
+            inputHash: `hash-${Math.random().toString(36).slice(2)}`,
+            disposition: "pending",
+          })
+          .returning({ id: aiEvent.id });
+        const [line] = await tx
+          .insert(estimateLine)
+          .values({
+            companyId: ownerSession.companyId,
+            estimateId,
+            position: 1,
+            description: "AI tear-off",
+            quantity: 1,
+            unit: "ea",
+            unitCostCents: 100000,
+            markupBps: 0,
+            source: "ai_inference",
+            reviewState: "unreviewed",
+            aiEventId: event!.id,
+            updatedBy: ownerSession.userId,
+          })
+          .returning({ id: estimateLine.id });
+        return { lineId: line!.id, aiEventId: event!.id };
+      },
+      testDb.db,
+    );
+  }
+
+  it("delete-then-save from the builder does not put the money back (review N1: subtotal 100000 -> 0 -> 0)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId, aiEventId } = await seedAiLine(estimateId);
+    expect((await getWithLines(ownerSession, estimateId, testDb.db))!.totals.subtotalCents).toBe(100000);
+
+    const deleted = await deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db);
+    expect(deleted.totals.subtotalCents).toBe(0);
+
+    // Exactly what the builder's Save sends (updateLineAction supplies no
+    // reviewState). It used to flip rejected -> edited and restore the full
+    // line value to the subtotal — and thence to proposal option prices.
+    await expect(
+      updateLine(ownerSession, { estimateLineId: lineId, patch: { quantity: 10 } }, testDb.db),
+    ).rejects.toMatchObject({ code: "soft_deleted" });
+
+    const after = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(after!.totals.subtotalCents).toBe(0);
+    expect(after!.totals.lineCount).toBe(0);
+    const line = after!.lines.find((l) => l.id === lineId);
+    expect(line?.reviewState).toBe("rejected");
+    expect(line?.quantity).toBe(1); // the refused patch wrote nothing at all
+
+    // The event-level record stays rejected too — no silent re-disposition.
+    const [event] = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select({ disposition: aiEvent.disposition }).from(aiEvent).where(eq(aiEvent.id, aiEventId)),
+      testDb.db,
+    );
+    expect(event?.disposition).toBe("rejected");
+  });
+
+  it("a replayed delete is refused — one `deleted` audit row, not three (review N2)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId);
+
+    await deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db);
+    await expect(deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db)).rejects.toMatchObject({
+      code: "soft_deleted",
+    });
+    await expect(deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db)).rejects.toMatchObject({
+      code: "soft_deleted",
+    });
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "deleted")).toHaveLength(1);
+  });
+
+  it("restoring it is an explicit, audited act — and only then does the money come back", async () => {
+    const { acceptLine } = await import("./dispositions");
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId);
+
+    await deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db);
+    const restored = await acceptLine(ownerSession, { estimateLineId: lineId }, testDb.db);
+    expect(restored.totals.subtotalCents).toBe(100000);
+
+    const audits = await withCompany(
+      ownerSession.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
+      testDb.db,
+    );
+    const accepted = audits.filter((a) => a.action === "line_accepted");
+    expect(accepted).toHaveLength(1);
+    expect(accepted[0]?.previousValue).toMatchObject({ reviewState: "rejected" });
+  });
+
+  it("an UNREVIEWED AI line saved from the builder is still promoted to `edited` (review finding 2 stays closed)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId);
+
+    await updateLine(ownerSession, { estimateLineId: lineId, patch: { quantity: 2 } }, testDb.db);
+    const after = await getWithLines(ownerSession, estimateId, testDb.db);
+    expect(after!.lines[0]?.reviewState).toBe("edited");
+  });
+
+  it("newRevision does not clone it forward (review N5: one AI line, counted once per SC-002 denominator)", async () => {
+    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
+    const { lineId } = await seedAiLine(estimateId);
+    await addLine(
+      ownerSession,
+      { estimateId, line: { description: "Kept manual line", quantity: 1, unit: "ea", unitCostCents: 500, source: "manual" } },
+      testDb.db,
+    );
+    await deleteLine(ownerSession, { estimateLineId: lineId }, testDb.db);
+    await approve(ownerSession, estimateId, testDb.db);
+
+    const { id: revisionId } = await newRevision(ownerSession, estimateId, testDb.db);
+    const revision = await getWithLines(ownerSession, revisionId, testDb.db);
+    expect(revision!.lines.map((l) => l.description)).toEqual(["Kept manual line"]);
+    expect(revision!.lines.every((l) => l.aiEventId === null)).toBe(true);
   });
 });
 

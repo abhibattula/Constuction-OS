@@ -63,7 +63,9 @@ export class EstimateDomainError extends Error {
       | "empty_assembly"
       | "invalid_transition"
       | "wrong_job_type"
-      | "draft_in_progress",
+      | "draft_in_progress"
+      /** The line is already soft-rejected ("deleted") — same code/idiom `softDeletePriceBookItem` uses for a replayed delete (polish audit M6). */
+      | "soft_deleted",
   ) {
     super(message);
     this.name = "EstimateDomainError";
@@ -485,6 +487,21 @@ export async function updateLineInTx(
   const estRow = await requireEstimate(tx, session, existing.estimateId, { forUpdate: true });
   assertEditable(estRow.status, existing.estimateId);
 
+  // Fix round 2 (review N1): a soft-rejected line is DELETED — a plain field
+  // save must never touch it. Without this, the builder's Save (which sends
+  // no reviewState) rewrote a rejected line's fields and flipped the linked
+  // ai_event disposition back to `edited`, i.e. a deletion silently undone as
+  // a side effect of an unrelated edit. Restoring a rejected line is a
+  // deliberate act with its own audit row and its own disposition
+  // (dispositions.ts's `acceptLine`/`rejectLine`, or `editLine`, all of which
+  // state the target review state EXPLICITLY) — never an implicit one.
+  if (existing.reviewState === "rejected" && parsedPatch.reviewState === undefined) {
+    throw new EstimateDomainError(
+      `Estimate line ${params.estimateLineId} was deleted — restore it from the AI draft review screen before editing it.`,
+      "soft_deleted",
+    );
+  }
+
   const changes: Partial<typeof estimateLine.$inferInsert> = {};
   if (parsedPatch.description !== undefined) changes.description = parsedPatch.description;
   if (parsedPatch.quantity !== undefined) changes.quantity = parsedPatch.quantity;
@@ -503,7 +520,12 @@ export async function updateLineInTx(
     // line-level review_state, so leaving it `unreviewed` removed the
     // commonest human rejection from the gate's denominator entirely
     // (recordDispositionInTx below only fixed the EVENT-level record).
-    if (existing.aiEventId && parsedPatch.reviewState === undefined) {
+    // Fix round 2 (review N1): the promotion is `unreviewed -> edited` ONLY.
+    // Any already-dispositioned state is a decision a human made on the
+    // review screen; a field save is not an implicit re-disposition of it,
+    // and for `rejected` it would put the line's money back into the
+    // estimate (that case is refused outright above).
+    if (existing.aiEventId && parsedPatch.reviewState === undefined && existing.reviewState === "unreviewed") {
       changes.reviewState = "edited";
     }
     changes.updatedBy = session.userId;
@@ -586,10 +608,29 @@ export async function deleteLine(
         // estimate reported acceptanceRate = 1. The event-level disposition
         // (I6) is recorded alongside; the audit action stays `deleted` — it
         // is what the human did — with the soft mechanics in newValue.
-        await tx
+        //
+        // Fix round 2 (review N2): guarded UPDATE + rowcount, the same shape
+        // `softDeletePriceBookItem` uses (polish audit M6) — a soft delete is
+        // replayable in a way a hard DELETE never was, and an unguarded one
+        // appended a second (and third) misleading `deleted` audit row plus a
+        // duplicate ai_event disposition for a line that was already deleted.
+        if (existing.reviewState === "rejected") {
+          throw new EstimateDomainError(
+            `Estimate line ${params.estimateLineId} is already deleted.`,
+            "soft_deleted",
+          );
+        }
+        const softDeleted = await tx
           .update(estimateLine)
           .set({ reviewState: "rejected", updatedBy: session.userId })
-          .where(eq(estimateLine.id, params.estimateLineId));
+          .where(and(eq(estimateLine.id, params.estimateLineId), ne(estimateLine.reviewState, "rejected")))
+          .returning({ id: estimateLine.id });
+        if (softDeleted.length === 0) {
+          throw new EstimateDomainError(
+            `Estimate line ${params.estimateLineId} is already deleted.`,
+            "soft_deleted",
+          );
+        }
         await recordDispositionInTx(tx, session, existing.aiEventId, "rejected");
         await writeAudit(tx, {
           companyId: session.companyId,
@@ -867,10 +908,16 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
     session.companyId,
     async (tx) => {
       const row = await requireEstimate(tx, session, estimateId);
+      // Fix round 2 (review N5): rejected lines are NOT cloned forward. They
+      // contribute nothing to the new revision (every total and every
+      // proposal path already excludes them), and cloning them re-counted the
+      // same AI line in SC-002's `totalDraftedLines` once per revision —
+      // src/modules/ai/rollup.ts counts estimate_line rows by ai_event_id
+      // with no dedupe, so "lines drafted" stopped meaning lines drafted.
       const lines = await tx
         .select()
         .from(estimateLine)
-        .where(eq(estimateLine.estimateId, estimateId))
+        .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")))
         .orderBy(estimateLine.position);
 
       const [newRow] = await tx
