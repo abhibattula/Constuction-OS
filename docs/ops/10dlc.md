@@ -107,6 +107,21 @@ application's consent/opt-in documentation; keep them in sync if either changes.
   skeleton, T018) — this document is the compliance requirement it must satisfy, not the
   implementation itself.
 
+## Sender-number conflicts (operator action after migration 0031)
+
+`company.twilio_number` is the routing key for every inbound message, media URL and STOP —
+migration `0031_company-twilio-number-unique.sql` makes it UNIQUE so two tenants can never claim
+one number again. If the database already held such a conflict when that migration ran, the
+migration **cleared the number from every claimant** and recorded one row per claim in
+`contested_twilio_number_claim` (an operator-only table — `app_user` has no access). It awards
+the number to nobody on purpose: nothing in the database proves ownership, and guessing wrong
+points a tenant's STOP/consent traffic at someone else.
+
+To resolve: for each row, confirm out-of-band which company actually owns the number, have that
+company re-save it in **Settings > Messaging** (which now verifies the claim against the platform
+Twilio account before persisting it), then set `resolved_at`/`resolution_note` on the row.
+Unresolved rows mean tenants who currently receive no inbound SMS.
+
 ## Status tracker
 
 | Item                                                                   | Status                   | Date | Notes                                                    |
