@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { presignMediaUrl } from "@/integrations/r2";
-import { renderProposalDocument } from "@/modules/proposal/render";
+import { renderProposalDocument, type ProposalDocument } from "@/modules/proposal/render";
 
 interface PrintPageProps {
   params: Promise<{ id: string }>;
@@ -38,12 +38,18 @@ export default async function ProposalPrintPage({ params }: PrintPageProps) {
     notFound();
   }
 
-  const document = await renderProposalDocument(session, proposalId);
-  if (!document) {
+  const rendered = await renderProposalDocument(session, proposalId);
+  if (!rendered) {
     notFound();
   }
   // Private bucket (review finding 1): presign the logo key at render time.
-  document.company.logoUrl = await presignMediaUrl(document.company.companyId, document.company.logoUrl);
+  // Fix round 2 (review N6): as a display COPY, never written back over the
+  // rendered document — a presigned URL carries a timestamp + signature, and
+  // this document shape is what `contract.pending_document_hash` hashes.
+  const document: ProposalDocument = {
+    ...rendered,
+    company: { ...rendered.company, logoUrl: await presignMediaUrl(rendered.company.companyId, rendered.company.logoUrl) },
+  };
 
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-6 bg-background p-8 text-foreground print:p-0">

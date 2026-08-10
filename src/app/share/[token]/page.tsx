@@ -61,11 +61,24 @@ export default async function SharePage({ params }: SharePageProps) {
   // storage key — the bucket is private, so swap in a short-lived presigned
   // GET (or nothing) before it reaches an <img src>. Server-rendered, so
   // this works with no session on the public surface.
-  resolved.document.company.logoUrl = await presignMediaUrl(resolved.document.company.companyId, resolved.document.company.logoUrl);
+  //
+  // Fix round 2 (review N6): build a DISPLAY COPY rather than writing the
+  // presigned URL back over the rendered document. A presigned URL embeds a
+  // timestamp and a signature, and this same document shape is hashed into
+  // `contract.pending_document_hash` (src/modules/contract/sign.ts) — the two
+  // are separate call sites today, but a document that has been mutated with
+  // a per-render value is one refactor away from a non-deterministic hash.
+  const document: ProposalDocument = {
+    ...resolved.document,
+    company: {
+      ...resolved.document.company,
+      logoUrl: await presignMediaUrl(resolved.document.company.companyId, resolved.document.company.logoUrl),
+    },
+  };
 
   if (resolved.state === "signed") {
     return (
-      <ProposalView token={token} document={resolved.document} interactive={false}>
+      <ProposalView token={token} document={document} interactive={false}>
         <StatusBanner tone="info">
           <span className="flex flex-col items-center gap-2">
             Signed — your deposit hasn&apos;t been collected yet.
@@ -83,14 +96,14 @@ export default async function SharePage({ params }: SharePageProps) {
 
   if (resolved.state === "paid") {
     return (
-      <ProposalView token={token} document={resolved.document} interactive={false}>
+      <ProposalView token={token} document={document} interactive={false}>
         <StatusBanner tone="success">Deposit received — thank you! Your contractor has been notified.</StatusBanner>
       </ProposalView>
     );
   }
 
   // resolved.state === "active"
-  return <ProposalView token={token} document={resolved.document} interactive />;
+  return <ProposalView token={token} document={document} interactive />;
 }
 
 function UnavailableView({ state }: { state: UnavailableState }) {
