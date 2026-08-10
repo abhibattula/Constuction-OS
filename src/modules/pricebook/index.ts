@@ -16,6 +16,7 @@ import {
   type PriceBookItemUnit,
 } from "@/db/schema/pricebook";
 import type { Session } from "@/lib/auth";
+import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
 
 /**
@@ -132,11 +133,19 @@ export interface UpdatePriceBookItemParams {
  *   1. Soft-deleted items are rejected with `PriceBookDomainError` — a
  *      deleted catalog row is not editable (it must be un-deleted, or a
  *      fresh item created, not silently revived-via-edit).
- *   2. An all-undefined patch (nothing to change) is a no-op: it returns
- *      without touching the DB or writing an audit row. Without this guard,
- *      `tx.update(...).set({})` would build an `UPDATE` with no `SET`
- *      clause — Drizzle throws on an empty `.set()` call — turning a
- *      harmless "no changes" request into a hard crash.
+ *   2. A patch that changes nothing is a no-op: it returns without touching
+ *      the DB or writing an audit row. Two reasons. Mechanically, without
+ *      the guard `tx.update(...).set({})` would build an `UPDATE` with no
+ *      `SET` clause — Drizzle throws on an empty `.set()` call — turning a
+ *      harmless "no changes" request into a hard crash. Substantively, the
+ *      settings page's edit form posts all four fields on every Save, so a
+ *      key-presence test alone ("is this key in the patch?") still issued
+ *      an `UPDATE` and appended a `price_book_item/updated` audit row whose
+ *      `previousValue` equalled its `newValue` — noise in a trail that
+ *      exists to show what changed. `isChanged` (@/lib/patch, review N9)
+ *      compares each field against the row instead; it is the same
+ *      predicate estimate line saves use. `price_book_item` has no `jsonb`
+ *      column, so only its primitive/null rules are in play here.
  */
 export async function updatePriceBookItem(
   session: Session,
@@ -165,10 +174,10 @@ export async function updatePriceBookItem(
       }
 
       const changes: Partial<typeof priceBookItem.$inferInsert> = {};
-      if (params.name !== undefined) changes.name = params.name;
-      if (params.unitCostCents !== undefined) changes.unitCostCents = params.unitCostCents;
-      if (params.defaultMarkupBps !== undefined) changes.defaultMarkupBps = params.defaultMarkupBps;
-      if (params.sku !== undefined) changes.sku = params.sku;
+      if (isChanged(existing.name, params.name)) changes.name = params.name;
+      if (isChanged(existing.unitCostCents, params.unitCostCents)) changes.unitCostCents = params.unitCostCents;
+      if (isChanged(existing.defaultMarkupBps, params.defaultMarkupBps)) changes.defaultMarkupBps = params.defaultMarkupBps;
+      if (isChanged(existing.sku, params.sku)) changes.sku = params.sku;
 
       if (Object.keys(changes).length === 0) {
         return;

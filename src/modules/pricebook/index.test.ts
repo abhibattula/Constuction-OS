@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
+import { priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -134,6 +135,119 @@ describe("price_book_item CRUD", () => {
       testDb.db,
     );
     expect(audits.some((a) => a.action === "updated")).toBe(false);
+  });
+
+  /**
+   * Review N9. The settings edit form posts all four fields on every Save,
+   * so a key-presence test alone ("is this key in the patch?") let a Save
+   * that typed nothing issue an UPDATE and append an audit row whose
+   * previousValue equalled its newValue. `updatePriceBookItem` compares
+   * against the row now (@/lib/patch's `isChanged`, shared with estimate
+   * line saves).
+   */
+  it("a Save that re-sends every field unchanged issues no UPDATE and writes no audit row", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      {
+        kind: "material",
+        name: "Unchanged Save Target",
+        unit: "ea",
+        unitCostCents: 4200,
+        defaultMarkupBps: 3500,
+        sku: "USV-1",
+        origin: "manual",
+      },
+      testDb.db,
+    );
+
+    // Park `updated_at` somewhere no clock could produce, so "no UPDATE was
+    // issued" is proved rather than inferred: any UPDATE at all would let
+    // Drizzle's `$onUpdate` move it to now.
+    const parked = new Date("2020-01-01T00:00:00.000Z");
+    await withCompany(
+      session.companyId,
+      (tx) => tx.update(priceBookItem).set({ updatedAt: parked }).where(eq(priceBookItem.id, id)),
+      testDb.db,
+    );
+
+    await updatePriceBookItem(
+      session,
+      { priceBookItemId: id, name: "Unchanged Save Target", unitCostCents: 4200, defaultMarkupBps: 3500, sku: "USV-1" },
+      testDb.db,
+    );
+
+    const after = (await listPriceBookItems(session, testDb.db)).find((i) => i.id === id)!;
+    expect(after.updatedAt.getTime()).toBe(parked.getTime());
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
+  });
+
+  it("still updates and audits when ONE field differs, recording only that field over a true pre-image", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      {
+        kind: "material",
+        name: "One Field Moves",
+        unit: "ea",
+        unitCostCents: 4200,
+        defaultMarkupBps: 3500,
+        sku: "OFM-1",
+        origin: "manual",
+      },
+      testDb.db,
+    );
+
+    // Same full-form Save as above, with only the unit cost typed over.
+    await updatePriceBookItem(
+      session,
+      { priceBookItemId: id, name: "One Field Moves", unitCostCents: 4900, defaultMarkupBps: 3500, sku: "OFM-1" },
+      testDb.db,
+    );
+
+    const after = (await listPriceBookItems(session, testDb.db)).find((i) => i.id === id)!;
+    expect(after.unitCostCents).toBe(4900);
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    // Only the field that moved is restated as new — the other three are
+    // not recorded as if they had been rewritten...
+    expect(Object.keys(updates[0]!.newValue as Record<string, unknown>)).toEqual(["unitCostCents"]);
+    // ...and the pre-image is the row as it stood BEFORE this write.
+    expect((updates[0]!.previousValue as { unitCostCents: number }).unitCostCents).toBe(4200);
+  });
+
+  it("clearing a nullable field to null is a change; leaving it null is not", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "Nullable Field", unit: "ea", unitCostCents: 100, defaultMarkupBps: 2500, sku: null, origin: "manual" },
+      testDb.db,
+    );
+
+    // sku is already null and stays null -> no change. defaultMarkupBps is
+    // cleared -> a change. (`null` is a value to write, never "absent".)
+    await updatePriceBookItem(session, { priceBookItemId: id, sku: null, defaultMarkupBps: null }, testDb.db);
+
+    const after = (await listPriceBookItems(session, testDb.db)).find((i) => i.id === id)!;
+    expect(after.defaultMarkupBps).toBeNull();
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    expect(Object.keys(updates[0]!.newValue as Record<string, unknown>)).toEqual(["defaultMarkupBps"]);
   });
 
   it("labels a baseline item and defaults baselineLabeled to false otherwise", async () => {
