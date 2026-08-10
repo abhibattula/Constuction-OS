@@ -16,6 +16,10 @@ const POLL_INTERVAL_MS = 10_000;
  * The PARENT page only ever renders this while `getPayPageData` still
  * reports `processing` — once a refresh reveals `paid`/`ready` (retry) it
  * naturally stops rendering, unmounting this and clearing the interval.
+ *
+ * The phase sentence itself lives in the parent page's persistent live region
+ * (polish audit I14), so this component owns only the "we stopped checking"
+ * affordance — a printer that has stopped advancing the roll.
  */
 export function PaymentStatusPoller() {
   const router = useRouter();
@@ -33,9 +37,9 @@ export function PaymentStatusPoller() {
 
   if (gaveUp) {
     return (
-      <p className="text-xs text-foreground/60">
+      <p className="border border-pencil border-dashed px-3 py-2.5 text-sm text-ink-soft">
         Still processing.{" "}
-        <button type="button" onClick={() => router.refresh()} className="underline underline-offset-2 hover:no-underline">
+        <button type="button" onClick={() => router.refresh()} className="t-link">
           Check again
         </button>
         .
@@ -43,5 +47,7 @@ export function PaymentStatusPoller() {
     );
   }
 
-  return null;
+  return (
+    <p aria-hidden="true" className="relative h-1 overflow-hidden bg-ground-sunk advancing" />
+  );
 }

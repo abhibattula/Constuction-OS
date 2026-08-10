@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
+import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
 
 interface QuestionFormProps {
   token: string;
@@ -13,11 +14,20 @@ interface QuestionFormProps {
  * unlike option selection, there is nothing on THIS page that changes as a
  * result (the question lands in the office conversation view, a different
  * surface) — the form just confirms it was sent.
+ *
+ * Polish audit I13/I14: the confirmation is written into a live region that
+ * was mounted before it existed and then takes focus, instead of unmounting
+ * the form (and the focused element with it) and mounting a fresh
+ * `<p role="status">` in its place. Failures are tied to the textarea.
  */
 export function QuestionForm({ token }: QuestionFormProps) {
   const [message, setMessage] = useState("");
   const [status, setStatus] = useState<"idle" | "submitting" | "sent">("idle");
   const [error, setError] = useState<string | null>(null);
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const errorId = useId();
+
+  useFocusOnError(fieldRef, error);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -43,39 +53,38 @@ export function QuestionForm({ token }: QuestionFormProps) {
     }
   }
 
-  if (status === "sent") {
-    return (
-      <p role="status" className="rounded-default border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900">
-        Sent — your contractor will follow up soon.
-      </p>
-    );
-  }
-
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-2">
-      <label className="flex flex-col gap-1 text-sm">
-        Have a question?
-        <textarea
-          value={message}
-          onChange={(event) => setMessage(event.target.value)}
-          rows={3}
-          maxLength={2000}
-          placeholder="Ask your contractor anything about this proposal…"
-          className="rounded-default border border-muted bg-background px-2 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-        />
-      </label>
-      {error && (
-        <p role="alert" className="text-xs text-red-700">
-          {error}
-        </p>
+    <div className="flex flex-col gap-3">
+      <Announce>
+        {status === "sent" ? (
+          <Outcome className="border border-ink bg-ground-raised px-3 py-2.5 text-sm text-ink">
+            Sent — your contractor will follow up soon.
+          </Outcome>
+        ) : null}
+      </Announce>
+
+      {status !== "sent" && (
+        <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+          <label className="flex flex-col gap-1">
+            <span className="t-label text-ink-soft">Your question</span>
+            <textarea
+              ref={fieldRef}
+              value={message}
+              onChange={(event) => setMessage(event.target.value)}
+              rows={3}
+              maxLength={2000}
+              placeholder="Ask your contractor anything about this proposal…"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
+              className="t-field"
+            />
+          </label>
+          {error && <FieldError id={errorId}>{error}</FieldError>}
+          <button type="submit" disabled={status === "submitting" || !message.trim()} className="t-btn t-tap self-start">
+            {status === "submitting" ? "Sending…" : "Send"}
+          </button>
+        </form>
       )}
-      <button
-        type="submit"
-        disabled={status === "submitting" || !message.trim()}
-        className="self-start rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:opacity-50"
-      >
-        {status === "submitting" ? "Sending…" : "Send"}
-      </button>
-    </form>
+    </div>
   );
 }

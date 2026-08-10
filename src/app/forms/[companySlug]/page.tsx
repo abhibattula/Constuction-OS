@@ -18,6 +18,11 @@ interface HostedLeadFormPageProps {
  * company_id" pattern the share-link surface uses. Unknown slug -> 404
  * (indistinguishable from any other missing route; no hint about which
  * company slugs exist).
+ *
+ * VISUALLY it is the blank counter ticket a homeowner fills in: the
+ * contractor's letterhead across the top, ruled blanks below, and the
+ * compliant SMS consent language printed in the fine print exactly where a
+ * paper form carries it.
  */
 export default async function HostedLeadFormPage({ params }: HostedLeadFormPageProps) {
   const { companySlug } = await params;
@@ -39,16 +44,21 @@ export default async function HostedLeadFormPage({ params }: HostedLeadFormPageP
   const logoSrc = await presignMediaUrl(companyRow.id, companyRow.logoUrl);
 
   return (
-    <main className="mx-auto flex max-w-xl flex-col gap-6 p-6">
-      <header className="flex flex-col items-center gap-3 text-center">
-        {logoSrc && (
-          // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
-          <img src={logoSrc} alt={`${companyRow.name} logo`} className="h-14 w-auto object-contain" />
-        )}
-        <h1 className="text-2xl font-semibold">Request a roofing quote from {companyRow.name}</h1>
-        <p className="text-sm text-foreground/70">Tell us about your property and we&apos;ll be in touch shortly.</p>
-      </header>
-      <LeadFormClient companySlug={companyRow.slug} companyName={companyRow.name} />
-    </main>
+    <div className="min-h-screen bg-ground-sunk px-3 py-6 text-ink sm:px-6 sm:py-10">
+      <main className="mx-auto flex w-full max-w-xl flex-col border border-edge bg-ground-raised">
+        <header className="flex flex-col gap-3 border-b-[3px] border-double border-ink px-5 py-5 sm:px-7">
+          {logoSrc && (
+            // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
+            <img src={logoSrc} alt={`${companyRow.name} logo`} className="h-12 w-auto self-start object-contain" />
+          )}
+          <p className="t-display text-xl leading-none">{companyRow.name}</p>
+          <h1 className="t-display text-3xl sm:text-4xl">Request a roofing quote from {companyRow.name}</h1>
+          <p className="text-sm text-ink-soft">Tell us about your property and we&apos;ll be in touch shortly.</p>
+        </header>
+        <div className="px-5 py-6 sm:px-7">
+          <LeadFormClient companySlug={companyRow.slug} companyName={companyRow.name} />
+        </div>
+      </main>
+    </div>
   );
 }

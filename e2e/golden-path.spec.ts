@@ -103,7 +103,13 @@ test.describe("golden path: lead -> proposal -> share-link -> OTP 0000 -> native
     await test.step("homeowner: asks a question and it threads into the office conversation", async () => {
       await homeownerPage.getByPlaceholder(/ask your contractor/i).fill("Can we start the week of the 20th?");
       await homeownerPage.getByRole("button", { name: "Send" }).click();
-      await expect(homeownerPage.getByRole("status")).toContainText(/sent/i);
+      // The share page now keeps one live region mounted per interactive
+      // panel (polish audit I14 — a region injected in the same paint as its
+      // content announces unreliably), so this narrows to the one that
+      // carries the confirmation rather than asserting there is only ever a
+      // single `role="status"` on the page. Same behavior asserted: sending a
+      // question announces "sent" through a live region.
+      await expect(homeownerPage.getByRole("status").filter({ hasText: /sent/i })).toContainText(/sent/i);
     });
 
     await test.step("homeowner: requests and verifies the stub OTP (0000, FR-013a)", async () => {

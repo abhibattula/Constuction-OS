@@ -1,8 +1,10 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { presignMediaUrl } from "@/integrations/r2";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
+import { money } from "@/app/_ui/format";
+import { Stamp } from "@/app/_ui/ticket";
 import { ExpiredView } from "./expired";
 import { FinancingSection } from "./financing-section";
 import { QuestionForm } from "./question-form";
@@ -11,11 +13,6 @@ import { SignPanel } from "./sign-panel";
 
 interface SharePageProps {
   params: Promise<{ token: string }>;
-}
-
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-function formatCents(cents: number): string {
-  return currency.format(cents / 100);
 }
 
 const TIER_LABELS: Record<string, string> = { good: "Good", better: "Better", best: "Best" };
@@ -44,6 +41,11 @@ type UnavailableState = Extract<ShareState, "not_found" | "superseded" | "declin
  *     `recordView: true` here is what logs the deduped `viewed`
  *     proposal_event — the ONLY call site in the app that passes it (see
  *     share.ts's docstring on why route handlers never do).
+ *
+ * Polish audit I18: the letterhead is now a real `<h1>` naming whose proposal
+ * this is (a homeowner lands here cold from a text message with no site
+ * chrome), the logo rides inside it as decoration, and the options section
+ * carries an `<h2>` so the per-option `<h3>`s have a parent.
  */
 export default async function SharePage({ params }: SharePageProps) {
   const { token } = await params;
@@ -78,39 +80,45 @@ export default async function SharePage({ params }: SharePageProps) {
 
   if (resolved.state === "signed") {
     return (
-      <ProposalView token={token} document={document} interactive={false}>
-        <StatusBanner tone="info">
-          <span className="flex flex-col items-center gap-2">
-            Signed — your deposit hasn&apos;t been collected yet.
-            <Link
-              href={`/share/${token}/pay`}
-              className="rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-            >
+      <ProposalView token={token} document={document} interactive={false} stampWord="Signed">
+        <div role="status" className="border border-edge bg-ground-raised">
+          <p className="t-label border-b border-edge bg-ink px-3 py-1.5 text-ground">Next step</p>
+          <div className="flex flex-col gap-3 px-3 py-3">
+            <p className="text-sm text-ink">Signed — your deposit hasn&apos;t been collected yet.</p>
+            <Link href={`/share/${token}/pay`} className="t-btn-stamp t-tap w-full">
               Pay deposit
             </Link>
-          </span>
-        </StatusBanner>
+          </div>
+        </div>
       </ProposalView>
     );
   }
 
   if (resolved.state === "paid") {
     return (
-      <ProposalView token={token} document={document} interactive={false}>
-        <StatusBanner tone="success">Deposit received — thank you! Your contractor has been notified.</StatusBanner>
+      <ProposalView token={token} document={document} interactive={false} stampWord="Paid">
+        <div role="status" className="border border-edge bg-ground-raised px-3 py-3">
+          <p className="text-sm text-ink">Deposit received — thank you! Your contractor has been notified.</p>
+        </div>
       </ProposalView>
     );
   }
 
   // resolved.state === "active"
-  return <ProposalView token={token} document={document} interactive />;
+  return <ProposalView token={token} document={document} interactive stampWord="Proposal" />;
 }
 
 function UnavailableView({ state }: { state: UnavailableState }) {
   return (
-    <main className="flex flex-1 flex-col items-center justify-center gap-2 text-center">
-      <h1 className="text-lg font-semibold">{unavailableHeading(state)}</h1>
-      <p className="text-sm text-foreground/70">{unavailableCopy(state)}</p>
+    <main className="border border-edge bg-ground-raised">
+      <div className="ticket-head flex items-center justify-between gap-3 px-4 py-3">
+        <span className="t-label text-ink-soft">Roofing proposal</span>
+        <Stamp tone="red">{state === "superseded" ? "Replaced" : state === "declined" ? "Declined" : "Void"}</Stamp>
+      </div>
+      <div className="flex flex-col gap-2 px-4 py-6">
+        <h1 className="t-display text-2xl">{unavailableHeading(state)}</h1>
+        <p className="text-sm text-ink-soft">{unavailableCopy(state)}</p>
+      </div>
     </main>
   );
 }
@@ -131,18 +139,6 @@ function unavailableCopy(state: UnavailableState): string {
   return "It may have expired, been superseded, or the address may have been mistyped. Contact your contractor for a fresh link.";
 }
 
-function StatusBanner({ tone, children }: { tone: "info" | "success"; children: ReactNode }) {
-  const toneClass =
-    tone === "success"
-      ? "border-emerald-300 bg-emerald-50 text-emerald-900"
-      : "border-accent/40 bg-accent/5 text-foreground";
-  return (
-    <p role="status" className={`rounded-default border p-3 text-sm ${toneClass}`}>
-      {children}
-    </p>
-  );
-}
-
 /** The selected option's price when one has been picked; otherwise the lowest-priced option — a reasonable illustrative figure for the "as low as $X/mo" teaser before a homeowner has committed to a tier. `0` when there are no options at all (FinancingSection renders a generic "Financing available" line in that case). */
 function financingIllustrationPriceCents(document: ProposalDocument): number {
   const selected = document.options.find((o) => o.selected);
@@ -151,106 +147,198 @@ function financingIllustrationPriceCents(document: ProposalDocument): number {
   return Math.min(...document.options.map((o) => o.totalPriceCents));
 }
 
+/**
+ * The document reference a homeowner and a contractor can both say out loud.
+ * Built from the two facts already printed on the page (sent date, version) —
+ * never from a database id, which this surface must not echo into the DOM.
+ */
+function documentReference(document: ProposalDocument): string {
+  const sent = document.sentAt ? new Date(document.sentAt) : null;
+  const stamp = sent
+    ? `${sent.getFullYear()}-${String(sent.getMonth() + 1).padStart(2, "0")}${String(sent.getDate()).padStart(2, "0")}`
+    : "DRAFT";
+  return `NO. ${stamp}-V${document.version}`;
+}
+
 function ProposalView({
   token,
   document,
   interactive,
+  stampWord,
   children,
 }: {
   token: string;
   document: ProposalDocument;
   interactive: boolean;
+  stampWord: string;
   children?: ReactNode;
 }) {
   return (
-    <main className="flex flex-1 flex-col gap-6 py-4">
-      <header className="flex flex-col gap-1">
-        {document.company.logoUrl ? (
-          // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
-          <img src={document.company.logoUrl} alt={document.company.name} className="h-10 w-auto object-contain" />
-        ) : (
-          <span className="text-lg font-semibold">{document.company.name}</span>
-        )}
-        <p className="text-xs text-foreground/60">
-          Proposal &middot; v{document.version}
-          {document.expiresAt && <> &middot; expires {new Date(document.expiresAt).toLocaleDateString()}</>}
+    <main className="flex flex-col gap-4">
+      {/* The letterhead block: the contractor's name on the customer's canary
+          copy, with the document stamped and referenced the way a counter
+          ticket is. */}
+      <header className="border border-edge bg-canary-wash">
+        <div className="flex items-start justify-between gap-3 border-b border-edge bg-canary px-4 py-3">
+          <h1 className="flex min-w-0 flex-col gap-1 text-[#23211C]">
+            {document.company.logoUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
+              <img src={document.company.logoUrl} alt="" className="h-9 w-auto object-contain" />
+            ) : null}
+            <span className="t-display text-2xl leading-tight">{document.company.name}</span>
+            <span className="t-label font-normal">Roofing proposal</span>
+          </h1>
+          <Stamp tone="red" className="mt-1 shrink-0">
+            {stampWord}
+          </Stamp>
+        </div>
+        <p className="t-data flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2 text-xs text-ink-soft">
+          <span>{documentReference(document)}</span>
+          <span aria-hidden="true">·</span>
+          <span>Your copy</span>
+          {document.expiresAt ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>Expires {new Date(document.expiresAt).toLocaleDateString()}</span>
+            </>
+          ) : null}
         </p>
       </header>
 
       {children}
 
-      <section className="flex flex-col gap-4">
-        {document.options.map((option) => (
-          <OptionCard key={option.id} token={token} option={option} interactive={interactive} />
-        ))}
+      <section aria-labelledby="share-options" className="flex flex-col">
+        <h2 id="share-options" className="t-label border border-b-0 border-edge bg-ink px-4 py-2 text-ground">
+          Choose your option
+        </h2>
+        <div className="flex flex-col">
+          {document.options.map((option, index) => (
+            <OptionStub
+              key={option.id}
+              token={token}
+              option={option}
+              interactive={interactive}
+              index={index}
+              perforated={index > 0}
+            />
+          ))}
+        </div>
       </section>
 
       {interactive && <FinancingSection financingEnabled={document.company.financingEnabled} priceCents={financingIllustrationPriceCents(document)} />}
 
-      <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-        <h2 className="text-sm font-medium">Payment schedule</h2>
-        <PaymentSchedule schedule={document.paymentSchedule} />
+      <section aria-labelledby="share-schedule" className="border border-edge bg-ground-raised">
+        <h2 id="share-schedule" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+          Payment schedule
+        </h2>
+        <div className="px-4 py-3">
+          <PaymentSchedule schedule={document.paymentSchedule} />
+        </div>
       </section>
 
-      <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-        <h2 className="text-sm font-medium">Terms</h2>
-        <p className="whitespace-pre-wrap text-xs text-foreground/70">{document.termsSnapshot}</p>
+      <section aria-labelledby="share-terms" className="border border-edge bg-ground-raised">
+        <h2 id="share-terms" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+          Terms
+        </h2>
+        <p className="whitespace-pre-wrap px-4 py-3 text-xs leading-relaxed text-ink-soft">{document.termsSnapshot}</p>
       </section>
 
+      {/* Signing sits AFTER the schedule and the terms it binds — the
+          homeowner has scrolled past what they are agreeing to before the one
+          Stamp Red action on the page appears. */}
       {interactive && document.status === "option_selected" && <SignPanel token={token} />}
 
       {interactive && (
-        <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-          <QuestionForm token={token} />
+        <section aria-labelledby="share-question" className="border border-edge bg-ground-raised">
+          <h2 id="share-question" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+            Have a question?
+          </h2>
+          <div className="px-4 py-3">
+            <QuestionForm token={token} />
+          </div>
         </section>
       )}
     </main>
   );
 }
 
-function OptionCard({
+/**
+ * One Good/Better/Best option, printed as a tear-off ticket stub: the tier
+ * name in the stub's own head, the total typed hard against the right margin,
+ * and a perforation where this stub separates from the one above it.
+ */
+function OptionStub({
   token,
   option,
   interactive,
+  index,
+  perforated,
 }: {
   token: string;
   option: ProposalDocumentOption;
   interactive: boolean;
+  index: number;
+  perforated: boolean;
 }) {
   return (
-    <article className="flex flex-col gap-2 rounded-default border border-muted p-4">
-      <div className="flex items-center justify-between gap-2">
-        <span className="rounded-default bg-accent/10 px-2 py-0.5 text-xs font-medium text-accent">{TIER_LABELS[option.tier] ?? option.tier}</span>
-        <span className="text-lg font-semibold">{formatCents(option.totalPriceCents)}</span>
+    <article
+      className={`feeds-in border border-edge bg-canary-wash ${perforated ? "perforated-top border-t-0" : ""}`}
+      style={{ "--feed-index": index } as CSSProperties}
+    >
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-b border-edge px-4 py-3">
+        <h3 className="t-display text-2xl">
+          {TIER_LABELS[option.tier] ?? option.tier}
+          <span className="sr-only"> option: {option.title}</span>
+        </h3>
+        <p className="t-data text-2xl font-bold text-ink">{money(option.totalPriceCents)}</p>
       </div>
-      <h3 className="font-medium">{option.title}</h3>
-      {option.description && <p className="text-sm text-foreground/70">{option.description}</p>}
-      <ul className="mt-1 flex flex-col gap-1 text-sm text-foreground/80">
-        {option.includedLines.map((line) => (
-          <li key={line.id}>
-            {line.description} &middot; {line.quantity} {line.unit}
-          </li>
-        ))}
-      </ul>
-      {option.upgradeLines.length > 0 && (
-        <div className="mt-2 flex flex-col gap-1 border-t border-muted pt-2 text-sm text-foreground/60">
-          <span className="text-xs font-medium uppercase text-foreground/50">Available upgrades</span>
-          {option.upgradeLines.map((line) => (
-            <span key={line.id}>
-              {line.description} &middot; {line.quantity} {line.unit}
-            </span>
+
+      <div className="flex flex-col gap-3 px-4 py-3">
+        <p className="text-sm font-medium text-ink">{option.title}</p>
+        {option.description && <p className="text-sm text-ink-soft">{option.description}</p>}
+
+        <ul className="ruled border-y border-rule">
+          {option.includedLines.map((line) => (
+            <li key={line.id} className="flex items-baseline justify-between gap-3 py-1.5 text-sm">
+              <span className="min-w-0 text-ink">{line.description}</span>
+              <span className="t-data shrink-0 text-xs text-ink-soft">
+                {line.quantity} {line.unit}
+              </span>
+            </li>
           ))}
-        </div>
-      )}
-      {interactive ? (
-        <div className="mt-2">
-          <SelectOptionButton token={token} tier={option.tier} selected={option.selected} />
-        </div>
-      ) : (
-        option.selected && (
-          <span className="mt-2 self-start rounded-default bg-accent px-3 py-1 text-xs font-medium text-white">Selected</span>
-        )
-      )}
+        </ul>
+
+        {option.upgradeLines.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <p className="t-label text-ink-soft">Available upgrades</p>
+            <ul className="ruled">
+              {option.upgradeLines.map((line) => (
+                <li key={line.id} className="flex items-baseline justify-between gap-3 py-1.5 text-sm text-ink-soft">
+                  <span className="min-w-0">{line.description}</span>
+                  <span className="t-data shrink-0 text-xs">
+                    {line.quantity} {line.unit}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {interactive ? (
+          <SelectOptionButton
+            token={token}
+            tier={option.tier}
+            selected={option.selected}
+            tierLabel={TIER_LABELS[option.tier] ?? option.tier}
+          />
+        ) : (
+          option.selected && (
+            <p>
+              <Stamp>Selected</Stamp>
+            </p>
+          )
+        )}
+      </div>
     </article>
   );
 }
@@ -258,15 +346,17 @@ function OptionCard({
 function PaymentSchedule({ schedule }: { schedule: unknown }) {
   if (!Array.isArray(schedule)) return null;
   return (
-    <ul className="flex flex-col gap-1 text-sm text-foreground/80">
+    <ul className="ruled">
       {schedule.map((row, i) => {
         const label = typeof row === "object" && row !== null && "label" in row ? String((row as { label: unknown }).label) : `Row ${i + 1}`;
         const percentBps = typeof row === "object" && row !== null && "percentBps" in row ? (row as { percentBps?: number }).percentBps : undefined;
         const amountCents = typeof row === "object" && row !== null && "amountCents" in row ? (row as { amountCents?: number }).amountCents : undefined;
         return (
-          <li key={i} className="flex items-center justify-between gap-2">
-            <span>{label}</span>
-            <span className="font-medium">{percentBps != null ? `${(percentBps / 100).toFixed(1)}%` : amountCents != null ? formatCents(amountCents) : "—"}</span>
+          <li key={i} className="flex items-baseline justify-between gap-3 py-2 text-sm">
+            <span className="text-ink">{label}</span>
+            <span className="t-data font-bold text-ink">
+              {percentBps != null ? `${(percentBps / 100).toFixed(1)}%` : amountCents != null ? money(amountCents) : "—"}
+            </span>
           </li>
         );
       })}

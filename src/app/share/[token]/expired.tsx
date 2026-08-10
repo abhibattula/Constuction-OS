@@ -1,6 +1,8 @@
 "use client";
 
 import { useState } from "react";
+import { Announce, Outcome } from "@/app/_ui/live";
+import { Stamp } from "@/app/_ui/ticket";
 
 interface ExpiredViewProps {
   token: string;
@@ -14,6 +16,10 @@ interface ExpiredViewProps {
  * share-actions.ts's `requestRefresh`). Fulfillment is NOT automatic: the
  * contractor still has to create and send a new proposal version — this
  * button only starts that conversation.
+ *
+ * Polish audit I14: the outcome is written into a live region that is present
+ * from first render and takes focus, rather than replacing the button (and the
+ * element holding focus) with a freshly-mounted status paragraph.
  */
 export function ExpiredView({ token }: ExpiredViewProps) {
   const [status, setStatus] = useState<"idle" | "submitting" | "sent">("idle");
@@ -36,30 +42,39 @@ export function ExpiredView({ token }: ExpiredViewProps) {
   }
 
   return (
-    <main className="flex flex-1 flex-col items-center justify-center gap-3 text-center">
-      <h1 className="text-lg font-semibold">This link has expired</h1>
-      <p className="text-sm text-foreground/70">
-        This proposal&apos;s review window has closed. Request a fresh link and your contractor will send an updated one.
-      </p>
-      {status === "sent" ? (
-        <p role="status" className="rounded-default border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900">
-          Sent — your contractor has been notified and will follow up with a new link.
+    <main className="border border-edge bg-ground-raised">
+      <div className="ticket-head flex items-center justify-between gap-3 px-4 py-3">
+        <span className="t-label text-ink-soft">Roofing proposal</span>
+        <Stamp tone="red">Expired</Stamp>
+      </div>
+
+      <div className="flex flex-col gap-4 px-4 py-6">
+        <h1 className="t-display text-2xl">This link has expired</h1>
+        <p className="text-sm text-ink-soft">
+          This proposal&apos;s review window has closed. Request a fresh link and your contractor will send an updated
+          one.
         </p>
-      ) : (
-        <button
-          type="button"
-          onClick={handleClick}
-          disabled={status === "submitting"}
-          className="rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50"
-        >
-          {status === "submitting" ? "Requesting…" : "Request a fresh link"}
-        </button>
-      )}
-      {error && (
-        <p role="alert" className="text-xs text-red-700">
-          {error}
-        </p>
-      )}
+
+        <Announce>
+          {status === "sent" ? (
+            <Outcome className="border border-ink bg-ground-sunk px-3 py-2.5 text-sm text-ink">
+              Sent — your contractor has been notified and will follow up with a new link.
+            </Outcome>
+          ) : null}
+        </Announce>
+
+        {status !== "sent" && (
+          <button type="button" onClick={handleClick} disabled={status === "submitting"} className="t-btn-stamp t-tap w-full">
+            {status === "submitting" ? "Requesting…" : "Request a fresh link"}
+          </button>
+        )}
+
+        {error && (
+          <p role="alert" className="border border-stamp bg-stamp-wash px-3 py-2 text-sm text-ink">
+            {error}
+          </p>
+        )}
+      </div>
     </main>
   );
 }

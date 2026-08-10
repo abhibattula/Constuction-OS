@@ -1,12 +1,8 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
-
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const LABEL_CLASS = "flex flex-col gap-1 text-sm";
-const BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-60";
+import { useId, useRef, useState, type FormEvent } from "react";
+import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
+import { Field } from "@/app/_ui/ticket";
 
 interface LeadFormClientProps {
   companySlug: string;
@@ -25,10 +21,23 @@ interface LeadFormClientProps {
  * the lead into FR-003's manual-follow-up branch instead of an ack text.
  * The honeypot field is visually hidden and unreachable by tab order —
  * real visitors never see or fill it.
+ *
+ * The consent paragraph's wording is TCPA-bound and reproduced verbatim from
+ * docs/ops/10dlc.md; this pass restyled the type around it and changed not one
+ * word of it.
+ *
+ * Polish audit I13/I14: the submit failure is tied to the form through
+ * `aria-describedby`, focus returns to the first field so the visitor is
+ * standing where the retry is, and the thank-you is written into a live
+ * region that was mounted before it existed and then takes focus.
  */
 export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps) {
   const [status, setStatus] = useState<"idle" | "submitting" | "done" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
+  const firstFieldRef = useRef<HTMLInputElement>(null);
+  const errorId = useId();
+
+  useFocusOnError(firstFieldRef, error);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -72,107 +81,105 @@ export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps
     }
   }
 
-  if (status === "done") {
-    return (
-      <div role="status" className="rounded-default border border-emerald-300 bg-emerald-50 p-6 text-sm text-emerald-900">
-        <p className="font-medium">Thanks — we received your request.</p>
-        <p className="mt-1 text-emerald-800">{companyName} will be in touch shortly.</p>
-      </div>
-    );
-  }
-
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4 rounded-default border border-muted p-6">
-      {/* Honeypot — visually hidden, never focusable, never filled by a real visitor. */}
-      <div aria-hidden="true" className="absolute left-[-9999px] h-0 w-0 overflow-hidden">
-        <label>
-          Company website
-          <input type="text" name="companyWebsite" tabIndex={-1} autoComplete="off" />
-        </label>
-      </div>
+    <div className="flex flex-col gap-4">
+      <Announce>
+        {status === "done" ? (
+          <Outcome className="border-2 border-ink bg-canary-wash px-4 py-5">
+            <p className="t-display text-2xl">Thanks — we received your request.</p>
+            <p className="mt-2 text-sm text-ink">{companyName} will be in touch shortly.</p>
+          </Outcome>
+        ) : null}
+      </Announce>
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
+      {status !== "done" && (
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5" aria-describedby={error ? errorId : undefined}>
+          {/* Honeypot — visually hidden, never focusable, never filled by a real visitor. */}
+          <div aria-hidden="true" className="absolute left-[-9999px] h-0 w-0 overflow-hidden">
+            <label>
+              Company website
+              <input type="text" name="companyWebsite" tabIndex={-1} autoComplete="off" />
+            </label>
+          </div>
+
+          {error && (
+            <div className="border border-stamp bg-stamp-wash px-3 py-2.5">
+              <FieldError id={errorId}>{error}</FieldError>
+            </div>
+          )}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Name">
+              <input ref={firstFieldRef} type="text" name="name" required autoComplete="name" className="t-field t-tap" />
+            </Field>
+            <Field label="Phone">
+              <input type="tel" name="phone" required autoComplete="tel" className="t-field t-tap" />
+            </Field>
+            <Field label="Email (optional)" className="sm:col-span-2">
+              <input type="email" name="email" autoComplete="email" className="t-field t-tap" />
+            </Field>
+          </div>
+
+          <fieldset className="flex flex-col gap-3 border border-rule p-3">
+            <legend className="t-label px-1">Property address</legend>
+            <Field label="Address line 1">
+              <input type="text" name="line1" required autoComplete="address-line1" className="t-field t-tap" />
+            </Field>
+            <Field label="Address line 2 (optional)">
+              <input type="text" name="line2" autoComplete="address-line2" className="t-field t-tap" />
+            </Field>
+            <div className="grid gap-3 sm:grid-cols-3">
+              <Field label="City">
+                <input type="text" name="city" required autoComplete="address-level2" className="t-field t-tap" />
+              </Field>
+              <Field label="State">
+                <input type="text" name="state" required autoComplete="address-level1" className="t-field t-tap" />
+              </Field>
+              <Field label="ZIP">
+                <input type="text" name="zip" required autoComplete="postal-code" className="t-field t-tap" />
+              </Field>
+            </div>
+          </fieldset>
+
+          <Field label="What do you need? (optional)">
+            <input type="text" name="jobType" placeholder="e.g. full roof replacement, repair" className="t-field t-tap" />
+          </Field>
+          <Field label="Anything else? (optional)">
+            <textarea name="notes" rows={3} className="t-field" />
+          </Field>
+
+          {/* TCPA-bound. Wording is verbatim from docs/ops/10dlc.md — restyled,
+              never reworded. */}
+          <label className="flex items-start gap-3 border border-rule bg-ground-sunk p-3 text-xs leading-relaxed text-ink">
+            <input type="checkbox" name="smsConsent" className="mt-0.5 h-5 w-5 shrink-0" />
+            <span>
+              By checking this box, you agree to receive SMS messages from {companyName} about your roofing inquiry.
+              Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help. See
+              our{" "}
+              {/* Placeholder link targets (code review fix round 1, IMPORTANT 7)
+                  — docs/ops/10dlc.md:80's suggested copy requires these two
+                  links; this app has no per-company privacy-policy/terms URL
+                  field yet, so these point at company-neutral, documented
+                  placeholder routes. FOUNDER ACTION before public launch: wire
+                  real destinations (either real pages at these paths, or swap
+                  in per-company URLs once that settings field exists) — see
+                  docs/ops/10dlc.md's status tracker. */}
+              <a href="/privacy-policy" className="t-link">
+                Privacy Policy
+              </a>{" "}
+              and{" "}
+              <a href="/terms" className="t-link">
+                Terms
+              </a>
+              .
+            </span>
+          </label>
+
+          <button type="submit" disabled={status === "submitting"} className="t-btn-stamp t-tap w-full sm:w-auto sm:self-start">
+            {status === "submitting" ? "Submitting…" : "Request a quote"}
+          </button>
+        </form>
       )}
-
-      <label className={LABEL_CLASS}>
-        Name
-        <input type="text" name="name" required className={FIELD_CLASS} />
-      </label>
-      <label className={LABEL_CLASS}>
-        Phone
-        <input type="tel" name="phone" required className={FIELD_CLASS} />
-      </label>
-      <label className={LABEL_CLASS}>
-        Email (optional)
-        <input type="email" name="email" className={FIELD_CLASS} />
-      </label>
-
-      <fieldset className="flex flex-col gap-2 rounded-default border border-muted p-3">
-        <legend className="px-1 text-sm font-medium">Property address</legend>
-        <label className={LABEL_CLASS}>
-          Address line 1
-          <input type="text" name="line1" required className={FIELD_CLASS} />
-        </label>
-        <label className={LABEL_CLASS}>
-          Address line 2 (optional)
-          <input type="text" name="line2" className={FIELD_CLASS} />
-        </label>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <label className={LABEL_CLASS}>
-            City
-            <input type="text" name="city" required className={FIELD_CLASS} />
-          </label>
-          <label className={LABEL_CLASS}>
-            State
-            <input type="text" name="state" required className={FIELD_CLASS} />
-          </label>
-          <label className={LABEL_CLASS}>
-            ZIP
-            <input type="text" name="zip" required className={FIELD_CLASS} />
-          </label>
-        </div>
-      </fieldset>
-
-      <label className={LABEL_CLASS}>
-        What do you need? (optional)
-        <input type="text" name="jobType" placeholder="e.g. full roof replacement, repair" className={FIELD_CLASS} />
-      </label>
-      <label className={LABEL_CLASS}>
-        Anything else? (optional)
-        <textarea name="notes" rows={3} className={FIELD_CLASS} />
-      </label>
-
-      <label className="flex items-start gap-2 text-xs text-foreground/70">
-        <input type="checkbox" name="smsConsent" className="mt-0.5" />
-        <span>
-          By checking this box, you agree to receive SMS messages from {companyName} about your roofing inquiry.
-          Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help. See
-          our{" "}
-          {/* Placeholder link targets (code review fix round 1, IMPORTANT 7)
-              — docs/ops/10dlc.md:80's suggested copy requires these two
-              links; this app has no per-company privacy-policy/terms URL
-              field yet, so these point at company-neutral, documented
-              placeholder routes. FOUNDER ACTION before public launch: wire
-              real destinations (either real pages at these paths, or swap
-              in per-company URLs once that settings field exists) — see
-              docs/ops/10dlc.md's status tracker. */}
-          <a href="/privacy-policy" className="underline underline-offset-2">
-            Privacy Policy
-          </a>{" "}
-          and{" "}
-          <a href="/terms" className="underline underline-offset-2">
-            Terms
-          </a>
-          .
-        </span>
-      </label>
-
-      <button type="submit" disabled={status === "submitting"} className={BUTTON_CLASS}>
-        {status === "submitting" ? "Submitting…" : "Request a quote"}
-      </button>
-    </form>
+    </div>
   );
 }

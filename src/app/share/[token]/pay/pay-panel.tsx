@@ -1,19 +1,16 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { loadStripe, type Stripe, type StripeElements } from "@stripe/stripe-js";
+import { money } from "@/app/_ui/format";
+import { Announce, FieldError, Outcome } from "@/app/_ui/live";
 
 interface PayPanelProps {
   token: string;
   publishableKey: string;
   amountCents: number;
 }
-
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
-
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:opacity-50";
 
 type Phase = "loading" | "ready" | "submitting" | "submitted" | "error";
 
@@ -31,6 +28,11 @@ type Phase = "loading" | "ready" | "submitting" | "submitted" | "error";
  * actual PaymentIntent amount was already fixed by the server when it was
  * created (`POST /api/share/[token]/pay`, called on mount below) — this
  * component never sends an amount to Stripe itself.
+ *
+ * Polish audit I13/I14: a decline is announced assertively (a homeowner must
+ * not sit on a failed card), the message is tied to the payment form through
+ * `aria-describedby`, and the "submitted, confirming now" outcome is written
+ * into a live region that already existed and then takes focus.
  */
 export function PayPanel({ token, publishableKey, amountCents }: PayPanelProps) {
   const router = useRouter();
@@ -39,6 +41,7 @@ export function PayPanel({ token, publishableKey, amountCents }: PayPanelProps) 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stripeRef = useRef<Stripe | null>(null);
   const elementsRef = useRef<StripeElements | null>(null);
+  const errorId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -119,28 +122,42 @@ export function PayPanel({ token, publishableKey, amountCents }: PayPanelProps) 
     setPhase("submitted");
   }
 
-  if (phase === "submitted") {
-    return (
-      <p role="status" className="rounded-default border border-accent/40 bg-accent/5 p-3 text-sm text-foreground">
-        Payment submitted — confirming now. This page will update automatically.
-      </p>
-    );
-  }
-
   return (
-    <section className="flex flex-col gap-3 rounded-default border border-muted p-4">
-      <div ref={containerRef} />
-      {phase === "loading" && <p className="text-sm text-foreground/60">Loading payment form…</p>}
-      {error && (
-        <p role="alert" className="text-xs text-red-700">
-          {error}
-        </p>
-      )}
-      {phase !== "error" && (
-        <button type="button" onClick={handleSubmit} disabled={phase !== "ready" && phase !== "submitting"} className={PRIMARY_BUTTON_CLASS}>
-          {phase === "submitting" ? "Paying…" : `Pay ${currency.format(amountCents / 100)}`}
-        </button>
-      )}
+    <section aria-labelledby="pay-panel" className="border border-edge bg-ground-raised">
+      <h2 id="pay-panel" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+        Card or bank transfer
+      </h2>
+
+      <div className="flex flex-col gap-3 px-4 py-4">
+        <Announce assertive>
+          {phase === "submitted" ? (
+            <Outcome className="border border-ink bg-ground-sunk px-3 py-2.5 text-sm text-ink">
+              Payment submitted — confirming now. This page will update automatically.
+            </Outcome>
+          ) : error ? (
+            <div className="border border-stamp bg-stamp-wash px-3 py-2.5">
+              <FieldError id={errorId}>{error}</FieldError>
+            </div>
+          ) : null}
+        </Announce>
+
+        {phase !== "submitted" && (
+          <>
+            <div ref={containerRef} aria-describedby={error ? errorId : undefined} />
+            {phase === "loading" && <p className="text-sm text-ink-soft">Loading payment form…</p>}
+            {phase !== "error" && (
+              <button
+                type="button"
+                onClick={handleSubmit}
+                disabled={phase !== "ready" && phase !== "submitting"}
+                className="t-btn-stamp t-tap w-full"
+              >
+                {phase === "submitting" ? "Paying…" : `Pay ${money(amountCents)}`}
+              </button>
+            )}
+          </>
+        )}
+      </div>
     </section>
   );
 }
