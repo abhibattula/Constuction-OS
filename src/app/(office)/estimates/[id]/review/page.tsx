@@ -6,9 +6,13 @@ import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
 import { AuthError, requireSession, type Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import { presignMediaUrl } from "@/integrations/r2";
 import { estimateDraftOutputSchema } from "@/modules/ai/prompts/estimate";
 import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getMeasurementReport } from "@/modules/measurement";
+import { listPropertyPhotos } from "@/modules/measurement/photos";
 import { money, ticketNo } from "@/app/_ui/format";
+import { MeasurementPlate } from "@/app/_ui/plate";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Chip, Masthead, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { acceptAllHighConfidenceAction, acceptLineAction, editLineAction, rejectLineAction } from "./actions";
@@ -80,6 +84,35 @@ async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAm
 }
 
 /**
+ * The plate's own data, from the reads the measurement page already exports:
+ * the linked report's quantities plus the newest property photo, presigned at
+ * render time because the bucket is private.
+ */
+async function loadPlate(session: Session, measurementReportId: string | null, propertyId: string) {
+  if (!measurementReportId) return null;
+  const report = await getMeasurementReport(session, measurementReportId);
+  if (!report) return null;
+  const photos = await listPropertyPhotos(session, propertyId);
+  const photoSrc = photos[0] ? await presignMediaUrl(session.companyId, photos[0].storageKey) : null;
+  return {
+    photoSrc,
+    provenance: `${report.provenance} · ${report.status}`,
+    verified: report.verifiedBy !== null,
+    quantities: {
+      totalAreaSqft: report.totalAreaSqft,
+      squares: report.squares,
+      predominantPitch: report.predominantPitch,
+      ridgeFt: report.ridgeFt,
+      hipFt: report.hipFt,
+      valleyFt: report.valleyFt,
+      eaveFt: report.eaveFt,
+      rakeFt: report.rakeFt,
+      penetrationsCount: report.penetrationsCount,
+    },
+  };
+}
+
+/**
  * THE SIGNATURE MOMENT — "the estimate assembles itself."
  *
  * The ticket prints. While the draft is queued or drafting, the roll advances
@@ -119,7 +152,13 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   const { estimate, lines } = result;
   const isLocked = estimate.status === "approved";
 
-  const rationaleByLineId = estimate.draftStatus === "ready" ? await loadRationaleByLineId(session, lines) : new Map();
+  const [rationaleByLineId, plate] = await Promise.all([
+    estimate.draftStatus === "ready" ? loadRationaleByLineId(session, lines) : Promise.resolve(new Map<string, string>()),
+    // The plate the estimate is priced from. Composed from the same scoped
+    // reads the measurement page already uses — no new domain query — and only
+    // fetched when this estimate actually has a measurement linked.
+    loadPlate(session, estimate.measurementReportId, estimate.propertyId),
+  ]);
 
   const hasUnreviewedHighConfidence = lines.some((line) => line.reviewState === "unreviewed" && line.confidence === "high");
   const pencilCount = lines.filter((line) => line.reviewState === "unreviewed").length;
@@ -169,14 +208,40 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         ) : null}
       </div>
 
+      {/* The plate clips in first — it is what every line below is priced from,
+          so it stays on the sheet through every phase rather than being a
+          loading decoration. */}
+      {plate && (
+        <MeasurementPlate
+          photoSrc={plate.photoSrc}
+          quantities={plate.quantities}
+          provenance={plate.provenance}
+          verified={plate.verified}
+          printing={printing}
+        />
+      )}
+
       {printing && (
         <TicketBlock title="The ticket is printing" tone="pencil">
           <div className="flex flex-col gap-3">
             {/* The roll advancing — bounded, transform-only, and gone the
                 moment the poller stops. */}
             <div aria-hidden="true" className="advancing relative h-1 overflow-hidden bg-ground-sunk" />
-            {/* Blank ruled lines waiting to be filled. */}
-            <div aria-hidden="true" className="ruled-blank h-32 border border-dashed border-pencil" />
+            {/* The lines already on the ticket keep printing; the blanks under
+                them are the ones still to come off the roll. */}
+            <ul aria-hidden="true" className="ruled">
+              {lines.slice(0, 4).map((line, index) => (
+                <li
+                  key={line.id}
+                  className="feeds-in ruled-row flex items-baseline justify-between gap-4 py-1.5"
+                  style={{ "--feed-index": index } as CSSProperties}
+                >
+                  <span className="pencil-mark text-sm">{line.description}</span>
+                  <span className="t-data pencil-mark text-sm">{money(line.customerPriceCents)}</span>
+                </li>
+              ))}
+            </ul>
+            <div aria-hidden="true" className="ruled-blank h-24 border-t border-dashed border-pencil" />
             <DraftStatusPoller estimateId={estimate.id} updatedAt={estimate.updatedAt.toISOString()} />
           </div>
         </TicketBlock>

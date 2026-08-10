@@ -8,8 +8,13 @@ import { hasIntegration } from "@/lib/env";
 import { listLeadsBoard } from "@/modules/crm/leads";
 import { listEstimates } from "@/modules/estimate";
 import { listProposals } from "@/modules/proposal";
-import { Blanks, Chip, Masthead, Tape, TicketFrame } from "@/app/_ui/ticket";
+import { Blanks, Chip, Masthead, Stamp, Tape, TicketFrame } from "@/app/_ui/ticket";
 import { dateFormatter, relativeTime } from "@/app/_ui/format";
+
+/** The day's own counter-ticket number: the date it covers, in ticket grammar. */
+function briefingTicketNo(day: Date): string {
+  return `NO. ${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, "0")}${String(day.getDate()).padStart(2, "0")}`;
+}
 
 /**
  * The briefing (PRODUCT.md: "home = the answer, not a menu").
@@ -55,6 +60,7 @@ export default async function DashboardPage() {
     );
   }
 
+  const today = new Date();
   const [companyName, briefing] = await Promise.all([
     withCompany(session.companyId, async (tx) => {
       const [row] = await tx
@@ -73,7 +79,12 @@ export default async function DashboardPage() {
         title={companyName ?? "Construction OS"}
         meta={
           <span className="flex flex-wrap items-center gap-x-3">
-            <span>{dateFormatter.format(new Date())}</span>
+            {/* The day's own counter-ticket number. Derived from the date it
+                covers, so a contractor and their office can say the same thing
+                out loud, and it invents nothing. */}
+            <span>{briefingTicketNo(today)}</span>
+            <span aria-hidden="true">·</span>
+            <span>{dateFormatter.format(today)}</span>
             <span aria-hidden="true">·</span>
             <span>
               {briefing.items.length} open item{briefing.items.length === 1 ? "" : "s"}
@@ -82,8 +93,12 @@ export default async function DashboardPage() {
         }
       />
 
-      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem] lg:items-start">
-        <TicketFrame title="What needs attention" note={`${briefing.items.length} line${briefing.items.length === 1 ? "" : "s"}`}>
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem] lg:items-stretch">
+        <TicketFrame
+          title="What needs attention"
+          note={`${briefing.items.length} line${briefing.items.length === 1 ? "" : "s"}`}
+          className="flex min-h-[32rem] flex-col"
+        >
           {briefing.items.length === 0 ? (
             <div className="p-4">
               <Blanks lines={3}>
@@ -105,13 +120,19 @@ export default async function DashboardPage() {
                     <span className="text-sm font-medium text-ink">{item.headline}</span>
                     <span className="t-data text-xs text-ink-soft">{item.detail}</span>
                   </span>
-                  <Chip tone={item.tone}>{item.state}</Chip>
+                  {item.settled ? <Stamp tone={item.tone === "red" ? "red" : "ink"}>{item.state}</Stamp> : <Chip tone={item.tone}>{item.state}</Chip>}
                   <Link href={item.href} className="t-btn t-tap ml-auto">
                     {item.action}
                   </Link>
                 </li>
               ))}
             </ol>
+          )}
+          {/* The rest of the sheet: ruled lines with nothing on them yet. A
+              counter ticket does not stop where the last entry stops, and the
+              blanks are the affordance — they say more lands here. */}
+          {briefing.items.length > 0 && (
+            <div aria-hidden="true" className="ruled-blank min-h-[8rem] flex-1 border-t border-rule" />
           )}
         </TicketFrame>
 
@@ -133,6 +154,8 @@ interface AttentionItem {
   detail: string;
   state: string;
   tone: "ink" | "red" | "pencil" | "canary" | "pink";
+  /** A state a human or a settled system fact has committed gets STAMPED; anything still in flight stays a written chip. */
+  settled: boolean;
   action: string;
   href: string;
 }
@@ -167,6 +190,7 @@ async function buildBriefing(session: Session) {
         detail: `${where} · signed, v${proposal.version}`,
         state: "Signed",
         tone: "ink",
+        settled: true,
         action: "Open proposal",
         href: `/proposals/${proposal.id}`,
       });
@@ -181,6 +205,7 @@ async function buildBriefing(session: Session) {
       detail: `${lead.propertyAddressLine1}, ${lead.propertyCity} ${lead.propertyState} · in ${relativeTime(lead.createdAt)}`,
       state: "No text sent",
       tone: "red",
+      settled: false,
       action: "Open lead",
       href: `/leads/${lead.id}`,
     });
@@ -195,6 +220,7 @@ async function buildBriefing(session: Session) {
         detail: `${where} · v${proposal.version}`,
         state: proposal.status === "declined" ? "Declined" : "Expired",
         tone: "red",
+        settled: true,
         action: "Open proposal",
         href: `/proposals/${proposal.id}`,
       });
@@ -205,6 +231,7 @@ async function buildBriefing(session: Session) {
         detail: `${where} · draft, v${proposal.version}`,
         state: "Not sent",
         tone: "pencil",
+        settled: false,
         action: "Open proposal",
         href: `/proposals/${proposal.id}`,
       });
@@ -219,6 +246,7 @@ async function buildBriefing(session: Session) {
       detail: `${estimate.propertyAddressLine1}, ${estimate.propertyCity} ${estimate.propertyState} · rev ${estimate.revision}`,
       state: "In review",
       tone: "pencil",
+      settled: false,
       action: "Open estimate",
       href: `/estimates/${estimate.id}`,
     });
@@ -232,6 +260,7 @@ async function buildBriefing(session: Session) {
       detail: `${lead.propertyAddressLine1}, ${lead.propertyCity} ${lead.propertyState}`,
       state: "Duplicate?",
       tone: "pencil",
+      settled: false,
       action: "Open lead",
       href: `/leads/${lead.id}`,
     });

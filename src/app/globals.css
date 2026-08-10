@@ -299,10 +299,29 @@ body {
     border-bottom: 1px dashed var(--pencil);
   }
 
-  /* The counter-tape rail: a narrow column of running figures that sums visibly. */
+  /* The counter-tape rail: a narrow column of running figures that sums visibly.
+     It is torn off a roll rather than cut square, so its foot is serrated —
+     which is also what says the tape keeps running past the figures on it. */
   .tape {
+    position: relative;
     background: var(--ground-sunk);
     border-left: var(--hairline) solid var(--rule);
+    border-bottom: 0;
+  }
+  .tape::after {
+    content: "";
+    position: absolute;
+    inset-inline: -1px;
+    bottom: -8px;
+    height: 8px;
+    background-image:
+      linear-gradient(135deg, var(--ground-sunk) 50%, transparent 50%),
+      linear-gradient(-135deg, var(--ground-sunk) 50%, transparent 50%);
+    background-size: 8px 8px;
+    background-position:
+      0 0,
+      4px 0;
+    background-repeat: repeat-x;
   }
 
   /* ── Controls, in the form's own vocabulary ─────────────────────────────── */
