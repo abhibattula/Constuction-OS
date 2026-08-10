@@ -104,6 +104,18 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
 
   const hasUnreviewedHighConfidence = lines.some((line) => line.reviewState === "unreviewed" && line.confidence === "high");
 
+  // Fix round 3 (review N8): the REJECTED section — the only surface that
+  // can restore a soft-deleted line — is not gated on a draft being `ready`.
+  // The builder filters rejected lines out and links here, so gating this
+  // behind `draft_status = 'ready'` left lines with no surface at all
+  // whenever a later re-draft was queued, drafting or failed: deleted from
+  // the builder, invisible here, and the builder's restore link led nowhere.
+  // Restoring a line the contractor deleted has nothing to do with whether a
+  // NEW draft succeeded. The rest of the review workflow stays gated.
+  const visibleSections = REVIEW_STATE_SECTIONS.filter(
+    (section) => estimate.draftStatus === "ready" || section.key === "rejected",
+  );
+
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-1">
@@ -156,55 +168,56 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         </div>
       )}
 
-      {estimate.draftStatus === "ready" && (
-        <>
-          {hasUnreviewedHighConfidence && !isLocked && (
-            <form action={acceptAllHighConfidenceAction}>
-              <input type="hidden" name="estimateId" value={estimate.id} />
-              <button type="submit" className={PRIMARY_BUTTON_CLASS}>
-                Accept all high-confidence lines
-              </button>
-            </form>
-          )}
-
-          {REVIEW_STATE_SECTIONS.map((section) => {
-            const sectionLines = lines.filter((line) => line.reviewState === section.key);
-            if (sectionLines.length === 0) return null;
-            return (
-              <section key={section.key} className="flex flex-col gap-3">
-                <h2 className="text-lg font-medium">
-                  {section.label} <span className="text-sm font-normal text-foreground/60">({sectionLines.length})</span>
-                </h2>
-                <div className="overflow-x-auto rounded-default border border-muted">
-                  <table className="w-full min-w-[820px] text-left text-sm">
-                    <thead className="border-b border-muted bg-muted text-xs uppercase text-foreground/60">
-                      <tr>
-                        <th className="p-2">Line</th>
-                        <th className="p-2">Confidence</th>
-                        <th className="p-2">Qty</th>
-                        <th className="p-2">Unit cost</th>
-                        <th className="p-2">Price</th>
-                        {!isLocked && <th className="p-2">Actions</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sectionLines.map((line) => (
-                        <ReviewLineRow
-                          key={line.id}
-                          line={line}
-                          estimateId={estimate.id}
-                          isLocked={isLocked}
-                          rationale={rationaleByLineId.get(line.id)}
-                        />
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            );
-          })}
-        </>
+      {estimate.draftStatus === "ready" && hasUnreviewedHighConfidence && !isLocked && (
+        <form action={acceptAllHighConfidenceAction}>
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+            Accept all high-confidence lines
+          </button>
+        </form>
       )}
+
+      {visibleSections.map((section) => {
+        const sectionLines = lines.filter((line) => line.reviewState === section.key);
+        if (sectionLines.length === 0) return null;
+        return (
+          <section key={section.key} className="flex flex-col gap-3">
+            <h2 className="text-lg font-medium">
+              {section.label} <span className="text-sm font-normal text-foreground/60">({sectionLines.length})</span>
+            </h2>
+            {section.key === "rejected" && (
+              <p className="text-sm text-foreground/70">
+                Deleted lines. They count for nothing in the estimate — accept one to put it back.
+              </p>
+            )}
+            <div className="overflow-x-auto rounded-default border border-muted">
+              <table className="w-full min-w-[820px] text-left text-sm">
+                <thead className="border-b border-muted bg-muted text-xs uppercase text-foreground/60">
+                  <tr>
+                    <th className="p-2">Line</th>
+                    <th className="p-2">Confidence</th>
+                    <th className="p-2">Qty</th>
+                    <th className="p-2">Unit cost</th>
+                    <th className="p-2">Price</th>
+                    {!isLocked && <th className="p-2">Actions</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sectionLines.map((line) => (
+                    <ReviewLineRow
+                      key={line.id}
+                      line={line}
+                      estimateId={estimate.id}
+                      isLocked={isLocked}
+                      rationale={rationaleByLineId.get(line.id)}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        );
+      })}
     </div>
   );
 }
