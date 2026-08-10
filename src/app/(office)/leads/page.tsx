@@ -3,6 +3,9 @@ import { LEAD_STAGES, type LeadStage } from "@/db/schema/lead";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { LEADS_BOARD_DEFAULT_PER_STAGE, listLeadsBoard, type LeadListItem } from "@/modules/crm/leads";
+import { relativeTime } from "@/app/_ui/format";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Blanks, Chip, Masthead } from "@/app/_ui/ticket";
 import { StageMoveControl, type StageOption } from "./stage-control";
 
 interface LeadsPageProps {
@@ -21,16 +24,6 @@ const STAGE_LABELS: Record<LeadStage, string> = {
 };
 
 const STAGE_OPTIONS: StageOption[] = LEAD_STAGES.map((s) => ({ value: s, label: STAGE_LABELS[s] }));
-
-function formatAge(date: Date): string {
-  const diffMs = Date.now() - new Date(date).getTime();
-  const minutes = Math.round(diffMs / 60_000);
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.round(minutes / 60);
-  if (hours < 24) return `${hours}h`;
-  const days = Math.round(hours / 24);
-  return `${days}d`;
-}
 
 /** Per-stage "show N" limits from the query string (`?show_new=100`) — the "load more" affordance's state, capped in the domain layer either way. */
 function stageLimitsFromSearchParams(params: Record<string, string | string[] | undefined>): Partial<Record<LeadStage, number>> {
@@ -66,6 +59,14 @@ function showMoreHref(params: Record<string, string | string[] | undefined>, sta
  * what keeps the DOM small enough that virtualization is unnecessary at
  * this payload size. FR-021: `listLeadsBoard` applies `scopedToAssignments`
  * (sales sees only assigned leads; owner sees all).
+ *
+ * Polish audit I15: each column is a `<section>` named by its own heading, and
+ * the cards are a real `<ul>`/`<li>` list rather than a div inside a div — so
+ * a screen reader user gets "New, list, 12 items" instead of an undifferentiated
+ * run of unnamed controls.
+ *
+ * VISUALLY each stage is a spike of counter tickets: a stamped head, then one
+ * ruled line per lead with the move control at the foot of each.
  */
 export default async function LeadsPage({ searchParams }: LeadsPageProps) {
   let session;
@@ -83,8 +84,8 @@ export default async function LeadsPage({ searchParams }: LeadsPageProps) {
   if (!hasIntegration("database")) {
     return (
       <div className="flex flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Leads</h1>
-        <p className="text-sm text-foreground/70">Database is not configured.</p>
+        <Masthead title="Leads" />
+        <Blanks lines={3}>Database is not configured.</Blanks>
       </div>
     );
   }
@@ -94,43 +95,48 @@ export default async function LeadsPage({ searchParams }: LeadsPageProps) {
 
   return (
     <div className="flex flex-col gap-6">
-      <header className="flex items-center justify-between gap-3">
-        <h1 className="text-2xl font-semibold">Leads</h1>
-        <Link
-          href="/leads/new"
-          className="rounded-default bg-accent px-3 py-1.5 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        >
-          New lead
-        </Link>
-      </header>
+      <Masthead
+        title="Leads"
+        meta={`${totalLeads} on the pad`}
+        actions={
+          <Link href="/leads/new" className="t-btn-stamp">
+            New lead
+          </Link>
+        }
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not moved">{error}</ErrorNotice>}
 
       {totalLeads === 0 ? (
-        <p className="rounded-default border border-muted p-6 text-sm text-foreground/70">
+        <Blanks lines={4}>
           No leads yet — they&apos;ll appear here from the hosted form, inbound texts, or manual entry.
-        </p>
+        </Blanks>
       ) : (
-        <div className="flex gap-4 overflow-x-auto pb-2">
+        <div className="flex gap-3 overflow-x-auto pb-3">
           {columns.map((column) => (
-            <section key={column.stage} className="flex w-64 shrink-0 flex-col gap-2 rounded-default border border-muted bg-muted/40 p-2">
-              <h2 className="flex items-center justify-between px-1 text-xs font-semibold uppercase text-foreground/60">
+            <section
+              key={column.stage}
+              aria-labelledby={`stage-${column.stage}`}
+              className="flex w-64 shrink-0 flex-col border border-edge bg-ground-raised"
+            >
+              <h2
+                id={`stage-${column.stage}`}
+                className="t-label flex items-center justify-between gap-2 border-b border-ink bg-ground-sunk px-3 py-2"
+              >
                 {STAGE_LABELS[column.stage]}
-                <span className="rounded-default bg-muted px-1.5 py-0.5 text-[10px] font-medium text-foreground/60">{column.totalCount}</span>
+                <span className="t-data text-xs font-normal text-ink-soft">{column.totalCount}</span>
               </h2>
-              <div className="flex flex-col gap-2">
+              <ul className="ruled" data-density="ledger">
                 {column.leads.map((l) => (
-                  <LeadCard key={l.id} lead={l} />
+                  <li key={l.id} className="p-3">
+                    <LeadCard lead={l} />
+                  </li>
                 ))}
-              </div>
+              </ul>
               {column.hasMore && (
                 <Link
                   href={showMoreHref(params, column.stage, column.leads.length + LEADS_BOARD_DEFAULT_PER_STAGE)}
-                  className="px-1 py-0.5 text-xs text-accent underline underline-offset-2 hover:no-underline"
+                  className="t-link border-t border-rule px-3 py-2 text-xs"
                 >
                   Show more ({column.totalCount - column.leads.length} hidden)
                 </Link>
@@ -145,35 +151,29 @@ export default async function LeadsPage({ searchParams }: LeadsPageProps) {
 
 function LeadCard({ lead }: { lead: LeadListItem }) {
   return (
-    <div className="flex flex-col gap-1.5 rounded-default border border-muted bg-background p-2.5 text-xs shadow-sm">
-      <Link href={`/leads/${lead.id}`} className="font-medium text-foreground hover:underline">
+    <div className="flex flex-col gap-2">
+      <Link href={`/leads/${lead.id}`} className="t-link text-sm font-medium">
         {lead.customerName}
       </Link>
-      <span className="text-foreground/60">
+      <span className="t-data text-xs text-ink-soft">
         {lead.propertyAddressLine1}, {lead.propertyCity} {lead.propertyState}
       </span>
-      <div className="flex flex-wrap items-center gap-1">
-        <span className="rounded-default bg-muted px-1.5 py-0.5 text-[10px] capitalize text-foreground/70">{lead.source.replace("_", " ")}</span>
-        <span className="text-[10px] text-foreground/50">{formatAge(lead.createdAt)} ago</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Chip tone="ink" className="capitalize">
+          {lead.source.replace("_", " ")}
+        </Chip>
+        <span className="t-data text-xs text-ink-soft">{relativeTime(lead.createdAt)}</span>
       </div>
-      <div className="flex flex-wrap items-center gap-1">
-        {lead.ackSentAt && (
-          <span className="rounded-default bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800" title="Acknowledgment text sent">
-            Ack sent
-          </span>
-        )}
-        {lead.needsFirstTouchAt && (
-          <span className="rounded-default bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900" title="Needs immediate manual follow-up">
-            Needs first touch
-          </span>
-        )}
-        {lead.dedupeSuspected && (
-          <span className="rounded-default bg-red-100 px-1.5 py-0.5 text-[10px] font-medium text-red-800" title="Possible duplicate customer">
-            Possible duplicate
-          </span>
-        )}
-      </div>
-      <span className="text-foreground/50">{lead.assignedUserName ? `Assigned: ${lead.assignedUserName}` : "Unassigned"}</span>
+      {(lead.ackSentAt || lead.needsFirstTouchAt || lead.dedupeSuspected) && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {lead.ackSentAt && <Chip tone="canary">Ack sent</Chip>}
+          {lead.needsFirstTouchAt && <Chip tone="red">Needs first touch</Chip>}
+          {lead.dedupeSuspected && <Chip tone="pencil">Possible duplicate</Chip>}
+        </div>
+      )}
+      <span className="text-xs text-ink-soft">
+        {lead.assignedUserName ? `Assigned: ${lead.assignedUserName}` : "Unassigned"}
+      </span>
       <StageMoveControl leadId={lead.id} customerName={lead.customerName} currentStage={lead.stage} stages={STAGE_OPTIONS} />
     </div>
   );

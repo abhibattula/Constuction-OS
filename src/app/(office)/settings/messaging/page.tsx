@@ -4,17 +4,13 @@ import { appUser } from "@/db/schema/user";
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { getCompanySettings } from "@/modules/company";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Blanks, Field, Masthead, Notice, TicketBlock } from "@/app/_ui/ticket";
 import { updateMessagingSettingsAction } from "./actions";
 
 interface MessagingSettingsPageProps {
   searchParams: Promise<{ error?: string }>;
 }
-
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const LABEL_CLASS = "flex flex-col gap-1 text-sm";
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
 
 /**
  * Consent-language snippet (T061 binding decision 5: "read-only from
@@ -44,6 +40,9 @@ function previewAckTemplate(template: string | null): string {
  * rule's default assignee, and a read-only consent-language reference.
  * `owner_office`-only — enforced by settings/layout.tsx AND again here,
  * same belt-and-suspenders pattern every other settings page uses.
+ *
+ * The template preview is printed on CANARY: it is a rehearsal of what lands
+ * on the customer's copy, and the world reserves canary for exactly that.
  */
 export default async function MessagingSettingsPage({ searchParams }: MessagingSettingsPageProps) {
   let session;
@@ -60,8 +59,8 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
   if (!hasIntegration("database")) {
     return (
       <div className="flex flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Messaging settings</h1>
-        <p className="text-sm text-foreground/70">Database is not configured.</p>
+        <Masthead title="Messaging settings" />
+        <Blanks lines={3}>Database is not configured.</Blanks>
       </div>
     );
   }
@@ -76,94 +75,95 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
   );
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">Messaging settings</h1>
-        <p className="text-sm text-foreground/70">
-          Lead acknowledgment texts, your sender number, quiet hours, and the default lead assignee.
-        </p>
-      </header>
+    <div className="flex max-w-4xl flex-col gap-6">
+      <Masthead
+        title="Messaging settings"
+        lede="Lead acknowledgment texts, your sender number, quiet hours, and the default lead assignee."
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
 
       {!hasIntegration("twilio") && (
-        <p role="status" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+        <Notice tone="pencil" heading="SMS not wired up" role="status">
           SMS is not configured for this environment yet — leads will always route to the manual-follow-up flag until
           Twilio credentials are set.
-        </p>
+        </Notice>
       )}
 
-      <form action={updateMessagingSettingsAction} className="flex flex-col gap-6 rounded-default border border-muted p-4">
-        <section className="flex flex-col gap-2">
-          <label className={LABEL_CLASS}>
-            Lead acknowledgment message template
-            <textarea
-              name="ackMessageTemplate"
-              defaultValue={settings.ackMessageTemplate ?? ""}
-              rows={3}
-              placeholder={DEFAULT_ACK_TEMPLATE}
-              className={FIELD_CLASS}
-            />
-          </label>
-          <p className="text-xs text-foreground/60">
-            Placeholders: <code>{"{{company_name}}"}</code>, <code>{"{{customer_name}}"}</code>. Preview:
-          </p>
-          <p className="rounded-default bg-muted p-3 text-sm italic text-foreground/80">
-            &ldquo;{previewAckTemplate(settings.ackMessageTemplate)}&rdquo;
-          </p>
-        </section>
+      <form action={updateMessagingSettingsAction} className="flex flex-col gap-5">
+        <TicketBlock title="Acknowledgment text">
+          <div className="flex flex-col gap-3">
+            <Field
+              label="Message template"
+              hint="Placeholders: {{company_name}}, {{customer_name}}."
+            >
+              <textarea
+                name="ackMessageTemplate"
+                defaultValue={settings.ackMessageTemplate ?? ""}
+                rows={3}
+                placeholder={DEFAULT_ACK_TEMPLATE}
+                className="t-field"
+              />
+            </Field>
+            <figure className="border border-edge bg-canary-wash">
+              <figcaption className="t-label border-b border-edge bg-canary px-3 py-1.5 text-[#23211C]">
+                What the homeowner receives
+              </figcaption>
+              <p className="t-data px-3 py-2.5 text-sm text-ink">{previewAckTemplate(settings.ackMessageTemplate)}</p>
+            </figure>
+          </div>
+        </TicketBlock>
 
-        <section className="grid gap-4 sm:grid-cols-2">
-          <label className={LABEL_CLASS}>
-            Sender number (E.164, e.g. +15125550100)
-            <input type="text" name="twilioNumber" defaultValue={settings.twilioNumber ?? ""} className={FIELD_CLASS} />
-          </label>
-          <label className={LABEL_CLASS}>
-            Default assignee (used when assignment rule is &ldquo;fixed&rdquo;)
-            <select name="defaultAssigneeUserId" defaultValue={settings.defaultAssigneeUserId ?? ""} className={FIELD_CLASS}>
-              <option value="">Not configured</option>
-              {assignableUsers.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {u.name} ({u.role.replace("_", " ")})
-                </option>
-              ))}
-            </select>
-          </label>
-        </section>
+        <TicketBlock title="Sender">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Sender number" hint="E.164, e.g. +15125550100.">
+              <input type="text" name="twilioNumber" defaultValue={settings.twilioNumber ?? ""} className="t-field" />
+            </Field>
+            <Field label="Default assignee" hint={"Used when the assignment rule is “fixed”."}>
+              <select name="defaultAssigneeUserId" defaultValue={settings.defaultAssigneeUserId ?? ""} className="t-field">
+                <option value="">Not configured</option>
+                {assignableUsers.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name} ({u.role.replace("_", " ")})
+                  </option>
+                ))}
+              </select>
+            </Field>
+          </div>
+        </TicketBlock>
 
-        <section className="grid gap-4 sm:grid-cols-2">
-          <label className={LABEL_CLASS}>
-            Quiet hours start — stop sending at
-            <input type="time" name="quietHoursStart" defaultValue={settings.quietHoursStart} required className={FIELD_CLASS} />
-          </label>
-          <label className={LABEL_CLASS}>
-            Quiet hours end — resume sending at
-            <input type="time" name="quietHoursEnd" defaultValue={settings.quietHoursEnd} required className={FIELD_CLASS} />
-          </label>
-        </section>
-        <p className="text-xs text-foreground/60">
-          Enter the window you do NOT want non-transactional messages sent — e.g. the default 21:00 to 08:00 means
-          &ldquo;don&apos;t text between 9pm and 8am.&rdquo; Acknowledgment texts (FR-003) are transactional and
-          always send 24/7 regardless of this window.
-        </p>
+        <TicketBlock title="Quiet hours">
+          <div className="flex flex-col gap-3">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Stop sending at">
+                <input type="time" name="quietHoursStart" defaultValue={settings.quietHoursStart} required className="t-field" />
+              </Field>
+              <Field label="Resume sending at">
+                <input type="time" name="quietHoursEnd" defaultValue={settings.quietHoursEnd} required className="t-field" />
+              </Field>
+            </div>
+            <p className="max-w-[68ch] text-sm text-ink-soft">
+              Enter the window you do NOT want non-transactional messages sent — e.g. the default 21:00 to 08:00 means
+              &ldquo;don&apos;t text between 9pm and 8am.&rdquo; Acknowledgment texts (FR-003) are transactional and
+              always send 24/7 regardless of this window.
+            </p>
+          </div>
+        </TicketBlock>
 
-        <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+        <button type="submit" className="t-btn-stamp self-start">
           Save messaging settings
         </button>
       </form>
 
-      <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-        <h2 className="text-lg font-medium">Consent language (reference)</h2>
-        <p className="text-xs text-foreground/60">
-          From docs/ops/10dlc.md — the compliant disclosure shown on the hosted lead form near the phone field.
-          Read-only here; edit the source doc to change it.
-        </p>
-        <p className="rounded-default bg-muted p-3 text-sm text-foreground/80">{CONSENT_SNIPPET}</p>
-      </section>
+      <TicketBlock title="Consent language (reference)" tone="pink" note="Record copy">
+        <div className="flex flex-col gap-3">
+          <p className="max-w-[68ch] text-sm text-ink-soft">
+            From docs/ops/10dlc.md — the compliant disclosure shown on the hosted lead form near the phone field.
+            Read-only here; edit the source doc to change it.
+          </p>
+          <p className="t-data border border-edge bg-ground-raised px-3 py-2.5 text-sm text-ink">{CONSENT_SNIPPET}</p>
+        </div>
+      </TicketBlock>
     </div>
   );
 }

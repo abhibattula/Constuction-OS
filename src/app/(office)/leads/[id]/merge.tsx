@@ -1,4 +1,5 @@
 import type { DuplicateCandidate } from "@/modules/crm/dedupe";
+import { TicketBlock } from "@/app/_ui/ticket";
 import { mergeCustomerAction } from "./actions";
 
 interface LeadMergePanelProps {
@@ -17,6 +18,9 @@ interface LeadMergePanelProps {
  * ("primary") record — the candidate is folded into it. This mirrors
  * `lead.dedupe_suspected`'s badge on the pipeline board (T062): that flag
  * is what points a human here in the first place.
+ *
+ * Merging cannot be undone, so this is a red-stamped block: the world reserves
+ * that for things that stop or destroy something on the money path.
  */
 export function LeadMergePanel({ leadId, primaryCustomerId, primaryCustomerName, candidates }: LeadMergePanelProps) {
   if (candidates.length === 0) {
@@ -24,35 +28,33 @@ export function LeadMergePanel({ leadId, primaryCustomerId, primaryCustomerName,
   }
 
   return (
-    <section className="flex flex-col gap-3 rounded-default border border-amber-300 bg-amber-50 p-4">
-      <h2 className="text-sm font-medium text-amber-900">Possible duplicate customers</h2>
-      <p className="text-xs text-amber-800">
-        These records share this lead&apos;s phone number or email. Confirm a merge only if you&apos;re sure they&apos;re
-        the same person — this cannot be undone.
-      </p>
-      <ul className="flex flex-col gap-2">
-        {candidates.map((c) => (
-          <li key={c.customerId} className="flex flex-wrap items-center justify-between gap-2 rounded-default border border-amber-200 bg-background p-2.5 text-sm">
-            <span className="flex flex-col">
-              <span className="font-medium">{c.primaryName}</span>
-              <span className="text-xs text-foreground/60">
-                {c.phone ?? "no phone"} &middot; {c.email ?? "no email"}
+    <TicketBlock title="Possible duplicate customers" tone="stamp">
+      <div className="flex flex-col gap-3">
+        <p className="text-sm text-ink">
+          These records share this lead&apos;s phone number or email. Confirm a merge only if you&apos;re sure
+          they&apos;re the same person — this cannot be undone.
+        </p>
+        <ul className="ruled border-t border-stamp">
+          {candidates.map((c) => (
+            <li key={c.customerId} className="flex flex-wrap items-center justify-between gap-3 py-2">
+              <span className="flex min-w-0 flex-col">
+                <span className="text-sm font-medium text-ink">{c.primaryName}</span>
+                <span className="t-data text-xs text-ink-soft">
+                  {c.phone ?? "no phone"} · {c.email ?? "no email"}
+                </span>
               </span>
-            </span>
-            <form action={mergeCustomerAction}>
-              <input type="hidden" name="leadId" value={leadId} />
-              <input type="hidden" name="primaryCustomerId" value={primaryCustomerId} />
-              <input type="hidden" name="duplicateCustomerId" value={c.customerId} />
-              <button
-                type="submit"
-                className="rounded-default border border-amber-400 bg-amber-100 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-              >
-                Merge into {primaryCustomerName}
-              </button>
-            </form>
-          </li>
-        ))}
-      </ul>
-    </section>
+              <form action={mergeCustomerAction}>
+                <input type="hidden" name="leadId" value={leadId} />
+                <input type="hidden" name="primaryCustomerId" value={primaryCustomerId} />
+                <input type="hidden" name="duplicateCustomerId" value={c.customerId} />
+                <button type="submit" className="t-btn" aria-label={`Merge ${c.primaryName} into ${primaryCustomerName}`}>
+                  Merge into {primaryCustomerName}
+                </button>
+              </form>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </TicketBlock>
   );
 }

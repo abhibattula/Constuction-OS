@@ -1,7 +1,8 @@
 "use client";
 
-import { useRef, useState, type ChangeEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
+import { Announce, FieldError } from "@/app/_ui/live";
 import { addPhotoAction } from "./actions";
 
 interface PhotoUploaderProps {
@@ -23,12 +24,17 @@ interface PresignResponse {
  * This is inherently a client-only affordance (progressive enhancement
  * doesn't apply to direct-to-storage uploads) — the rest of the page works
  * without JS; only "add a photo" requires it.
+ *
+ * Polish audit I13/I14: upload progress and failure are written into a live
+ * region that is present before either exists, and the failure is tied to the
+ * file input through `aria-describedby`.
  */
 export function PhotoUploader({ propertyId }: PhotoUploaderProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const router = useRouter();
   const [status, setStatus] = useState<"idle" | "uploading">("idle");
   const [error, setError] = useState<string | null>(null);
+  const errorId = useId();
 
   async function handleChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const file = event.target.files?.[0];
@@ -76,23 +82,25 @@ export function PhotoUploader({ propertyId }: PhotoUploaderProps) {
 
   return (
     <div className="flex flex-col gap-2">
-      <label className="flex flex-col gap-1 text-sm">
-        Add a photo
+      <label className="flex flex-col gap-1">
+        <span className="t-label text-ink-soft">Add a photo</span>
         <input
           ref={inputRef}
           type="file"
           accept="image/*"
           onChange={handleChange}
           disabled={status === "uploading"}
-          className="text-sm"
+          aria-describedby={error ? errorId : undefined}
+          className="t-field t-tap py-2"
         />
       </label>
-      {status === "uploading" && <p className="text-xs text-foreground/60">Uploading…</p>}
-      {error && (
-        <p role="alert" className="text-xs text-red-700">
-          {error}
-        </p>
-      )}
+      <Announce>
+        {status === "uploading" ? (
+          <p className="t-data text-xs text-ink-soft">Uploading…</p>
+        ) : error ? (
+          <FieldError id={errorId}>{error}</FieldError>
+        ) : null}
+      </Announce>
     </div>
   );
 }

@@ -11,6 +11,9 @@ import { listProposalEvents } from "@/modules/proposal";
 import { suggestDuplicatesForCustomer } from "@/modules/crm/dedupe";
 import { getLeadDetail, listConversationMessages } from "@/modules/crm/leads";
 import { ActivityFeed } from "@/app/(office)/proposals/[id]/activity";
+import { dateTimeFormatter, ticketNo } from "@/app/_ui/format";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Chip, Entry, Field, Masthead, Stamp, TicketBlock } from "@/app/_ui/ticket";
 import { moveLeadStageAction } from "../actions";
 import { LeadMergePanel } from "./merge";
 import { LeadMessages } from "./messages";
@@ -31,15 +34,19 @@ const STAGE_LABELS: Record<LeadStage, string> = {
   lost: "Lost",
 };
 
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-2 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-
 /**
  * Lead detail page (T062 binding decision 6): summary, stage control,
  * linked property/estimates/proposals, the compact last-3 ActivityFeed
  * variant on a linked proposal (CARRIED T053 — the component itself
  * shipped in Group L variant-ready), the messages thread (T063), and the
  * dedupe merge panel (T064) when a duplicate is suspected.
+ *
+ * Polish audit I15: the stage `<select>` and the lost-reason input relied on
+ * a placeholder for their entire meaning. A placeholder is not an accessible
+ * name in several AT/browser combinations and it vanishes the moment you type
+ * — on the only field that captures why a deal died. Both now carry real
+ * labels, and the lost-reason field's conditional purpose lives in a hint that
+ * is programmatically attached rather than in disappearing grey text.
  */
 export default async function LeadDetailPage({ params, searchParams }: LeadDetailPageProps) {
   let session;
@@ -99,105 +106,119 @@ export default async function LeadDetailPage({ params, searchParams }: LeadDetai
     canRecordConsent = true;
   }
 
+  const consentBasis =
+    lead.customerSmsConsentBasis && lead.customerSmsConsentBasis !== "none" ? lead.customerSmsConsentBasis : null;
+
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <Link href="/leads" className="text-sm text-accent underline underline-offset-2 hover:no-underline">
-          &larr; Leads
-        </Link>
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 className="text-2xl font-semibold">{lead.customerName}</h1>
-          <span className="rounded-default bg-muted px-2 py-0.5 text-xs font-medium">{STAGE_LABELS[lead.stage]}</span>
-          {lead.dedupeSuspected && (
-            <span className="rounded-default bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800">Possible duplicate</span>
-          )}
-        </div>
-        <p className="text-sm text-foreground/70">
-          {lead.propertyAddressLine1}
-          {lead.propertyAddressLine2 ? `, ${lead.propertyAddressLine2}` : ""}, {lead.propertyCity}, {lead.propertyState} {lead.propertyZip}
-        </p>
-      </header>
+    <div className="flex flex-col gap-6">
+      <Masthead
+        backHref="/leads"
+        backLabel="Leads"
+        title={lead.customerName}
+        meta={ticketNo(lead.id)}
+        chips={
+          <>
+            <Stamp tone={lead.stage === "lost" ? "red" : lead.stage === "won" ? "ink" : "pencil"}>
+              {STAGE_LABELS[lead.stage]}
+            </Stamp>
+            {lead.dedupeSuspected && <Chip tone="pencil">Possible duplicate</Chip>}
+          </>
+        }
+        lede={`${lead.propertyAddressLine1}${lead.propertyAddressLine2 ? `, ${lead.propertyAddressLine2}` : ""}, ${lead.propertyCity}, ${lead.propertyState} ${lead.propertyZip}`}
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
 
-      <section className="grid gap-4 rounded-default border border-muted p-4 sm:grid-cols-2">
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">Source</span>
-          <span className="capitalize">{lead.source.replace("_", " ")}</span>
-        </div>
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">Assigned to</span>
-          <span>{lead.assignedUserName ?? "Unassigned"}</span>
-        </div>
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">Phone / Email</span>
-          <span>
-            {lead.customerPhone ?? "—"} &middot; {lead.customerEmail ?? "—"}
-          </span>
-        </div>
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">SMS consent</span>
-          <span>
-            {lead.customerSmsConsentBasis && lead.customerSmsConsentBasis !== "none" ? lead.customerSmsConsentBasis : "none"}
-            {lead.customerSmsOptOut ? " (opted out)" : ""}
-          </span>
-        </div>
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">Acknowledgment</span>
-          <span>
-            {lead.ackSentAt ? `SMS sent ${new Date(lead.ackSentAt).toLocaleString()}` : lead.needsFirstTouchAt ? "Flagged for manual follow-up" : "Pending"}
-          </span>
-        </div>
-        <div className="flex flex-col gap-1 text-sm">
-          <span className="text-foreground/60">Property / estimates</span>
-          <Link href={`/properties/${lead.propertyId}`} className="text-accent underline underline-offset-2 hover:no-underline">
-            View property, measurements &amp; estimates
-          </Link>
-        </div>
-      </section>
+      <div className="grid gap-6 lg:grid-cols-2 lg:items-start">
+        <TicketBlock title="On the ticket">
+          <dl className="ruled">
+            <Entry term="Source">
+              <span className="capitalize">{lead.source.replace("_", " ")}</span>
+            </Entry>
+            <Entry term="Assigned to">{lead.assignedUserName ?? "Unassigned"}</Entry>
+            <Entry term="Phone">{lead.customerPhone ?? "—"}</Entry>
+            <Entry term="Email">{lead.customerEmail ?? "—"}</Entry>
+            <Entry term="SMS consent">
+              {consentBasis ? (
+                consentBasis
+              ) : (
+                <span className="unfilled">not recorded</span>
+              )}
+              {lead.customerSmsOptOut ? " (opted out)" : ""}
+            </Entry>
+            <Entry term="Acknowledgment">
+              {lead.ackSentAt
+                ? `SMS sent ${dateTimeFormatter.format(new Date(lead.ackSentAt))}`
+                : lead.needsFirstTouchAt
+                  ? "Flagged for manual follow-up"
+                  : "Pending"}
+            </Entry>
+          </dl>
+          <p className="mt-3 text-sm">
+            <Link href={`/properties/${lead.propertyId}`} className="t-link">
+              View property, measurements &amp; estimates
+            </Link>
+          </p>
+        </TicketBlock>
 
-      <section className="flex flex-col gap-2">
-        <h2 className="text-sm font-medium">Move stage</h2>
-        <form action={moveLeadStageAction} className="flex flex-wrap items-end gap-3">
-          <input type="hidden" name="leadId" value={lead.id} />
-          <select name="stage" defaultValue={lead.stage} className={FIELD_CLASS}>
-            {LEAD_STAGES.map((s) => (
-              <option key={s} value={s}>
-                {STAGE_LABELS[s]}
-              </option>
-            ))}
-          </select>
-          <input type="text" name="lostReason" placeholder="Lost reason (if moving to Lost)" className={`${FIELD_CLASS} w-64`} />
-          <button
-            type="submit"
-            className="rounded-default border border-muted px-3 py-1.5 text-sm font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-          >
-            Update
-          </button>
-        </form>
-      </section>
+        <TicketBlock title="Move stage">
+          <form action={moveLeadStageAction} className="flex flex-col gap-4">
+            <input type="hidden" name="leadId" value={lead.id} />
+            <div className="flex flex-wrap items-end gap-3">
+              <Field label="Stage" className="w-48">
+                <select name="stage" defaultValue={lead.stage} className="t-field">
+                  {LEAD_STAGES.map((s) => (
+                    <option key={s} value={s}>
+                      {STAGE_LABELS[s]}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field
+                label="Lost reason"
+                className="min-w-[16rem] flex-1"
+                hintId="lost-reason-hint"
+                hint="Only used when the stage is moving to Lost. It is the one place the reason a deal died is recorded."
+              >
+                <input
+                  type="text"
+                  name="lostReason"
+                  aria-describedby="lost-reason-hint"
+                  placeholder="e.g. went with another contractor"
+                  className="t-field"
+                />
+              </Field>
+              <button type="submit" className="t-btn">
+                Update
+              </button>
+            </div>
+          </form>
+        </TicketBlock>
+      </div>
 
       {proposalRow && (
-        <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-medium">Recent activity</h2>
-            <Link href={`/proposals/${proposalRow.id}`} className="text-xs text-accent underline underline-offset-2 hover:no-underline">
+        <section className="border border-edge bg-pink-wash">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-pink px-4 py-2 text-[#23211C]">
+            <h2 className="t-label">Recent activity</h2>
+            <Link href={`/proposals/${proposalRow.id}`} className="t-link text-sm">
               View proposal
             </Link>
           </div>
-          <ActivityFeed status={proposalRow.status} events={proposalEvents} variant="compact" />
+          <div className="px-4 py-3">
+            <ActivityFeed status={proposalRow.status} events={proposalEvents} variant="compact" />
+          </div>
         </section>
       )}
 
       <LeadMergePanel leadId={lead.id} primaryCustomerId={lead.customerId} primaryCustomerName={lead.customerName} candidates={duplicates} />
 
-      <section className="flex flex-col gap-2">
-        <h2 className="text-lg font-medium">Messages</h2>
-        <LeadMessages leadId={lead.id} messages={messages} sendDisabledReason={sendDisabledReason} canRecordConsent={canRecordConsent} />
+      <section aria-labelledby="lead-messages" className="border border-edge bg-ground-raised">
+        <h2 id="lead-messages" className="t-label border-b border-rule bg-ground-sunk px-4 py-2">
+          Messages
+        </h2>
+        <div className="px-4 py-3">
+          <LeadMessages leadId={lead.id} messages={messages} sendDisabledReason={sendDisabledReason} canRecordConsent={canRecordConsent} />
+        </div>
       </section>
     </div>
   );

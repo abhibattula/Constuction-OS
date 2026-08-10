@@ -12,6 +12,10 @@ const POLL_INTERVAL_MS = 3_000;
  * as src/app/share/[token]/pay/payment-status-poller.tsx. The parent page
  * only renders this while status is `uploaded`; once a refresh reveals
  * `mapping` (or `failed`) it naturally stops being rendered.
+ *
+ * Polish audit I14: the phase text lives in a live region that is mounted
+ * from first render and then rewritten, so the flip is announced rather than
+ * silently swapping the page under a screen-reader user.
  */
 export function BatchStatusPoller() {
   const router = useRouter();
@@ -27,17 +31,22 @@ export function BatchStatusPoller() {
     return () => clearInterval(interval);
   }, [router, gaveUp]);
 
-  if (gaveUp) {
-    return (
-      <p className="text-xs text-foreground/60">
-        Still working on it.{" "}
-        <button type="button" onClick={() => router.refresh()} className="underline underline-offset-2 hover:no-underline">
-          Check again
-        </button>
-        .
-      </p>
-    );
-  }
-
-  return <p className="text-xs text-foreground/60">Reading the file and proposing a column mapping…</p>;
+  return (
+    <div className="flex flex-col gap-2">
+      <div aria-hidden="true" className={`relative h-1 overflow-hidden bg-ground-sunk ${gaveUp ? "" : "advancing"}`} />
+      <div role="status" aria-live="polite" aria-atomic="true">
+        {gaveUp ? (
+          <p className="text-sm text-ink-soft">
+            Still working on it.{" "}
+            <button type="button" onClick={() => router.refresh()} className="t-link">
+              Check again
+            </button>
+            .
+          </p>
+        ) : (
+          <p className="text-sm text-ink-soft">Reading the file and proposing a column mapping…</p>
+        )}
+      </div>
+    </div>
+  );
 }

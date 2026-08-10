@@ -1,7 +1,8 @@
 "use client";
 
-import { useRef, useState, type ChangeEvent } from "react";
+import { useId, useRef, useState, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
+import { Announce, FieldError } from "@/app/_ui/live";
 import { createPriceBookImportBatchAction } from "./actions";
 
 interface PresignResponse {
@@ -24,6 +25,7 @@ export function CsvUploader() {
   const router = useRouter();
   const [status, setStatus] = useState<"idle" | "uploading">("idle");
   const [error, setError] = useState<string | null>(null);
+  const errorId = useId();
 
   async function handleChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const file = event.target.files?.[0];
@@ -70,23 +72,25 @@ export function CsvUploader() {
 
   return (
     <div className="flex flex-col gap-2">
-      <label className="flex flex-col gap-1 text-sm">
-        Upload a price book CSV
+      <label className="flex flex-col gap-1">
+        <span className="t-label text-ink-soft">Upload a price book CSV</span>
         <input
           ref={inputRef}
           type="file"
           accept=".csv,text/csv"
           onChange={handleChange}
           disabled={status === "uploading"}
-          className="text-sm"
+          aria-describedby={error ? errorId : undefined}
+          className="t-field t-tap py-2"
         />
       </label>
-      {status === "uploading" && <p className="text-xs text-foreground/60">Uploading…</p>}
-      {error && (
-        <p role="alert" className="text-xs text-red-700">
-          {error}
-        </p>
-      )}
+      <Announce>
+        {status === "uploading" ? (
+          <p className="t-data text-xs text-ink-soft">Uploading…</p>
+        ) : error ? (
+          <FieldError id={errorId}>{error}</FieldError>
+        ) : null}
+      </Announce>
     </div>
   );
 }

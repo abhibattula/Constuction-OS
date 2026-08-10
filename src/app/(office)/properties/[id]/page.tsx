@@ -8,17 +8,14 @@ import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { listMeasurementReportsForProperty } from "@/modules/measurement";
 import { listEstimatesForProperty } from "@/modules/estimate";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Blanks, Chip, Field, Masthead, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { createEstimateAction } from "./actions";
 
 interface PropertyPageProps {
   params: Promise<{ id: string }>;
   searchParams: Promise<{ error?: string }>;
 }
-
-const FIELD_CLASS =
-  "rounded-default border border-muted bg-background px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-const BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
 
 /**
  * Minimal property detail page (T030 prerequisite): address, geocode
@@ -76,106 +73,101 @@ export default async function PropertyPage({ params, searchParams }: PropertyPag
   ]);
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">{data.addressLine1}</h1>
-        <p className="text-sm text-foreground/70">
-          {data.addressLine2 ? `${data.addressLine2}, ` : ""}
-          {data.city}, {data.state} {data.zip}
-        </p>
-        <p className="text-sm text-foreground/70">Customer: {data.customerName}</p>
-        <p className="text-xs text-foreground/60">
-          Geocode: {data.geocodeStatus ?? "not geocoded"}
-        </p>
-      </header>
+    <div className="flex flex-col gap-6">
+      <Masthead
+        title={data.addressLine1}
+        meta={
+          <span className="flex flex-wrap items-center gap-x-3">
+            <span>
+              {data.city.toUpperCase()}, {data.state} {data.zip}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>{data.geocodeStatus ?? "not geocoded"}</span>
+          </span>
+        }
+        chips={<Chip>{data.customerName}</Chip>}
+        lede={data.addressLine2 ? `${data.addressLine2}` : undefined}
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not started">{error}</ErrorNotice>}
 
-      <section className="flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-lg font-medium">Measurement reports</h2>
-          <Link
-            href={`/properties/${id}/measurement`}
-            className="text-sm text-accent underline underline-offset-2 hover:no-underline"
-          >
+      <TicketFrame
+        title="Measurement reports"
+        note={`${measurementReports.length}`}
+        actions={
+          <Link href={`/properties/${id}/measurement`} className="t-link text-sm">
             Manage measurements
           </Link>
-        </div>
+        }
+      >
         {measurementReports.length === 0 ? (
-          <p className="rounded-default border border-muted p-4 text-sm text-foreground/70">
-            No measurements yet.
-          </p>
+          <div className="p-4">
+            <Blanks lines={2}>No measurements yet — quantities are what the whole estimate is priced from.</Blanks>
+          </div>
         ) : (
-          <ul className="flex flex-col divide-y divide-muted rounded-default border border-muted">
+          <ul className="ruled" data-density="ledger">
             {measurementReports.map((report) => (
-              <li key={report.id} className="flex items-center justify-between gap-4 p-3 text-sm">
-                <span>
-                  {report.provenance} &middot; {report.status}
+              <li key={report.id} className="ruled-row flex flex-wrap items-center justify-between gap-3 px-4 py-2">
+                <span className="t-data text-sm text-ink">
+                  {report.provenance} · {report.status}
                   {report.squares != null ? ` — ${report.squares} sq` : ""}
                 </span>
-                <span className="text-xs text-foreground/60">
-                  {report.verifiedBy ? "verified" : "unverified"}
-                </span>
+                <Chip tone={report.verifiedBy ? "ink" : "pencil"}>{report.verifiedBy ? "Verified" : "Unverified"}</Chip>
               </li>
             ))}
           </ul>
         )}
-      </section>
+      </TicketFrame>
 
-      <section className="flex flex-col gap-3">
-        <h2 className="text-lg font-medium">Estimates</h2>
+      <TicketFrame title="Estimates" note={`${estimates.length}`}>
         {estimates.length === 0 ? (
-          <p className="rounded-default border border-muted p-4 text-sm text-foreground/70">
-            No estimates yet.
-          </p>
+          <div className="p-4">
+            <Blanks lines={2}>No estimates yet.</Blanks>
+          </div>
         ) : (
-          <ul className="flex flex-col divide-y divide-muted rounded-default border border-muted">
+          <ul className="ruled" data-density="ledger">
             {estimates.map((est) => (
               <li key={est.id}>
                 <Link
                   href={`/estimates/${est.id}`}
-                  className="flex items-center justify-between gap-4 p-3 text-sm hover:bg-muted"
+                  className="ruled-row flex flex-wrap items-center justify-between gap-3 px-4 py-2 hover:bg-ground-sunk"
                 >
-                  <span>
-                    {est.jobType} &middot; revision {est.revision}
+                  <span className="t-data text-sm text-ink">
+                    {est.jobType} · revision {est.revision}
                   </span>
-                  <span className="text-xs text-foreground/60">{est.status}</span>
+                  <Chip tone={est.status === "approved" ? "ink" : "pencil"}>{est.status}</Chip>
                 </Link>
               </li>
             ))}
           </ul>
         )}
+      </TicketFrame>
 
-        <form action={createEstimateAction} className="flex flex-wrap items-end gap-3 rounded-default border border-muted p-4">
+      <TicketBlock title="Start an estimate">
+        <form action={createEstimateAction} className="flex flex-wrap items-end gap-4">
           <input type="hidden" name="propertyId" value={id} />
-          <label className="flex flex-col gap-1 text-sm">
-            Job type
-            <select name="jobType" defaultValue="replacement" className={FIELD_CLASS} required>
+          <Field label="Job type" className="w-44">
+            <select name="jobType" defaultValue="replacement" className="t-field" required>
               <option value="replacement">Replacement</option>
               <option value="repair">Repair</option>
             </select>
-          </label>
-          <label className="flex flex-col gap-1 text-sm">
-            Link measurement (optional)
-            <select name="measurementReportId" defaultValue="" className={FIELD_CLASS}>
+          </Field>
+          <Field label="Link measurement (optional)" className="min-w-[16rem] flex-1">
+            <select name="measurementReportId" defaultValue="" className="t-field">
               <option value="">None</option>
               {measurementReports.map((report) => (
                 <option key={report.id} value={report.id}>
-                  {report.provenance} &middot; {report.status}
+                  {report.provenance} · {report.status}
                   {report.squares != null ? ` (${report.squares} sq)` : ""}
                 </option>
               ))}
             </select>
-          </label>
-          <button type="submit" className={BUTTON_CLASS}>
+          </Field>
+          <button type="submit" className="t-btn-stamp">
             Start estimate
           </button>
         </form>
-      </section>
+      </TicketBlock>
     </div>
   );
 }

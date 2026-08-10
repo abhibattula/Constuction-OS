@@ -5,6 +5,7 @@ import { customer } from "@/db/schema/customer";
 import { property } from "@/db/schema/property";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
+import { Blanks, Chip, Masthead, TicketFrame } from "@/app/_ui/ticket";
 
 /**
  * Properties list (T030 prerequisite): company-scoped, spartan. Every
@@ -50,35 +51,31 @@ export default async function PropertiesPage() {
 
   return (
     <div className="flex flex-col gap-6">
-      <header>
-        <h1 className="text-2xl font-semibold">Properties</h1>
-      </header>
+      <Masthead title="Properties" meta={`${rows.length} on file`} />
 
       {rows.length === 0 ? (
-        <p className="rounded-default border border-muted p-6 text-sm text-foreground/70">
-          No properties yet.
-        </p>
+        <Blanks lines={4}>No properties yet. They arrive with a lead, or you can add one from a lead.</Blanks>
       ) : (
-        <ul className="flex flex-col divide-y divide-muted rounded-default border border-muted">
-          {rows.map((row) => (
-            <li key={row.id}>
-              <Link
-                href={`/properties/${row.id}`}
-                className="flex items-center justify-between gap-4 p-4 text-sm hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-[-2px]"
-              >
-                <span className="flex flex-col">
-                  <span className="font-medium">{row.addressLine1}</span>
-                  <span className="text-foreground/70">
-                    {row.city}, {row.state} {row.zip} &middot; {row.customerName}
+        <TicketFrame title="All properties" note={`${rows.length} line${rows.length === 1 ? "" : "s"}`}>
+          <ul className="ruled" data-density="ledger">
+            {rows.map((row) => (
+              <li key={row.id}>
+                <Link
+                  href={`/properties/${row.id}`}
+                  className="ruled-row flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2 hover:bg-ground-sunk"
+                >
+                  <span className="flex min-w-0 flex-col">
+                    <span className="text-sm font-medium text-ink">{row.addressLine1}</span>
+                    <span className="t-data text-xs text-ink-soft">
+                      {row.city}, {row.state} {row.zip} · {row.customerName}
+                    </span>
                   </span>
-                </span>
-                <span className="shrink-0 text-xs text-foreground/60">
-                  {row.geocodeStatus ?? "not geocoded"}
-                </span>
-              </Link>
-            </li>
-          ))}
-        </ul>
+                  <Chip tone={row.geocodeStatus ? "ink" : "pencil"}>{row.geocodeStatus ?? "not geocoded"}</Chip>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </TicketFrame>
       )}
     </div>
   );

@@ -1,22 +1,28 @@
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { listExportJobs } from "@/modules/export";
+import { dateTimeFormatter } from "@/app/_ui/format";
+import { IconDownload } from "@/app/_ui/icons";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Blanks, Chip, Masthead, Notice, TicketFrame } from "@/app/_ui/ticket";
 import { requestExportAction } from "./actions";
 
 interface PageProps {
   searchParams: Promise<{ error?: string }>;
 }
 
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 disabled:cursor-not-allowed disabled:opacity-50";
-
-const dateFormatter = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
-
 const STATUS_LABELS: Record<string, string> = {
   queued: "Queued",
   building: "Building…",
   ready: "Ready",
   failed: "Failed",
+};
+
+const STATUS_TONE: Record<string, "ink" | "red" | "pencil"> = {
+  queued: "pencil",
+  building: "pencil",
+  ready: "ink",
+  failed: "red",
 };
 
 /**
@@ -27,6 +33,10 @@ const STATUS_LABELS: Record<string, string> = {
  * concurrent + 5/day limits enforced server-side by
  * `src/modules/export/index.ts`'s `createExportJob`) and a history list
  * with a download link once a bundle is ready.
+ *
+ * Printed on PINK throughout: this is the record copy, the sheet a contractor
+ * takes with them. Making that visually plain is the point — trust is
+ * structural, and free export is one of the things the product is sold on.
  */
 export default async function ExportPage({ searchParams }: PageProps) {
   let session;
@@ -43,8 +53,8 @@ export default async function ExportPage({ searchParams }: PageProps) {
   if (!hasIntegration("database")) {
     return (
       <div className="flex flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Export your data</h1>
-        <p className="text-sm text-foreground/70">Database is not configured.</p>
+        <Masthead title="Export your data" />
+        <Blanks lines={3}>Database is not configured.</Blanks>
       </div>
     );
   }
@@ -52,56 +62,53 @@ export default async function ExportPage({ searchParams }: PageProps) {
   const jobs = await listExportJobs(session);
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">Export your data</h1>
-        <p className="max-w-2xl text-sm text-foreground/70">
-          A complete, structured export of everything you&apos;ve entered — customers, properties, leads, estimates,
-          proposals, contracts, payments, and more — as CSV and JSON. Free, on demand, no support ticket required.
-        </p>
-      </header>
+    <div className="flex max-w-3xl flex-col gap-6">
+      <Masthead
+        title="Export your data"
+        lede="A complete, structured export of everything you've entered — customers, properties, leads, estimates, proposals, contracts, payments, and more — as CSV and JSON. Free, on demand, no support ticket required."
+      />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not requested">{error}</ErrorNotice>}
 
       {!hasIntegration("r2") ? (
-        <p className="rounded-default border border-muted p-4 text-sm text-foreground/70">
+        <Notice tone="pencil" heading="Storage not wired up" role="status">
           Export storage is not configured — data export is unavailable until it is.
-        </p>
+        </Notice>
       ) : (
         <form action={requestExportAction}>
-          <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+          <button type="submit" className="t-btn-stamp">
             Request export
           </button>
         </form>
       )}
 
-      <section className="flex flex-col gap-3">
-        <h2 className="text-lg font-medium">Export history</h2>
+      <TicketFrame title="Export history" tone="pink" note="Record copy">
         {jobs.length === 0 ? (
-          <p className="rounded-default border border-muted p-4 text-sm text-foreground/70">No exports yet.</p>
+          <div className="p-4">
+            <Blanks lines={2}>No exports yet.</Blanks>
+          </div>
         ) : (
-          <ul className="flex flex-col divide-y divide-muted rounded-default border border-muted">
+          <ul className="ruled" data-density="ledger">
             {jobs.map((job) => (
-              <li key={job.id} className="flex flex-wrap items-center justify-between gap-2 p-3 text-sm">
-                <span className="text-foreground/80">{dateFormatter.format(job.createdAt)}</span>
-                <span className="flex items-center gap-3">
-                  <span className="text-foreground/70">{STATUS_LABELS[job.status] ?? job.status}</span>
+              <li key={job.id} className="ruled-row flex flex-wrap items-center justify-between gap-3 px-4 py-2">
+                <span className="t-data text-sm text-ink">{dateTimeFormatter.format(job.createdAt)}</span>
+                <span className="flex flex-wrap items-center gap-3">
+                  <Chip tone={STATUS_TONE[job.status] ?? "ink"}>{STATUS_LABELS[job.status] ?? job.status}</Chip>
                   {job.status === "ready" && job.bundleUrl && (
-                    <a href={job.bundleUrl} className="text-accent underline underline-offset-2 hover:no-underline">
-                      Download{job.expiresAt ? ` (expires ${dateFormatter.format(job.expiresAt)})` : ""}
+                    <a href={job.bundleUrl} className="t-btn">
+                      <IconDownload className="h-3.5 w-3.5" />
+                      Download{job.expiresAt ? ` (expires ${dateTimeFormatter.format(job.expiresAt)})` : ""}
                     </a>
                   )}
-                  {job.status === "failed" && job.error && <span className="text-red-800">{job.error}</span>}
+                  {job.status === "failed" && job.error && (
+                    <span className="t-data text-xs text-stamp-text">{job.error}</span>
+                  )}
                 </span>
               </li>
             ))}
           </ul>
         )}
-      </section>
+      </TicketFrame>
     </div>
   );
 }

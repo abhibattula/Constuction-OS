@@ -5,6 +5,8 @@ import type { MouseEvent, ReactNode } from "react";
 interface ConfirmSubmitButtonProps {
   message: string;
   className?: string;
+  /** Names WHICH report this destructive save belongs to (polish audit I15). */
+  ariaLabel?: string;
   children: ReactNode;
 }
 
@@ -16,7 +18,7 @@ interface ConfirmSubmitButtonProps {
  * verification correctly; this just stops an accidental click first when JS
  * IS available.
  */
-export function ConfirmSubmitButton({ message, className, children }: ConfirmSubmitButtonProps) {
+export function ConfirmSubmitButton({ message, className, ariaLabel, children }: ConfirmSubmitButtonProps) {
   function handleClick(event: MouseEvent<HTMLButtonElement>): void {
     if (!window.confirm(message)) {
       event.preventDefault();
@@ -24,7 +26,7 @@ export function ConfirmSubmitButton({ message, className, children }: ConfirmSub
   }
 
   return (
-    <button type="submit" onClick={handleClick} className={className}>
+    <button type="submit" onClick={handleClick} aria-label={ariaLabel} className={className}>
       {children}
     </button>
   );

@@ -1,17 +1,28 @@
 import type { ConversationMessageItem } from "@/modules/crm/leads";
+import { dateTimeFormatter } from "@/app/_ui/format";
+import { Blanks, Chip, Field, Notice } from "@/app/_ui/ticket";
 import { recordVerbalConsentAction, sendLeadMessageAction } from "./actions";
 
-const STATUS_BADGE: Record<string, { label: string; className: string }> = {
-  queued: { label: "Queued", className: "bg-muted text-foreground/70" },
-  sent: { label: "Sent", className: "bg-accent/10 text-accent" },
-  delivered: { label: "Delivered", className: "bg-emerald-100 text-emerald-800" },
-  failed: { label: "Failed", className: "bg-red-100 text-red-800" },
-  received: { label: "Received", className: "bg-muted text-foreground/70" },
+/**
+ * Delivery state in the world's own grammar: ink once it is settled with the
+ * carrier, pencil while it is still in flight, stamp red when it failed.
+ * The word is always the label — tone only reinforces it.
+ */
+const STATUS_TONE: Record<string, "ink" | "red" | "pencil"> = {
+  queued: "pencil",
+  sent: "pencil",
+  delivered: "ink",
+  failed: "red",
+  received: "ink",
 };
 
-function formatTime(date: Date): string {
-  return new Date(date).toLocaleString();
-}
+const STATUS_LABEL: Record<string, string> = {
+  queued: "Queued",
+  sent: "Sent",
+  delivered: "Delivered",
+  failed: "Failed",
+  received: "Received",
+};
 
 interface LeadMessagesProps {
   leadId: string;
@@ -36,36 +47,52 @@ interface LeadMessagesProps {
  * server component (page.tsx) from the lead's customer/company state —
  * this component only renders what it's told, no client-side consent
  * logic duplicated here.
+ *
+ * Polish audit I15: the reply box had only `placeholder="Type a reply…"` for
+ * its name — which vanishes the moment you type, leaving a half-composed
+ * message with nothing to re-orient from, and gives voice-control users
+ * nothing to say. It has a real label now; the placeholder stayed on as an
+ * example.
+ *
+ * VISUALLY the homeowner's side of the thread is printed on CANARY — the
+ * customer's copy — and the office's side on stock, so which way a message
+ * went is legible before a word is read.
  */
 export function LeadMessages({ leadId, messages, sendDisabledReason, canRecordConsent }: LeadMessagesProps) {
   return (
     <div className="flex flex-col gap-4">
       {messages.length === 0 ? (
-        <p className="rounded-default border border-muted p-4 text-sm text-foreground/70">No messages yet.</p>
+        <Blanks lines={2}>No messages yet.</Blanks>
       ) : (
         <ul className="flex flex-col gap-2">
           {messages.map((m) => {
-            const badge = STATUS_BADGE[m.status] ?? { label: m.status, className: "bg-muted text-foreground/70" };
             const isOut = m.direction === "out";
             return (
-              <li key={m.id} className={`flex flex-col gap-1 rounded-default border p-3 text-sm ${isOut ? "ml-8 border-accent/30 bg-accent/5" : "mr-8 border-muted bg-muted/40"}`}>
-                <div className="flex items-center justify-between gap-2 text-xs text-foreground/60">
-                  <span className="font-medium">{isOut ? "Office" : "Homeowner"}</span>
-                  <span>{formatTime(m.createdAt)}</span>
+              <li
+                key={m.id}
+                className={`flex flex-col gap-2 border p-3 text-sm ${
+                  isOut ? "ml-6 border-edge bg-ground-raised" : "mr-6 border-edge bg-canary-wash"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="t-label text-ink-soft">{isOut ? "Office" : "Homeowner"}</span>
+                  <span className="t-data text-xs text-ink-soft">{dateTimeFormatter.format(new Date(m.createdAt))}</span>
                 </div>
-                {m.body && <p className="whitespace-pre-wrap">{m.body}</p>}
+                {m.body && <p className="whitespace-pre-wrap text-ink">{m.body}</p>}
                 {m.mediaUrls && m.mediaUrls.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap gap-3">
                     {m.mediaUrls.map((url) => (
-                      <a key={url} href={url} target="_blank" rel="noreferrer" className="text-xs text-accent underline underline-offset-2">
+                      <a key={url} href={url} target="_blank" rel="noreferrer" className="t-link text-xs">
                         Attachment
                       </a>
                     ))}
                   </div>
                 )}
-                <div className="flex items-center gap-2">
-                  <span className={`w-fit rounded-default px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}>{badge.label}</span>
-                  {m.status === "failed" && m.errorCode && <span className="text-[10px] text-red-700">Reason: {m.errorCode}</span>}
+                <div className="flex flex-wrap items-center gap-2">
+                  <Chip tone={STATUS_TONE[m.status] ?? "ink"}>{STATUS_LABEL[m.status] ?? m.status}</Chip>
+                  {m.status === "failed" && m.errorCode && (
+                    <span className="t-data text-xs text-stamp-text">Reason: {m.errorCode}</span>
+                  )}
                 </div>
               </li>
             );
@@ -74,40 +101,30 @@ export function LeadMessages({ leadId, messages, sendDisabledReason, canRecordCo
       )}
 
       {sendDisabledReason ? (
-        <div className="flex flex-col gap-2">
-          <p role="status" className="rounded-default border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-            Sending is disabled: {sendDisabledReason}
-          </p>
+        <div className="flex flex-col gap-3">
+          <Notice tone="pencil" heading="Sending is off" role="status">
+            {sendDisabledReason}
+          </Notice>
           {canRecordConsent && (
-            <form action={recordVerbalConsentAction} className="flex flex-col gap-2 rounded-default border border-muted p-3">
+            <form action={recordVerbalConsentAction} className="flex flex-col gap-3 border border-edge p-3">
               <input type="hidden" name="leadId" value={leadId} />
-              <label className="flex items-start gap-2 text-sm">
-                <input type="checkbox" name="attested" required className="mt-0.5" />
+              <label className="flex items-start gap-2 text-sm text-ink">
+                <input type="checkbox" name="attested" required className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>I confirm the homeowner verbally agreed to receive SMS updates (e.g. during a follow-up call).</span>
               </label>
-              <button
-                type="submit"
-                className="self-start rounded-default border border-muted px-3 py-1.5 text-sm font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-              >
+              <button type="submit" className="t-btn self-start">
                 Record consent
               </button>
             </form>
           )}
         </div>
       ) : (
-        <form action={sendLeadMessageAction} className="flex flex-col gap-2">
+        <form action={sendLeadMessageAction} className="flex flex-col gap-3">
           <input type="hidden" name="leadId" value={leadId} />
-          <textarea
-            name="body"
-            required
-            rows={3}
-            placeholder="Type a reply…"
-            className="rounded-default border border-muted bg-background px-3 py-2 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-          />
-          <button
-            type="submit"
-            className="self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-          >
+          <Field label="Reply to this homeowner">
+            <textarea name="body" required rows={3} placeholder="Type a reply…" className="t-field" />
+          </Field>
+          <button type="submit" className="t-btn-stamp self-start">
             Send
           </button>
         </form>

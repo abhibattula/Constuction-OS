@@ -1,16 +1,14 @@
 import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { getConnectStatus } from "@/modules/payment/connect";
+import { dateTimeFormatter } from "@/app/_ui/format";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Blanks, Chip, Entry, Masthead, Notice, TicketBlock } from "@/app/_ui/ticket";
 import { refreshStatusAction, startOnboardingAction } from "./actions";
 
 interface PaymentsSettingsPageProps {
   searchParams: Promise<{ error?: string; onboarded?: string }>;
 }
-
-const PRIMARY_BUTTON_CLASS =
-  "self-start rounded-default bg-accent px-4 py-2 text-sm font-medium text-white hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
-const SECONDARY_BUTTON_CLASS =
-  "self-start rounded-default border border-muted px-3 py-1.5 text-xs font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
 
 /**
  * Stripe Connect Standard onboarding (T050, group-L-brief.md binding
@@ -26,6 +24,10 @@ const SECONDARY_BUTTON_CLASS =
  *     `details_submitted` status (with "as of" timestamp) + a "Finish
  *     onboarding" link (re-runs the Account Link flow — Stripe allows this
  *     any number of times) + a manual "Refresh status" action.
+ *
+ * Polish audit I16: the four status labels used to be `text-foreground/50`
+ * at 3.69:1. They are the difference between a contractor being able to take
+ * a deposit and not, so they are set in a token that passes AA in both modes.
  */
 export default async function PaymentsSettingsPage({ searchParams }: PaymentsSettingsPageProps) {
   let session;
@@ -42,26 +44,20 @@ export default async function PaymentsSettingsPage({ searchParams }: PaymentsSet
   if (!hasIntegration("database")) {
     return (
       <div className="flex flex-col gap-6">
-        <h1 className="text-2xl font-semibold">Payments</h1>
-        <p className="text-sm text-foreground/70">Database is not configured.</p>
+        <Masthead title="Payments" />
+        <Blanks lines={3}>Database is not configured.</Blanks>
       </div>
     );
   }
 
   if (!hasIntegration("stripe")) {
     return (
-      <div className="flex flex-col gap-8">
-        <header className="flex flex-col gap-1">
-          <h1 className="text-2xl font-semibold">Payments</h1>
-          <p className="text-sm text-foreground/70">Collect signed-contract deposits by card or bank transfer.</p>
-        </header>
-        <section className="flex flex-col gap-2 rounded-default border border-muted p-4">
-          <h2 className="text-sm font-medium">Stripe is not configured</h2>
-          <p className="text-sm text-foreground/70">
-            This environment has no Stripe keys set up yet — deposit collection is unavailable until it is. See{" "}
-            <code className="rounded-default bg-muted px-1 py-0.5 text-xs">docs/ops/services.md</code> for setup steps.
-          </p>
-        </section>
+      <div className="flex max-w-3xl flex-col gap-6">
+        <Masthead title="Payments" lede="Collect signed-contract deposits by card or bank transfer." />
+        <Notice tone="pencil" heading="Stripe not wired up" role="status">
+          This environment has no Stripe keys set up yet — deposit collection is unavailable until it is. See{" "}
+          <code className="t-data">docs/ops/services.md</code> for setup steps.
+        </Notice>
       </div>
     );
   }
@@ -69,63 +65,46 @@ export default async function PaymentsSettingsPage({ searchParams }: PaymentsSet
   const status = await getConnectStatus(session);
 
   return (
-    <div className="flex flex-col gap-8">
-      <header className="flex flex-col gap-1">
-        <h1 className="text-2xl font-semibold">Payments</h1>
-        <p className="text-sm text-foreground/70">Collect signed-contract deposits by card or bank transfer.</p>
-      </header>
+    <div className="flex max-w-3xl flex-col gap-6">
+      <Masthead title="Payments" lede="Collect signed-contract deposits by card or bank transfer." />
 
-      {error && (
-        <p role="alert" className="rounded-default border border-red-300 bg-red-50 p-3 text-sm text-red-800">
-          {error}
-        </p>
-      )}
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
       {onboarded === "1" && !status.chargesEnabled && (
-        <p role="status" className="rounded-default border border-accent/40 bg-accent/5 p-3 text-sm text-foreground">
-          Thanks — Stripe is reviewing your details. This can take a few minutes; refresh status below once you&apos;re done.
-        </p>
+        <Notice tone="pencil" heading="Stripe is reviewing" role="status">
+          Thanks — Stripe is reviewing your details. This can take a few minutes; refresh status below once you&apos;re
+          done.
+        </Notice>
       )}
 
-      <section className="flex flex-col gap-3 rounded-default border border-muted p-4">
-        <h2 className="text-sm font-medium">Stripe Connect account</h2>
-
+      <TicketBlock title="Stripe Connect account">
         {!status.stripeAccountId ? (
-          <>
-            <p className="text-sm text-foreground/70">
+          <div className="flex flex-col items-start gap-4">
+            <p className="max-w-[68ch] text-sm text-ink-soft">
               Connect a Stripe account to collect deposits directly — the platform never holds your funds; Stripe pays
               you out on its normal schedule.
             </p>
             <form action={startOnboardingAction}>
-              <button type="submit" className={PRIMARY_BUTTON_CLASS}>
+              <button type="submit" className="t-btn-stamp">
                 Connect with Stripe
               </button>
             </form>
-          </>
+          </div>
         ) : (
-          <>
-            <dl className="grid gap-2 text-sm sm:grid-cols-2">
-              <div>
-                <dt className="text-xs uppercase text-foreground/50">Account</dt>
-                <dd className="font-mono text-xs">{status.stripeAccountId}</dd>
-              </div>
-              <div>
-                <dt className="text-xs uppercase text-foreground/50">Details submitted</dt>
-                <dd>{status.detailsSubmitted ? "Yes" : "No"}</dd>
-              </div>
-              <div>
-                <dt className="text-xs uppercase text-foreground/50">Accepting charges</dt>
-                <dd>
-                  <StatusPill enabled={status.chargesEnabled} />
-                </dd>
-              </div>
-              <div>
-                <dt className="text-xs uppercase text-foreground/50">Status as of</dt>
-                <dd>{status.refreshedAt ? new Date(status.refreshedAt).toLocaleString() : "never refreshed"}</dd>
-              </div>
+          <div className="flex flex-col gap-4">
+            <dl className="ruled">
+              <Entry term="Account">{status.stripeAccountId}</Entry>
+              <Entry term="Details submitted">{status.detailsSubmitted ? "Yes" : "No"}</Entry>
+              <Entry term="Accepting charges">
+                <Chip tone={status.chargesEnabled ? "ink" : "pencil"}>{status.chargesEnabled ? "Enabled" : "Not yet"}</Chip>
+              </Entry>
+              <Entry term="Status as of">
+                {status.refreshedAt ? dateTimeFormatter.format(new Date(status.refreshedAt)) : "never refreshed"}
+              </Entry>
             </dl>
 
             {!status.chargesEnabled && (
-              <p className="text-sm text-amber-900">
+              <p className="max-w-[68ch] text-sm text-stamp-text">
                 This account can&apos;t accept deposit payments yet — finish onboarding to unlock the share-page pay
                 step for your homeowners.
               </p>
@@ -133,24 +112,19 @@ export default async function PaymentsSettingsPage({ searchParams }: PaymentsSet
 
             <div className="flex flex-wrap gap-3">
               <form action={startOnboardingAction}>
-                <button type="submit" className={SECONDARY_BUTTON_CLASS}>
+                <button type="submit" className="t-btn">
                   {status.chargesEnabled ? "Update Stripe details" : "Finish onboarding"}
                 </button>
               </form>
               <form action={refreshStatusAction}>
-                <button type="submit" className={SECONDARY_BUTTON_CLASS}>
+                <button type="submit" className="t-btn">
                   Refresh status
                 </button>
               </form>
             </div>
-          </>
+          </div>
         )}
-      </section>
+      </TicketBlock>
     </div>
   );
-}
-
-function StatusPill({ enabled }: { enabled: boolean }) {
-  const cls = enabled ? "bg-emerald-100 text-emerald-900" : "bg-amber-100 text-amber-900";
-  return <span className={`rounded-default px-2 py-0.5 text-xs font-medium ${cls}`}>{enabled ? "Enabled" : "Not yet"}</span>;
 }

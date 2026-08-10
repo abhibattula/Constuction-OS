@@ -21,9 +21,6 @@ export interface StageOption {
   label: string;
 }
 
-const SELECT_CLASS =
-  "w-full rounded-default border border-muted bg-background px-1.5 py-1 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent";
-
 export function StageMoveControl({
   leadId,
   customerName,
@@ -38,18 +35,14 @@ export function StageMoveControl({
   return (
     <form action={moveLeadStageAction} className="flex items-center gap-1">
       <input type="hidden" name="leadId" value={leadId} />
-      <select name="stage" defaultValue={currentStage} aria-label={`Stage for ${customerName}`} className={SELECT_CLASS}>
+      <select name="stage" defaultValue={currentStage} aria-label={`Stage for ${customerName}`} className="t-field min-w-0 flex-1">
         {stages.map((s) => (
           <option key={s.value} value={s.value}>
             {s.label}
           </option>
         ))}
       </select>
-      <button
-        type="submit"
-        aria-label={`Move ${customerName}`}
-        className="shrink-0 rounded-default border border-muted px-1.5 py-1 text-[10px] font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
-      >
+      <button type="submit" aria-label={`Move ${customerName}`} className="t-btn shrink-0">
         Move
       </button>
     </form>
