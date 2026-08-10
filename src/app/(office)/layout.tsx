@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
-import Link from "next/link";
 import { redirect } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
+import { OfficeNav, type NavItem } from "./nav";
 
 /**
  * MVP office destinations (spec: leads, customers, properties, estimates,
@@ -9,8 +9,8 @@ import { AuthError, requireSession } from "@/lib/auth";
  * anyway; Next renders its default 404 until the later tasks land each
  * route. Settings is owner_office-only (rendered conditionally below).
  */
-const NAV_ITEMS = [
-  { href: "/", label: "Dashboard" },
+const NAV_ITEMS: readonly NavItem[] = [
+  { href: "/", label: "Today" },
   { href: "/leads", label: "Leads" },
   { href: "/customers", label: "Customers" },
   { href: "/properties", label: "Properties" },
@@ -18,9 +18,12 @@ const NAV_ITEMS = [
   { href: "/proposals", label: "Proposals" },
 ] as const;
 
-const NAV_LINK_CLASS =
-  "block rounded-default px-2 py-1.5 text-sm text-foreground/80 hover:bg-muted hover:text-foreground " +
-  "focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2";
+const ROLE_LABELS: Record<string, string> = {
+  owner_office: "Owner",
+  sales: "Sales",
+};
+
+const dateFormatter = new Intl.DateTimeFormat("en-US", { dateStyle: "medium" });
 
 /**
  * Authenticated office shell (T020): every route under src/app/(office)/
@@ -36,6 +39,12 @@ const NAV_LINK_CLASS =
  * nav *visibility*; the real /settings page (a later task) is the one that
  * must call `requireRole("owner_office")` itself — a hidden nav link is not
  * an access control boundary.
+ *
+ * VISUALLY: the office is the contractor's own working copy of the ticket —
+ * the pad's spine down the left on a desk or truck laptop, folded into a strip
+ * of index tabs under the masthead on a phone. Everything the homeowner will
+ * ever see is printed on canary further down the money path; nothing on this
+ * shell is.
  */
 export default async function OfficeLayout({ children }: { children: ReactNode }) {
   let session;
@@ -49,38 +58,30 @@ export default async function OfficeLayout({ children }: { children: ReactNode }
   }
 
   const isOwner = session.role === "owner_office";
+  const items = isOwner ? [...NAV_ITEMS, { href: "/settings", label: "Settings" }] : NAV_ITEMS;
 
   return (
-    <div className="flex min-h-screen flex-col bg-background text-foreground md:flex-row">
+    <div className="flex min-h-screen flex-col bg-ground text-ink md:flex-row">
       <a
         href="#office-main"
-        className="sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:z-50 focus-visible:m-2 focus-visible:rounded-default focus-visible:bg-background focus-visible:p-2 focus-visible:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
+        className="t-btn-stamp sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:left-2 focus-visible:top-2 focus-visible:z-50"
       >
         Skip to content
       </a>
-      <nav
-        aria-label="Primary"
-        className="flex shrink-0 flex-col gap-1 border-b border-muted p-4 md:w-56 md:border-b-0 md:border-r"
-      >
-        <span className="mb-2 px-2 text-sm font-semibold">Construction OS</span>
-        <ul className="flex flex-col gap-1">
-          {NAV_ITEMS.map((item) => (
-            <li key={item.href}>
-              <Link href={item.href} className={NAV_LINK_CLASS}>
-                {item.label}
-              </Link>
-            </li>
-          ))}
-          {isOwner && (
-            <li>
-              <Link href="/settings" className={NAV_LINK_CLASS}>
-                Settings
-              </Link>
-            </li>
-          )}
-        </ul>
-      </nav>
-      <main id="office-main" className="flex-1 p-6">
+
+      <div className="shrink-0 border-b border-edge bg-ground-sunk md:w-60 md:border-b-0 md:border-r">
+        <div className="ticket-head flex items-baseline justify-between gap-2 px-4 py-3 md:flex-col md:items-start md:gap-1">
+          <span className="t-display text-xl leading-none">Construction OS</span>
+          <span className="t-data text-[0.6875rem] uppercase text-ink-soft">
+            {ROLE_LABELS[session.role] ?? session.role} · {dateFormatter.format(new Date())}
+          </span>
+        </div>
+        <nav aria-label="Primary" className="p-2">
+          <OfficeNav items={items} />
+        </nav>
+      </div>
+
+      <main id="office-main" className="min-w-0 flex-1 p-4 sm:p-6">
         {children}
       </main>
     </div>
