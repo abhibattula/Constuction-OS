@@ -97,7 +97,9 @@ export default async function DashboardPage() {
         <TicketFrame
           title="What needs attention"
           note={`${briefing.items.length} line${briefing.items.length === 1 ? "" : "s"}`}
-          className="flex min-h-[32rem] flex-col"
+          // The ruled blanks run to the foot of the SHEET, not to a fixed card height:
+          // viewport-relative, less the masthead and the page padding above it.
+          className="flex min-h-[24rem] flex-col lg:min-h-[calc(100vh-13rem)]"
         >
           {briefing.items.length === 0 ? (
             <div className="p-4">

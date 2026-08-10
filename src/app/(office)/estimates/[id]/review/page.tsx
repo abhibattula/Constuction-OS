@@ -127,6 +127,26 @@ async function loadPlate(session: Session, measurementReportId: string | null, p
  * `prefers-reduced-motion` (globals.css) the whole composition appears settled
  * with every state intact.
  */
+/** The plate's measured values as ticket rows — what types into the blanks while a first draft is still running. */
+function plateRowsFor(plate: Awaited<ReturnType<typeof loadPlate>>): { label: string; value: string }[] {
+  if (!plate) return [];
+  const q = plate.quantities;
+  const measured: { label: string; amount: number | null; unit: string }[] = [
+    { label: "Squares", amount: q.squares, unit: "sq" },
+    { label: "Total area", amount: q.totalAreaSqft, unit: "sqft" },
+    { label: "Ridge", amount: q.ridgeFt, unit: "ft" },
+    { label: "Hip", amount: q.hipFt, unit: "ft" },
+    { label: "Valley", amount: q.valleyFt, unit: "ft" },
+    { label: "Eave", amount: q.eaveFt, unit: "ft" },
+    { label: "Rake", amount: q.rakeFt, unit: "ft" },
+    { label: "Penetrations", amount: q.penetrationsCount, unit: "" },
+  ];
+  return measured
+    .filter((row) => row.amount != null)
+    .slice(0, 5)
+    .map((row) => ({ label: row.label, value: row.unit ? `${row.amount} ${row.unit}` : String(row.amount) }));
+}
+
 export default async function EstimateReviewPage({ params, searchParams }: ReviewPageProps) {
   let session;
   try {
@@ -164,6 +184,14 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   const pencilCount = lines.filter((line) => line.reviewState === "unreviewed").length;
   const inkedCount = lines.filter((line) => line.reviewState === "accepted" || line.reviewState === "edited").length;
   const printing = estimate.draftStatus === "queued" || estimate.draftStatus === "drafting";
+  // What the roll has actually put on the ticket so far. On a re-draft the
+  // estimate already carries lines; on the ordinary path — a new estimate whose
+  // first draft is still running — it carries none, so what prints is the
+  // measurement quantities feeding off the plate into the blanks. Either way the
+  // block shows real values landing rather than an empty box behind a bar.
+  const printedRows = lines.length > 0
+    ? lines.slice(0, 4).map((line) => ({ label: line.description, value: money(line.customerPriceCents) }))
+    : plateRowsFor(plate);
 
   // Fix round 3 (review N8): the REJECTED section — the only surface that
   // can restore a soft-deleted line — is not gated on a draft being `ready`.
@@ -208,16 +236,17 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         ) : null}
       </div>
 
-      {/* The plate clips in first — it is what every line below is priced from,
-          so it stays on the sheet through every phase rather than being a
-          loading decoration. */}
-      {plate && (
+      {/* While the ticket is printing the plate LEADS: it is the document every
+          line is being read from. Once the draft is ready it drops to the foot
+          of the sheet, so the action this screen exists for — inking the
+          lines — stays in the first viewport. */}
+      {plate && printing && (
         <MeasurementPlate
           photoSrc={plate.photoSrc}
           quantities={plate.quantities}
           provenance={plate.provenance}
           verified={plate.verified}
-          printing={printing}
+          printing
         />
       )}
 
@@ -230,14 +259,14 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
             {/* The lines already on the ticket keep printing; the blanks under
                 them are the ones still to come off the roll. */}
             <ul aria-hidden="true" className="ruled">
-              {lines.slice(0, 4).map((line, index) => (
+              {printedRows.map((row, index) => (
                 <li
-                  key={line.id}
+                  key={row.label}
                   className="feeds-in ruled-row flex items-baseline justify-between gap-4 py-1.5"
                   style={{ "--feed-index": index } as CSSProperties}
                 >
-                  <span className="pencil-mark text-sm">{line.description}</span>
-                  <span className="t-data pencil-mark text-sm">{money(line.customerPriceCents)}</span>
+                  <span className="pencil-mark text-sm">{row.label}</span>
+                  <span className="t-data pencil-mark text-sm">{row.value}</span>
                 </li>
               ))}
             </ul>
@@ -334,6 +363,15 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
           </TicketFrame>
         );
       })}
+
+      {plate && !printing && (
+        <MeasurementPlate
+          photoSrc={plate.photoSrc}
+          quantities={plate.quantities}
+          provenance={plate.provenance}
+          verified={plate.verified}
+        />
+      )}
     </div>
   );
 }

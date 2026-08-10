@@ -82,23 +82,30 @@ export function MeasurementPlate({
       </div>
 
       <div className="grid gap-5 p-4 sm:grid-cols-[14rem_minmax(0,1fr)]">
-        <div className="relative shrink-0">
-          <CornerMarks />
-          {photoSrc ? (
-            // eslint-disable-next-line @next/next/no-img-element -- external R2 object, not a local/optimizable asset
-            <img
-              src={photoSrc}
-              alt="The property photo this measurement was taken from"
-              className="h-40 w-full border border-edge object-cover sm:h-44"
-            />
-          ) : (
-            <div className="ruled-blank flex h-40 w-full items-end border border-dashed border-pencil p-2 sm:h-44">
-              <span className="t-label text-pencil">No photo clipped in</span>
-            </div>
-          )}
-          <p className="t-data mt-2 text-xs text-ink-soft">
-            {predominant(quantities.predominantPitch)}
-          </p>
+        <div className="flex flex-col self-start">
+          {/* The marks wrap the plate ITSELF. Corner crops that do not touch the
+              thing they crop are decoration, which is the one thing this world
+              cannot afford — so they live on a box sized to the photo, never on
+              a grid cell that stretches to the quantity list beside it. */}
+          <div className="relative h-40 w-full sm:h-44">
+            <CornerMarks />
+            {photoSrc ? (
+              // eslint-disable-next-line @next/next/no-img-element -- external R2 object, not a local/optimizable asset
+              <img
+                src={photoSrc}
+                alt="The property photo this measurement was taken from"
+                className="h-full w-full border border-edge object-cover"
+              />
+            ) : (
+              <div className="ruled-blank flex h-full w-full items-end border border-dashed border-pencil p-2">
+                <span className="t-label text-pencil">No photo clipped in</span>
+              </div>
+            )}
+          </div>
+          <p className="t-data mt-2 text-xs text-ink-soft">{predominant(quantities.predominantPitch)}</p>
+          {/* Said out loud, because this is the surface an estimate is priced
+              from: the plate is a reference photo, not a scaled drawing. */}
+          <p className="t-data text-xs text-pencil">Photo — not to scale</p>
         </div>
 
         <dl className="ruled">

@@ -1,0 +1,358 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-08-10T00:00:00.000Z",
+  "title": "Design System: Construction OS",
+  "extensions": {
+    "colorMeta": {
+      "ground": {
+        "role": "neutral",
+        "displayName": "Ticket Stock",
+        "canonical": "#fbfaf7",
+        "darkMode": "#191713",
+        "tonalRamp": ["#1c1a16", "#332f28", "#4d483e", "#6b6558", "#8f8878", "#b5ae9d", "#dcd6c8", "#fbfaf7"]
+      },
+      "ground-sunk": {
+        "role": "neutral",
+        "displayName": "Sunk Stock",
+        "canonical": "#f2efe6",
+        "darkMode": "#221f1a",
+        "tonalRamp": ["#1a1813", "#2f2c25", "#484338", "#645e4f", "#877f6c", "#aca38c", "#d2c9b3", "#f2efe6"]
+      },
+      "ground-raised": {
+        "role": "neutral",
+        "displayName": "Raised Stock",
+        "canonical": "#ffffff",
+        "darkMode": "#201d18",
+        "tonalRamp": ["#1a1a1a", "#333333", "#4d4d4d", "#6b6b6b", "#909090", "#b8b8b8", "#dedede", "#ffffff"]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Carbon Black",
+        "canonical": "#23211c",
+        "darkMode": "#f2efe7",
+        "tonalRamp": ["#100f0c", "#23211c", "#3a372f", "#524e43", "#6f6a5c", "#948e7c", "#c0b9a4", "#e8e3d5"]
+      },
+      "ink-soft": {
+        "role": "neutral",
+        "displayName": "Soft Carbon",
+        "canonical": "#4a4740",
+        "darkMode": "#c4bfb2",
+        "tonalRamp": ["#15140f", "#2a2823", "#4a4740", "#605c53", "#7d786c", "#a29c8d", "#c9c2b1", "#eeeade"]
+      },
+      "pencil": {
+        "role": "neutral",
+        "displayName": "Pencil Graphite",
+        "canonical": "#6e6a61",
+        "darkMode": "#9a9384",
+        "tonalRamp": ["#1a1916", "#302e2a", "#48453f", "#6e6a61", "#8b877c", "#aaa599", "#cbc7bb", "#e9e6dd"]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Printed Rule",
+        "canonical": "#c9c3b4",
+        "darkMode": "#3a3630",
+        "tonalRamp": ["#1e1c18", "#35322c", "#4f4b42", "#6c675b", "#8d8778", "#aca595", "#c9c3b4", "#e7e3d8"]
+      },
+      "edge": {
+        "role": "neutral",
+        "displayName": "Control Edge",
+        "canonical": "#8b8375",
+        "darkMode": "#726b5e",
+        "tonalRamp": ["#1c1a16", "#33302a", "#4c483f", "#6a6558", "#8b8375", "#aaa294", "#cac3b6", "#e9e4da"]
+      },
+      "stamp": {
+        "role": "primary",
+        "displayName": "Stamp Red",
+        "canonical": "#c8372d",
+        "darkMode": "#f0705f",
+        "tonalRamp": ["#2c0c09", "#4d1611", "#71211a", "#9a2c23", "#c8372d", "#dc6459", "#ec9c94", "#f9d6d2"]
+      },
+      "stamp-text": {
+        "role": "primary",
+        "displayName": "Stamp Red (Text Cut)",
+        "canonical": "#a82a21",
+        "darkMode": "#f0705f",
+        "tonalRamp": ["#250a07", "#41120e", "#5f1b15", "#82241d", "#a82a21", "#c85a51", "#e19b95", "#f5d5d2"]
+      },
+      "stamp-ink": {
+        "role": "primary",
+        "displayName": "Stamp Ink",
+        "canonical": "#fbfaf7",
+        "darkMode": "#191713",
+        "tonalRamp": ["#1c1a16", "#332f28", "#4d483e", "#6b6558", "#8f8878", "#b5ae9d", "#dcd6c8", "#fbfaf7"]
+      },
+      "stamp-wash": {
+        "role": "primary",
+        "displayName": "Stamp Wash",
+        "canonical": "#fbe9e7",
+        "darkMode": "#331916",
+        "tonalRamp": ["#2b100d", "#481a16", "#672621", "#8c3730", "#b25a52", "#d18b85", "#e9bcb7", "#fbe9e7"]
+      },
+      "canary": {
+        "role": "secondary",
+        "displayName": "Canary Copy",
+        "canonical": "#f2d678",
+        "darkMode": "#f2d678",
+        "tonalRamp": ["#2b2308", "#4a3d12", "#6c591c", "#907728", "#b59736", "#d4b64d", "#f2d678", "#faeeba"]
+      },
+      "canary-wash": {
+        "role": "secondary",
+        "displayName": "Canary Wash",
+        "canonical": "#fdf4d8",
+        "darkMode": "#2e2716",
+        "tonalRamp": ["#2e2716", "#4b3f22", "#6b5b30", "#8e7b42", "#b29d5c", "#d0bf87", "#e8dcb2", "#fdf4d8"]
+      },
+      "pink": {
+        "role": "tertiary",
+        "displayName": "Pink Copy",
+        "canonical": "#efc3bd",
+        "darkMode": "#efc3bd",
+        "tonalRamp": ["#2c1512", "#4a231e", "#6b342d", "#8e483f", "#b06258", "#cd8b82", "#efc3bd", "#f9e4e1"]
+      },
+      "pink-wash": {
+        "role": "tertiary",
+        "displayName": "Pink Wash",
+        "canonical": "#fbeae7",
+        "darkMode": "#2f211f",
+        "tonalRamp": ["#2f211f", "#4a2f2c", "#68433e", "#8a5b55", "#ac7d76", "#c9a6a0", "#e4c9c4", "#fbeae7"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Masthead",
+        "purpose": "Big Shoulders Display, uppercase. Exactly one per surface, in the masthead strip above the double rule."
+      },
+      "label": {
+        "displayName": "Printed Label",
+        "purpose": "Condensed caps printed onto the form: block label strips, the caps above a ruled blank, entry terms, nav items."
+      },
+      "stamp": {
+        "displayName": "Rubber Stamp",
+        "purpose": "Boxed condensed caps struck -2.5 degrees off-square. Committed state only."
+      },
+      "body": {
+        "displayName": "Form Body",
+        "purpose": "Libre Franklin. Sentences, ledes, hints. Ledes cap at 68ch."
+      },
+      "data": {
+        "displayName": "Typed Value",
+        "purpose": "Courier Prime, tabular lining figures. Every value typed into a blank: money, quantities, dates, ids, revisions, ticket numbers."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "ticket-feed",
+        "value": "ticket-feed 420ms cubic-bezier(0.16, 1, 0.3, 1) both; animation-delay: calc(var(--feed-index, 0) * 55ms)",
+        "purpose": "A ruled line feeds in from 0.5rem below and its value lands, staggered 55ms per row. Transform/opacity only; `both` fill so the reduced-motion guard leaves every line settled with its state intact."
+      },
+      {
+        "name": "ticket-advance",
+        "value": "ticket-advance 1400ms linear infinite",
+        "purpose": "A canary highlight sweeps across a region: the printer's live head while a draft is still coming off the roll."
+      },
+      {
+        "name": "reduced-motion-guard",
+        "value": "@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; } }",
+        "purpose": "Global; no future transition can ignore the OS setting by omission."
+      }
+    ],
+    "breakpoints": [
+      { "name": "sm", "value": "640px" },
+      { "name": "md", "value": "768px" },
+      { "name": "lg", "value": "1024px" }
+    ],
+    "density": [
+      { "name": "guided", "value": "--rule-pitch: 2.75rem", "purpose": "Default. Guided surfaces, homeowner surfaces, forms: tall lines and generous blanks." },
+      { "name": "ledger", "value": "[data-density=\"ledger\"] { --rule-pitch: 2rem }", "purpose": "Where pros live — the estimate ledger, price book, pipeline, proposal lines. Also tightens .t-field to 1.85rem / 0.8125rem. Same grammar, no mode switch." }
+    ]
+  },
+  "components": [
+    {
+      "name": "Stamp Button",
+      "kind": "button",
+      "refersTo": "button-stamp",
+      "description": "The one unmissable action on a surface. Exactly one per screen.",
+      "html": "<button class=\"ds-btn-stamp\">Send to homeowner</button>",
+      "css": ".ds-btn-stamp { display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; min-height: 2.75rem; padding: 0.5rem 1.1rem; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 700; font-size: 1.0625rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--stamp-ink, #fbfaf7); background: var(--stamp, #c8372d); border: 2px solid var(--stamp, #c8372d); border-radius: 0; cursor: pointer; } .ds-btn-stamp:hover:not(:disabled) { background: var(--stamp-text, #a82a21); border-color: var(--stamp-text, #a82a21); } .ds-btn-stamp:focus-visible { outline: 2px solid var(--stamp, #c8372d); outline-offset: 2px; } .ds-btn-stamp:disabled { background: transparent; color: var(--pencil, #6e6a61); border-color: var(--pencil, #6e6a61); border-style: dashed; cursor: not-allowed; }"
+    },
+    {
+      "name": "Ink Button",
+      "kind": "button",
+      "refersTo": "button-ink",
+      "description": "The everyday action: an inked box on stock. Every non-primary action on a ticket.",
+      "html": "<button class=\"ds-btn-ink\">Open estimate</button>",
+      "css": ".ds-btn-ink { display: inline-flex; align-items: center; justify-content: center; gap: 0.4rem; min-height: 2.25rem; padding: 0.35rem 0.75rem; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.9375rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--ink, #23211c); background: var(--ground-raised, #ffffff); border: 1px solid var(--edge, #8b8375); border-radius: 0; cursor: pointer; } .ds-btn-ink:hover:not(:disabled) { background: var(--ground-sunk, #f2efe6); border-color: var(--ink, #23211c); } .ds-btn-ink:focus-visible { outline: 2px solid var(--stamp, #c8372d); outline-offset: 2px; } .ds-btn-ink:disabled { color: var(--pencil, #6e6a61); border-color: var(--rule, #c9c3b4); border-style: dashed; cursor: not-allowed; }"
+    },
+    {
+      "name": "Void Action",
+      "kind": "button",
+      "refersTo": "button-void",
+      "description": "Voiding a line is a red pen action, not a button. Height-matched to the ink button so a struck-line action shares its baseline.",
+      "html": "<button class=\"ds-btn-void\">Void line</button>",
+      "css": ".ds-btn-void { font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--stamp-text, #a82a21); background: none; border: 0; border-bottom: 1px solid currentColor; padding: 0.1rem 0; min-height: 2.25rem; cursor: pointer; } .ds-btn-void:hover { background: var(--stamp-wash, #fbe9e7); } .ds-btn-void:focus-visible { outline: 2px solid var(--stamp, #c8372d); outline-offset: 2px; }"
+    },
+    {
+      "name": "Ruled Blank (Field)",
+      "kind": "input",
+      "refersTo": "field",
+      "description": "A ruled blank you type into, with its label printed above the line in condensed caps.",
+      "html": "<label class=\"ds-field-wrap\"><span class=\"ds-field-label\">Unit cost</span><input class=\"ds-field\" value=\"412.50\" /></label>",
+      "css": ".ds-field-wrap { display: flex; flex-direction: column; gap: 0.25rem; } .ds-field-label { font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.11em; line-height: 1.2; color: var(--ink-soft, #4a4740); } .ds-field { font-family: var(--font-data), ui-monospace, SFMono-Regular, monospace; font-variant-numeric: tabular-nums lining-nums; font-size: 0.875rem; color: var(--ink, #23211c); background: var(--ground-raised, #ffffff); border: 1px solid var(--edge, #8b8375); border-radius: 0; padding: 0.4rem 0.5rem; min-height: 2.25rem; width: 100%; } .ds-field::placeholder { color: var(--pencil, #6e6a61); } .ds-field:hover:not(:disabled) { border-color: var(--ink-soft, #4a4740); } .ds-field:focus-visible { outline: 2px solid var(--stamp, #c8372d); outline-offset: 2px; } .ds-field[aria-invalid=\"true\"] { border-color: var(--stamp, #c8372d); border-width: 2px; background: var(--stamp-wash, #fbe9e7); } .ds-field:disabled { background: var(--ground-sunk, #f2efe6); color: var(--pencil, #6e6a61); cursor: not-allowed; }"
+    },
+    {
+      "name": "Margin Chip",
+      "kind": "chip",
+      "refersTo": "chip",
+      "description": "A written-in state tag in the ticket's margin. Used for anything still in flight — never for committed state, which gets a stamp.",
+      "html": "<span class=\"ds-chip\">In review</span> <span class=\"ds-chip ds-chip-pencil\">Not sent</span> <span class=\"ds-chip ds-chip-canary\">Customer copy</span>",
+      "css": ".ds-chip { display: inline-flex; align-items: center; gap: 0.3rem; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.1em; line-height: 1; padding: 0.25rem 0.4rem 0.18rem; border: 1px solid currentColor; border-radius: 0; white-space: nowrap; color: var(--ink, #23211c); } .ds-chip-pencil { color: var(--pencil, #6e6a61); border-style: dashed; } .ds-chip-red { color: var(--stamp-text, #a82a21); } .ds-chip-canary { background: var(--canary, #f2d678); color: #23211c; border-color: var(--edge, #8b8375); } .ds-chip-pink { background: var(--pink, #efc3bd); color: #23211c; border-color: var(--edge, #8b8375); }"
+    },
+    {
+      "name": "Rubber Stamp",
+      "kind": "custom",
+      "refersTo": "stamp-mark",
+      "description": "Reserved for state a human or a settled system fact has committed: APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED, REVIEWED.",
+      "html": "<span class=\"ds-stamp\">Approved</span> <span class=\"ds-stamp ds-stamp-red ds-stamp-lg\">Void</span>",
+      "css": ".ds-stamp { display: inline-block; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 700; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.16em; line-height: 1; padding: 0.3rem 0.5rem 0.22rem; border: 2px solid currentColor; border-radius: 0; transform: rotate(-2.5deg); color: var(--ink, #23211c); } .ds-stamp-red { color: var(--stamp-text, #a82a21); } .ds-stamp-pencil { color: var(--pencil, #6e6a61); } .ds-stamp-lg { font-size: 1.375rem; letter-spacing: 0.2em; padding: 0.5rem 0.9rem 0.38rem; border-width: 3px; }"
+    },
+    {
+      "name": "Ticket Block",
+      "kind": "card",
+      "refersTo": "ticket-block",
+      "description": "The system's card: a square-cut sheet whose label-strip fill declares its copy identity — sunk stock (working), canary (the customer sees this), pink (the record), red (blocking the money path).",
+      "html": "<section class=\"ds-ticket ds-ticket-canary\"><div class=\"ds-ticket-head\"><h2 class=\"ds-ticket-title\">Your proposal</h2><span class=\"ds-ticket-note\">NO. 2026-0810</span></div><div class=\"ds-ticket-body\">Option A — Architectural shingle, 30 yr.</div></section>",
+      "css": ".ds-ticket { border: 1px solid var(--edge, #8b8375); border-radius: 0; background: var(--ground-raised, #ffffff); } .ds-ticket-canary { background: var(--canary-wash, #fdf4d8); } .ds-ticket-pink { background: var(--pink-wash, #fbeae7); } .ds-ticket-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.5rem 1rem; background: var(--ground-sunk, #f2efe6); border-bottom: 1px solid var(--rule, #c9c3b4); } .ds-ticket-canary .ds-ticket-head { background: var(--canary, #f2d678); color: #23211c; border-bottom-color: var(--edge, #8b8375); } .ds-ticket-pink .ds-ticket-head { background: var(--pink, #efc3bd); color: #23211c; border-bottom-color: var(--edge, #8b8375); } .ds-ticket-title { margin: 0; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.11em; line-height: 1.2; } .ds-ticket-note { font-family: var(--font-data), ui-monospace, monospace; font-variant-numeric: tabular-nums lining-nums; font-size: 0.75rem; } .ds-ticket-body { padding: 1rem; font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif; font-size: 0.875rem; color: var(--ink, #23211c); }"
+    },
+    {
+      "name": "Ruled Line",
+      "kind": "custom",
+      "refersTo": "ticket-block",
+      "description": "The atomic unit of the product: a numbered record at the left, its state in the margin, its action or amount hard against the right. Replaces the list card and the KPI tile.",
+      "html": "<ol class=\"ds-ruled\"><li class=\"ds-ruled-row\"><span class=\"ds-ruled-no\">01</span><span class=\"ds-ruled-main\"><span class=\"ds-ruled-headline\">Collect the deposit</span><span class=\"ds-ruled-detail\">1420 Alder Ave, Beloit WI &middot; signed, v2</span></span><span class=\"ds-stamp\">Signed</span><button class=\"ds-btn-ink ds-ruled-action\">Open proposal</button></li><li class=\"ds-ruled-row\"><span class=\"ds-ruled-no\">02</span><span class=\"ds-ruled-main\"><span class=\"ds-ruled-headline\">Send the proposal</span><span class=\"ds-ruled-detail ds-pencil\">draft, v1</span></span><span class=\"ds-chip ds-chip-pencil\">Not sent</span><button class=\"ds-btn-ink ds-ruled-action\">Open proposal</button></li></ol>",
+      "css": ".ds-ruled { --rule-pitch: 2.75rem; list-style: none; margin: 0; padding: 0; border: 1px solid var(--edge, #8b8375); background: var(--ground-raised, #ffffff); } .ds-ruled > li + li { border-top: 1px solid var(--rule, #c9c3b4); } .ds-ruled-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; min-height: var(--rule-pitch); padding: 0.625rem 1rem; } .ds-ruled-no { font-family: var(--font-data), ui-monospace, monospace; font-size: 0.875rem; color: var(--pencil, #6e6a61); width: 1.5rem; flex-shrink: 0; } .ds-ruled-main { display: flex; flex-direction: column; flex: 1; min-width: 0; } .ds-ruled-headline { font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif; font-size: 0.875rem; font-weight: 500; color: var(--ink, #23211c); } .ds-ruled-detail { font-family: var(--font-data), ui-monospace, monospace; font-size: 0.75rem; color: var(--ink-soft, #4a4740); } .ds-pencil { color: var(--pencil, #6e6a61); text-decoration-line: underline; text-decoration-style: dotted; text-decoration-thickness: 1px; text-underline-offset: 3px; } .ds-ruled-action { margin-left: auto; }"
+    },
+    {
+      "name": "Counter Tape",
+      "kind": "custom",
+      "refersTo": "tape",
+      "description": "The running-totals rail. This product's replacement for a row of KPI tiles: figures sum visibly down a narrow column and the tape's foot is serrated because it is torn off a roll, not cut square.",
+      "html": "<section class=\"ds-tape\"><h2 class=\"ds-tape-title\">Counter tape</h2><dl class=\"ds-tape-rows\"><div class=\"ds-tape-row\"><dt>New leads</dt><dd>6</dd></div><div class=\"ds-tape-row\"><dt>Working</dt><dd>11</dd></div><div class=\"ds-tape-row ds-tape-muted\"><dt>Won</dt><dd>3</dd></div><div class=\"ds-tape-total\"><dt>Live</dt><dd>17</dd></div></dl></section>",
+      "css": ".ds-tape { position: relative; width: 16rem; background: var(--ground-sunk, #f2efe6); border: 1px solid var(--rule, #c9c3b4); border-bottom: 0; border-radius: 0; } .ds-tape::after { content: \"\"; position: absolute; inset-inline: -1px; bottom: -8px; height: 8px; background-image: linear-gradient(135deg, var(--ground-sunk, #f2efe6) 50%, transparent 50%), linear-gradient(-135deg, var(--ground-sunk, #f2efe6) 50%, transparent 50%); background-size: 8px 8px; background-position: 0 0, 4px 0; background-repeat: repeat-x; } .ds-tape-title { margin: 0; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--rule, #c9c3b4); font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.11em; color: var(--ink-soft, #4a4740); } .ds-tape-rows { margin: 0; padding: 0.5rem 0.75rem; } .ds-tape-row { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; padding: 0.25rem 0; font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif; font-size: 0.75rem; color: var(--ink, #23211c); } .ds-tape-row dd, .ds-tape-total dd { margin: 0; font-family: var(--font-data), ui-monospace, monospace; font-variant-numeric: tabular-nums lining-nums; font-size: 0.875rem; } .ds-tape-muted { color: var(--ink-soft, #4a4740); } .ds-tape-total { display: flex; align-items: baseline; justify-content: space-between; gap: 0.75rem; margin-top: 0.25rem; padding-top: 0.5rem; border-top: 2px double var(--ink, #23211c); font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; text-transform: uppercase; letter-spacing: 0.11em; } .ds-tape-total dd { font-size: 1.125rem; font-weight: 700; }"
+    },
+    {
+      "name": "Office Nav",
+      "kind": "nav",
+      "refersTo": "button-ink",
+      "description": "A column of printed labels on sunk stock under the double-ruled wordmark; a horizontally scrolling strip below the md breakpoint. The transparent rest border means the active state shifts nothing.",
+      "html": "<nav class=\"ds-nav\" aria-label=\"Primary\"><ul><li><a class=\"ds-nav-item ds-nav-active\" href=\"#\">Today</a></li><li><a class=\"ds-nav-item\" href=\"#\">Leads</a></li><li><a class=\"ds-nav-item\" href=\"#\">Estimates</a></li><li><a class=\"ds-nav-item\" href=\"#\">Proposals</a></li></ul></nav>",
+      "css": ".ds-nav { background: var(--ground-sunk, #f2efe6); border-right: 1px solid var(--edge, #8b8375); padding: 0.5rem; width: 15rem; } .ds-nav ul { display: flex; flex-direction: column; gap: 1px; list-style: none; margin: 0; padding: 0; } .ds-nav-item { display: flex; align-items: center; min-height: 2.75rem; padding: 0.625rem 0.75rem; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.11em; text-decoration: none; white-space: nowrap; color: var(--ink, #23211c); border: 1px solid transparent; border-radius: 0; } .ds-nav-item:hover { background: var(--ground-raised, #ffffff); border-color: var(--rule, #c9c3b4); } .ds-nav-item:focus-visible { outline: 2px solid var(--stamp, #c8372d); outline-offset: 2px; } .ds-nav-active { background: var(--ground-raised, #ffffff); border-color: var(--edge, #8b8375); }"
+    },
+    {
+      "name": "Blank Lines",
+      "kind": "custom",
+      "refersTo": "ticket-block",
+      "description": "An empty region rendered as what it actually is: a ticket with blank ruled lines waiting to be filled. The lines are the affordance where a bordered grey box says nothing.",
+      "html": "<div class=\"ds-blanks\"><p>Nothing is waiting on you. New leads land on the top line the moment they come in.</p></div>",
+      "css": ".ds-blanks { --rule-pitch: 2.75rem; min-height: calc(3 * var(--rule-pitch)); border: 1px dashed var(--pencil, #6e6a61); border-radius: 0; background-image: repeating-linear-gradient(to bottom, transparent 0, transparent calc(var(--rule-pitch) - 1px), var(--rule, #c9c3b4) calc(var(--rule-pitch) - 1px), var(--rule, #c9c3b4) var(--rule-pitch)); } .ds-blanks p { margin: 0; padding: 0.75rem 1rem; font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif; font-size: 0.875rem; color: var(--ink-soft, #4a4740); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Counter Ticket",
+    "overview": "Every money document in this product is one carbon-copy triplicate. The same ruled artifact appears in white, canary and pink copy logic; AI drafts it in pencil and only a human makes it ink. Confidence, source, review state and audience are carried by paper grammar the roofing trade already believes, not by a legend a user has to learn. The world explicitly refuses the category's blue-grey CRM: no KPI tiles, no rounded status pills, no dashboard chrome. The unit of the whole product is the ruled line — a record at the left, its state in the margin, its action or its amount hard against the right.\n\nThe translation is honest flat print, not costume. Sheets are square-cut (0px radius everywhere), rules are true hairlines, stamps are boxed condensed caps struck a couple of degrees off-square, and the tear line between copies is a real perforation of dotted holes. What the build refuses is as load-bearing as what it draws: there is no faked paper grain, no CSS emboss, no imitation ink bleed, no drop shadow anywhere. Depth is carried by three ground tones and one hairline, exactly as a printed form carries it. The standing discipline this world was chosen under is that the moment it starts simulating the texture of paper rather than the logic of paper, it becomes a skin instead of a system.\n\nLight is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: src/app/_ui/contrast.test.ts parses the shipped globals.css and asserts 55 pairings, so changing a hex is what makes the suite go red.",
+    "keyCharacteristics": [
+      "Six functional colors, each with a job; none decorative.",
+      "Square-cut everything: 0px radius, hairline borders, zero shadows.",
+      "Three voices: condensed trade gothic mastheads, printed-form body, typewriter values.",
+      "The ruled line, not the card or the tile, is the atomic unit.",
+      "Density is rule pitch (2.75rem guided / 2rem ledger), not a separate mode.",
+      "Pencil vs. ink is the product's central distinction and is never color alone."
+    ],
+    "rules": [
+      {
+        "name": "The Six Jobs Rule",
+        "body": "Each color has a job and none is decorative. Canary means the customer can see this. Pink means this is the record. Stamp red means primary action, needs attention, or blocked. Pencil means drafted, unverified, or not filled in yet. Ink means verified. Ground is the paper. Introducing a seventh color, or using one of the six for its prettiness, breaks the product's entire state language.",
+        "section": "colors"
+      },
+      {
+        "name": "The Pencil Is Never Color Alone Rule",
+        "body": "A drafted value carries all three marks: graphite color, a 1px dotted underline (.pencil-mark), and the state written in words beside it. An unfilled blank carries graphite plus a dashed bottom rule (.unfilled) plus a written \"not measured\" / \"not sent\". Colorblind, printed, or greyscale, the pencil/ink distinction must still read.",
+        "section": "colors"
+      },
+      {
+        "name": "The Contrast Floor Rule",
+        "body": "Every rendered pairing clears 4.5:1 for text and text on a filled control, and 3:1 for control boundaries, in both modes. This is not a guideline: src/app/_ui/contrast.test.ts parses the shipped stylesheet and asserts it. Change a hex and the test is what tells you.",
+        "section": "colors"
+      },
+      {
+        "name": "The Typed-Into-The-Blank Rule",
+        "body": "If a value came off the system — an amount, a count, a date, an id, a ticket number — it is set in Courier. If it is a sentence a person reads, it is Libre Franklin. If it is printed onto the form rather than into it, it is Big Shoulders in caps. A number in the body face means someone reached for the wrong voice.",
+        "section": "typography"
+      },
+      {
+        "name": "The One Masthead Rule",
+        "body": "Exactly one display-scale line per surface, in the masthead strip above the double rule. Section heads step down to Label; they never compete with the masthead.",
+        "section": "typography"
+      },
+      {
+        "name": "The Density Is Rule Pitch Rule",
+        "body": "There is one grammar at two line-heights, never two modes. [data-density=\"ledger\"] retunes --rule-pitch from 2.75rem to 2rem and tightens .t-field with it (1.85rem min-height, 0.8125rem type) so an estimator scanning forty lines gets forty lines. It is applied to the list and table regions where pros live — the estimate ledger, price book, pipeline, proposal lines — and never to guided or homeowner-facing surfaces. Nothing else changes: same colors, same components, same borders.",
+        "section": "layout"
+      },
+      {
+        "name": "The Blanks Are The Affordance Rule",
+        "body": "An empty region renders as ruled blank lines (.ruled-blank), not as a bordered grey box with centered helper text. A counter ticket does not stop where the last entry stops; the remaining rules are what say more lands here.",
+        "section": "layout"
+      },
+      {
+        "name": "The Flat Print Rule",
+        "body": "No drop shadows, no glows, no gradients used as lighting, no faked paper grain, no CSS emboss, no imitation ink bleed. The only gradients in the system are structural: the repeating hairline of a ruled blank, the dotted holes of a perforation, the serrated foot of the counter tape, and the moving highlight of the printing indicator. If a surface feels flat, the answer is a rule, a ground step, or a stamp — never texture.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Perforation Means Audience Rule",
+        "body": "A tear line is drawn only where a region genuinely belongs to a different audience than the one above it — the homeowner's option blocks below the contractor's letterhead, for instance. It is never a decorative divider between two sections of the same sheet. In this build it appears on exactly one surface, and that restraint is the rule.",
+        "section": "shapes"
+      }
+    ],
+    "dos": [
+      "Do give every color its job: canary = the customer can see this, pink = this is the record, stamp red = act/attention/blocked, pencil = drafted or unfilled, ink = verified.",
+      "Do render pencil as graphite plus a dotted or dashed stroke plus the state written in words. Never color alone.",
+      "Do reserve stamps for committed state (APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED, REVIEWED); use a written chip for anything still in flight.",
+      "Do draw a perforation only where the region below genuinely belongs to a different audience than the region above.",
+      "Do change density by changing --rule-pitch (2.75rem guided, 2rem ledger) and nothing else — one grammar at two line-heights.",
+      "Do set every system-derived value in Courier with tabular figures, and every printed-on label in condensed display caps.",
+      "Do keep exactly one stamp-red primary action per surface.",
+      "Do run the contrast test after touching any hex; it parses the shipped stylesheet and asserts 55 pairings across both modes.",
+      "Do render empty states as ruled blank lines with a plain sentence on them.",
+      "Do keep icons on the 24-grid at 1.75 stroke with butt caps and miter joins, always aria-hidden, always beside words."
+    ],
+    "donts": [
+      "Don't add rounded corners. --radius is 0px and the world is guillotine-cut.",
+      "Don't add a shadow, glow, or lighting gradient. There are none in the build; depth is three ground tones and two line weights.",
+      "Don't answer a flat-looking surface with faked paper grain, CSS emboss, or imitation ink bleed. Reach for a rule, a ground step, or a stamp.",
+      "Don't introduce KPI tiles or rounded status pills. The ruled line and the counter tape are this product's replacements for both.",
+      "Don't introduce a seventh color, or use one of the six decoratively.",
+      "Don't stamp a state that is still in flight, or stamp something purely for emphasis.",
+      "Don't use a perforation as a generic section divider.",
+      "Don't grey out a disabled control with a fill; empty it to a dashed graphite outline.",
+      "Don't put a system-derived number in the body face, or a sentence in Courier.",
+      "Don't use a unicode glyph or emoji as an icon, and never let an icon carry meaning without an adjacent word.",
+      "Don't ship a second display-scale line on a surface that already has a masthead."
+    ],
+    "provenance": {
+      "compRound": "No comp round and no approval point occurred. The assigned direction (The Counter Ticket, candidate 3 of 7, seed key 0a74987a) is a derived grounded candidate rather than a catalog world, so it ships no QUALITY BAR board and no hero; only the three unchosen challengers had them. No image generation was available in this environment, so visualize.md's three-option comp approval could not run and there was no approval point at all. The card's written first-viewport descriptions were the comp.",
+      "screenshots": "The screenshots came from a render harness that has since been deleted and was never committed. The environment has no Postgres and no Docker, so the app cannot boot with data — every office and share route redirects or 404s. The harness rendered the real src/app/_ui primitives against the real production stylesheet and the real self-hosted fonts, served over HTTP so /_next/static resolved, with each page's composition mirrored and synthetic data authored at full fidelity. Primitives, tokens, type and CSS were genuinely verified; page-level composition in those images was a faithful mirror rather than the executed page. A real screenshot pass against a seeded database is still owed before this world is called visually verified. All demonstration content lived only in that harness; nothing synthetic ships in the repo.",
+      "replacementList": [
+        "The homeowner's job photo strip is not built: the share surface has no session and no propertyId, and ProposalDocument (src/modules/proposal/render.ts) is the exact shape contract.pending_document_hash hashes (src/modules/contract/sign.ts), so adding a field would change the hash of every pending contract.",
+        "No contractor license number on the share letterhead: the company schema has no license column; a marked placeholder was rejected as worse than omission on a live homeowner-facing legal document.",
+        "The measurement plate deliberately draws no lines over the roof: the product stores lengths, not geometry. If facet geometry ever lands in measurement_report.facets, that is where the drawn overlay belongs.",
+        "Two SMS-consent link targets are documented placeholders (/privacy-policy and /terms on the hosted lead form) — pre-existing, tracked in docs/ops/10dlc.md, restyled but not resolved by this pass.",
+        "/customers is in the office nav and the route does not exist (pre-existing). A defect the build carries, not a pattern to copy.",
+        "next/font/local did not emit font preload links in this build; with display: swap, same-origin delivery and 103 KB total this costs one round trip after CSS parse rather than a blocked paint.",
+        "Naming is still open: PRODUCT.md records \"Construction OS\" as a placeholder, and the ticket/counter vernacular this world establishes is the obvious source for that round."
+      ],
+      "standingDiscipline": "This world works because it translates the logic of carbon-copy paper, not its surface. The failure mode is costume — the moment texture, grain, or nostalgia is added to make a screen feel more 'ticket-like', the system has stopped being a state language and become a theme."
+    }
+  }
+}
