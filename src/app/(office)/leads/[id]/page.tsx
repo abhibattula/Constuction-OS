@@ -198,9 +198,9 @@ export default async function LeadDetailPage({ params, searchParams }: LeadDetai
 
       {proposalRow && (
         <section className="border border-edge bg-pink-wash">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-pink px-4 py-2 text-[#23211C]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-edge bg-pink px-4 py-2 text-band-ink">
             <h2 className="t-label">Recent activity</h2>
-            <Link href={`/proposals/${proposalRow.id}`} className="t-link text-sm">
+            <Link href={`/proposals/${proposalRow.id}`} className="t-link t-link-band text-sm">
               View proposal
             </Link>
           </div>

@@ -135,7 +135,7 @@ export function SignPanel({ token }: SignPanelProps) {
 
   return (
     <section aria-labelledby="share-sign" className="border-2 border-ink bg-canary-wash">
-      <h2 id="share-sign" className="t-label border-b-2 border-ink bg-canary px-4 py-2 text-[#23211C]">
+      <h2 id="share-sign" className="t-label border-b-2 border-ink bg-canary px-4 py-2 text-band-ink">
         Sign your proposal
       </h2>
 

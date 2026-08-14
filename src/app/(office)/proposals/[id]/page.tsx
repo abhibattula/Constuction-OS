@@ -153,7 +153,7 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
         // The h2 and the feed are deliberate siblings under one section: the
         // record copy, printed on pink.
         <section className="border border-edge bg-pink-wash">
-          <h2 className="t-label border-b border-edge bg-pink px-4 py-2 text-[#23211C]">Activity</h2>
+          <h2 className="t-label border-b border-edge bg-pink px-4 py-2 text-band-ink">Activity</h2>
           <div className="px-4 py-3">
             <ActivityFeed status={proposal.status} events={events} />
           </div>

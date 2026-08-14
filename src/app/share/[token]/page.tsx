@@ -180,7 +180,7 @@ function ProposalView({
           ticket is. */}
       <header className="border border-edge bg-canary-wash">
         <div className="flex items-start justify-between gap-3 border-b border-edge bg-canary px-4 py-3">
-          <h1 className="flex min-w-0 flex-col gap-1 text-[#23211C]">
+          <h1 className="flex min-w-0 flex-col gap-1 text-band-ink">
             {document.company.logoUrl ? (
               // eslint-disable-next-line @next/next/no-img-element -- external R2-hosted logo, no next/image domain config for arbitrary tenant hosts
               <img src={document.company.logoUrl} alt="" className="h-9 w-auto object-contain" />
@@ -188,7 +188,7 @@ function ProposalView({
             <span className="t-display text-2xl leading-tight">{document.company.name}</span>
             <span className="t-label font-normal">Roofing proposal</span>
           </h1>
-          <Stamp tone="red" className="mt-1 shrink-0">
+          <Stamp tone="red" onBand className="mt-1 shrink-0">
             {stampWord}
           </Stamp>
         </div>
@@ -233,7 +233,7 @@ function ProposalView({
           is not part of the document (it is a message back to the office), so
           it stays on plain stock. */}
       <section aria-labelledby="share-schedule" className="border border-edge bg-canary-wash">
-        <h2 id="share-schedule" className="t-label border-b border-edge bg-canary px-4 py-2 text-[#23211C]">
+        <h2 id="share-schedule" className="t-label border-b border-edge bg-canary px-4 py-2 text-band-ink">
           Payment schedule
         </h2>
         <div className="px-4 py-3">
@@ -242,7 +242,7 @@ function ProposalView({
       </section>
 
       <section aria-labelledby="share-terms" className="border border-edge bg-canary-wash">
-        <h2 id="share-terms" className="t-label border-b border-edge bg-canary px-4 py-2 text-[#23211C]">
+        <h2 id="share-terms" className="t-label border-b border-edge bg-canary px-4 py-2 text-band-ink">
           Terms
         </h2>
         <p className="whitespace-pre-wrap px-4 py-3 text-xs leading-relaxed text-ink-soft">{document.termsSnapshot}</p>

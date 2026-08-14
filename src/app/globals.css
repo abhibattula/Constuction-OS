@@ -53,6 +53,15 @@
   --pink: #efc3bd; /* Pink Copy — the record / audit copy */
   --pink-wash: #fbeae7;
 
+  /* The ink printed ON a canary or pink band. Those two are PAPER: they are
+     byte-identical in both modes below, so anything printed on them must be
+     pinned to a fixed ink too. An ink that theme-swaps re-resolves to
+     near-white under the dark palette and disappears on a yellow band — the
+     review measured exactly that at 1.25:1 (P-1). These two never appear in
+     the dark block; src/app/_ui/contrast.test.ts asserts both facts. */
+  --band-ink: #23211c; /* 11.23:1 on canary, 10.12:1 on pink */
+  --band-stamp: #9c261e; /* Stamp Red that survives a band: 5.41:1 / 4.88:1 */
+
   /* Geometry — a counter ticket is cut square. */
   --radius: 0px;
   --rule-pitch: 2.75rem; /* guided surfaces: tall lines, generous blanks */
@@ -83,6 +92,8 @@
     --canary-wash: #2e2716;
     --pink: #efc3bd;
     --pink-wash: #2f211f;
+    /* --band-ink and --band-stamp are deliberately NOT overridden here: the
+       paper they print on is the same in both modes, so the ink is too. */
   }
 }
 
@@ -103,6 +114,8 @@
   --color-canary-wash: var(--canary-wash);
   --color-pink: var(--pink);
   --color-pink-wash: var(--pink-wash);
+  --color-band-ink: var(--band-ink);
+  --color-band-stamp: var(--band-stamp);
 
   --font-display: var(--font-display), ui-sans-serif, system-ui, sans-serif;
   --font-ui: var(--font-ui), ui-sans-serif, system-ui, sans-serif;
@@ -128,7 +141,7 @@ body {
 /* Browser surfaces belong to the design too. */
 ::selection {
   background: var(--canary);
-  color: #23211c;
+  color: var(--band-ink);
 }
 
 :root {
@@ -450,6 +463,15 @@ body {
     text-decoration-thickness: 2px;
   }
 
+  /* The same cross-reference, printed on a canary or pink band. `.t-link`
+     resolves its colour through `--ink`/`--stamp`, which theme-swap; the band
+     under it does not. Declared after `.t-link` so equal specificity resolves
+     here (review P-1: this pairing shipped at 1.38:1 in dark). */
+  .t-link-band {
+    color: var(--band-ink);
+    text-decoration-color: var(--band-stamp);
+  }
+
   /* A written-in state tag in the ticket's margin. */
   .t-chip {
     display: inline-flex;
@@ -475,11 +497,19 @@ body {
   /* ── The signature moment: the ticket prints ────────────────────────────── */
 
   /* A ruled line feeds in and its value lands. Transform + opacity only, so it
-     stays on the compositor at 60fps; `both` fill means the reduced-motion
-     override below leaves every line settled with its state intact. */
+     stays on the compositor at 60fps. `both` fill keeps every line's state
+     intact under the reduced-motion override below — but only because that
+     override also neutralises `animation-delay`; `both` alone would hold the
+     `from` keyframe for the length of the stagger. */
   @keyframes ticket-feed {
     from {
-      opacity: 0;
+      /* Not `0`. Blink's TextPaintTimingDetector permanently disqualifies a
+         text node that paints at opacity 0 from being an LCP candidate, and
+         `both` fill means the first paint IS the `from` keyframe — so the
+         homeowner's price could never be reported as the largest paint on its
+         own page (review P-10). 0.04 is indistinguishable from 0 across a
+         420ms fade and keeps the node a candidate. */
+      opacity: 0.04;
       transform: translate3d(0, 0.5rem, 0);
     }
     to {
@@ -490,7 +520,12 @@ body {
 
   .feeds-in {
     animation: ticket-feed 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
-    animation-delay: calc(var(--feed-index, 0) * 55ms);
+    /* Clamped (review P-4). `--feed-index` is a raw array index and the
+       estimate ledger is unbounded, so an uncapped stagger left row 59 of a
+       60-line estimate blank for ~3.6s — including a row the estimator had
+       just typed. Twelve steps is the whole gesture; past that the sheet has
+       already read as printing. */
+    animation-delay: calc(min(var(--feed-index, 0), 12) * 55ms);
   }
 
   /* The printer's live head while a draft is still coming off the roll. */
@@ -520,14 +555,25 @@ body {
  * ignore the OS setting by omission. Animations keep `both` fill, so the
  * signature moment appears already settled with every state intact rather than
  * disappearing.
+ *
+ * The delay override is load-bearing, not belt-and-braces (review P-3): the
+ * BACKWARDS half of `both` fill applies the `from` keyframe for the whole of
+ * `animation-delay`, so zeroing only the duration removed the tween and kept
+ * the stagger — a 40-line estimate held row 40 at opacity 0 for 2.145s and
+ * then popped it in with no transition at all, which is harsher than the
+ * default, and left focusable inputs sitting in an invisible row. A NEGATIVE
+ * delay starts every animation already past its end, so every line is settled
+ * in the first frame.
  */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: -1ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
     scroll-behavior: auto !important;
   }
 }

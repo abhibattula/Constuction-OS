@@ -70,8 +70,12 @@ export default async function PayPage({ params }: PayPageProps) {
 
       <section className="border border-edge bg-canary-wash">
         <div className="flex items-start justify-between gap-3 border-b border-edge bg-canary px-4 py-3">
-          <h1 className="t-display text-2xl text-[#23211C]">{heading}</h1>
-          {data.kind === "paid" ? <Stamp className="shrink-0">Paid</Stamp> : null}
+          <h1 className="t-display text-2xl text-band-ink">{heading}</h1>
+          {data.kind === "paid" ? (
+            <Stamp onBand className="shrink-0">
+              Paid
+            </Stamp>
+          ) : null}
         </div>
 
         {data.kind !== "not_available" && (

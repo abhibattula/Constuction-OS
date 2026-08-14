@@ -111,7 +111,7 @@ const TONE_CLASS: Record<Tone, string> = {
   ink: "text-ink",
   red: "text-stamp-text",
   pencil: "text-pencil border-dashed",
-  canary: "bg-canary text-[#23211C] border-edge",
+  canary: "bg-canary text-band-ink border-edge",
 };
 
 const TYPE_TONE: Record<string, Tone> = {

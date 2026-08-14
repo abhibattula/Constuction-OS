@@ -23,8 +23,8 @@ export type Copy = "stock" | "canary" | "pink" | "stamp" | "pencil";
 
 const HEAD_TONE: Record<Copy, string> = {
   stock: "bg-ground-sunk text-ink border-b border-rule",
-  canary: "bg-canary text-[#23211C] border-b border-edge",
-  pink: "bg-pink text-[#23211C] border-b border-edge",
+  canary: "bg-canary text-band-ink border-b border-edge",
+  pink: "bg-pink text-band-ink border-b border-edge",
   stamp: "bg-stamp text-stamp-ink border-b border-stamp",
   pencil: "bg-transparent text-pencil border-b border-dashed border-pencil",
 };
@@ -166,19 +166,36 @@ export function TicketFrame({
 /**
  * A rubber stamp. Reserved for state a human (or a settled system fact) has
  * committed: APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED.
+ *
+ * `onBand` is REQUIRED whenever the stamp sits on a canary or pink fill.
+ * Those two are paper — identical in both modes — while `--ink`/`--stamp-text`
+ * theme-swap, so an unmarked stamp on a band printed at 1.25:1 (the PAID stamp
+ * on the homeowner's deposit page) and 2.04:1 (the state marker in the share
+ * letterhead's first viewport) in dark mode. See review P-1.
  */
 export function Stamp({
   children,
   tone = "ink",
   size = "sm",
+  onBand = false,
   className,
 }: {
   children: ReactNode;
   tone?: "ink" | "red" | "pencil";
   size?: "sm" | "lg";
+  /** Set when the stamp is struck onto a `bg-canary` / `bg-pink` band. */
+  onBand?: boolean;
   className?: string;
 }) {
-  const toneClass = tone === "red" ? "text-stamp-text" : tone === "pencil" ? "text-pencil" : "text-ink";
+  const toneClass = onBand
+    ? tone === "red"
+      ? "text-band-stamp"
+      : "text-band-ink"
+    : tone === "red"
+      ? "text-stamp-text"
+      : tone === "pencil"
+        ? "text-pencil"
+        : "text-ink";
   return (
     <span className={`stamp-mark ${size === "lg" ? "stamp-mark-lg" : ""} ${toneClass} ${className ?? ""}`}>
       {children}
@@ -205,9 +222,9 @@ export function Chip({
       : tone === "pencil"
         ? "text-pencil border-dashed"
         : tone === "canary"
-          ? "bg-canary text-[#23211C] border-edge"
+          ? "bg-canary text-band-ink border-edge"
           : tone === "pink"
-            ? "bg-pink text-[#23211C] border-edge"
+            ? "bg-pink text-band-ink border-edge"
             : "text-ink";
   return <span className={`t-chip ${toneClass} ${className ?? ""}`}>{children}</span>;
 }

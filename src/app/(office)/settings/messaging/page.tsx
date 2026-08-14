@@ -106,7 +106,7 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
               />
             </Field>
             <figure className="border border-edge bg-canary-wash">
-              <figcaption className="t-label border-b border-edge bg-canary px-3 py-1.5 text-[#23211C]">
+              <figcaption className="t-label border-b border-edge bg-canary px-3 py-1.5 text-band-ink">
                 What the homeowner receives
               </figcaption>
               <p className="t-data px-3 py-2.5 text-sm text-ink">{previewAckTemplate(settings.ackMessageTemplate)}</p>
