@@ -13,7 +13,7 @@ import { listPropertyPhotos } from "@/modules/measurement/photos";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Blanks, Chip, Field, Masthead, TicketBlock } from "@/app/_ui/ticket";
 import { createMeasurementAction, updateQuantitiesAction, verifyMeasurementAction } from "./actions";
-import { ConfirmSubmitButton } from "./confirm-submit-button";
+import { ConfirmSubmitButton } from "@/app/_ui/confirm-submit-button";
 import { PhotoUploader } from "./photo-uploader";
 
 interface MeasurementPageProps {

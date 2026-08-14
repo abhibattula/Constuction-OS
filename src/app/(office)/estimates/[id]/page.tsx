@@ -12,6 +12,7 @@ import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/mo
 import { getProposalReadiness } from "@/modules/estimate/dispositions";
 import { listAssemblies } from "@/modules/pricebook";
 import { money, percentFromBps, relativeTime, ticketNo } from "@/app/_ui/format";
+import { ConfirmSubmitButton } from "@/app/_ui/confirm-submit-button";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Chip, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { createProposalFromEstimateAction } from "../../proposals/actions";
@@ -420,36 +421,46 @@ function EstimateLineRow({
   // the margin — never by color alone.
   const inPencil = line.reviewState === "unreviewed";
   const valueClass = `t-data ${inPencil ? "pencil-mark" : "text-ink"}`;
+  // Which delete this row actually performs. `deleteLine` soft-marks an
+  // AI-drafted line `rejected` (restorable, and it prints below as a Void row);
+  // a line with no `aiEventId` — anything a human wrote or an assembly
+  // inserted — is removed outright. See the action cell at the foot of the row.
+  const isAiLine = line.aiEventId !== null;
 
   return (
     <tr
       className="feeds-in ruled-row border-b border-rule align-middle last:border-0"
       style={{ "--feed-index": index } as CSSProperties}
     >
-      <td className="px-2 py-1">
-        {/*
-         * Empty `<form>` with the row's inputs/buttons wired to it via the
-         * HTML `form="line-<id>"` attribute rather than DOM nesting — a
-         * `<form>` cannot itself wrap a `<tr>`/span across `<td>`
-         * boundaries (only `<td>`/`<th>` may be a direct child of `<tr>`),
-         * so this is the standard "one form per table row" technique: the
-         * (empty, invisible) form element just needs to exist somewhere
-         * valid in the document; every cell's input/button below points at
-         * it by id regardless of DOM position.
-         */}
-        {!isLocked && (
-          <>
-            <form action={updateLineAction} id={formId} />
-            <input type="hidden" name="estimateId" value={estimateId} form={formId} />
-            <input type="hidden" name="estimateLineId" value={line.id} form={formId} />
-          </>
-        )}
-        {isLocked ? (
+      {/* Polish audit C8's remaining sub-item (review P-12): on an APPROVED
+          estimate every cell in this row is a bare `<span>` and the
+          `${FIELD} for ${description}` names live only on the editable
+          inputs — so line identity vanished entirely for table navigation.
+          The locked description cell is the row's header, as it already is in
+          `VoidedLineRow` and on the review screen. The editable branch stays a
+          `<td>`: the row's form and its hidden inputs live in it. */}
+      {isLocked ? (
+        <th scope="row" className="px-2 py-1 text-left font-normal">
           <span className="flex flex-col gap-0.5">
             <span className={inPencil ? "pencil-mark" : "text-ink"}>{line.description}</span>
             {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
           </span>
-        ) : (
+        </th>
+      ) : (
+        <td className="px-2 py-1">
+          {/*
+           * Empty `<form>` with the row's inputs/buttons wired to it via the
+           * HTML `form="line-<id>"` attribute rather than DOM nesting — a
+           * `<form>` cannot itself wrap a `<tr>`/span across `<td>`
+           * boundaries (only `<td>`/`<th>` may be a direct child of `<tr>`),
+           * so this is the standard "one form per table row" technique: the
+           * (empty, invisible) form element just needs to exist somewhere
+           * valid in the document; every cell's input/button below points at
+           * it by id regardless of DOM position.
+           */}
+          <form action={updateLineAction} id={formId} />
+          <input type="hidden" name="estimateId" value={estimateId} form={formId} />
+          <input type="hidden" name="estimateLineId" value={line.id} form={formId} />
           <span className="flex flex-col gap-0.5">
             <input
               type="text"
@@ -461,8 +472,8 @@ function EstimateLineRow({
             />
             {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
           </span>
-        )}
-      </td>
+        </td>
+      )}
       <td className="px-2 py-1 text-right">
         {isLocked ? (
           <span className={valueClass}>{line.quantity}</span>
@@ -541,12 +552,37 @@ function EstimateLineRow({
             <button type="submit" form={formId} className="t-btn" aria-label={`Save ${line.description}`}>
               Save
             </button>
+            {/*
+             * Two different acts behind one button, so they carry two
+             * different words (review P-6). `deleteLine` soft-marks an
+             * AI-drafted line `rejected`: it stays on the ticket as a Void
+             * row, counts for nothing, and the review screen puts it back.
+             * That is what "Strike" means in this product — the footnote
+             * under this table says so. A line with no `aiEventId` — anything
+             * typed into "Write a line", anything an assembly inserted with a
+             * quantity derived from the measurement report — takes the other
+             * branch and is removed outright: no Void row, no restore, no
+             * undo. Calling that "Strike" told an estimator their line was
+             * recoverable at the moment it stopped being. Domain behaviour is
+             * unchanged; this is the label telling the truth about it, with a
+             * confirmation in front of the irreversible branch.
+             */}
             <form action={deleteLineAction} className="contents">
               <input type="hidden" name="estimateId" value={estimateId} />
               <input type="hidden" name="estimateLineId" value={line.id} />
-              <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
-                Strike
-              </button>
+              {isAiLine ? (
+                <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
+                  Strike
+                </button>
+              ) : (
+                <ConfirmSubmitButton
+                  className="t-btn-void"
+                  ariaLabel={`Delete ${line.description}`}
+                  message={`Delete "${line.description}"? This line was written by hand, so it is removed outright — it cannot be put back.`}
+                >
+                  Delete
+                </ConfirmSubmitButton>
+              )}
             </form>
           </div>
         </td>
