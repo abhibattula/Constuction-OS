@@ -2,9 +2,11 @@
  * Demo fixture seed (T022 — phase 1; extended by T028/T031 — Group F):
  * idempotent on `company.slug`. Creates a self-contained demo tenant —
  * company + settings, an owner + a sales user, two customers each with one
- * property, two leads (one with a short SMS conversation), a ~15-item
- * labeled-baseline price book with one "Standard Asphalt Replacement"
- * assembly wired with quantity formulas, and one `complete`/`manual`
+ * property, two leads (one with a short SMS conversation), the shared
+ * labeled-baseline price book + "Standard Asphalt Replacement" assembly
+ * (src/modules/pricebook/baseline.ts — the SAME definition
+ * scripts/provision-company.ts applies to every real company, so the demo
+ * tenant and a real tenant can never drift apart), and one `complete`/`manual`
  * measurement report — so a fresh environment has something real to click
  * through, and a real (formula-bearing) assembly to build a demo estimate
  * from.
@@ -17,11 +19,11 @@
  * `index.js` throws; only Next's webpack "react-server" condition maps it
  * to a no-op). So this file builds its own single-connection postgres-js
  * client for the CLI path and reads `process.env.DATABASE_URL` directly —
- * and, for the same reason, imports src/modules/pricebook/formula.ts (a
- * pure module with no server-only dependency of its own) only for its
- * plain string constants, never src/modules/pricebook/index.ts or
- * src/modules/measurement/index.ts (both server-only, since they go
- * through withCompany).
+ * and, for the same reason, it never imports src/modules/pricebook/index.ts
+ * or src/modules/measurement/index.ts (both server-only, since they go
+ * through withCompany). The one module import here,
+ * src/modules/pricebook/baseline.ts, is deliberately pure for exactly this
+ * reason: data plus plain queries, with `Database` imported type-only.
  *
  * `seedInto(db)` is exported separately, taking any Database-shaped handle
  * via a TYPE-ONLY import of `Database` (erased at compile time, so
@@ -46,10 +48,10 @@ import { customer } from "./schema/customer";
 import { estimate, estimateLine } from "./schema/estimate";
 import { lead } from "./schema/lead";
 import { measurementReport } from "./schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "./schema/pricebook";
 import { property } from "./schema/property";
 import { proposal, proposalOption } from "./schema/proposal";
 import { appUser } from "./schema/user";
+import { applyBaselineCatalog } from "../modules/pricebook/baseline";
 
 const DEMO_SLUG = "demo-roofing";
 
@@ -216,184 +218,20 @@ export async function seedInto(db: Database): Promise<SeedResult> {
     },
   ]);
 
-  // --- Baseline price book (T031): ~15 labeled-baseline items ----------------
-  // `baseline_labeled: true` + `origin: "baseline"` (FR-008 — the UI must
-  // show "industry baseline" and block proposal generation on any line
-  // still sourced from one until a human reviews it). Formulas reference
-  // the whitelisted measurement identifiers from
-  // src/modules/pricebook/formula.ts (MEASUREMENT_FORMULA_KEYS).
-  const BASELINE_PRICE_BOOK_ITEMS = [
-    {
-      kind: "material" as const,
-      name: "Architectural Shingles (bundle)",
-      unit: "bundle" as const,
-      unitCostCents: 3500,
-      defaultMarkupBps: 3500,
-      quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)",
-    },
-    {
-      kind: "material" as const,
-      name: "Ridge Cap Shingles",
-      unit: "lf" as const,
-      unitCostCents: 250,
-      defaultMarkupBps: 3000,
-      quantityFormula: "ridge_ft + hip_ft",
-    },
-    {
-      kind: "material" as const,
-      name: "Synthetic Underlayment (roll)",
-      unit: "roll" as const,
-      unitCostCents: 8500,
-      defaultMarkupBps: 3000,
-      quantityFormula: "ceil(squares * (1 + waste_bps/10000) / 4)",
-    },
-    {
-      kind: "material" as const,
-      name: "Ice & Water Shield (roll)",
-      unit: "roll" as const,
-      unitCostCents: 9500,
-      defaultMarkupBps: 3000,
-      quantityFormula: "ceil((eave_ft + valley_ft) / 65)",
-    },
-    {
-      kind: "material" as const,
-      name: "Drip Edge",
-      unit: "lf" as const,
-      unitCostCents: 180,
-      defaultMarkupBps: 3000,
-      quantityFormula: "eave_ft + rake_ft",
-    },
-    {
-      kind: "material" as const,
-      name: "Starter Strip",
-      unit: "lf" as const,
-      unitCostCents: 150,
-      defaultMarkupBps: 3000,
-      quantityFormula: "eave_ft",
-    },
-    {
-      kind: "material" as const,
-      name: "Roofing Nails (box)",
-      unit: "ea" as const,
-      unitCostCents: 4500,
-      defaultMarkupBps: 2500,
-      quantityFormula: "ceil(squares / 15)",
-    },
-    {
-      kind: "material" as const,
-      name: "Pipe Boot",
-      unit: "ea" as const,
-      unitCostCents: 1800,
-      defaultMarkupBps: 3000,
-      quantityFormula: "penetrations_count",
-    },
-    {
-      kind: "material" as const,
-      name: "Ridge Vent",
-      unit: "lf" as const,
-      unitCostCents: 900,
-      defaultMarkupBps: 3000,
-      quantityFormula: "ridge_ft",
-    },
-    {
-      kind: "labor" as const,
-      name: "Tear-Off Labor",
-      unit: "sq" as const,
-      unitCostCents: 6000,
-      defaultMarkupBps: 2000,
-      quantityFormula: "squares",
-    },
-    {
-      kind: "labor" as const,
-      name: "Install Labor",
-      unit: "sq" as const,
-      unitCostCents: 7500,
-      defaultMarkupBps: 2000,
-      quantityFormula: "squares",
-    },
-    {
-      kind: "labor" as const,
-      name: "Steep-Slope Labor Adder",
-      unit: "sq" as const,
-      unitCostCents: 2500,
-      defaultMarkupBps: 2000,
-      quantityFormula: "squares",
-    },
-    {
-      kind: "disposal" as const,
-      name: "Tear-Off Disposal",
-      unit: "sq" as const,
-      unitCostCents: 4000,
-      defaultMarkupBps: 1500,
-      quantityFormula: "squares",
-    },
-    {
-      kind: "other" as const,
-      name: "Roofing Permit",
-      unit: "ea" as const,
-      unitCostCents: 15000,
-      defaultMarkupBps: 0,
-      quantityFormula: "1",
-    },
-    {
-      kind: "other" as const,
-      name: "Material Delivery",
-      unit: "ea" as const,
-      unitCostCents: 5000,
-      defaultMarkupBps: 0,
-      quantityFormula: "1",
-    },
-  ];
-
-  const priceBookRows = await db
-    .insert(priceBookItem)
-    .values(
-      BASELINE_PRICE_BOOK_ITEMS.map((item) => ({
-        companyId,
-        kind: item.kind,
-        name: item.name,
-        unit: item.unit,
-        unitCostCents: item.unitCostCents,
-        defaultMarkupBps: item.defaultMarkupBps,
-        origin: "baseline" as const,
-        baselineLabeled: true,
-      })),
-    )
-    .returning({ id: priceBookItem.id, name: priceBookItem.name });
-
-  const [standardAssembly] = await db
-    .insert(assembly)
-    .values({
-      companyId,
-      name: "Standard Asphalt Replacement",
-      jobType: "replacement",
-      description: "Baseline full tear-off + architectural shingle replacement assembly.",
-    })
-    .returning({ id: assembly.id });
-
-  // Pair each returned row back to its formula by `name` (not array
-  // position): `INSERT ... RETURNING` preserves input order for this exact
-  // single-statement shape on Postgres in practice, but that isn't a
-  // documented guarantee, and price-book seeding is money-critical data —
-  // an explicit name lookup costs nothing and removes the assumption
-  // entirely. Every seeded name is unique (BASELINE_PRICE_BOOK_ITEMS
-  // above), so this is a safe 1:1 join.
-  const priceBookRowIdByName = new Map(priceBookRows.map((row) => [row.name, row.id]));
-  await db.insert(assemblyItem).values(
-    BASELINE_PRICE_BOOK_ITEMS.map((item) => {
-      const priceBookItemId = priceBookRowIdByName.get(item.name);
-      if (!priceBookItemId) {
-        throw new Error(`seedInto: no inserted price_book_item row found for baseline item "${item.name}"`);
-      }
-      return {
-        companyId,
-        assemblyId: standardAssembly!.id,
-        priceBookItemId,
-        quantityFormula: item.quantityFormula,
-        note: null,
-      };
-    }),
-  );
+  // --- Baseline price book + starter assembly (T031) --------------------------
+  // Delegated to src/modules/pricebook/baseline.ts, which is the SINGLE
+  // definition of the labeled-baseline catalog and the "Standard Asphalt
+  // Replacement" assembly. scripts/provision-company.ts applies the exact
+  // same source to every real company, so the demo tenant can never drift
+  // away from what a paying customer actually gets — the drift that used to
+  // mean no real tenant had an assembly formula at all, and therefore that
+  // src/jobs/estimate-draft.ts's confidence cap held every AI line at
+  // `medium` forever. Every row it writes is `origin: "baseline"` +
+  // `baseline_labeled: true` (constitution VI / FR-008).
+  const baseline = await applyBaselineCatalog(db, companyId);
+  if (!baseline.applied) {
+    throw new Error("seedInto: baseline catalog was not applied to a freshly-created demo company");
+  }
 
   // --- Measurement report (T028): one complete, manually-measured report -----
   // on property2 (Linda Nguyen — already at the "estimating" lead stage),

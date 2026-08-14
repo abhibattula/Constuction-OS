@@ -360,6 +360,11 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
             { label: "Margin", value: percentFromBps(totals.marginBps), muted: true },
           ]}
           total={{ label: "Total", value: money(totals.totalCents) }}
+          // Cost, gross profit and margin are decompositions of the total, not
+          // addends of it (`totals.ts`: total = subtotal + tax) — printed above
+          // the double rule they made the visible column add to twice the
+          // printed TOTAL. They tear off below it under their own name.
+          asideLabel="Cost basis"
           stamp={isLocked ? <Stamp size="lg">Approved</Stamp> : null}
         />
       </div>

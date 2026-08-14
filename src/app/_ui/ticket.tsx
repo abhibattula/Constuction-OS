@@ -331,29 +331,41 @@ export function Notice({
 /**
  * The counter tape: a narrow running-total rail whose figures sum visibly down
  * the right margin. The last row is the one that was totted up.
+ *
+ * `muted` rows are NOT addends, and a tape whose visible column does not sum
+ * to its own printed total is a tape that lies — on a $10,000 estimate the
+ * figures above the double rule added to $20,800 against a TOTAL of $10,800,
+ * and the dashboard put Won and Lost above a "Live" count that excludes them,
+ * separated from the addends by text colour alone (review P-15). So when there
+ * IS a total, muted rows are torn off below it: their own rule, their own
+ * `<dl>`, their own heading. Only the addends sit above the double rule.
+ * Without a total there is nothing to sum to, and every row prints in order.
  */
 export function Tape({
   title,
   rows,
   total,
+  asideLabel = "Not in the total",
   stamp,
   className,
 }: {
   title: ReactNode;
   rows: { label: ReactNode; value: ReactNode; muted?: boolean }[];
   total?: { label: ReactNode; value: ReactNode };
+  /** Names what the muted rows are, once they have been torn off below the total. */
+  asideLabel?: ReactNode;
   stamp?: ReactNode;
   className?: string;
 }) {
+  const addends = total ? rows.filter((row) => !row.muted) : rows;
+  const asides = total ? rows.filter((row) => row.muted) : [];
+
   return (
     <section className={`tape border border-rule ${className ?? ""}`}>
       <h2 className="t-label border-b border-rule px-3 py-2 text-ink-soft">{title}</h2>
       <dl className="px-3 py-2">
-        {rows.map((row, i) => (
-          <div key={i} className="flex items-baseline justify-between gap-3 py-1">
-            <dt className={`text-xs ${row.muted ? "text-ink-soft" : "text-ink"}`}>{row.label}</dt>
-            <dd className={`t-data text-sm ${row.muted ? "text-ink-soft" : "text-ink"}`}>{row.value}</dd>
-          </div>
+        {addends.map((row, i) => (
+          <TapeRow key={i} label={row.label} value={row.value} muted={row.muted} />
         ))}
         {total ? (
           <div className="mt-1 flex items-baseline justify-between gap-3 border-t-2 border-double border-ink pt-2">
@@ -362,7 +374,27 @@ export function Tape({
           </div>
         ) : null}
       </dl>
+      {asides.length > 0 ? (
+        <>
+          <h3 className="t-label border-t border-rule px-3 pt-2 text-ink-soft">{asideLabel}</h3>
+          <dl className="px-3 pb-2">
+            {asides.map((row, i) => (
+              <TapeRow key={i} label={row.label} value={row.value} muted />
+            ))}
+          </dl>
+        </>
+      ) : null}
       {stamp ? <div className="flex justify-end px-3 pb-3">{stamp}</div> : null}
     </section>
+  );
+}
+
+function TapeRow({ label, value, muted }: { label: ReactNode; value: ReactNode; muted?: boolean }) {
+  const tone = muted ? "text-ink-soft" : "text-ink";
+  return (
+    <div className="flex items-baseline justify-between gap-3 py-1">
+      <dt className={`text-xs ${tone}`}>{label}</dt>
+      <dd className={`t-data text-sm ${tone}`}>{value}</dd>
+    </div>
   );
 }

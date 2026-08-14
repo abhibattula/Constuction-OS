@@ -9,22 +9,43 @@
  *      the existing company).
  *   2. Creates the owner's `app_user` mirror row with role `owner_office`
  *      (idempotent on (company_id, email)).
- *   3. When CLERK_SECRET_KEY is present: creates the matching Clerk
+ *   3. Applies the industry-baseline starter catalog + the "Standard
+ *      Asphalt Replacement" assembly (src/modules/pricebook/baseline.ts —
+ *      the SAME definition src/db/seed.ts gives the demo tenant), skipped
+ *      when the company already has a price book or an assembly.
+ *   4. When CLERK_SECRET_KEY is present: creates the matching Clerk
  *      organization (once — skipped when `clerk_org_id` is already stored)
  *      and sends the owner an `org:admin` invitation. Without the key,
  *      provisioning is local-only and Clerk linking can be re-run later.
+ *
+ * WHY STEP 3 IS NOT OPTIONAL. Before it existed, a real company was
+ * provisioned with no price book and no assemblies, and `createAssembly` /
+ * `addAssemblyItem` (src/modules/pricebook/index.ts) have no caller anywhere
+ * in `src/app` — so no real tenant could ever have an assembly formula.
+ * src/jobs/estimate-draft.ts caps an AI-drafted line at `medium` confidence
+ * whenever no matching formula exists to check its quantity against, which
+ * meant NO line for ANY paying customer could ever be `high` and the "Ink
+ * every high-confidence line" bulk action was permanently unreachable
+ * outside the `demo-roofing` fixture. The catalog is written
+ * `origin: "baseline"` + `baseline_labeled: true`, so constitution VI holds
+ * and every line priced from it still blocks a proposal until a human
+ * replaces the number with the company's own (FR-008).
  *
  * Standalone script (run via tsx), so it reads process.env directly instead
  * of the server-only env module, and builds its own single-connection
  * client. Provisioning runs as the connection's own (owner) role — the
  * sanctioned system-context exception documented in src/db/tenancy.ts.
+ * Every import here must therefore stay clear of `import "server-only"`;
+ * src/modules/pricebook/baseline.ts is deliberately pure for that reason.
  */
 import { parseArgs } from "node:util";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
+import * as schema from "../src/db/schema";
 import { company } from "../src/db/schema/company";
 import { appUser } from "../src/db/schema/user";
+import { applyBaselineCatalog } from "../src/modules/pricebook/baseline";
 
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const USAGE =
@@ -57,7 +78,9 @@ const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl) fail("DATABASE_URL is not set — provisioning writes to the database");
 
 const client = postgres(databaseUrl, { max: 1, prepare: false, onnotice: () => {} });
-const db = drizzle(client);
+// `{ schema }` (not a bare `drizzle(client)`) so this handle satisfies the
+// shared `Database` type src/modules/pricebook/baseline.ts takes.
+const db = drizzle(client, { schema });
 
 // Polish audit C3: seed `sign_verification_mode` from SIGN_VERIFICATION_MODE
 // when set (same vocabulary as the column — stub / otp_sms / otp_email), so
@@ -116,7 +139,26 @@ try {
     console.log(`owner app_user ${ownerEmail} already exists (${ownerRow.id}, role ${ownerRow.role}) — reusing`);
   }
 
-  // 3. Clerk organization + invitation (optional — graceful degradation).
+  // 3. Industry-baseline starter catalog + assembly (see this file's
+  //    docstring). Idempotent: skipped whenever the company already has a
+  //    price book or an assembly, so a re-provision never duplicates it and
+  //    never interleaves baseline rows with a catalog the contractor has
+  //    already imported or edited.
+  const baseline = await applyBaselineCatalog(db, companyRow.id);
+  if (baseline.applied) {
+    console.log(
+      `seeded ${baseline.priceBookItemCount} industry-baseline price book items ` +
+        `(origin=baseline, baseline_labeled=true) and the "Standard Asphalt Replacement" assembly (${baseline.assemblyId})`,
+    );
+    console.log(
+      "  NOTE: these are INDUSTRY BASELINE prices, not this company's own. " +
+        "Every estimate line priced from one blocks proposal generation until a human replaces it (FR-008).",
+    );
+  } else {
+    console.log("price book / assemblies already present — skipping the industry-baseline starter catalog");
+  }
+
+  // 4. Clerk organization + invitation (optional — graceful degradation).
   let linkedOrgId = companyRow.clerkOrgId;
   const secretKey = process.env.CLERK_SECRET_KEY;
   if (!secretKey) {
