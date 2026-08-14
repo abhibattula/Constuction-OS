@@ -27,7 +27,12 @@ function phaseSentence(kind: string, reason?: keyof typeof UNAVAILABLE_COPY): st
     case "paid":
       return "Thank you — your contractor has been notified.";
     case "processing":
-      return "Your bank transfer is processing — this can take a few business days. We'll email you once it's confirmed.";
+      // No email is ever sent to the homeowner on confirmation — the only
+      // notification `deposit_paid` produces goes to the estimate's creator
+      // (src/jobs/notify-sales.ts). What IS true is that this page refreshes
+      // itself (payment-status-poller.tsx) and that the link stays good, so
+      // that is what it now promises.
+      return "Your bank transfer is processing — this can take a few business days. This page updates itself when it clears, and this link keeps working if you close it.";
     case "unavailable":
       return reason ? UNAVAILABLE_COPY[reason] : "";
     case "not_available":

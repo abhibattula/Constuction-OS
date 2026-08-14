@@ -84,8 +84,14 @@ export function SignPanel({ token }: SignPanelProps) {
     setError(null);
     try {
       const result = await postJson("/otp/request");
+      // The code is stored as a SHA-256 hash and nothing else
+      // (src/modules/contract/otp.ts), so there is no one on earth who can
+      // read it back — the old copy sent the homeowner to their contractor to
+      // ask for a value the contractor cannot see either.
       setDeliveryNote(
-        result.deliveryUnavailable ? "We couldn't send the code automatically — contact your contractor for it." : null,
+        result.deliveryUnavailable
+          ? "We couldn't send your code. Nobody can look it up for you — not even your contractor — so ask them to check the phone number and email they have on file for you, then reload this page and start again."
+          : null,
       );
       setStep("otp");
     } catch (err) {
@@ -212,7 +218,12 @@ export function SignPanel({ token }: SignPanelProps) {
             </label>
             {signError && <FieldError id={nameErrorId}>{signError}</FieldError>}
 
-            <label className="flex items-start gap-2 text-sm text-ink">
+            {/* `p-3` mirrors the lead form's consent row. Without it the label
+                is the height of its own two wrapped lines — 40px at 360px and
+                ~24px once the sentence fits on one line at `sm:` — under this
+                product's own 44px floor, on the row that records ESIGN
+                consent (review P-13). */}
+            <label className="flex items-start gap-2 p-3 text-sm text-ink">
               <input
                 type="checkbox"
                 checked={consent}

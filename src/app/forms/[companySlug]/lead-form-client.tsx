@@ -26,10 +26,12 @@ interface LeadFormClientProps {
  * docs/ops/10dlc.md; this pass restyled the type around it and changed not one
  * word of it.
  *
- * Polish audit I13/I14: the submit failure is tied to the form through
- * `aria-describedby`, focus returns to the first field so the visitor is
- * standing where the retry is, and the thank-you is written into a live
- * region that was mounted before it existed and then takes focus.
+ * Polish audit I13/I14: the submit failure is tied to the FIELD focus returns
+ * to (review P-5 — it used to be described by the `<form>`, which is not
+ * inherited by descendants and left the announcement to nothing at all), it is
+ * announced from a live region mounted before it exists, and the thank-you is
+ * written into a second region that was likewise mounted first and then takes
+ * focus.
  */
 export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps) {
   const [status, setStatus] = useState<"idle" | "submitting" | "done" | "error">("idle");
@@ -93,7 +95,7 @@ export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps
       </Announce>
 
       {status !== "done" && (
-        <form onSubmit={handleSubmit} className="flex flex-col gap-5" aria-describedby={error ? errorId : undefined}>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-5">
           {/* Honeypot — visually hidden, never focusable, never filled by a real visitor. */}
           <div aria-hidden="true" className="absolute left-[-9999px] h-0 w-0 overflow-hidden">
             <label>
@@ -102,15 +104,34 @@ export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps
             </label>
           </div>
 
-          {error && (
-            <div className="border border-stamp bg-stamp-wash px-3 py-2.5">
-              <FieldError id={errorId}>{error}</FieldError>
-            </div>
-          )}
+          {/* Mounted from first render and filled later, matching pay-panel —
+              a region injected in the same paint as its content announces
+              unreliably, and this is a visitor's only signal that the button
+              they just pressed did nothing. */}
+          <Announce assertive>
+            {error ? (
+              <div className="border border-stamp bg-stamp-wash px-3 py-2.5">
+                <FieldError id={errorId}>{error}</FieldError>
+              </div>
+            ) : null}
+          </Announce>
 
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name">
-              <input ref={firstFieldRef} type="text" name="name" required autoComplete="name" className="t-field t-tap" />
+              {/* The description belongs on the control focus lands on, not on
+                  the <form>: descriptions are element-scoped and are not
+                  inherited by descendants, so a screen-reader user heard
+                  "Name, edit, required" and nothing about the failure. */}
+              <input
+                ref={firstFieldRef}
+                type="text"
+                name="name"
+                required
+                autoComplete="name"
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? errorId : undefined}
+                className="t-field t-tap"
+              />
             </Field>
             <Field label="Phone">
               <input type="tel" name="phone" required autoComplete="tel" className="t-field t-tap" />

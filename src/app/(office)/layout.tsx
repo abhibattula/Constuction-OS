@@ -4,15 +4,21 @@ import { AuthError, requireSession } from "@/lib/auth";
 import { OfficeNav, type NavItem } from "./nav";
 
 /**
- * MVP office destinations (spec: leads, customers, properties, estimates,
- * proposals, settings). Most target pages don't exist yet — link them
- * anyway; Next renders its default 404 until the later tasks land each
- * route. Settings is owner_office-only (rendered conditionally below).
+ * The office destinations that EXIST. Every entry here is a shipped route —
+ * this nav is on every screen, so a link that 404s is a defect on every
+ * screen, not a placeholder.
+ *
+ * `/customers` was in this list and had no route module (review, additional
+ * defect 1). It is removed rather than built: no task in this slice creates a
+ * customers surface (tasks.md's only customer work is T069's CSV import), and
+ * `customer` carries neither `assigned_user_id` nor `created_by`, so a
+ * customers list would first need an FR-021 visibility rule decided in the
+ * domain layer. Customers are reachable today through Leads and Properties.
+ * Settings is owner_office-only (appended conditionally below).
  */
 const NAV_ITEMS: readonly NavItem[] = [
   { href: "/", label: "Today" },
   { href: "/leads", label: "Leads" },
-  { href: "/customers", label: "Customers" },
   { href: "/properties", label: "Properties" },
   { href: "/estimates", label: "Estimates" },
   { href: "/proposals", label: "Proposals" },
