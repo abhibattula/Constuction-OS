@@ -92,7 +92,6 @@ The list down the left side of the screen (across the top on a phone) is the who
 | --- | --- |
 | **Today** | Your briefing — what needs attention right now. Open this first, every day: with no notification bell in the product yet, this page and your email are the whole alerting story. |
 | **Leads** | The pipeline board |
-| **Customers** | **This page does not exist.** It is a known defect — the link is in the menu and goes nowhere. Reach customers through **Leads** or **Properties** |
 | **Properties** | Every address you have on file, with its history |
 | **Estimates** | Every estimate |
 | **Proposals** | Every proposal, and its status |
@@ -146,7 +145,9 @@ chapters; this is the list in one place.
 
 **Everywhere**
 
-- **No Customers page**, as above.
+- **No Customers page.** There is no list of your customers anywhere. Reach a customer through
+  **Leads** or **Properties**. (A menu entry for it used to be there and went nowhere; it has been
+  removed rather than left as a dead link.)
 - **No notification bell or inbox.** Alerts reach you by email and on **Today**.
 - **No screen shows the audit trail or the AI records** — they come out in your data export.
 - **No scheduling, production, job costing, invoicing, or accounting sync.** Later.

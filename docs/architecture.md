@@ -792,9 +792,13 @@ Stated here so nobody infers capability from the surrounding structure.
 - **Photo-assisted measurement is human-keyed**, not AI extraction. The manual adapter serves
   both modes; only `provenance` differs. Any future extraction from photos must route through
   the AI gateway with confidence and source per quantity.
-- **`/customers` is in the office nav (`src/app/(office)/layout.tsx:15`) but no route module
-  exists** — the tab currently 404s. Either build `src/app/(office)/customers` or drop the nav
-  entry.
+- **There is no `/customers` route and no nav entry pointing at one.** The office nav linked to
+  `/customers` with no route module behind it, so the tab 404'd on every office screen; the entry
+  was removed in `542ac23` rather than the surface built. `NAV_ITEMS`
+  (`src/app/(office)/layout.tsx`) now lists only shipped routes. Building the surface is not a
+  routing task: no task in this slice creates one, and `customer` carries neither
+  `assigned_user_id` nor `created_by`, so a list needs an FR-021 visibility rule decided in the
+  domain layer first. Customers are reached through Leads and Properties.
 - **`job_actuals` has no readers or writers yet.** It is schema-only, locked append-only in
   advance (migration `0034`); the first legitimate update flow will need a deliberate follow-up
   migration relaxing it. Note the tension with Constitution VI ("every completed job MUST write

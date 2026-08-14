@@ -405,11 +405,13 @@ signature record permanently.
 
 **What can go wrong here**
 
-- **"We couldn't send the code automatically — contact your contractor for it."** The
-  message appears when a real mode had nothing to send with — no phone or email on the
-  customer, or the messaging service is not configured. Be aware: on a real mode you cannot
-  look the code up. Nobody can — it is stored scrambled. Add the missing phone or email to
-  the customer and have them press **Sign this proposal** again to get a fresh code.
+- **"We couldn't send your code. Nobody can look it up for you — not even your contractor — so
+  ask them to check the phone number and email they have on file for you, then reload this page
+  and start again."** This appears when a real mode had nothing to send with — no phone or email
+  on the customer, or the messaging service is not configured. The message says out loud what you
+  cannot do about it: **on a real mode nobody can read the code back**, including you, because it
+  is stored scrambled. Add the missing phone or email to the customer, then have them reload and
+  press **Sign this proposal** again for a fresh code.
 - **"Incorrect verification code."** On stub mode, the code is exactly `0000`. On a real
   mode, five wrong tries and they need a new code.
 - **"This verification code has expired — request a new one."** Real codes last 10 minutes.

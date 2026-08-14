@@ -18,6 +18,8 @@ colors:
   canary-wash: "#fdf4d8"
   pink: "#efc3bd"
   pink-wash: "#fbeae7"
+  band-ink: "#23211c"
+  band-stamp: "#9c261e"
 typography:
   display:
     fontFamily: "Big Shoulders Display, ui-sans-serif, system-ui, sans-serif"
@@ -112,10 +114,10 @@ components:
     padding: "0.25rem 0.4rem 0.18rem"
   chip-canary:
     backgroundColor: "{colors.canary}"
-    textColor: "{colors.ink}"
+    textColor: "{colors.band-ink}"
   chip-pink:
     backgroundColor: "{colors.pink}"
-    textColor: "{colors.ink}"
+    textColor: "{colors.band-ink}"
   stamp-mark:
     backgroundColor: "transparent"
     textColor: "{colors.ink}"
@@ -151,7 +153,7 @@ Every money document in this product is one carbon-copy triplicate. The same rul
 
 The translation is honest flat print, not costume. Sheets are square-cut (`0px` radius everywhere), rules are true hairlines, stamps are boxed condensed caps struck a couple of degrees off-square, and the tear line between copies is a real perforation of dotted holes. What the build refuses is as load-bearing as what it draws: there is no faked paper grain, no CSS emboss, no imitation ink bleed, no drop shadow anywhere. Depth is carried by three ground tones and one hairline, exactly as a printed form carries it. The standing discipline this world was chosen under is that the moment it starts simulating the *texture* of paper rather than the *logic* of paper, it becomes a skin instead of a system.
 
-Light is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: `src/app/_ui/contrast.test.ts` parses the shipped `globals.css` and asserts 55 pairings, so changing a hex is what makes the suite go red.
+Light is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: `src/app/_ui/contrast.test.ts` parses the shipped `globals.css` and runs 68 assertions — 58 measured foreground/background pairings across the two modes, plus ten guards: that the copy bands and their inks never theme-swap, that no theme-swapping ink is legible on either band, and that the dark block genuinely overrides rather than silently inheriting — so changing a hex is what makes the suite go red.
 
 **Key Characteristics:**
 - Six functional colors, each with a job; none decorative.
@@ -163,10 +165,10 @@ Light is the committed default because of the scene: an owner at a desk or a tru
 
 ## Colors
 
-A warm, printed palette of two marking colors and four paper colors, in which every hue is a claim about who owns the sheet and whether a human has committed to it.
+A warm, printed palette of two marking colors and four paper colors, in which every hue is a claim about who owns the sheet and whether a human has committed to it. Two further tokens — the **band inks** — carry no job of their own; they are fixed cuts of ink and stamp red for the one place in the system where a color is not allowed to change with the theme. They are recorded below because they shipped, not because the palette grew a job.
 
 ### Primary
-- **Stamp Red** (`{colors.stamp}` fill / `{colors.stamp-text}` for text): the one unmissable action, a thing that needs attention, or a blocked money path. It fills the single primary button per surface, the invalid-field border, the void/decline mark, and the caret and `accent-color` of every native control. The text variant is a darker cut used whenever red carries a word instead of a fill, so it stays AA on stock and on wash. `{colors.stamp-ink}` is the only color permitted on a stamp fill; `{colors.stamp-wash}` is its faint backing sheet.
+- **Stamp Red** (`{colors.stamp}` fill / `{colors.stamp-text}` for text): the one unmissable action, a thing that needs attention, or a blocked money path. It fills the single primary button per surface, the invalid-field border, the void/decline mark, and the caret and `accent-color` of every native control. The text variant is a darker cut used whenever red carries a word instead of a fill, so it stays AA on stock and on wash. `{colors.stamp-ink}` is the only color permitted on a stamp fill; `{colors.stamp-wash}` is its faint backing sheet. `{colors.stamp-text}` is **not** cleared for a canary or pink band — it measures 4.38:1 on pink — which is what `{colors.band-stamp}` exists for.
 
 ### Secondary
 - **Canary Copy** (`{colors.canary}`, wash `{colors.canary-wash}`): means *the customer can see this*. It fills the label strip of any block the homeowner has been sent or is looking at — the share letterhead, option blocks, the sent-proposal region — and the wash backs those bodies. It is also the text-selection highlight, which is the one place it is used purely as the house yellow.
@@ -184,8 +186,19 @@ A warm, printed palette of two marking colors and four paper colors, in which ev
 - **Printed Rule** (`{colors.rule}`): the hairline a row registers to, and the repeating gradient of an empty ruled region.
 - **Control Edge** (`{colors.edge}`): the boundary of a ticket, a field, a button. Kept distinct from the rule specifically so control boundaries clear WCAG 1.4.11's 3:1 — one token doing both jobs is the defect this palette was rebuilt to prevent.
 
+### Band Inks
+
+Canary and pink are **paper**, and paper does not change under a work light: `--canary` and `--pink` are byte-identical in the light and dark blocks of `globals.css`, on purpose. Every other color in this system swaps between the two blocks. That is the whole reason these two tokens exist — an ink that re-resolves with the theme, printed on a band that does not, has no defined contrast at all, and the arithmetic goes bad fast rather than gently. Carbon Black on canary is 11.23:1 in light; the dark cut of the same token on the same unchanged canary is **1.25:1**, and that shipped, on the PAID stamp of the homeowner's deposit-confirmation page. The share letterhead's state stamp rendered at 2.04:1 and the lead page's cross-reference at 1.38:1 the same way.
+
+- **Band Ink** (`{colors.band-ink}`): the ink printed on a canary or pink fill. Byte-identical to Carbon Black, and deliberately a separate token so it can be pinned — 11.23:1 on canary, 10.12:1 on pink, in **both** modes because it never re-resolves. It carries block label strips, canary/pink chips, band headings, and neutral stamps struck on a band.
+- **Band Stamp** (`{colors.band-stamp}`): red on a band. The only genuinely new value in this palette — `{colors.stamp-text}` (`#a82a21`) measures 4.38:1 on pink and fails, so the band cut is a shade darker at 5.41:1 on canary and 4.88:1 on pink. It carries a red stamp struck on a band and the underline of `.t-link-band`, the band's own cross-reference.
+
+Neither token appears in the dark block, and that absence is asserted by name: `contrast.test.ts` fails if a copy band or either band ink is ever overridden there, because the band pairings are measured once and only cover both modes as long as that holds. Eight further assertions state in numbers why no swapping ink may be printed on a band at all — every one of `ink`, `ink-soft`, `pencil` and `stamp-text` is under 4.5:1 on both papers in dark, by a wide margin.
+
 ### Named Rules
-**The Six Jobs Rule.** Each color has a job and none is decorative. Canary means the customer can see this. Pink means this is the record. Stamp red means primary action, needs attention, or blocked. Pencil means drafted, unverified, or not filled in yet. Ink means verified. Ground is the paper. Introducing a seventh color, or using one of the six for its prettiness, breaks the product's entire state language.
+**The Six Jobs Rule.** Each color has a job and none is decorative. Canary means the customer can see this. Pink means this is the record. Stamp red means primary action, needs attention, or blocked. Pencil means drafted, unverified, or not filled in yet. Ink means verified. Ground is the paper. Introducing a seventh color, or using one of the six for its prettiness, breaks the product's entire state language. The band inks are not a seventh job and are not an exception to this: they are ink and stamp red said again in a form that survives a surface which does not theme-swap, and they mean exactly what their parents mean.
+
+**The Paper Does Not Theme-Swap Rule.** Canary and pink are paper: identical in both modes, because a canary sheet is canary under a work light too. Anything printed on one is therefore pinned as well — `{colors.band-ink}` and `{colors.band-stamp}`, never `{colors.ink}`, `{colors.ink-soft}`, `{colors.pencil}` or `{colors.stamp-text}`. This is not a preference and it is not caught by eye: the failure is invisible in the default light mode and only appears under the dark palette, which is how a 1.25:1 stamp reached the homeowner's deposit page with a green suite behind it. The washes (`{colors.canary-wash}`, `{colors.pink-wash}`) are the opposite case — they *do* swap, so they take ordinary `{colors.ink}` and a band ink on a wash would be the same mistake pointing the other way.
 
 **The Pencil Is Never Color Alone Rule.** A drafted value carries all three marks: graphite color, a 1px dotted underline (`.pencil-mark`), and the state written in words beside it. An unfilled blank carries graphite plus a dashed bottom rule (`.unfilled`) plus a written "not measured" / "not sent". Colorblind, printed, or greyscale, the pencil/ink distinction must still read.
 
@@ -255,7 +268,7 @@ Controls are drawn in the form's own vocabulary: a button is a stamped or inked 
 
 ### Chips
 - **Style:** a written-in state tag in the margin — `0.8125rem` display caps at `0.1em`, hairline border in `currentColor`, no fill by default, never wrapped.
-- **State:** ink for a plain fact, stamp-red text for a problem, graphite with a **dashed** border for something drafted, and canary or pink *filled* when the tag itself is declaring copy ownership. The word is always the label; the color only reinforces it.
+- **State:** ink for a plain fact, stamp-red text for a problem, graphite with a **dashed** border for something drafted, and canary or pink *filled* when the tag itself is declaring copy ownership. A filled chip's own text is `{colors.band-ink}`, not `{colors.ink}`, for the reason under Band Inks. The word is always the label; the color only reinforces it.
 
 ### Cards / Containers
 The **ticket block** is the system's card: a square-cut sheet with an optional printed label strip whose fill is the block's copy identity — sunk stock for the contractor's own working copy, canary for anything the homeowner sees, pink for the record, stamp-red for something stopping the money path, dashed graphite for something not configured yet. The body takes the matching wash and a hairline edge, with `1rem` internal padding (or none, in the frame variant, when the child is a ruled list or a table). Shadow strategy: none, per the Flat Print Rule.
@@ -274,7 +287,7 @@ The rail is a column (a horizontally scrolling strip on mobile) of label-cased c
 One stroke system product-wide: a 24-unit grid, `1.75` stroke, **butt caps and miter joins** — the square-cornered geometry of a printed form, not the rounded strokes of a generic icon set. Every icon is `aria-hidden` by construction and always sits beside the words that carry the meaning. No unicode glyphs, no emoji, no icon fonts.
 
 ### The Stamp
-A rubber stamp: boxed condensed caps, `2px` border in `currentColor`, struck `-2.5°` off-square, at `0.8125rem` (`0.16em`) or `1.375rem` (`0.2em`, `3px` border) for a terminal verdict. **Reserved** for state a human — or a settled system fact — has committed: APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED, REVIEWED. Anything still in flight is a written chip, not a stamp. Ink for a settled neutral fact, red for a settled bad one, graphite for a draft state.
+A rubber stamp: boxed condensed caps, `2px` border in `currentColor`, struck `-2.5°` off-square, at `0.8125rem` (`0.16em`) or `1.375rem` (`0.2em`, `3px` border) for a terminal verdict. **Reserved** for state a human — or a settled system fact — has committed: APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED, REVIEWED. Anything still in flight is a written chip, not a stamp. Ink for a settled neutral fact, red for a settled bad one, graphite for a draft state. Struck onto a canary or pink fill it takes the band inks instead — `{colors.band-ink}` for the neutral cut, `{colors.band-stamp}` for the red one — which the `Stamp` primitive carries as a required `onBand` prop rather than leaving to the caller's judgment.
 
 ### The Counter Tape
 A `16rem` rail of running figures on sunk stock with a hairline left border and a serrated torn foot. Rows are small term/figure pairs; muted rows drop to soft carbon; the total sits above a `3px double` carbon rule and is set at `1.125rem` bold Courier. A large stamp may hang at its foot. This is the product's answer to a KPI tile row and replaces it entirely.
@@ -295,7 +308,8 @@ Two animations, both structural. `.feeds-in` runs a ruled line in from `0.5rem` 
 - **Do** change density by changing `--rule-pitch` (`2.75rem` guided, `2rem` ledger) and nothing else — one grammar at two line-heights.
 - **Do** set every system-derived value in Courier with tabular figures, and every printed-on label in condensed display caps.
 - **Do** keep exactly one stamp-red primary action per surface.
-- **Do** run the contrast test after touching any hex; it parses the shipped stylesheet and asserts 55 pairings across both modes.
+- **Do** run the contrast test after touching any hex; it parses the shipped stylesheet and runs 68 assertions across both modes.
+- **Do** print `{colors.band-ink}` or `{colors.band-stamp}` — and nothing else — on a canary or pink *fill*. The bands are paper and do not theme-swap, so their ink must not either.
 - **Do** render empty states as ruled blank lines with a plain sentence on them.
 - **Do** keep icons on the 24-grid at 1.75 stroke with butt caps and miter joins, always `aria-hidden`, always beside words.
 
@@ -305,6 +319,7 @@ Two animations, both structural. `.feeds-in` runs a ruled line in from `0.5rem` 
 - **Don't** answer a flat-looking surface with faked paper grain, CSS emboss, or imitation ink bleed. Reach for a rule, a ground step, or a stamp.
 - **Don't** introduce KPI tiles or rounded status pills. The ruled line and the counter tape are this product's replacements for both.
 - **Don't** introduce a seventh color, or use one of the six decoratively.
+- **Don't** set a color on a child of a canary or pink band through a token that theme-swaps. It looks correct in light and disappears in dark; the band inks exist for exactly this.
 - **Don't** stamp a state that is still in flight, or stamp something purely for emphasis.
 - **Don't** use a perforation as a generic section divider.
 - **Don't** grey out a disabled control with a fill; empty it to a dashed graphite outline.
@@ -327,7 +342,7 @@ Recorded here because they cannot be inferred later and must not be mistaken for
 - **No contractor license number on the share letterhead.** The `company` schema has no license column; it needs a migration plus a settings field. A marked placeholder was rejected as worse than omission on a live homeowner-facing legal document.
 - **The measurement plate deliberately draws no lines over the roof.** If facet geometry ever lands in `measurement_report.facets`, that is where the drawn overlay belongs.
 - **Two SMS-consent link targets are documented placeholders** (`/privacy-policy` and `/terms` on the hosted lead form) — pre-existing, tracked in `docs/ops/10dlc.md`, restyled but not resolved by this pass.
-- **`/customers` is in the office nav and the route does not exist** (pre-existing). This is a defect the build carries, not a pattern to copy.
+- **~~`/customers` is in the office nav and the route does not exist~~** — resolved in `542ac23`. The nav entry was removed rather than the route built; every entry in `NAV_ITEMS` is now a shipped route. There is still no customers surface, which is a product decision (`docs/known-limitations.md` 7.13), not a styling one.
 - **`next/font/local` did not emit font preload links** in this build; with `display: swap`, same-origin delivery and 103 KB total this costs one round trip after CSS parse rather than a blocked paint.
 - **Naming is still open.** `PRODUCT.md` records "Construction OS" as a placeholder; this pass deliberately did not rename the product, and the ticket/counter vernacular this world establishes is the obvious source for that round.
 

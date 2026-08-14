@@ -235,7 +235,7 @@ constant-time. All three **fail closed** when their secret is unset (HTTP 503) �
 | Source | Secret | Scheme | Replay protection |
 | --- | --- | --- | --- |
 | Stripe | `STRIPE_WEBHOOK_SECRET` (platform) **and** `STRIPE_CONNECT_WEBHOOK_SECRET` (Connect) — both tried, whichever validates is recorded on the row | HMAC-SHA256 over `timestamp.rawBody`; any matching `v1` accepted (rotation) | **300-second tolerance window** + `(source, event_id)` dedupe |
-| Twilio | `TWILIO_AUTH_TOKEN` | HMAC-SHA1 over URL + sorted params | Dedupe only (`MessageSid`/`SmsSid`/`CallSid`). Twilio's scheme has no timestamp |
+| Twilio | `TWILIO_AUTH_TOKEN` | HMAC-SHA1 over URL + sorted params | Dedupe only — Twilio's scheme has no timestamp. The key is composed **per event**, `<sid>:<status>` lowercased (`src/app/api/webhooks/twilio/event-id.ts`), because Twilio ships no event id of its own and every status callback about one message repeats the same sid. A sid with no status keeps the bare sid; no sid at all stays `null` and is never deduped |
 | Dropbox Sign | `DROPBOX_SIGN_API_KEY` — the API key **is** the HMAC key; there is no separate webhook secret | HMAC-SHA256 over `event_time + event_type`, proof inline in `event_hash` | Dedupe on `${eventHash}:${signatureRequestId}`, never on `event_hash` alone (it is deterministic at second granularity) |
 
 Checks:

@@ -149,10 +149,11 @@ So for those days, the money is neither paid nor failed. The software shows exac
 guessing:
 
 - **The homeowner's screen** keeps the heading "Pay your deposit" and shows the sentence "Your bank
-  transfer is processing — this can take a few business days. We'll email you once it's confirmed."
-  There is no pay button while a transfer is in flight, so they cannot pay twice. A thin bar
-  advances on the page while it re-checks every ten seconds; after about five minutes of the page
-  being left open it stops and shows "Still processing." with a **Check again** link.
+  transfer is processing — this can take a few business days. This page updates itself when it
+  clears, and this link keeps working if you close it." There is no pay button while a transfer is
+  in flight, so they cannot pay twice. A thin bar advances on the page while it re-checks every ten
+  seconds; after about five minutes of the page being left open it stops and shows "Still
+  processing." with a **Check again** link.
 - **Your screen** — the proposal page in the office — shows a notice headed **Bank transfer
   processing**: "The homeowner's ACH deposit is in progress and can take a few business days to
   clear."
@@ -160,9 +161,13 @@ guessing:
   the deposit is not collected yet. That is correct, not a bug. It drops off the list the day the
   money confirms.
 
-**One honest gap:** the homeowner's screen promises "We'll email you once it's confirmed." That
-email is not built yet — this software does not send the homeowner anything when a transfer clears.
-Call or text them yourself when you see the deposit confirm.
+**What the homeowner is not told:** nothing reaches them when the money clears. The page promises
+only what it can keep — that it refreshes itself while it is open, and that the link stays good —
+because **this software sends the homeowner no message of any kind when a transfer confirms.** The
+notification goes to whoever created the estimate, and to nobody else. It used to say "We'll email
+you once it's confirmed", which was a promise no part of the product could honour; that sentence has
+been removed. So a homeowner who closes the tab hears nothing until you tell them. Call or text them
+yourself when you see the deposit confirm.
 
 ### What can go wrong
 

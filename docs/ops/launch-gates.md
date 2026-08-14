@@ -252,19 +252,21 @@ select * from contested_twilio_number_claim where resolved_at is null;
 
 ### 2.5 Outbound SMS delivery status actually updates
 
-**Why.** `/api/webhooks/twilio` dedupes on `MessageSid`, which identifies the **message**, not the
-event. Every delivery-status callback for one message carries the same `MessageSid`, so
-`ingestWebhookEvent`'s `ON CONFLICT (source, event_id) DO NOTHING` discards all but the first as a
-replay. `handleStatusCallback` in `src/jobs/sms.ts` is fully written to advance
-`queued → sent → delivered` and to record `failed` with its `ErrorCode` — and the callback that
-would drive it never arrives. **A text that Twilio failed to deliver shows as `sent` forever, and
-nobody is told.** The constitution names silent failure with no user-visible sync status a release
-blocker; this is that, on the TCPA surface.
+**The defect this row was opened for is fixed** (`cb9c6f9`, `docs/known-limitations.md` 4.11).
+`/api/webhooks/twilio` deduped on `MessageSid`, which identifies the **message**, not the event, so
+`ingestWebhookEvent`'s `ON CONFLICT (source, event_id) DO NOTHING` discarded every callback after
+the first as a replay and a text that Twilio failed to deliver showed as `sent` forever. The id is
+now composed per event in `src/app/api/webhooks/twilio/event-id.ts` — `<sid>:<status>`, lowercased
+— so `handleStatusCallback` runs on every transition. Replay protection is unchanged.
+
+**The row stays open because the code being right is not the same as the wire being right.** No
+Twilio callback has ever reached this app from a real account; the lifecycle is proven only against
+a test that drives the real key through the real ingest into the real job.
 
 **Verify.** Send a real outbound message to a real handset and confirm the `message` row reaches
 `delivered`. Then send to a known-bad number and confirm it reaches `failed` with an `error_code`.
-The fix is a compound dedupe key (`MessageSid` + `MessageStatus`) or exempting status callbacks
-from the id dedupe — a route-level change, no schema change.
+If either sticks at the first status, check the composed id on the `webhook_events` rows before
+looking anywhere else.
 
 - [ ] `delivered` observed on a real send — date:
 - [ ] `failed` + `error_code` observed on a bad number — date:
@@ -492,7 +494,16 @@ UI loads with the right company and role.
 
 ### 6.6 Navigation does not 404
 
-- [ ] `/customers` either has a page or is removed from the office nav. It is on every screen.
+**Resolved for the case that opened this row** (`542ac23`, `docs/known-limitations.md` 7.13).
+`/customers` was in the office nav with no route module, so a dead link sat on every office screen.
+It was removed rather than built — nothing in this slice creates a customers surface, and `customer`
+has neither `assigned_user_id` nor `created_by`, so a list needs an FR-021 visibility rule decided
+in the domain layer first. `NAV_ITEMS` is now Today, Leads, Properties, Estimates and Proposals,
+plus owner-only Settings; every one is a shipped route.
+
+- [ ] Re-confirmed at launch that every entry in `NAV_ITEMS` (`src/app/(office)/layout.tsx`)
+      resolves to a route module. This list renders on every screen, so one bad entry is a defect
+      on all of them.
 
 ### 6.7 Every onboarded company replaces its baseline prices
 
