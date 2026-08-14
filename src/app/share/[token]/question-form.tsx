@@ -2,10 +2,16 @@
 
 import { useId, useRef, useState, type FormEvent } from "react";
 import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
+import { explainShareFailure, shareFailureSentence, type ShareApiError } from "./failure";
 
 interface QuestionFormProps {
   token: string;
 }
+
+const ATTEMPT = {
+  couldNot: "send your question",
+  retry: "Try again in a moment. If it keeps happening, call your contractor.",
+} as const;
 
 /**
  * Client "Ask a question" form (T046/T047): POSTs to
@@ -42,14 +48,20 @@ export function QuestionForm({ token }: QuestionFormProps) {
         body: JSON.stringify({ message: message.trim() }),
       });
       if (!response.ok) {
-        const body: { error?: string } = await response.json().catch(() => ({}));
-        throw new Error(body.error ?? "Could not send your question — try again.");
+        // The domain sentence never reaches the homeowner (review P-14): the
+        // most ordinary failure here is the review window lapsing while a
+        // question is being typed, which used to print
+        // "(current state: expired)" at someone who did nothing wrong.
+        const body: ShareApiError = await response.json().catch(() => ({}));
+        setStatus("idle");
+        setError(shareFailureSentence(explainShareFailure(body, ATTEMPT)));
+        return;
       }
       setStatus("sent");
       setMessage("");
-    } catch (err) {
+    } catch {
       setStatus("idle");
-      setError(err instanceof Error ? err.message : "Could not send your question — try again.");
+      setError(shareFailureSentence(explainShareFailure({}, ATTEMPT)));
     }
   }
 

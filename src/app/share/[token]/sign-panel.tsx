@@ -4,6 +4,14 @@ import { useId, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
 import { Stamp } from "@/app/_ui/ticket";
+import {
+  explainShareFailure,
+  ShareFailureBody,
+  shareFailureSentence,
+  type ShareApiError,
+  type ShareAttempt,
+  type ShareFailure,
+} from "./failure";
 
 interface SignPanelProps {
   token: string;
@@ -11,9 +19,8 @@ interface SignPanelProps {
 
 type Step = "start" | "otp" | "native-capture" | "embedded" | "done";
 
-interface JsonResponse {
+interface JsonResponse extends ShareApiError {
   ok?: boolean;
-  error?: string;
   mode?: string;
   deliveryUnavailable?: boolean;
   provider?: "embedded" | "native";
@@ -21,6 +28,27 @@ interface JsonResponse {
   awaitingCapture?: boolean;
   signed?: boolean;
 }
+
+/** A refused share request, carrying the envelope so the caller decides how to word it. */
+class ShareRequestError extends Error {
+  constructor(readonly payload: ShareApiError) {
+    super(payload.error ?? "share request failed");
+    this.name = "ShareRequestError";
+  }
+}
+
+const START_ATTEMPT: ShareAttempt = {
+  couldNot: "start signing",
+  retry: "Try again in a moment. If it keeps happening, contact your contractor.",
+};
+const VERIFY_ATTEMPT: ShareAttempt = {
+  couldNot: "check that code",
+  retry: "Re-type the code and try again.",
+};
+const SIGN_ATTEMPT: ShareAttempt = {
+  couldNot: "complete signing",
+  retry: "Try again in a moment. Nothing was signed.",
+};
 
 /**
  * OTP + sign flow (T048/T049): "Sign this proposal" -> request/verify OTP
@@ -48,7 +76,7 @@ export function SignPanel({ token }: SignPanelProps) {
   const router = useRouter();
   const [step, setStep] = useState<Step>("start");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<ShareFailure | null>(null);
   const [code, setCode] = useState("");
   const [verified, setVerified] = useState(false);
   const [deliveryNote, setDeliveryNote] = useState<string | null>(null);
@@ -61,10 +89,14 @@ export function SignPanel({ token }: SignPanelProps) {
   const codeErrorId = useId();
   const nameErrorId = useId();
 
-  const codeError = step === "otp" && !verified ? error : null;
-  const signError = step === "native-capture" ? error : null;
-  useFocusOnError(codeRef, codeError);
-  useFocusOnError(nameRef, signError);
+  // The failures that belong to a field are worded beside it; the rest go to
+  // the panel alert at the foot. Either way the domain sentence itself never
+  // reaches the homeowner (review P-14) — `sign.ts` and `otp.ts` both emit
+  // "(current state: <state>)" on their terminal refusals.
+  const codeError = step === "otp" && !verified ? failure : null;
+  const signError = step === "native-capture" ? failure : null;
+  useFocusOnError(codeRef, codeError && shareFailureSentence(codeError));
+  useFocusOnError(nameRef, signError && shareFailureSentence(signError));
 
   async function postJson(path: string, body?: unknown): Promise<JsonResponse> {
     const response = await fetch(`/api/share/${encodeURIComponent(token)}${path}`, {
@@ -74,14 +106,18 @@ export function SignPanel({ token }: SignPanelProps) {
     });
     const data = (await response.json().catch(() => ({}))) as JsonResponse;
     if (!response.ok) {
-      throw new Error(data.error ?? "Something went wrong — try again.");
+      throw new ShareRequestError(data);
     }
     return data;
   }
 
+  function recordFailure(err: unknown, attempt: ShareAttempt): void {
+    setFailure(explainShareFailure(err instanceof ShareRequestError ? err.payload : {}, attempt));
+  }
+
   async function handleStartSigning(): Promise<void> {
     setBusy(true);
-    setError(null);
+    setFailure(null);
     try {
       const result = await postJson("/otp/request");
       // The code is stored as a SHA-256 hash and nothing else
@@ -95,7 +131,7 @@ export function SignPanel({ token }: SignPanelProps) {
       );
       setStep("otp");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not start signing — try again.");
+      recordFailure(err, START_ATTEMPT);
     } finally {
       setBusy(false);
     }
@@ -104,7 +140,7 @@ export function SignPanel({ token }: SignPanelProps) {
   async function handleVerify(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setBusy(true);
-    setError(null);
+    setFailure(null);
     try {
       await postJson("/otp/verify", { code });
       setVerified(true);
@@ -116,7 +152,7 @@ export function SignPanel({ token }: SignPanelProps) {
         setStep("native-capture");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Incorrect code — try again.");
+      recordFailure(err, VERIFY_ATTEMPT);
     } finally {
       setBusy(false);
     }
@@ -125,7 +161,7 @@ export function SignPanel({ token }: SignPanelProps) {
   async function handleSign(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     setBusy(true);
-    setError(null);
+    setFailure(null);
     try {
       const result = await postJson("/sign", { signerName, consent });
       if (result.signed) {
@@ -133,7 +169,7 @@ export function SignPanel({ token }: SignPanelProps) {
         router.refresh();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not complete signing — try again.");
+      recordFailure(err, SIGN_ATTEMPT);
     } finally {
       setBusy(false);
     }
@@ -187,7 +223,7 @@ export function SignPanel({ token }: SignPanelProps) {
                 className="t-field t-tap max-w-[12rem] text-lg tracking-[0.3em]"
               />
             </label>
-            {codeError && <FieldError id={codeErrorId}>{codeError}</FieldError>}
+            {codeError && <FieldError id={codeErrorId}>{shareFailureSentence(codeError)}</FieldError>}
             <button type="submit" disabled={busy || !code} className="t-btn-stamp t-tap w-full">
               {busy ? "Verifying…" : "Verify"}
             </button>
@@ -216,7 +252,7 @@ export function SignPanel({ token }: SignPanelProps) {
                 />
               </span>
             </label>
-            {signError && <FieldError id={nameErrorId}>{signError}</FieldError>}
+            {signError && <FieldError id={nameErrorId}>{shareFailureSentence(signError)}</FieldError>}
 
             {/* `p-3` mirrors the lead form's consent row. Without it the label
                 is the height of its own two wrapped lines — 40px at 360px and
@@ -245,10 +281,10 @@ export function SignPanel({ token }: SignPanelProps) {
 
         {/* Failures that belong to no single field (starting the flow, the
             embedded provider) still get an alert with the problem named. */}
-        {error && !codeError && !signError && (
-          <p role="alert" className="border border-stamp bg-stamp-wash px-3 py-2 text-sm text-ink">
-            {error}
-          </p>
+        {failure && !codeError && !signError && (
+          <div role="alert" className="border border-stamp bg-stamp-wash">
+            <ShareFailureBody failure={failure} />
+          </div>
         )}
       </div>
     </section>

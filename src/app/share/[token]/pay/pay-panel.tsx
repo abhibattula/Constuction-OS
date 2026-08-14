@@ -5,6 +5,12 @@ import { useRouter } from "next/navigation";
 import { loadStripe, type Stripe, type StripeElements } from "@stripe/stripe-js";
 import { money } from "@/app/_ui/format";
 import { Announce, FieldError, Outcome } from "@/app/_ui/live";
+import { explainShareFailure, shareFailureSentence, type ShareApiError } from "../failure";
+
+const START_ATTEMPT = {
+  couldNot: "start the payment",
+  retry: "Reload the page and try again. Nothing has been charged.",
+} as const;
 
 interface PayPanelProps {
   token: string;
@@ -49,9 +55,14 @@ export function PayPanel({ token, publishableKey, amountCents }: PayPanelProps) 
     async function init(): Promise<void> {
       try {
         const response = await fetch(`/api/share/${encodeURIComponent(token)}/pay`, { method: "POST" });
-        const body: { clientSecret?: string; accountId?: string; error?: string } = await response.json().catch(() => ({}));
+        const body: ShareApiError & { clientSecret?: string; accountId?: string } = await response
+          .json()
+          .catch(() => ({}));
         if (!response.ok || !body.clientSecret || !body.accountId) {
-          throw new Error(body.error ?? "Could not start the payment — try again.");
+          // `PayDomainError` carries codes this page can say something useful
+          // about — already_paid, concurrent_attempt, connect_not_ready — and
+          // its terminal messages end in "(current state: X)" (review P-14).
+          throw new Error(shareFailureSentence(explainShareFailure(body, START_ATTEMPT)));
         }
 
         const stripe = await loadStripe(publishableKey, { stripeAccount: body.accountId });

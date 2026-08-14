@@ -3,10 +3,16 @@
 import { useState } from "react";
 import { Announce, Outcome } from "@/app/_ui/live";
 import { Stamp } from "@/app/_ui/ticket";
+import { explainShareFailure, ShareFailureBody, type ShareApiError, type ShareFailure } from "./failure";
 
 interface ExpiredViewProps {
   token: string;
 }
+
+const ATTEMPT = {
+  couldNot: "request a fresh link",
+  retry: "Try again in a moment, or contact your contractor directly.",
+} as const;
 
 /**
  * Expired share-link view (T090): the terminal `expired` state, now with a
@@ -23,21 +29,27 @@ interface ExpiredViewProps {
  */
 export function ExpiredView({ token }: ExpiredViewProps) {
   const [status, setStatus] = useState<"idle" | "submitting" | "sent">("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<ShareFailure | null>(null);
 
   async function handleClick(): Promise<void> {
     setStatus("submitting");
-    setError(null);
+    setFailure(null);
     try {
       const response = await fetch(`/api/share/${encodeURIComponent(token)}/request-refresh`, { method: "POST" });
       if (!response.ok) {
-        const body: { error?: string } = await response.json().catch(() => ({}));
-        throw new Error(body.error ?? "Could not request a fresh link — try again.");
+        // Explained rather than echoed (review P-14) — this button's own
+        // refusals are rate limits and dead tokens, and a homeowner who has
+        // already hit an expired link should not then be handed a domain
+        // sentence with a state name in brackets.
+        const body: ShareApiError = await response.json().catch(() => ({}));
+        setStatus("idle");
+        setFailure(explainShareFailure(body, ATTEMPT));
+        return;
       }
       setStatus("sent");
-    } catch (err) {
+    } catch {
       setStatus("idle");
-      setError(err instanceof Error ? err.message : "Could not request a fresh link — try again.");
+      setFailure(explainShareFailure({}, ATTEMPT));
     }
   }
 
@@ -69,10 +81,10 @@ export function ExpiredView({ token }: ExpiredViewProps) {
           </button>
         )}
 
-        {error && (
-          <p role="alert" className="border border-stamp bg-stamp-wash px-3 py-2 text-sm text-ink">
-            {error}
-          </p>
+        {failure && (
+          <div role="alert" className="border border-stamp bg-stamp-wash">
+            <ShareFailureBody failure={failure} />
+          </div>
         )}
       </div>
     </main>
