@@ -490,11 +490,41 @@ function exportEntities(): ExportEntitySpec[] {
  * company has: property photos, measurement report documents, signed
  * contract documents, the company logo — NEVER the binary bytes; binding
  * decision 5: "media export via keys + presigned batch is a follow-up").
- * Excludes only `otp_challenge` (ephemeral verification codes) and
- * `webhook_events` (raw third-party payloads) — infra/security artifacts,
- * not company data, and not named in binding decision 5's list — and
- * platform secrets (never touched here at all: this function never reads
- * `process.env`). Everything else in the entity list is exported in FULL,
+ *
+ * WHAT THE BUNDLE OMITS — the full list, because FR-018 promises
+ * "complete" and an understated exclusion list is how that promise quietly
+ * stops being true. Whole tables:
+ *
+ *   - `otp_challenge` — ephemeral verification codes (security artifact).
+ *   - `webhook_events` — raw third-party payloads (infra artifact).
+ *   - `ai_acceptance_rollup` — the SC-002 gate's derived acceptance
+ *     snapshots. Recomputable from `ai_event`, which IS exported.
+ *   - `job_actuals` — schema-only in this slice (no writers), so it is
+ *     empty for every tenant; it still needs a folder once the Money slice
+ *     starts writing it, or the estimate-versus-actual history leaves with
+ *     nothing to show. See docs/known-limitations.md.
+ *   - `contested_twilio_number_claim` — created by migration 0031 in raw
+ *     SQL, not in the Drizzle schema, and keyed `claimant_company_id`
+ *     rather than `company_id`. An operational dispute record, but it is
+ *     the tenant's own sender-number claim.
+ *   - `property_photo` metadata — the ONLY entity in the list below marked
+ *     `mediaOnly`: its rows feed `media/manifest.json` and get no
+ *     `property_photos/` folder, so caption/order/upload metadata never
+ *     ships (docs/known-limitations.md 5.3).
+ *
+ * Column-level, on tables that ARE exported:
+ *
+ *   - `app_user.clerk_id` — a third-party account linkage, dropped by the
+ *     `users` projection below (note `company.clerk_org_id` is NOT dropped
+ *     — an inconsistency, recorded rather than silently fixed here).
+ *   - Every storage-key column (`company.logo_url`,
+ *     `measurement_report.report_document_url`, `contract.document_url`)
+ *     is replaced with the manifest's opaque `ref` digest, never the
+ *     bucket path — see `redactStorageKeyColumn`.
+ *   - Media BYTES are never included, only manifest references.
+ *
+ * Platform secrets are never touched at all: this function never reads
+ * `process.env`. Everything else in the entity list is exported in FULL,
  * including soft-deleted/superseded rows — "complete" (FR-018) means the
  * whole history, not just the current live view.
  *

@@ -99,9 +99,19 @@ application's consent/opt-in documentation; keep them in sync if either changes.
   application code.
 - The application must still: (a) reflect the opt-out status against the lead/conversation
   record so office/sales users see it in the UI (don't silently keep trying other channels as a
-  workaround), (b) handle the carrier-mandated auto-reply for HELP, and (c) never re-subscribe a
-  number without fresh explicit consent (e.g. a new inbound message that isn't a START/UNSTOP
+  workaround), (b) have a carrier-mandated auto-reply for HELP in place, and (c) never re-subscribe
+  a number without fresh explicit consent (e.g. a new inbound message that isn't a START/UNSTOP
   keyword does not itself constitute re-consent).
+- **Status of (b) as built:** there is **no HELP handling anywhere in `src/`** — the keyword list in
+  `src/integrations/twilio.ts` covers STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT only. HELP is
+  answered by Twilio's own Advanced Opt-Out defaults on the Messaging Service, which satisfies the
+  carrier requirement but means **the reply text is configured in the Twilio console, not in this
+  repository**. Set it there during registration, and do not assume application code will do it.
+- **Status of (a) as built, with one gap:** an inbound STOP from a number with **no customer row in
+  that company** is recorded nowhere in the app (`src/jobs/sms.ts` returns `skipped-not-actionable`),
+  and inbound routing fails closed when zero or more than one company claims the `To` number. The
+  carrier suppression still applies in both cases; the in-app registry simply has nothing to attach
+  the opt-out to.
 - This becomes a concrete implementation task once the messaging module lands (see
   `src/db/schema/{customer,property,lead,messaging,company}.ts`, T015, and the Twilio webhook
   skeleton, T018) — this document is the compliance requirement it must satisfy, not the
