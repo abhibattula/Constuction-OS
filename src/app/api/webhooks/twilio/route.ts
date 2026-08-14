@@ -4,9 +4,11 @@
  * route (src/middleware.ts's PUBLIC_ROUTES) — Twilio authenticates via the
  * `X-Twilio-Signature` header, not a Clerk session.
  *
- * Twilio posts `application/x-www-form-urlencoded`; inbound SMS threading
- * and STOP/opt-out handling land with the messaging module (a later task)
- * — this skeleton's job is durable, replay-safe intake only.
+ * Twilio posts `application/x-www-form-urlencoded`; inbound SMS threading,
+ * STOP/opt-out handling and delivery-status advancement live in
+ * src/jobs/sms.ts — this route's job is durable, replay-safe intake only.
+ * "Replay-safe" is per EVENT (./event-id.ts), which is what makes a message's
+ * `queued -> sent -> delivered|failed` lifecycle reach the app at all.
  */
 import { NextResponse } from "next/server";
 import { inngest } from "@/jobs/client";
@@ -15,6 +17,7 @@ import { env } from "@/lib/env";
 import { captureError } from "@/lib/observability";
 import { verifyTwilioSignature } from "@/integrations/webhook-verify";
 import { ingestWebhookEvent, markWebhookEventEnqueued } from "@/modules/webhooks";
+import { deriveTwilioWebhookEventId } from "./event-id";
 
 export async function POST(request: Request): Promise<Response> {
   if (!env.TWILIO_AUTH_TOKEN) {
@@ -31,7 +34,11 @@ export async function POST(request: Request): Promise<Response> {
 
   const params = new URLSearchParams(rawBody);
   const payload = Object.fromEntries(params.entries());
-  const eventId = params.get("MessageSid") ?? params.get("SmsSid") ?? params.get("CallSid") ?? null;
+  // Per EVENT, not per message — see ./event-id.ts. Keying on `MessageSid`
+  // alone discarded every status callback after the first, so an outbound
+  // text's delivery status could never advance past whatever the first
+  // callback said.
+  const eventId = deriveTwilioWebhookEventId(params);
 
   if (!signatureValid) {
     // NEVER dedupe on the extracted id here — a misconfigured/rotated

@@ -90,6 +90,19 @@ describe("POST /api/webhooks/twilio", () => {
     expect(markWebhookEventEnqueued).toHaveBeenCalledWith("wh_2");
   });
 
+  it("hands ingest a key per EVENT, so a second status callback for the same message is not a replay", async () => {
+    mockEnv.TWILIO_AUTH_TOKEN = "test-auth-token";
+    ingestWebhookEvent.mockResolvedValue({ id: "wh_status", alreadyEnqueued: false });
+
+    await POST(validRequest("MessageSid=SM_status&MessageStatus=sent"));
+    await POST(validRequest("MessageSid=SM_status&MessageStatus=delivered"));
+
+    // Keyed on MessageSid alone these were one event, and `delivered` was
+    // dropped as a duplicate — see ./event-id.ts and ./status-lifecycle.test.ts.
+    expect(ingestWebhookEvent).toHaveBeenNthCalledWith(1, expect.objectContaining({ eventId: "SM_status:sent" }));
+    expect(ingestWebhookEvent).toHaveBeenNthCalledWith(2, expect.objectContaining({ eventId: "SM_status:delivered" }));
+  });
+
   it("responds 200 WITHOUT re-enqueueing a true duplicate (already marked enqueued)", async () => {
     mockEnv.TWILIO_AUTH_TOKEN = "test-auth-token";
     ingestWebhookEvent.mockResolvedValue({ id: "wh_2", alreadyEnqueued: true });
