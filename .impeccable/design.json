@@ -9,112 +9,290 @@
         "displayName": "Ticket Stock",
         "canonical": "#fbfaf7",
         "darkMode": "#191713",
-        "tonalRamp": ["#1c1a16", "#332f28", "#4d483e", "#6b6558", "#8f8878", "#b5ae9d", "#dcd6c8", "#fbfaf7"]
+        "tonalRamp": [
+          "#1c1a16",
+          "#332f28",
+          "#4d483e",
+          "#6b6558",
+          "#8f8878",
+          "#b5ae9d",
+          "#dcd6c8",
+          "#fbfaf7"
+        ]
       },
       "ground-sunk": {
         "role": "neutral",
         "displayName": "Sunk Stock",
         "canonical": "#f2efe6",
         "darkMode": "#221f1a",
-        "tonalRamp": ["#1a1813", "#2f2c25", "#484338", "#645e4f", "#877f6c", "#aca38c", "#d2c9b3", "#f2efe6"]
+        "tonalRamp": [
+          "#1a1813",
+          "#2f2c25",
+          "#484338",
+          "#645e4f",
+          "#877f6c",
+          "#aca38c",
+          "#d2c9b3",
+          "#f2efe6"
+        ]
       },
       "ground-raised": {
         "role": "neutral",
         "displayName": "Raised Stock",
         "canonical": "#ffffff",
         "darkMode": "#201d18",
-        "tonalRamp": ["#1a1a1a", "#333333", "#4d4d4d", "#6b6b6b", "#909090", "#b8b8b8", "#dedede", "#ffffff"]
+        "tonalRamp": [
+          "#1a1a1a",
+          "#333333",
+          "#4d4d4d",
+          "#6b6b6b",
+          "#909090",
+          "#b8b8b8",
+          "#dedede",
+          "#ffffff"
+        ]
       },
       "ink": {
         "role": "neutral",
         "displayName": "Carbon Black",
         "canonical": "#23211c",
         "darkMode": "#f2efe7",
-        "tonalRamp": ["#100f0c", "#23211c", "#3a372f", "#524e43", "#6f6a5c", "#948e7c", "#c0b9a4", "#e8e3d5"]
+        "tonalRamp": [
+          "#100f0c",
+          "#23211c",
+          "#3a372f",
+          "#524e43",
+          "#6f6a5c",
+          "#948e7c",
+          "#c0b9a4",
+          "#e8e3d5"
+        ]
       },
       "ink-soft": {
         "role": "neutral",
         "displayName": "Soft Carbon",
         "canonical": "#4a4740",
         "darkMode": "#c4bfb2",
-        "tonalRamp": ["#15140f", "#2a2823", "#4a4740", "#605c53", "#7d786c", "#a29c8d", "#c9c2b1", "#eeeade"]
+        "tonalRamp": [
+          "#15140f",
+          "#2a2823",
+          "#4a4740",
+          "#605c53",
+          "#7d786c",
+          "#a29c8d",
+          "#c9c2b1",
+          "#eeeade"
+        ]
       },
       "pencil": {
         "role": "neutral",
         "displayName": "Pencil Graphite",
         "canonical": "#6e6a61",
         "darkMode": "#9a9384",
-        "tonalRamp": ["#1a1916", "#302e2a", "#48453f", "#6e6a61", "#8b877c", "#aaa599", "#cbc7bb", "#e9e6dd"]
+        "tonalRamp": [
+          "#1a1916",
+          "#302e2a",
+          "#48453f",
+          "#6e6a61",
+          "#8b877c",
+          "#aaa599",
+          "#cbc7bb",
+          "#e9e6dd"
+        ]
       },
       "rule": {
         "role": "neutral",
         "displayName": "Printed Rule",
         "canonical": "#c9c3b4",
         "darkMode": "#3a3630",
-        "tonalRamp": ["#1e1c18", "#35322c", "#4f4b42", "#6c675b", "#8d8778", "#aca595", "#c9c3b4", "#e7e3d8"]
+        "tonalRamp": [
+          "#1e1c18",
+          "#35322c",
+          "#4f4b42",
+          "#6c675b",
+          "#8d8778",
+          "#aca595",
+          "#c9c3b4",
+          "#e7e3d8"
+        ]
       },
       "edge": {
         "role": "neutral",
         "displayName": "Control Edge",
         "canonical": "#8b8375",
         "darkMode": "#726b5e",
-        "tonalRamp": ["#1c1a16", "#33302a", "#4c483f", "#6a6558", "#8b8375", "#aaa294", "#cac3b6", "#e9e4da"]
+        "tonalRamp": [
+          "#1c1a16",
+          "#33302a",
+          "#4c483f",
+          "#6a6558",
+          "#8b8375",
+          "#aaa294",
+          "#cac3b6",
+          "#e9e4da"
+        ]
       },
       "stamp": {
         "role": "primary",
         "displayName": "Stamp Red",
         "canonical": "#c8372d",
         "darkMode": "#f0705f",
-        "tonalRamp": ["#2c0c09", "#4d1611", "#71211a", "#9a2c23", "#c8372d", "#dc6459", "#ec9c94", "#f9d6d2"]
+        "tonalRamp": [
+          "#2c0c09",
+          "#4d1611",
+          "#71211a",
+          "#9a2c23",
+          "#c8372d",
+          "#dc6459",
+          "#ec9c94",
+          "#f9d6d2"
+        ]
       },
       "stamp-text": {
         "role": "primary",
         "displayName": "Stamp Red (Text Cut)",
         "canonical": "#a82a21",
         "darkMode": "#f0705f",
-        "tonalRamp": ["#250a07", "#41120e", "#5f1b15", "#82241d", "#a82a21", "#c85a51", "#e19b95", "#f5d5d2"]
+        "tonalRamp": [
+          "#250a07",
+          "#41120e",
+          "#5f1b15",
+          "#82241d",
+          "#a82a21",
+          "#c85a51",
+          "#e19b95",
+          "#f5d5d2"
+        ]
+      },
+      "band-ink": {
+        "role": "neutral",
+        "displayName": "Band Ink",
+        "canonical": "#23211c",
+        "darkMode": "#23211c",
+        "note": "Constant across both modes BY DESIGN. The canary and pink copy bands are paper, not theme surfaces, so their ink cannot theme-swap either. 11.23:1 on canary, 10.12:1 on pink.",
+        "tonalRamp": [
+          "#100f0c",
+          "#23211c",
+          "#3a372f",
+          "#524e43",
+          "#6f6a5c",
+          "#948e7c",
+          "#c0b9a4",
+          "#e8e3d5"
+        ]
+      },
+      "band-stamp": {
+        "role": "primary",
+        "displayName": "Band Stamp Red",
+        "canonical": "#9c261e",
+        "darkMode": "#9c261e",
+        "note": "Stamp Red darkened until it survives a copy band: 5.41:1 on canary, 4.88:1 on pink. stamp-text measures only 4.38:1 on pink, which is why this value exists. Constant across both modes for the same reason as band-ink.",
+        "tonalRamp": [
+          "#250a07",
+          "#41120e",
+          "#5f1b15",
+          "#82241d",
+          "#a82a21",
+          "#c85a51",
+          "#e19b95",
+          "#f5d5d2"
+        ]
       },
       "stamp-ink": {
         "role": "primary",
         "displayName": "Stamp Ink",
         "canonical": "#fbfaf7",
         "darkMode": "#191713",
-        "tonalRamp": ["#1c1a16", "#332f28", "#4d483e", "#6b6558", "#8f8878", "#b5ae9d", "#dcd6c8", "#fbfaf7"]
+        "tonalRamp": [
+          "#1c1a16",
+          "#332f28",
+          "#4d483e",
+          "#6b6558",
+          "#8f8878",
+          "#b5ae9d",
+          "#dcd6c8",
+          "#fbfaf7"
+        ]
       },
       "stamp-wash": {
         "role": "primary",
         "displayName": "Stamp Wash",
         "canonical": "#fbe9e7",
         "darkMode": "#331916",
-        "tonalRamp": ["#2b100d", "#481a16", "#672621", "#8c3730", "#b25a52", "#d18b85", "#e9bcb7", "#fbe9e7"]
+        "tonalRamp": [
+          "#2b100d",
+          "#481a16",
+          "#672621",
+          "#8c3730",
+          "#b25a52",
+          "#d18b85",
+          "#e9bcb7",
+          "#fbe9e7"
+        ]
       },
       "canary": {
         "role": "secondary",
         "displayName": "Canary Copy",
         "canonical": "#f2d678",
         "darkMode": "#f2d678",
-        "tonalRamp": ["#2b2308", "#4a3d12", "#6c591c", "#907728", "#b59736", "#d4b64d", "#f2d678", "#faeeba"]
+        "tonalRamp": [
+          "#2b2308",
+          "#4a3d12",
+          "#6c591c",
+          "#907728",
+          "#b59736",
+          "#d4b64d",
+          "#f2d678",
+          "#faeeba"
+        ]
       },
       "canary-wash": {
         "role": "secondary",
         "displayName": "Canary Wash",
         "canonical": "#fdf4d8",
         "darkMode": "#2e2716",
-        "tonalRamp": ["#2e2716", "#4b3f22", "#6b5b30", "#8e7b42", "#b29d5c", "#d0bf87", "#e8dcb2", "#fdf4d8"]
+        "tonalRamp": [
+          "#2e2716",
+          "#4b3f22",
+          "#6b5b30",
+          "#8e7b42",
+          "#b29d5c",
+          "#d0bf87",
+          "#e8dcb2",
+          "#fdf4d8"
+        ]
       },
       "pink": {
         "role": "tertiary",
         "displayName": "Pink Copy",
         "canonical": "#efc3bd",
         "darkMode": "#efc3bd",
-        "tonalRamp": ["#2c1512", "#4a231e", "#6b342d", "#8e483f", "#b06258", "#cd8b82", "#efc3bd", "#f9e4e1"]
+        "tonalRamp": [
+          "#2c1512",
+          "#4a231e",
+          "#6b342d",
+          "#8e483f",
+          "#b06258",
+          "#cd8b82",
+          "#efc3bd",
+          "#f9e4e1"
+        ]
       },
       "pink-wash": {
         "role": "tertiary",
         "displayName": "Pink Wash",
         "canonical": "#fbeae7",
         "darkMode": "#2f211f",
-        "tonalRamp": ["#2f211f", "#4a2f2c", "#68433e", "#8a5b55", "#ac7d76", "#c9a6a0", "#e4c9c4", "#fbeae7"]
+        "tonalRamp": [
+          "#2f211f",
+          "#4a2f2c",
+          "#68433e",
+          "#8a5b55",
+          "#ac7d76",
+          "#c9a6a0",
+          "#e4c9c4",
+          "#fbeae7"
+        ]
       }
     },
     "typographyMeta": {
@@ -158,13 +336,30 @@
       }
     ],
     "breakpoints": [
-      { "name": "sm", "value": "640px" },
-      { "name": "md", "value": "768px" },
-      { "name": "lg", "value": "1024px" }
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      }
     ],
     "density": [
-      { "name": "guided", "value": "--rule-pitch: 2.75rem", "purpose": "Default. Guided surfaces, homeowner surfaces, forms: tall lines and generous blanks." },
-      { "name": "ledger", "value": "[data-density=\"ledger\"] { --rule-pitch: 2rem }", "purpose": "Where pros live — the estimate ledger, price book, pipeline, proposal lines. Also tightens .t-field to 1.85rem / 0.8125rem. Same grammar, no mode switch." }
+      {
+        "name": "guided",
+        "value": "--rule-pitch: 2.75rem",
+        "purpose": "Default. Guided surfaces, homeowner surfaces, forms: tall lines and generous blanks."
+      },
+      {
+        "name": "ledger",
+        "value": "[data-density=\"ledger\"] { --rule-pitch: 2rem }",
+        "purpose": "Where pros live \u00e2\u20ac\u201d the estimate ledger, price book, pipeline, proposal lines. Also tightens .t-field to 1.85rem / 0.8125rem. Same grammar, no mode switch."
+      }
     ]
   },
   "components": [
@@ -204,7 +399,7 @@
       "name": "Margin Chip",
       "kind": "chip",
       "refersTo": "chip",
-      "description": "A written-in state tag in the ticket's margin. Used for anything still in flight — never for committed state, which gets a stamp.",
+      "description": "A written-in state tag in the ticket's margin. Used for anything still in flight \u00e2\u20ac\u201d never for committed state, which gets a stamp.",
       "html": "<span class=\"ds-chip\">In review</span> <span class=\"ds-chip ds-chip-pencil\">Not sent</span> <span class=\"ds-chip ds-chip-canary\">Customer copy</span>",
       "css": ".ds-chip { display: inline-flex; align-items: center; gap: 0.3rem; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.1em; line-height: 1; padding: 0.25rem 0.4rem 0.18rem; border: 1px solid currentColor; border-radius: 0; white-space: nowrap; color: var(--ink, #23211c); } .ds-chip-pencil { color: var(--pencil, #6e6a61); border-style: dashed; } .ds-chip-red { color: var(--stamp-text, #a82a21); } .ds-chip-canary { background: var(--canary, #f2d678); color: #23211c; border-color: var(--edge, #8b8375); } .ds-chip-pink { background: var(--pink, #efc3bd); color: #23211c; border-color: var(--edge, #8b8375); }"
     },
@@ -220,8 +415,8 @@
       "name": "Ticket Block",
       "kind": "card",
       "refersTo": "ticket-block",
-      "description": "The system's card: a square-cut sheet whose label-strip fill declares its copy identity — sunk stock (working), canary (the customer sees this), pink (the record), red (blocking the money path).",
-      "html": "<section class=\"ds-ticket ds-ticket-canary\"><div class=\"ds-ticket-head\"><h2 class=\"ds-ticket-title\">Your proposal</h2><span class=\"ds-ticket-note\">NO. 2026-0810</span></div><div class=\"ds-ticket-body\">Option A — Architectural shingle, 30 yr.</div></section>",
+      "description": "The system's card: a square-cut sheet whose label-strip fill declares its copy identity \u00e2\u20ac\u201d sunk stock (working), canary (the customer sees this), pink (the record), red (blocking the money path).",
+      "html": "<section class=\"ds-ticket ds-ticket-canary\"><div class=\"ds-ticket-head\"><h2 class=\"ds-ticket-title\">Your proposal</h2><span class=\"ds-ticket-note\">NO. 2026-0810</span></div><div class=\"ds-ticket-body\">Option A \u00e2\u20ac\u201d Architectural shingle, 30 yr.</div></section>",
       "css": ".ds-ticket { border: 1px solid var(--edge, #8b8375); border-radius: 0; background: var(--ground-raised, #ffffff); } .ds-ticket-canary { background: var(--canary-wash, #fdf4d8); } .ds-ticket-pink { background: var(--pink-wash, #fbeae7); } .ds-ticket-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.5rem 1rem; background: var(--ground-sunk, #f2efe6); border-bottom: 1px solid var(--rule, #c9c3b4); } .ds-ticket-canary .ds-ticket-head { background: var(--canary, #f2d678); color: #23211c; border-bottom-color: var(--edge, #8b8375); } .ds-ticket-pink .ds-ticket-head { background: var(--pink, #efc3bd); color: #23211c; border-bottom-color: var(--edge, #8b8375); } .ds-ticket-title { margin: 0; font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif; font-weight: 600; font-size: 0.875rem; text-transform: uppercase; letter-spacing: 0.11em; line-height: 1.2; } .ds-ticket-note { font-family: var(--font-data), ui-monospace, monospace; font-variant-numeric: tabular-nums lining-nums; font-size: 0.75rem; } .ds-ticket-body { padding: 1rem; font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif; font-size: 0.875rem; color: var(--ink, #23211c); }"
     },
     {
@@ -259,7 +454,7 @@
   ],
   "narrative": {
     "northStar": "The Counter Ticket",
-    "overview": "Every money document in this product is one carbon-copy triplicate. The same ruled artifact appears in white, canary and pink copy logic; AI drafts it in pencil and only a human makes it ink. Confidence, source, review state and audience are carried by paper grammar the roofing trade already believes, not by a legend a user has to learn. The world explicitly refuses the category's blue-grey CRM: no KPI tiles, no rounded status pills, no dashboard chrome. The unit of the whole product is the ruled line — a record at the left, its state in the margin, its action or its amount hard against the right.\n\nThe translation is honest flat print, not costume. Sheets are square-cut (0px radius everywhere), rules are true hairlines, stamps are boxed condensed caps struck a couple of degrees off-square, and the tear line between copies is a real perforation of dotted holes. What the build refuses is as load-bearing as what it draws: there is no faked paper grain, no CSS emboss, no imitation ink bleed, no drop shadow anywhere. Depth is carried by three ground tones and one hairline, exactly as a printed form carries it. The standing discipline this world was chosen under is that the moment it starts simulating the texture of paper rather than the logic of paper, it becomes a skin instead of a system.\n\nLight is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: src/app/_ui/contrast.test.ts parses the shipped globals.css and asserts 55 pairings, so changing a hex is what makes the suite go red.",
+    "overview": "Every money document in this product is one carbon-copy triplicate. The same ruled artifact appears in white, canary and pink copy logic; AI drafts it in pencil and only a human makes it ink. Confidence, source, review state and audience are carried by paper grammar the roofing trade already believes, not by a legend a user has to learn. The world explicitly refuses the category's blue-grey CRM: no KPI tiles, no rounded status pills, no dashboard chrome. The unit of the whole product is the ruled line \u00e2\u20ac\u201d a record at the left, its state in the margin, its action or its amount hard against the right.\n\nThe translation is honest flat print, not costume. Sheets are square-cut (0px radius everywhere), rules are true hairlines, stamps are boxed condensed caps struck a couple of degrees off-square, and the tear line between copies is a real perforation of dotted holes. What the build refuses is as load-bearing as what it draws: there is no faked paper grain, no CSS emboss, no imitation ink bleed, no drop shadow anywhere. Depth is carried by three ground tones and one hairline, exactly as a printed form carries it. The standing discipline this world was chosen under is that the moment it starts simulating the texture of paper rather than the logic of paper, it becomes a skin instead of a system.\n\nLight is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light \u00e2\u20ac\u201d the carbon sheet rather than the top copy \u00e2\u20ac\u201d and it is held to the same AA floor. Both modes are machine-verified: src/app/_ui/contrast.test.ts parses the shipped globals.css and asserts 55 pairings, so changing a hex is what makes the suite go red.",
     "keyCharacteristics": [
       "Six functional colors, each with a job; none decorative.",
       "Square-cut everything: 0px radius, hairline borders, zero shadows.",
@@ -286,7 +481,7 @@
       },
       {
         "name": "The Typed-Into-The-Blank Rule",
-        "body": "If a value came off the system — an amount, a count, a date, an id, a ticket number — it is set in Courier. If it is a sentence a person reads, it is Libre Franklin. If it is printed onto the form rather than into it, it is Big Shoulders in caps. A number in the body face means someone reached for the wrong voice.",
+        "body": "If a value came off the system \u00e2\u20ac\u201d an amount, a count, a date, an id, a ticket number \u00e2\u20ac\u201d it is set in Courier. If it is a sentence a person reads, it is Libre Franklin. If it is printed onto the form rather than into it, it is Big Shoulders in caps. A number in the body face means someone reached for the wrong voice.",
         "section": "typography"
       },
       {
@@ -296,7 +491,7 @@
       },
       {
         "name": "The Density Is Rule Pitch Rule",
-        "body": "There is one grammar at two line-heights, never two modes. [data-density=\"ledger\"] retunes --rule-pitch from 2.75rem to 2rem and tightens .t-field with it (1.85rem min-height, 0.8125rem type) so an estimator scanning forty lines gets forty lines. It is applied to the list and table regions where pros live — the estimate ledger, price book, pipeline, proposal lines — and never to guided or homeowner-facing surfaces. Nothing else changes: same colors, same components, same borders.",
+        "body": "There is one grammar at two line-heights, never two modes. [data-density=\"ledger\"] retunes --rule-pitch from 2.75rem to 2rem and tightens .t-field with it (1.85rem min-height, 0.8125rem type) so an estimator scanning forty lines gets forty lines. It is applied to the list and table regions where pros live \u00e2\u20ac\u201d the estimate ledger, price book, pipeline, proposal lines \u00e2\u20ac\u201d and never to guided or homeowner-facing surfaces. Nothing else changes: same colors, same components, same borders.",
         "section": "layout"
       },
       {
@@ -306,12 +501,12 @@
       },
       {
         "name": "The Flat Print Rule",
-        "body": "No drop shadows, no glows, no gradients used as lighting, no faked paper grain, no CSS emboss, no imitation ink bleed. The only gradients in the system are structural: the repeating hairline of a ruled blank, the dotted holes of a perforation, the serrated foot of the counter tape, and the moving highlight of the printing indicator. If a surface feels flat, the answer is a rule, a ground step, or a stamp — never texture.",
+        "body": "No drop shadows, no glows, no gradients used as lighting, no faked paper grain, no CSS emboss, no imitation ink bleed. The only gradients in the system are structural: the repeating hairline of a ruled blank, the dotted holes of a perforation, the serrated foot of the counter tape, and the moving highlight of the printing indicator. If a surface feels flat, the answer is a rule, a ground step, or a stamp \u00e2\u20ac\u201d never texture.",
         "section": "elevation"
       },
       {
         "name": "The Perforation Means Audience Rule",
-        "body": "A tear line is drawn only where a region genuinely belongs to a different audience than the one above it — the homeowner's option blocks below the contractor's letterhead, for instance. It is never a decorative divider between two sections of the same sheet. In this build it appears on exactly one surface, and that restraint is the rule.",
+        "body": "A tear line is drawn only where a region genuinely belongs to a different audience than the one above it \u00e2\u20ac\u201d the homeowner's option blocks below the contractor's letterhead, for instance. It is never a decorative divider between two sections of the same sheet. In this build it appears on exactly one surface, and that restraint is the rule.",
         "section": "shapes"
       }
     ],
@@ -320,7 +515,7 @@
       "Do render pencil as graphite plus a dotted or dashed stroke plus the state written in words. Never color alone.",
       "Do reserve stamps for committed state (APPROVED, SENT, SIGNED, PAID, VOID, EXPIRED, REVIEWED); use a written chip for anything still in flight.",
       "Do draw a perforation only where the region below genuinely belongs to a different audience than the region above.",
-      "Do change density by changing --rule-pitch (2.75rem guided, 2rem ledger) and nothing else — one grammar at two line-heights.",
+      "Do change density by changing --rule-pitch (2.75rem guided, 2rem ledger) and nothing else \u00e2\u20ac\u201d one grammar at two line-heights.",
       "Do set every system-derived value in Courier with tabular figures, and every printed-on label in condensed display caps.",
       "Do keep exactly one stamp-red primary action per surface.",
       "Do run the contrast test after touching any hex; it parses the shipped stylesheet and asserts 55 pairings across both modes.",
@@ -342,17 +537,17 @@
     ],
     "provenance": {
       "compRound": "No comp round and no approval point occurred. The assigned direction (The Counter Ticket, candidate 3 of 7, seed key 0a74987a) is a derived grounded candidate rather than a catalog world, so it ships no QUALITY BAR board and no hero; only the three unchosen challengers had them. No image generation was available in this environment, so visualize.md's three-option comp approval could not run and there was no approval point at all. The card's written first-viewport descriptions were the comp.",
-      "screenshots": "The screenshots came from a render harness that has since been deleted and was never committed. The environment has no Postgres and no Docker, so the app cannot boot with data — every office and share route redirects or 404s. The harness rendered the real src/app/_ui primitives against the real production stylesheet and the real self-hosted fonts, served over HTTP so /_next/static resolved, with each page's composition mirrored and synthetic data authored at full fidelity. Primitives, tokens, type and CSS were genuinely verified; page-level composition in those images was a faithful mirror rather than the executed page. A real screenshot pass against a seeded database is still owed before this world is called visually verified. All demonstration content lived only in that harness; nothing synthetic ships in the repo.",
+      "screenshots": "The screenshots came from a render harness that has since been deleted and was never committed. The environment has no Postgres and no Docker, so the app cannot boot with data \u00e2\u20ac\u201d every office and share route redirects or 404s. The harness rendered the real src/app/_ui primitives against the real production stylesheet and the real self-hosted fonts, served over HTTP so /_next/static resolved, with each page's composition mirrored and synthetic data authored at full fidelity. Primitives, tokens, type and CSS were genuinely verified; page-level composition in those images was a faithful mirror rather than the executed page. A real screenshot pass against a seeded database is still owed before this world is called visually verified. All demonstration content lived only in that harness; nothing synthetic ships in the repo.",
       "replacementList": [
         "The homeowner's job photo strip is not built: the share surface has no session and no propertyId, and ProposalDocument (src/modules/proposal/render.ts) is the exact shape contract.pending_document_hash hashes (src/modules/contract/sign.ts), so adding a field would change the hash of every pending contract.",
         "No contractor license number on the share letterhead: the company schema has no license column; a marked placeholder was rejected as worse than omission on a live homeowner-facing legal document.",
         "The measurement plate deliberately draws no lines over the roof: the product stores lengths, not geometry. If facet geometry ever lands in measurement_report.facets, that is where the drawn overlay belongs.",
-        "Two SMS-consent link targets are documented placeholders (/privacy-policy and /terms on the hosted lead form) — pre-existing, tracked in docs/ops/10dlc.md, restyled but not resolved by this pass.",
+        "Two SMS-consent link targets are documented placeholders (/privacy-policy and /terms on the hosted lead form) \u00e2\u20ac\u201d pre-existing, tracked in docs/ops/10dlc.md, restyled but not resolved by this pass.",
         "/customers is in the office nav and the route does not exist (pre-existing). A defect the build carries, not a pattern to copy.",
         "next/font/local did not emit font preload links in this build; with display: swap, same-origin delivery and 103 KB total this costs one round trip after CSS parse rather than a blocked paint.",
         "Naming is still open: PRODUCT.md records \"Construction OS\" as a placeholder, and the ticket/counter vernacular this world establishes is the obvious source for that round."
       ],
-      "standingDiscipline": "This world works because it translates the logic of carbon-copy paper, not its surface. The failure mode is costume — the moment texture, grain, or nostalgia is added to make a screen feel more 'ticket-like', the system has stopped being a state language and become a theme."
+      "standingDiscipline": "This world works because it translates the logic of carbon-copy paper, not its surface. The failure mode is costume \u00e2\u20ac\u201d the moment texture, grain, or nostalgia is added to make a screen feel more 'ticket-like', the system has stopped being a state language and become a theme."
     }
   }
 }
