@@ -70,14 +70,20 @@ ticked, the lead is flagged for one of your people to phone.
 ### What can go wrong
 
 - **"Too many submissions from this address — try again later."** The form accepts 5 submissions
-  per hour from one internet connection, and 5 per hour for one phone number or email. It is there
-  so nobody can bomb a homeowner's phone with acknowledgment texts by filling your form in over and
-  over. A real homeowner will never see it. If a customer does hit it (an office where several
-  people share one connection, say), take the details over the phone and enter the lead yourself.
-- **"Something went wrong — please try again."** The submission did not save. Nothing was created.
+  per hour from one internet connection. It is there so nobody can bomb a homeowner's phone with
+  acknowledgment texts by filling your form in over and over. A real homeowner will never see it.
+  If a customer does hit it (an office where several people share one connection, say), take the
+  details over the phone and enter the lead yourself.
+- **"Too many submissions for this contact — try again later."** A second, separate limit: 5 per
+  hour for one phone number or email address, whichever internet connection they come from. Same
+  cause, same fix.
+- **"could not submit — try again."** The submission did not save. Nothing was created. (If the
+  homeowner's own internet connection dropped before the form reached us, they see **"Something
+  went wrong — please try again"** instead. Either way, nothing was created.)
 - **The Privacy Policy and Terms links on the form do not go anywhere real yet.** They point at
-  `/privacy-policy` and `/terms`, which are empty. Before you run paid advertising or apply for
-  texting approval, those two pages have to exist — the carriers check.
+  `/privacy-policy` and `/terms`, and **neither page exists** — a homeowner who clicks either gets
+  a Page Not Found, which reads worse than a blank page. Before you run paid advertising or apply
+  for texting approval, those two pages have to exist — the carriers check.
 - **You cannot change the form's questions, its wording or its look.** What is described above is
   what you get.
 
@@ -139,6 +145,15 @@ board — that is the whole alerting story right now, so build the habit of open
 
 ### What can go wrong
 
+- **A flagged lead disappears from Today the moment somebody moves it.** The **Call [name] · No text
+  sent** line is only printed while the lead is sitting in **New** or **Contacted**. Move it to
+  **Inspection** — or anywhere further along — and the line vanishes, whether or not anyone ever
+  actually phoned. The red **Needs first touch** tag stays on the card on the board, so the board is
+  the reliable place to look. Do not treat a lead leaving Today as evidence it was called.
+- **Today only prints twelve lines.** Past twelve it stops and points you at the full list, and
+  money items (a signed proposal waiting on a deposit, for instance) are printed before first-touch
+  lines. On a busy day, un-texted leads can be pushed off the bottom entirely. On any day with more
+  than a handful of items, work the board as well as Today.
 - **Every lead is flagged and none are texted.** Texting is not switched on for your account yet, or
   no sender number is saved in **Settings → Messaging → Sender → Sender number**. The messaging
   settings page shows a **SMS not wired up** notice when that is the case.
@@ -163,8 +178,16 @@ texting to consumers. Statutory damages run **$500 per message**, and up to **$1
 where the violation is knowing or willful. Per message. A careless list of two hundred numbers is a
 six-figure problem, and it is your company's problem.
 
-So the software will not let you text people you cannot prove said yes. Below is exactly how it
+So the software will not let *you* text people you cannot prove said yes. Below is exactly how it
 decides. None of this is legal advice; it is a description of what the code does.
+
+One message is outside all of it, and you should know that before you read further: when a
+homeowner presses **Sign this proposal** on a link you sent them, the identity code goes to the
+phone number on their record whatever their texting permission says — including a number that has
+replied STOP. It is a message the homeowner asked for, in the moment they asked for it, and it
+carries no marketing. But it is not gated by the rules below, so do not read those rules as "this
+software can never send to that number." See
+[Proposals and signing](proposals-and-signing.md#10-the-identity-step-before-signing).
 
 ### 1. Who gets an automatic text
 
@@ -205,17 +228,28 @@ When sending is blocked, the message thread shows **Sending is off** with one of
 | Reason shown | What it means |
 | --- | --- |
 | **SMS is not configured for this environment.** | Texting is not switched on for your account. Nothing you can fix from inside the app. |
-| **No sender number is configured — set one in Settings > Messaging.** | Your company has no texting number. An owner sets it. |
+| **No sender number is configured — set one in Settings > Messaging.** | Your company has no texting number saved. An owner types in the number that was provisioned for you. |
 | **This contact has no phone number on file.** | Nothing to text. |
 | **This contact has opted out of SMS.** | Permanent. Do not attempt to work around this. |
 | **No recorded SMS consent for this contact.** | The only recoverable one — see the **Record consent** box directly beneath it. |
-| **Within quiet hours — non-transactional messages only send outside the configured window.** | Try again after your quiet-hours window. |
-
-The last one appears as a red **Not saved** notice at the top of the lead when you press **Send**
-during quiet hours.
 
 Only the "no recorded consent" case offers you a way forward on the screen. That is on purpose:
 every other reason is a wall, not a gate.
+
+**Quiet hours are not on that list, and that matters.** The reply box does not shut during quiet
+hours, and nothing warns you before you type. You write the message, press **Send**, and only then
+get a red **Not saved** notice at the top of the lead reading **Within quiet hours —
+non-transactional messages only send outside the configured window.** The message is not saved and
+not sent. Nothing schedules it for later, so you have to come back and send it again yourself once
+the window is over.
+
+**A note on the sender number.** An owner cannot invent one. **Settings → Messaging** will only save
+a number that was provisioned for your company by whoever set your account up, and it checks before
+saving. Type in a number that was not assigned to you and you get **That number is not provisioned
+for your company — contact support to get a sender number assigned.** If texting has not been wired
+up for your account at all, saving is refused outright with **A sender number can only be saved once
+Twilio credentials are configured, so ownership can be verified.** Either way the answer is the same:
+ask whoever set your account up.
 
 ### 4. STOP — and it is permanent
 
@@ -244,8 +278,15 @@ layer you do not control and should not try to.
 Getting a number back on is not a software problem — it needs fresh, documented, unambiguous consent
 from the homeowner, and there is no flow for that in the product. Treat STOP as final.
 
-**Two honest gaps in this area:**
+**Three honest gaps in this area:**
 
+- **The STOP text itself never appears in the conversation thread.** This is the one you are most
+  likely to be caught out by. The opt-out is applied immediately and written to the permanent
+  record, but the message the homeowner sent is not saved to the thread — so the thread simply ends
+  on whatever came before, with no visible "STOP" in it. What you *will* see, on the lead, is the
+  **SMS consent** line and the reply box replaced by **Sending is off — This contact has opted out
+  of SMS.** Read that as your evidence the homeowner opted out; do not go looking in the thread for
+  the word, and do not conclude from an unchanged thread that nothing happened.
 - **If a homeowner asks you to stop by phone or email, there is no button to record it.** The
   opt-out list is only written by an inbound STOP text (or by a merge carrying an existing opt-out
   across). Until there is a switch, your options are to stop texting them by hand — and note it on
@@ -254,8 +295,11 @@ from the homeowner, and there is no flow for that in the product. Treat STOP as 
 - **A STOP from a number you have no record of is not stored in your account.** The carrier still
   blocks it; your records simply have nothing to attach it to.
 
-**HELP** is answered by the phone network automatically. Nothing in this product handles or
-customizes it.
+**HELP** is not handled by anything in this product. The reply a homeowner gets when they text HELP
+is a setting on your texting account with the phone company, configured by whoever set your account
+up during your texting registration — not something you or we control from inside the app, and not
+something that happens on its own. Confirm with them that it is switched on and says something
+sensible before you point real traffic at your number.
 
 ### 5. Quiet hours
 
@@ -393,7 +437,9 @@ marked **Office**. Under each message is its state:
 3. Press **Send**.
 
 Up to 1,600 characters. Your quiet hours apply to replies — a reply is not urgent business the way
-an acknowledgment is.
+an acknowledgment is. The box stays open during quiet hours and only refuses once you press
+**Send**, so what you typed is lost and nothing is queued; see
+[Quiet hours](#5-quiet-hours).
 
 If the box is missing and you see **Sending is off** instead, the reason is printed right there;
 see [the table above](#3-what-the-software-refuses-to-send-word-for-word).
@@ -415,6 +461,9 @@ built — replies are text only.
 - **Long threads.** The page shows the most recent 200 messages.
 - **A homeowner replies and nobody notices.** The assigned salesperson gets an email if email is
   switched on for your account. There is no in-app alert bell yet.
+- **The thread goes quiet and the reply box has shut.** If **Sending is off** now reads **This
+  contact has opted out of SMS**, the homeowner texted STOP. That text is deliberately not added to
+  the thread, so the thread looks unchanged — see [STOP](#4-stop--and-it-is-permanent).
 
 ---
 
@@ -457,7 +506,11 @@ nothing; a wrong merge is permanent.
 Two rules, both deliberately cautious:
 
 1. **Opted out wins.** If either record was opted out, the survivor is opted out, and the phone
-   numbers from both sides are written to your company's permanent opt-out list.
+   number of whichever record was opted out goes onto your company's permanent opt-out list.
+   **Only that number.** If the two records carried different phone numbers and only one of them
+   had opted out, the other number is not added — so a brand-new lead arriving on that second
+   number in future turns up with texting permission intact. If a homeowner has told you to stop,
+   and you can see they have two numbers on file, ask them to text STOP from the second one too.
 2. **The weaker consent wins.** If one record says `web_form` and the other says nothing, the
    survivor ends up with nothing. You are only now deciding these are the same person; the software
    will not let one record borrow the other's permission.
@@ -487,8 +540,11 @@ Everything below is stated where it belongs above; this is the summary.
 - No notification bell — alerts reach you by email and on **Today**.
 - No sending photos out from the message thread.
 - No editing the lead form's questions or appearance.
-- The lead form's Privacy Policy and Terms links do not point at real pages yet.
-- No **Customers** page; the menu link goes nowhere. Work through **Leads** and **Properties**.
+- The lead form's Privacy Policy and Terms links point at pages that do not exist.
+- A homeowner's STOP text is acted on but never shown in the thread.
+- Quiet-hours refusals are not queued for later — you resend by hand.
+- No **Customers** page, and no menu link for one either. Work through **Leads** and
+  **Properties**; every customer is reachable from one or the other.
 
 ---
 

@@ -292,9 +292,19 @@ Every sent proposal gets an expiry date: the day you sent it plus your **Share-l
 "Proposal expiring soon — a sent proposal expires [date] — follow up with the homeowner."
 That fires once per proposal, not daily.
 
-**When it lapses**, the proposal moves to **expired** on its own — a sweep runs once a day, so it
-can be a few hours after midnight before the state actually flips — and the
-homeowner's link changes. Instead of the proposal they see a page stamped **Expired**,
+**When it lapses**, two things happen at different moments, and the gap between them can catch you
+out.
+
+*The homeowner's link dies at the exact moment of expiry.* No sweep, no delay — the page checks the
+date as it loads.
+
+*Your own screen catches up later.* The proposal's status only flips to **expired** when a sweep
+runs, and that sweep runs once a day at about **8am Eastern**. So a proposal that lapsed at
+lunchtime yesterday still reads **sent** on your Proposals list until this morning's sweep. **Do not
+read the office status as proof the homeowner's link still works** — check the expiry date printed
+on the **Customer copy** block instead. It is the date that is authoritative, not the chip.
+
+When the link has lapsed, instead of the proposal the homeowner sees a page stamped **Expired**,
 headed "This link has expired", with: "This proposal's review window has closed. Request a
 fresh link and your contractor will send an updated one." There is one button: **Request a
 fresh link**.
@@ -349,7 +359,9 @@ cannot produce two live proposals.
 **One version can never be superseded: a signed one.** If the live proposal is **signed** or
 **deposit paid**, pressing **Create proposal** is refused with "Estimate … already has a
 signed contract (proposal …) — a new proposal version cannot be created until that contract
-is resolved."
+is resolved." (A rough edge: the message prints the contract's current state, so once the deposit
+has been paid it reads "already has a **deposit_paid** contract" — the software's own internal
+word, leaking through. Same refusal, same reason.)
 A signed proposal is a contract, and a contract does not quietly disappear because someone
 made a new draft. Change orders on signed work are not built yet — for now, resolving a
 signed contract is a conversation with the homeowner, not a button.
@@ -398,6 +410,21 @@ mode**. There are three: `stub`, `otp_sms`, `otp_email`. Every company starts on
   configured for your deploy — until that is done, choosing them produces a code nobody
   receives.
 
+**`stub` is a practice mode, not a live one.** It works on the demo and staging copies of the
+software — which is where the rehearsal in *Getting started* is meant to be run. On a real,
+live deploy it is refused: rather than quietly accepting `0000` on a signature that binds real
+money, the software stops and says so, and the homeowner's signing attempt fails with no
+explanation on their screen. Before you take a real signature, whoever set your account up has to
+either switch you to `otp_sms` / `otp_email` with the text or email service configured, or
+deliberately turn stub mode on for your deploy. Ask them which, and confirm it before you send a
+proposal to a paying customer.
+
+**One more thing about `otp_sms`.** The identity code goes to the phone number on the customer
+record whatever that customer's texting permission says — including a number that replied STOP.
+It is a message the homeowner asked for by pressing **Sign this proposal**, and it carries no
+marketing, but it is the one text in the product that the consent rules in
+[Leads and texting](leads-and-texting.md#the-consent-rules-in-plain-english) do not gate.
+
 Whichever mode was actually used is recorded against the signature. A signature taken with
 the `0000` stub is never presented as if it had passed a real identity check — the Activity
 line reads "Verification code confirmed · Mode: stub", and the mode is written into the
@@ -423,9 +450,14 @@ signature record permanently.
 - **"This company has not configured a deposit amount yet — contact your contractor."** Fill
   in **Deposit type** and **Deposit value** on Settings → Company. The homeowner can then
   sign without you re-sending anything.
-- **"Too many requests on this link — try again later."** Each proposal allows a limited
-  number of actions per hour across selecting, asking, verifying, signing and paying. It
-  clears on its own within the hour.
+- **"Too many verification attempts on this link — try again later."** The identity step has
+  its own, tighter limit: **10 attempts an hour** on one proposal link, counting every code
+  requested *and* every code typed in. A homeowner who asks for three codes and mistypes seven
+  is out for the rest of the hour. It clears on its own; nothing needs unlocking.
+- **"Too many requests on this link — try again later."** A separate, wider limit of **20 an
+  hour** on the same link, counting selecting a tier, asking a question, requesting a fresh
+  link, signing and paying — and the identity attempts above count towards it too. Also clears
+  on its own within the hour.
 
 ---
 
@@ -491,9 +523,16 @@ so you can see them going back and forth.
 
 **Immutable means nothing about a signed contract can ever be changed or deleted.** Not the
 price, not the tier, not the deposit, not the terms text. Not by you, not by an office
-admin, not by the vendor's support, not by anyone with database access. The database itself
-refuses the change — it is not a permission that can be granted, and there is no admin
-screen anywhere that offers it.
+admin, not by the vendor's support. The database itself refuses the change, on every path the
+software has and for every account the software uses, and there is no admin screen anywhere
+that offers it.
+
+The honest limit of that: the guard lives *in* the database, so somebody with owner-level access
+to the database itself could switch it off before making a change. That takes a deliberate,
+technical act by a person who already holds the keys to everything — and it would leave no trace
+in this product's own record, which is exactly why it would be a serious matter rather than a
+routine one. What it is not is a setting, a role, or a permission anyone can be granted from
+inside the software.
 
 The same rule covers the signature record: once written, it is never edited and never
 removed.
@@ -515,6 +554,15 @@ a document anybody could have quietly edited afterwards is worth very little.
 Before a signature lands, a contract is still adjustable — that is how the system re-binds
 the price if a homeowner switches tiers a moment before signing. The lock falls at the
 signature and never lifts.
+
+**One caution about the beta, and it belongs in this section rather than buried in section 10.**
+Everything above is about the record being *unaltered*, and that part is true today. What is
+weaker in the beta is the *identity* half: while your company is on `stub` verification, the code
+is `0000` and anyone holding the link can type it. The signature record honestly says so — it
+stores `stub` as the mode, permanently — but that means the evidence amounts to "somebody who had
+this link typed this name", not "this homeowner passed an identity check". Turning on real code
+delivery is a launch requirement for exactly this reason. Do not lean on section 13's argument in
+a real dispute until your account is off `stub`.
 
 ---
 
