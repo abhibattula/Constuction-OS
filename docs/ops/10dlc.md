@@ -131,17 +131,30 @@ application is submitted.
   answered by Twilio's own Advanced Opt-Out defaults on the Messaging Service, which satisfies the
   carrier requirement but means **the reply text is configured in the Twilio console, not in this
   repository**. Set it there during registration, and do not assume application code will do it.
-- **Open question that undercuts both of the above — settle it before campaign registration.**
-  Twilio's native STOP suppression and the Advanced Opt-Out HELP reply are properties of the
-  **Messaging Service**. Lead and reply traffic does not go through one: `sendSms`
-  (`src/integrations/twilio.ts:63-77`) posts `From: <company number>`, a bare long code, and never
-  `MessagingServiceSid`. The only send that uses the Messaging Service is the sign-in verification
-  code (`src/modules/contract/otp.ts:296`) — even though `TWILIO_MESSAGING_SERVICE_SID` being set
-  is what makes `hasIntegration("twilio")` true (`src/lib/env.ts:189-190`) and therefore gates all
-  lead SMS. So the traffic the campaign is registered for is not the traffic travelling under the
-  Messaging Service's opt-out configuration, and campaign attribution is affected too. The app's
-  own `sms_opt_out_registry` still suppresses sends at the application layer either way, but do not
-  rely on the carrier layer for lead traffic until this is resolved.
+- **Which sender the app uses — settled, with one operator action attached.** Twilio's native STOP
+  suppression and the Advanced Opt-Out HELP reply are properties of the **Messaging Service**, so
+  traffic that does not travel under one gets neither. This used to be split: `sendSms` posted
+  `From: <company number>` and never `MessagingServiceSid`, so no lead or reply traffic went
+  through the service at all; the signing verification code posted `MessagingServiceSid` and no
+  `From`, so it arrived from whichever number the service picked rather than the contractor's. Two
+  outbound paths, two different senders, and the argument above resting on the one the lead traffic
+  did not use.
+
+  Both now send **`From` _and_ `MessagingServiceSid`** through the single `sendSms` in
+  `src/integrations/twilio.ts`. `From` keeps the per-company sender that inbound routing and STOP
+  depend on (`src/jobs/sms.ts` finds the tenant by exact match on the reply's `To`);
+  `MessagingServiceSid` puts the traffic under the service's opt-out configuration and under the
+  registered campaign. `TWILIO_MESSAGING_SERVICE_SID` was already required for
+  `hasIntegration("twilio")`, which gates every send, so no new environment variable is involved.
+
+  **OPERATOR ACTION, and it is a real one:** Twilio only accepts a `From` that is a sender in that
+  Messaging Service's **sender pool**. Every number assigned to a company — every value that can
+  land in `company.twilio_number` — must be added to the pool of the service
+  `TWILIO_MESSAGING_SERVICE_SID` points at, at the same time it is provisioned. A number that is
+  not in the pool is refused by Twilio with a non-2xx, which surfaces as
+  `message.status = "failed"` carrying the error text (and as `deliveryUnavailable` on a signing
+  code) — loud rather than silent, but a company whose number was never pooled will simply not be
+  able to text anyone.
 - **Status of (a) as built, with one gap:** an inbound STOP from a number with **no customer row in
   that company** is recorded nowhere in the app (`src/jobs/sms.ts` returns `skipped-not-actionable`),
   and inbound routing fails closed when zero or more than one company claims the `To` number. The
@@ -177,6 +190,7 @@ Unresolved rows mean tenants who currently receive no inbound SMS.
 | Campaign application submitted (Customer Care + Account Notifications) | PENDING — founder action | —    | Include sample messages + consent language from this doc |
 | Campaign approved                                                      | PENDING — founder action | —    |                                                          |
 | `TWILIO_MESSAGING_SERVICE_SID` linked to approved campaign             | PENDING — founder action | —    |                                                          |
+| Every `company.twilio_number` added to that service's sender pool      | PENDING — operator action | —   | Both send paths post `From` + `MessagingServiceSid`; an unpooled number cannot send |
 | Lead form consent copy matches campaign application                    | PENDING — founder action | —    | Re-verify whenever either changes                        |
 
 Update this table as each step completes — this is the single source of truth for 10DLC

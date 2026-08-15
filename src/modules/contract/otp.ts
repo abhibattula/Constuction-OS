@@ -17,6 +17,9 @@ import { SIGNATURE_VERIFICATION_MODES, type SignatureVerificationMode } from "@/
 import { OTP_CHALLENGE_MAX_ATTEMPTS, OTP_CHALLENGE_TTL_MINUTES, otpChallenge, type OtpChallengeMode } from "@/db/schema/otp";
 import { env, hasIntegration } from "@/lib/env";
 import { captureError } from "@/lib/observability";
+import { sendSms } from "@/integrations/twilio";
+import { normalizePhoneDigits } from "@/modules/crm/dedupe";
+import { isPhoneOptedOut } from "@/modules/crm/optout";
 import { resolveShareTokenRow, type ShareState, type ShareTokenRow } from "@/modules/proposal/share";
 
 /**
@@ -340,34 +343,36 @@ function generateSixDigitCode(): string {
 // --- Best-effort delivery (real modes only; no-op-fail gracefully) -------------------
 
 /**
- * OTP-specific SMS send, narrowly scoped to this one message shape — NOT
- * the general Twilio integration (that lands with T060,
- * src/integrations/twilio.ts, which will also handle inbound webhooks,
- * consent, and quiet hours). Direct Twilio REST call (fetch, no SDK — same
- * convention as src/integrations/maps.ts / notifications' Resend call).
+ * The OTP text, sent through the app's ONE Twilio transport
+ * (src/integrations/twilio.ts's `sendSms`).
+ *
+ * It used to be a second, private REST call that posted
+ * `MessagingServiceSid` and no `From`, while `sendSms` posted `From` and no
+ * `MessagingServiceSid` — two outbound paths, two different senders. That
+ * split is what made docs/ops/10dlc.md's HELP/Advanced-Opt-Out reasoning fail
+ * to cover the traffic it was written for, and it meant a homeowner's
+ * verification code arrived from whichever number the service happened to
+ * pick rather than from the contractor's own. One transport now, so the two
+ * cannot diverge again.
+ *
+ * `from` is the company's own `company.twilio_number`. Without one there is
+ * no sender to identify this contractor, so there is no send — the caller
+ * surfaces that as `deliveryUnavailable`, the outcome the signing panel
+ * already knows how to word.
+ *
  * Never throws: returns `false` on any failure (unconfigured, network,
- * non-2xx) so `requestOtp` can surface `deliveryUnavailable` rather than
- * fail the whole request over a delivery-channel hiccup.
+ * non-2xx) so `requestOtp` can surface `deliveryUnavailable` rather than fail
+ * the whole request over a delivery-channel hiccup.
  */
-async function sendOtpSms(phone: string, code: string): Promise<boolean> {
-  if (!hasIntegration("twilio")) return false;
+async function sendOtpSms(phone: string, from: string | null, code: string): Promise<boolean> {
+  if (!from || !hasIntegration("twilio")) return false;
   try {
-    const body = new URLSearchParams({
-      To: phone,
-      MessagingServiceSid: env.TWILIO_MESSAGING_SERVICE_SID as string,
-      Body: `Your Construction OS verification code is ${code}. It expires in ${OTP_CHALLENGE_TTL_MINUTES} minutes.`,
+    await sendSms({
+      to: phone,
+      from,
+      body: `Your Construction OS verification code is ${code}. It expires in ${OTP_CHALLENGE_TTL_MINUTES} minutes.`,
     });
-    const auth = Buffer.from(`${env.TWILIO_ACCOUNT_SID}:${env.TWILIO_AUTH_TOKEN}`).toString("base64");
-    const response = await fetch(
-      `https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO_ACCOUNT_SID}/Messages.json`,
-      {
-        method: "POST",
-        headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/x-www-form-urlencoded" },
-        body: body.toString(),
-        signal: AbortSignal.timeout(5000),
-      },
-    );
-    return response.ok;
+    return true;
   } catch (error) {
     captureError(error, { stage: "otp-sms-send" });
     return false;
@@ -427,8 +432,54 @@ export async function loadCustomerContact(
 
 export interface RequestOtpResult {
   mode: SignatureVerificationMode;
-  /** Present (and `true`) only for a real mode whose send attempt failed or had no configured integration/contact — the UI surfaces this rather than falsely implying "check your phone". */
+  /** Present (and `true`) only for a real mode whose send attempt failed, was suppressed, or had no configured integration/contact — the UI surfaces this rather than falsely implying "check your phone". */
   deliveryUnavailable?: boolean;
+}
+
+/**
+ * Why an `otp_sms` code was not put on the wire, when the reason was the
+ * app's own decision rather than a delivery failure. Recorded in the
+ * `otp_requested` event's metadata so the audit trail says which.
+ */
+type OtpSmsSuppression = "opt_out" | "unverifiable_number";
+
+/**
+ * THE ONE CONSENT RULE A TRANSACTIONAL EXEMPTION DOES NOT BUY YOU.
+ *
+ * This send used to consult nothing: not the opt-out registry, not
+ * `customer.sms_consent_basis`, not quiet hours. Two of those three omissions
+ * are defensible and stay omitted — a one-time code carries no marketing, and
+ * the recipient asked for it in the same minute by pressing "Sign this
+ * proposal", so consent basis and quiet hours are genuine transactional
+ * exemptions (docs/manual/proposals-and-signing.md §10 states plainly that
+ * this text is not gated by the consent rules).
+ *
+ * A STOP is not one of them. Carriers require STOP to be honoured for the
+ * sending number regardless of message class, and this send now uses the same
+ * per-company sender the lead traffic does — so a code texted to a number that
+ * replied STOP is a violation attributable to that number, whatever the
+ * message said.
+ *
+ * A number that will not normalize is refused for the same reason rather than
+ * a different one: `sms_opt_out_registry` is keyed on the normalized digits,
+ * so an un-normalizable number cannot be checked against it at all, and
+ * "cannot check" is not "is not opted out."
+ *
+ * The homeowner is not stranded by this: `requestOtp` returns
+ * `deliveryUnavailable`, which is the outcome `src/app/share/[token]/
+ * sign-panel.tsx` already words as "We couldn't send your code … ask them to
+ * check the phone number and email they have on file for you." Their route
+ * forward is the contractor — who can fix the number on file, move the
+ * company to `otp_email`, or read them the code on a stub deploy.
+ */
+async function suppressedOtpSmsReason(
+  tx: DatabaseTransaction,
+  companyId: string,
+  phone: string,
+): Promise<OtpSmsSuppression | null> {
+  const fingerprint = normalizePhoneDigits(phone);
+  if (!fingerprint) return "unverifiable_number";
+  return (await isPhoneOptedOut(tx, companyId, fingerprint)) ? "opt_out" : null;
 }
 
 /**
@@ -438,6 +489,12 @@ export interface RequestOtpResult {
  * necessary — `verifyOtp` always reads the LATEST unconsumed row) and
  * attempt delivery. Always logs `otp_requested` with `mode` in metadata
  * (FR-013a: audit-flagged, honest about which mode was actually used).
+ *
+ * `otp_sms` delivery is gated on the durable opt-out registry — see
+ * `suppressedOtpSmsReason` for why that one gate applies to a transactional
+ * message when consent basis and quiet hours deliberately do not. The
+ * challenge row is minted either way, so a suppressed request is still a
+ * verifiable code the contractor can read out.
  */
 export async function requestOtp(token: string, db?: Database): Promise<RequestOtpResult> {
   // THREE-PHASE SPLIT (polish audit I2 — same discipline as
@@ -454,14 +511,25 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
       tx,
     ): Promise<
       | { kind: "stub" }
-      | { kind: "real"; companyId: string; proposalId: string; mode: SignatureVerificationMode; contact: CustomerContact; code: string }
+      | {
+          kind: "real";
+          companyId: string;
+          proposalId: string;
+          mode: SignatureVerificationMode;
+          contact: CustomerContact;
+          /** The company's own sender number — `sendOtpSms`'s `From`, so the code arrives from the contractor's number like every other text. */
+          senderNumber: string | null;
+          /** Non-null when the app itself declined to put an `otp_sms` code on the wire — see `suppressedOtpSmsReason`. */
+          suppressed: OtpSmsSuppression | null;
+          code: string;
+        }
     > => {
       const resolved = await resolveShareTokenRow(tx, token);
       const row = requireOptionSelectedRow(resolved);
       await assertNotRateLimited(tx, row.id);
 
       const [companyRow] = await tx
-        .select({ signVerificationMode: company.signVerificationMode })
+        .select({ signVerificationMode: company.signVerificationMode, twilioNumber: company.twilioNumber })
         .from(company)
         .where(eq(company.id, row.companyId))
         .limit(1);
@@ -483,6 +551,11 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
       const code = generateSixDigitCode();
       const expiresAt = new Date(Date.now() + OTP_CHALLENGE_TTL_MINUTES * 60_000);
 
+      // Checked inside the transaction that mints the challenge, so the
+      // registry cannot change under us between the decision and the send.
+      const suppressed =
+        mode === "otp_sms" && contact.phone ? await suppressedOtpSmsReason(tx, row.companyId, contact.phone) : null;
+
       await tx.insert(otpChallenge).values({
         companyId: row.companyId,
         proposalId: row.id,
@@ -491,7 +564,16 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
         expiresAt,
       });
 
-      return { kind: "real", companyId: row.companyId, proposalId: row.id, mode, contact, code };
+      return {
+        kind: "real",
+        companyId: row.companyId,
+        proposalId: row.id,
+        mode,
+        contact,
+        senderNumber: companyRow?.twilioNumber ?? null,
+        suppressed,
+        code,
+      };
     },
     db,
   );
@@ -500,15 +582,20 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
     return { mode: "stub" };
   }
 
-  // Phase 2: best-effort delivery, NO transaction open.
+  // Phase 2: best-effort delivery, NO transaction open. A suppressed
+  // `otp_sms` never reaches the wire — the challenge row still exists, so a
+  // code read out over the phone still verifies.
   let delivered = false;
-  if (prepared.mode === "otp_sms" && prepared.contact.phone) {
-    delivered = await sendOtpSms(prepared.contact.phone, prepared.code);
+  if (prepared.mode === "otp_sms" && prepared.contact.phone && !prepared.suppressed) {
+    delivered = await sendOtpSms(prepared.contact.phone, prepared.senderNumber, prepared.code);
   } else if (prepared.mode === "otp_email" && prepared.contact.email) {
     delivered = await sendOtpEmail(prepared.contact.email, prepared.code);
   }
 
-  // Phase 3: record the request event with the honest delivered flag.
+  // Phase 3: record the request event with the honest delivered flag — and,
+  // when the app was the one that declined, with the reason it declined, so a
+  // STOP honoured on the signing path leaves a trace rather than looking like
+  // an ordinary delivery failure.
   await withoutTenant(
     (tx) =>
       tx.insert(proposalEvent).values({
@@ -516,7 +603,9 @@ export async function requestOtp(token: string, db?: Database): Promise<RequestO
         proposalId: prepared.proposalId,
         type: "otp_requested",
         actor: "homeowner",
-        metadata: { mode: prepared.mode, delivered },
+        metadata: prepared.suppressed
+          ? { mode: prepared.mode, delivered, suppressed: prepared.suppressed }
+          : { mode: prepared.mode, delivered },
       }),
     db,
   );

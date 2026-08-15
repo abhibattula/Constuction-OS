@@ -181,12 +181,13 @@ six-figure problem, and it is your company's problem.
 So the software will not let *you* text people you cannot prove said yes. Below is exactly how it
 decides. None of this is legal advice; it is a description of what the code does.
 
-One message is outside all of it, and you should know that before you read further: when a
+One message is partly outside all of it, and you should know that before you read further: when a
 homeowner presses **Sign this proposal** on a link you sent them, the identity code goes to the
-phone number on their record whatever their texting permission says — including a number that has
-replied STOP. It is a message the homeowner asked for, in the moment they asked for it, and it
-carries no marketing. But it is not gated by the rules below, so do not read those rules as "this
-software can never send to that number." See
+phone number on their record whatever their **consent basis** says, and at any hour, quiet hours or
+not. It is a message the homeowner asked for, in the moment they asked for it, and it carries no
+marketing, so those two rules below do not apply to it. **A STOP still does.** A number that texted
+STOP is never texted a code either — the homeowner is told the code could not be sent and is sent
+back to you, and you either fix the number on their record or read them the code. See
 [Proposals and signing](proposals-and-signing.md#10-the-identity-step-before-signing).
 
 ### 1. Who gets an automatic text

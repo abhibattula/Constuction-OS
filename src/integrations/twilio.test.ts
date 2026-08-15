@@ -35,7 +35,7 @@ describe("sendSms", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("POSTs to the Messages endpoint with To/From/Body and Basic auth, returning sid/status", async () => {
+  it("POSTs to the Messages endpoint with To/From/MessagingServiceSid/Body and Basic auth, returning sid/status", async () => {
     mockEnv.TWILIO_ACCOUNT_SID = "AC_test";
     mockEnv.TWILIO_AUTH_TOKEN = "auth_test";
     mockEnv.TWILIO_MESSAGING_SERVICE_SID = "MG_test";
@@ -52,6 +52,14 @@ describe("sendSms", () => {
     expect(body.get("To")).toBe("+15125551111");
     expect(body.get("From")).toBe("+15125552222");
     expect(body.get("Body")).toBe("Hi there");
+    // BOTH sender parameters. `From` keeps the per-company sender that
+    // inbound routing and STOP depend on; `MessagingServiceSid` is what puts
+    // this traffic under the Messaging Service whose Advanced Opt-Out config
+    // answers STOP and HELP at the carrier level, and under the campaign it
+    // is registered to. Lead traffic used to travel with neither the service
+    // nor its opt-out handling, while the signing OTP used the service and no
+    // `From` — two paths, two senders. See docs/ops/10dlc.md.
+    expect(body.get("MessagingServiceSid")).toBe("MG_test");
   });
 
   it("includes MediaUrl params for MMS", async () => {

@@ -57,13 +57,42 @@ export interface SendSmsResult {
   status: string;
 }
 
-/** `POST /Messages.json` — a single outbound SMS/MMS. Throws on any non-2xx Twilio response (callers, src/jobs/sms.ts, catch this and record `message.status = "failed"` + `error_code`). */
+/**
+ * `POST /Messages.json` — a single outbound SMS/MMS. Throws on any non-2xx
+ * Twilio response (callers, src/jobs/sms.ts, catch this and record
+ * `message.status = "failed"` + `error_code`).
+ *
+ * SENDS UNDER THE MESSAGING SERVICE, WITH THE COMPANY'S OWN NUMBER AS `From`.
+ * Both parameters, deliberately, and this is the one send path in the app:
+ *
+ *   - `From` keeps the per-company sender (research.md D6 / docs/ops/10dlc.md:
+ *     "one platform campaign for the beta with per-company sender numbers").
+ *     Inbound routing depends on it — src/jobs/sms.ts finds the tenant by
+ *     exact match on the `To` of the reply — so a service-picked sender would
+ *     break every reply and every STOP.
+ *   - `MessagingServiceSid` is what puts the traffic under the Messaging
+ *     Service whose Advanced Opt-Out configuration answers STOP and HELP at
+ *     the carrier level, and under the campaign the traffic is registered to.
+ *     This used to be absent here while `src/modules/contract/otp.ts` sent
+ *     with it and nothing else — two outbound paths, two different senders,
+ *     and docs/ops/10dlc.md's whole HELP/STOP argument resting on the one the
+ *     lead traffic did not use.
+ *
+ * `TWILIO_MESSAGING_SERVICE_SID` is already required for
+ * `hasIntegration("twilio")` (src/lib/env.ts), which `assertConfigured()` has
+ * always gated this function on, so this adds no new environment requirement.
+ * It does add an OPERATIONAL one, recorded in docs/ops/10dlc.md: every
+ * `company.twilio_number` must be a sender in that Messaging Service's sender
+ * pool, or Twilio refuses the send. That refusal is a visible non-2xx which
+ * lands as `message.status = "failed"` with the error text — loud, not silent.
+ */
 export async function sendSms(input: SendSmsInput): Promise<SendSmsResult> {
   assertConfigured();
 
   const body = new URLSearchParams();
   body.set("To", input.to);
   body.set("From", input.from);
+  body.set("MessagingServiceSid", env.TWILIO_MESSAGING_SERVICE_SID as string);
   body.set("Body", input.body);
   for (const url of input.mediaUrls ?? []) {
     body.append("MediaUrl", url);

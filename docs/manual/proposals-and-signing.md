@@ -424,10 +424,17 @@ deliberately turn stub mode on for your deploy. Ask them which, and confirm it b
 proposal to a paying customer.
 
 **One more thing about `otp_sms`.** The identity code goes to the phone number on the customer
-record whatever that customer's texting permission says — including a number that replied STOP.
-It is a message the homeowner asked for by pressing **Sign this proposal**, and it carries no
-marketing, but it is the one text in the product that the consent rules in
-[Leads and texting](leads-and-texting.md#the-consent-rules-in-plain-english) do not gate.
+record whatever that customer's recorded **consent basis** says, and at any hour of the day or
+night. It is a message the homeowner asked for by pressing **Sign this proposal**, it carries no
+marketing, and those two of the rules in
+[Leads and texting](leads-and-texting.md#the-consent-rules-in-plain-english) do not gate it.
+
+**A STOP does gate it.** A number that texted STOP is never sent a code — the phone company
+requires that of your number no matter what the message is for. What the homeowner sees instead is
+"We couldn't send your code…", and the way out is you: put a good number on their record, or move
+the company to `otp_email`, or tell them the code yourself. Their signing is not blocked; only the
+text is. The same applies to a phone number too mangled to check against the opt-out list — the
+software will not text a number it cannot first prove is allowed.
 
 Whichever mode was actually used is recorded against the signature. A signature taken with
 the `0000` stub is never presented as if it had passed a real identity check — the Activity
