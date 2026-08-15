@@ -120,7 +120,7 @@ beforeAll(async () => {
   );
   ownerId = setup.ownerId;
   salesId = setup.salesId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

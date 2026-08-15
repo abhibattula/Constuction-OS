@@ -53,7 +53,7 @@ beforeAll(async () => {
   );
 
   session = { userId, companyId, role: "owner_office" };
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

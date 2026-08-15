@@ -124,7 +124,7 @@ beforeAll(async () => {
   propertyId = setup.propertyId;
   regularItemId = setup.regularItemId;
   baselineItemId = setup.baselineItemId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

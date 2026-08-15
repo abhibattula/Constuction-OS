@@ -99,7 +99,7 @@ beforeAll(async () => {
   ownerId = setup.ownerId;
   salesId = setup.salesId;
   propertyId = setup.propertyId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

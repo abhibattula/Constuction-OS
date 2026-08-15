@@ -54,7 +54,7 @@ beforeAll(async () => {
     },
     testDb.db,
   );
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

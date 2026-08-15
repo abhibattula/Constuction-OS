@@ -68,7 +68,7 @@ beforeAll(async () => {
   session = { userId: setup.userId, companyId, role: "owner_office" };
   otherSession = { userId: setup.otherUserId, companyId, role: "owner_office" };
   propertyId = setup.propertyId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

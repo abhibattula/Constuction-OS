@@ -193,7 +193,7 @@ async function draftOneLine(
 
 beforeAll(async () => {
   testDb = await createTestDb();
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

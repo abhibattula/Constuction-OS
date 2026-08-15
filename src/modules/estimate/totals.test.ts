@@ -298,7 +298,7 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
     lineAId = setup.lineAId;
     lineBId = setup.lineBId;
     session = { userId: ownerId, companyId, role: "owner_office" };
-  }, 60_000);
+  });
 
   afterAll(async () => {
     await testDb.close();

@@ -76,7 +76,7 @@ beforeAll(async () => {
       .returning({ id: company.id });
     return rows.map((r) => r.id);
   }, testDb.db);
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

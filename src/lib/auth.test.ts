@@ -241,7 +241,7 @@ describe("scopedToAssignments (against pglite, composed with RLS)", () => {
       },
       testDb.db,
     );
-  }, 60_000);
+  });
 
   afterAll(async () => {
     await testDb.close();
@@ -369,7 +369,7 @@ describe("scopedToAssignments against real lead/estimate tables (T091)", () => {
       },
       testDb.db,
     );
-  }, 60_000);
+  });
 
   afterAll(async () => {
     await testDb.close();

@@ -165,7 +165,7 @@ beforeAll(async () => {
   itemAId = setup.itemAId;
   itemBId = setup.itemBId;
   deletedItemId = setup.deletedItemId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

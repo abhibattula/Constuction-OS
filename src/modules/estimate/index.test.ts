@@ -162,7 +162,7 @@ beforeAll(async () => {
   measurementReportId = setup.measurementReportId;
   assemblyId = setup.assemblyId;
   noFormulaMatchAssemblyId = setup.badAsmId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

@@ -89,7 +89,7 @@ beforeAll(async () => {
   testDb = await createTestDb();
   companyA = await setUpCompany("november-roofing-sourcing-a");
   companyB = await setUpCompany("november-roofing-sourcing-b");
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

@@ -108,7 +108,7 @@ beforeAll(async () => {
   );
   ownerId = setup.ownerId;
   propertyId = setup.propertyId;
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();

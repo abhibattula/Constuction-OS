@@ -107,7 +107,7 @@ beforeAll(async () => {
     (tx) => tx.insert(appUser).values({ companyId, email: "owner@code-hash.test", name: "Owner", role: "owner_office" }),
     testDb.db,
   );
-}, 60_000);
+});
 
 afterAll(async () => {
   await testDb.close();
