@@ -23,5 +23,17 @@ export default defineConfig({
     // silently between the (ANTHROPIC_API_KEY-gated) CI evals job's runs.
     include: ["src/**/*.test.{ts,tsx}", "evals/**/*.test.{ts,tsx}"],
     passWithNoTests: false,
+    // Vitest's 5s/10s defaults are wrong for this suite and produce false
+    // failures that teach people to ignore a red run. Two reasons, both
+    // compile/boot cost rather than anything slow at runtime:
+    //   1. Most DB tests boot their own pglite instance per worker.
+    //   2. A cold worker transforms the module graph on first dynamic
+    //      import — src/db/tenancy.test.ts's sealed-API check is three
+    //      lines of assertion behind an `await import("./index")` and still
+    //      takes ~4.5s solo, i.e. it fails the 5s default under any load.
+    // Raised enough to absorb that, low enough that a genuine hang still
+    // fails the run rather than stalling CI.
+    testTimeout: 20_000,
+    hookTimeout: 120_000,
   },
 });

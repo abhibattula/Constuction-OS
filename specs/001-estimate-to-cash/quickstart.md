@@ -186,15 +186,21 @@ pnpm evals         # deterministic mode by default: no API key, no database, no 
 pnpm lint && pnpm typecheck
 ```
 
-**The count.** Last measured **2026-08-14: 96 files / 1128 tests, all passing.** No fixed number
-is quoted in the command block above, on purpose — an earlier revision of this file asserted
-"95 files / 1105 tests" that had never been run, and a count nobody re-measures rots into a claim
-about evidence that does not exist. Re-derive it rather than trust a number in prose; `pnpm test`
-prints it on the last two lines. On a machine with 8 GB or less, add `--maxWorkers=4`: each fork
-boots its own pglite instance and the default worker count can exhaust memory, which surfaces as
-`[vitest-pool]: Timeout starting forks runner` rather than as a test failure. A trailing
-`Timeout terminating forks worker` after a green summary is teardown noise, not a failure — check
-the exit code.
+**The count.** Last measured **2026-08-14: 97 files / 1133 tests, all passing**, at the default
+worker count. No fixed number is quoted in the command block above, on purpose — an earlier
+revision of this file asserted "95 files / 1105 tests" that had never been run, and a count
+nobody re-measures rots into a claim about evidence that does not exist. Re-derive it rather than
+trust a number in prose; `pnpm test` prints it on the last two lines.
+
+**If the run is flaky, it is the machine, not the code.** Every database test boots its own
+pglite instance in its worker, and a cold worker transforms the module graph on first dynamic
+import. `vitest.config.ts` therefore sets `testTimeout: 20s` and `hookTimeout: 120s` — the 5s/10s
+defaults produced false failures on a loaded 8 GB box, including on a three-line assertion whose
+only cost was the `await import()` in front of it. If you still see failures, they will surface
+as `Test timed out` / `Hook timed out` / `[vitest-pool]: Timeout starting forks runner` rather
+than as assertion failures; confirm by running the named file alone before believing a
+regression, and add `--maxWorkers=4` if memory is the constraint. A trailing `Timeout terminating
+forks worker` after a green summary is teardown noise, not a failure — check the exit code.
 
 **Evals.** `pnpm evals` runs `deterministic` mode, which evaluates each golden case's
 `quantity_formula` through the real `src/modules/pricebook/formula.ts` and scores against the
