@@ -34,6 +34,7 @@ vi.mock("@/modules/ai/draft-estimate", () => ({ draftEstimateLines: draftEstimat
 
 import { withCompany, withoutTenant } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
+import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
@@ -43,15 +44,17 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { runEstimateDraft } from "@/jobs/estimate-draft";
-import { createEstimate } from "@/modules/estimate";
+import { approve, createEstimate } from "@/modules/estimate";
 import { acceptAllHighConfidence, acceptLine, getProposalReadiness } from "@/modules/estimate/dispositions";
 import { buildFormulaValues, evaluateFormula } from "@/modules/pricebook/formula";
+import { createProposal } from "@/modules/proposal";
 import { createTestDb, type TestDb } from "@/test/db";
 import {
   applyBaselineCatalog,
   BASELINE_ASSEMBLY_NAME,
   BASELINE_PRICE_BOOK_ITEMS,
 } from "./baseline";
+import { softDeletePriceBookItem, updatePriceBookItem } from "./index";
 
 let testDb: TestDb;
 
@@ -90,7 +93,10 @@ async function provisionCompany(slug: string, options: { withBaseline: boolean }
   const companyId = await withoutTenant(async (tx) => {
     const [row] = await tx
       .insert(company)
-      .values({ name: `Baseline ${slug}`, slug, defaultMarkupBps: 3000 })
+      // `termsText` is the UPL guardrail `createProposal` checks after the
+      // FR-008 gate — set here so a refusal in the cases below is always
+      // the baseline block and never missing terms.
+      .values({ name: `Baseline ${slug}`, slug, defaultMarkupBps: 3000, termsText: "Standard attorney-approved terms." })
       .returning({ id: company.id });
     return row!.id;
   }, testDb.db);
@@ -467,5 +473,222 @@ describe("seeding formulas does NOT unlock sending (FR-008 / constitution VI)", 
       testDb.db,
     );
     expect(row).toMatchObject({ status: "draft", draftStatus: "ready", draftError: null });
+  });
+});
+
+/**
+ * `docs/known-limitations.md` 7.17 / launch gate 6.7. The block above is
+ * correct and stays; what was missing was any way OUT of it. Nothing in the
+ * product could clear `baseline_labeled` — `updatePriceBookItem` patched
+ * name/cost/markup/sku and never touched it — so a contractor who followed
+ * onboarding to the letter ("open Settings > Price book and put your own
+ * costs in") edited all 15 seeded rows and still could not send a single
+ * proposal. These cases drive the REAL onboarding step through the REAL
+ * domain function and end at `createProposal`, the thing a homeowner
+ * actually receives.
+ */
+describe("replacing a seeded price IN THE PRODUCT clears the block (known-limitations 7.17)", () => {
+  const SEEDED_SHINGLE = BASELINE_PRICE_BOOK_ITEMS.find((i) => i.name === SHINGLE_NAME)!;
+
+  async function readItem(companyId: string, itemId: string) {
+    const [row] = await withCompany(
+      companyId,
+      (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.id, itemId)),
+      testDb.db,
+    );
+    return row!;
+  }
+
+  async function priceBookAudits(companyId: string, itemId: string) {
+    return withCompany(companyId, (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, itemId)), testDb.db);
+  }
+
+  /** An accepted, approved estimate whose one line is priced from the seeded shingle row — the state onboarding actually produces. */
+  async function approvedEstimateOnSeededShingle(fx: Fixture, shingleId: string): Promise<{ estimateId: string; lineId: string }> {
+    const { estimateId, lines } = await draftOneLine(fx, {
+      price_book_item_id: shingleId,
+      quantity: SHINGLE_FORMULA_QUANTITY,
+      confidence: "high",
+    });
+    const lineId = lines[0]!.id;
+    await acceptLine(fx.session, { estimateLineId: lineId }, testDb.db);
+    await approve(fx.session, estimateId, testDb.db);
+    return { estimateId, lineId };
+  }
+
+  function sendIt(fx: Fixture, estimateId: string, lineId: string) {
+    return createProposal(
+      fx.session,
+      estimateId,
+      {
+        options: [{ tier: "good", title: "Good", includedLineIds: [lineId], upgradeLineIds: [] }],
+        paymentSchedule: [{ label: "Due on completion", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+  }
+
+  it("typing your own unit cost over a seeded row clears the label and unblocks the send", async () => {
+    const fx = await provisionCompany("reprice-unblocks", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+    const { estimateId, lineId } = await approvedEstimateOnSeededShingle(fx, shingleId);
+
+    // CONTROL — before the edit, the same call is refused by the same gate.
+    // Without this the "it can be sent" assertion below could pass for free.
+    await expect(sendIt(fx, estimateId, lineId)).rejects.toMatchObject({ code: "not_ready" });
+
+    // The documented onboarding step, exactly as the settings form posts it:
+    // all four fields, with only the cost typed over.
+    await updatePriceBookItem(
+      fx.session,
+      {
+        priceBookItemId: shingleId,
+        name: SEEDED_SHINGLE.name,
+        unitCostCents: SEEDED_SHINGLE.unitCostCents + 250,
+        defaultMarkupBps: SEEDED_SHINGLE.defaultMarkupBps,
+        sku: null,
+      },
+      testDb.db,
+    );
+
+    const after = await readItem(fx.companyId, shingleId);
+    expect(after.baselineLabeled).toBe(false); // the "Industry baseline" chip is gone too — the page keys on this column
+    expect(after.unitCostCents).toBe(SEEDED_SHINGLE.unitCostCents + 250);
+    // Provenance is a historical fact, not a claim about whose number it is.
+    expect(after.origin).toBe("baseline");
+
+    const readiness = await getProposalReadiness(fx.session, estimateId, testDb.db);
+    expect(readiness).toEqual({ ready: true, blockers: [] });
+
+    const created = await sendIt(fx, estimateId, lineId);
+    expect(created.shareToken).toMatch(/^[A-Za-z0-9_-]{40,}$/);
+  });
+
+  it("records the clear on the same audit row as the edit, over a true pre-image", async () => {
+    // This write changes what may be put in front of a homeowner, so the
+    // trail has to show `true` -> `false` next to the cost that moved it.
+    const fx = await provisionCompany("reprice-audit", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+
+    await updatePriceBookItem(
+      fx.session,
+      { priceBookItemId: shingleId, unitCostCents: SEEDED_SHINGLE.unitCostCents + 100 },
+      testDb.db,
+    );
+
+    const updates = (await priceBookAudits(fx.companyId, shingleId)).filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.previousValue).toMatchObject({
+      baselineLabeled: true,
+      unitCostCents: SEEDED_SHINGLE.unitCostCents,
+    });
+    expect(updates[0]!.newValue).toEqual({
+      unitCostCents: SEEDED_SHINGLE.unitCostCents + 100,
+      baselineLabeled: false,
+    });
+  });
+
+  it("a markup edit alone counts — it moves the money the homeowner is shown", async () => {
+    const fx = await provisionCompany("remarkup-clears", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+
+    await updatePriceBookItem(
+      fx.session,
+      {
+        priceBookItemId: shingleId,
+        name: SEEDED_SHINGLE.name,
+        unitCostCents: SEEDED_SHINGLE.unitCostCents,
+        defaultMarkupBps: SEEDED_SHINGLE.defaultMarkupBps + 500,
+        sku: null,
+      },
+      testDb.db,
+    );
+
+    expect((await readItem(fx.companyId, shingleId)).baselineLabeled).toBe(false);
+  });
+
+  /**
+   * THE RULING (see `updatePriceBookItem`'s docstring, rule 3): a name or
+   * SKU edit does NOT clear the label. Renaming a row, or filling in the
+   * part number you order it by, does not make the cost under it yours —
+   * and clearing on a rename is exactly the constitution VI violation the
+   * flag exists to prevent.
+   */
+  it("a name-only edit does NOT clear it, and the estimate still refuses to send", async () => {
+    const fx = await provisionCompany("rename-keeps", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+    const { estimateId, lineId } = await approvedEstimateOnSeededShingle(fx, shingleId);
+
+    await updatePriceBookItem(
+      fx.session,
+      {
+        priceBookItemId: shingleId,
+        name: "Arch Shingles 30yr — what we call them",
+        unitCostCents: SEEDED_SHINGLE.unitCostCents,
+        defaultMarkupBps: SEEDED_SHINGLE.defaultMarkupBps,
+        sku: null,
+      },
+      testDb.db,
+    );
+
+    const after = await readItem(fx.companyId, shingleId);
+    expect(after.name).toBe("Arch Shingles 30yr — what we call them"); // the rename DID land
+    expect(after.baselineLabeled).toBe(true); // ...and bought nothing
+
+    await expect(sendIt(fx, estimateId, lineId)).rejects.toMatchObject({ code: "not_ready" });
+  });
+
+  it("a SKU-only edit does NOT clear it either — a part number is not a price", async () => {
+    const fx = await provisionCompany("sku-keeps", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+
+    await updatePriceBookItem(fx.session, { priceBookItemId: shingleId, sku: "OC-DUR-WW" }, testDb.db);
+
+    const after = await readItem(fx.companyId, shingleId);
+    expect(after.sku).toBe("OC-DUR-WW");
+    expect(after.baselineLabeled).toBe(true);
+  });
+
+  it("a Save that types nothing leaves the label alone and writes no audit row", async () => {
+    const fx = await provisionCompany("noop-save", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+
+    // The settings form posts all four fields on every Save; this is the
+    // contractor opening a seeded row, reading it, and pressing Save.
+    await updatePriceBookItem(
+      fx.session,
+      {
+        priceBookItemId: shingleId,
+        name: SEEDED_SHINGLE.name,
+        unitCostCents: SEEDED_SHINGLE.unitCostCents,
+        defaultMarkupBps: SEEDED_SHINGLE.defaultMarkupBps,
+        sku: null,
+      },
+      testDb.db,
+    );
+
+    expect((await readItem(fx.companyId, shingleId)).baselineLabeled).toBe(true);
+    expect(await priceBookAudits(fx.companyId, shingleId)).toHaveLength(0);
+  });
+
+  /**
+   * The other half of 7.17's report — and the one place its suggested fix
+   * would have been wrong. `estimate_line` snapshots its `unit_cost_cents`
+   * from the catalog row, so deleting the row leaves the BASELINE NUMBER on
+   * the line. Filtering `getProposalReadinessInTx` on `deleted_at` would
+   * make "Delete item" a one-click bypass that sends that number to a
+   * homeowner. It stays unfiltered, and this pins it.
+   */
+  it("deleting a seeded row is NOT a way out — the line still carries its number, and still blocks", async () => {
+    const fx = await provisionCompany("delete-still-blocks", { withBaseline: true });
+    const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
+    const { estimateId, lineId } = await approvedEstimateOnSeededShingle(fx, shingleId);
+
+    await softDeletePriceBookItem(fx.session, shingleId, testDb.db);
+
+    const readiness = await getProposalReadiness(fx.session, estimateId, testDb.db);
+    expect(readiness.ready).toBe(false);
+    expect(readiness.blockers).toEqual([{ lineId, reason: "baseline" }]);
+    await expect(sendIt(fx, estimateId, lineId)).rejects.toMatchObject({ code: "not_ready" });
   });
 });

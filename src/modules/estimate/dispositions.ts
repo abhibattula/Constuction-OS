@@ -355,6 +355,19 @@ export async function getProposalReadinessInTx(
     else directItemIds.add(id!);
   }
 
+  // NO `deleted_at` FILTER, DELIBERATELY — verified and ruled on while
+  // fixing `docs/known-limitations.md` 7.17, which reported the missing
+  // filter as part of that defect. It is not. `estimate_line` SNAPSHOTS its
+  // `unit_cost_cents` from the catalog row at insert time, so soft-deleting
+  // the catalog row changes nothing about the number sitting on the line:
+  // it is still the industry-baseline figure, and constitution VI forbids
+  // putting it in front of a homeowner over the contractor's name. Adding
+  // the filter would turn "Delete item" into a one-click bypass of the
+  // FR-008 gate that leaves the baseline PRICE on the proposal — precisely
+  // the under-blocking this function's docstring names as the failure
+  // direction the constitution forbids. What clears the gate is supplying
+  // your own number (`updatePriceBookItem` / the CSV importer now clear
+  // `baseline_labeled` when you do); deleting the row is not supplying one.
   const baselineItemIds = new Set<string>();
   if (directItemIds.size > 0) {
     const items = await tx
@@ -365,7 +378,11 @@ export async function getProposalReadinessInTx(
   }
 
   // Assembly -> "does ANY of its items resolve to a baseline_labeled
-  // price_book_item" (see the over-approximation note above).
+  // price_book_item" (see the over-approximation note above). Unfiltered on
+  // `deleted_at` for the same reason as the direct lookup: an
+  // `assembly:<id>` line inserted BEFORE the item was deleted can still be
+  // carrying that item's baseline price, and the source form cannot say
+  // which item a given line came from.
   const baselineAssemblyIds = new Set<string>();
   if (assemblyIds.size > 0) {
     const rows = await tx

@@ -250,6 +250,46 @@ describe("price_book_item CRUD", () => {
     expect(Object.keys(updates[0]!.newValue as Record<string, unknown>)).toEqual(["defaultMarkupBps"]);
   });
 
+  /**
+   * The `null` edge of rule 3 (`updatePriceBookItem`'s docstring). Clearing
+   * a baseline row's markup to nothing is a REPRICE — `null` is a value
+   * being written, not an absent key, and it moves what the homeowner is
+   * shown — so it retires the label just as typing a cost does. The
+   * end-to-end cases live in baseline.test.ts against the real seeded
+   * catalog; this pins the one comparison that only `isChanged` gets right.
+   */
+  it("clearing a labeled-baseline row's markup to null retires the label", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      {
+        kind: "material",
+        name: "Baseline Markup Cleared",
+        unit: "ea",
+        unitCostCents: 100,
+        defaultMarkupBps: 3000,
+        origin: "baseline",
+        baselineLabeled: true,
+      },
+      testDb.db,
+    );
+
+    await updatePriceBookItem(session, { priceBookItemId: id, defaultMarkupBps: null }, testDb.db);
+
+    const after = (await listPriceBookItems(session, testDb.db)).find((i) => i.id === id)!;
+    expect(after.defaultMarkupBps).toBeNull();
+    expect(after.baselineLabeled).toBe(false);
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.newValue).toEqual({ defaultMarkupBps: null, baselineLabeled: false });
+    expect(updates[0]!.previousValue).toMatchObject({ baselineLabeled: true, defaultMarkupBps: 3000 });
+  });
+
   it("labels a baseline item and defaults baselineLabeled to false otherwise", async () => {
     const { id: baselineId } = await createPriceBookItem(
       session,

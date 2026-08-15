@@ -146,6 +146,42 @@ export interface UpdatePriceBookItemParams {
  *      compares each field against the row instead; it is the same
  *      predicate estimate line saves use. `price_book_item` has no `jsonb`
  *      column, so only its primitive/null rules are in play here.
+ *   3. Repricing a labeled-baseline row CLEARS `baseline_labeled`
+ *      (`docs/known-limitations.md` 7.17, launch gate 6.7). The flag means
+ *      one thing: "this number came from us, not from you." The moment a
+ *      human types their own price over it that stops being true, so the
+ *      label — and with it the FR-008 block that refuses to put the row's
+ *      number in front of a homeowner — has to go. Before this, NOTHING in
+ *      the product could clear it: a contractor who followed onboarding
+ *      ("open Settings > Price book and put your own costs in") edited all
+ *      15 seeded rows and still could not send a single proposal.
+ *
+ *      Only a PRICING field counts — `unit_cost_cents` or
+ *      `default_markup_bps`, the two columns that decide the money a
+ *      homeowner is shown. A name or SKU edit does NOT clear it: renaming
+ *      "Architectural Shingles (bundle)" or filling in the part number you
+ *      order it by does not make the cost under it yours, and clearing on
+ *      a rename is precisely the constitution VI violation the flag exists
+ *      to prevent (industry data presented as the contractor's own).
+ *      Erring this way is also the safe direction — the contractor who
+ *      wants the block gone types a real cost, which is the whole point of
+ *      the exercise.
+ *
+ *      `origin` is deliberately LEFT as `baseline`: it records how the row
+ *      entered the catalog (schema: "how the row entered the catalog"),
+ *      which is a historical fact that a later edit does not change.
+ *      Nothing reads `origin` for the FR-008 gate — `getProposalReadiness`
+ *      and the "Industry baseline" chip both key on `baseline_labeled`
+ *      alone (src/modules/estimate/sourcing.test.ts pins this) — so
+ *      rewriting it would buy nothing and falsify provenance.
+ *
+ *      Rule 2 still governs: a Save that types nothing changes nothing,
+ *      label included, and writes no audit row. The clear rides the SAME
+ *      `updated` audit row as the edit that caused it, whose
+ *      `previousValue` is the whole pre-image row — so the trail shows
+ *      `baseline_labeled: true` going to `false` next to the cost that
+ *      moved it, which matters because this write changes what may be sent
+ *      to a homeowner.
  */
 export async function updatePriceBookItem(
   session: Session,
@@ -178,6 +214,14 @@ export async function updatePriceBookItem(
       if (isChanged(existing.unitCostCents, params.unitCostCents)) changes.unitCostCents = params.unitCostCents;
       if (isChanged(existing.defaultMarkupBps, params.defaultMarkupBps)) changes.defaultMarkupBps = params.defaultMarkupBps;
       if (isChanged(existing.sku, params.sku)) changes.sku = params.sku;
+
+      // Rule 3 (see docstring). Reads off `changes`, never off `params`, so
+      // it inherits `isChanged`'s verdict verbatim: a re-posted identical
+      // cost is not a reprice, and a no-op Save cannot strip the label.
+      const repriced = "unitCostCents" in changes || "defaultMarkupBps" in changes;
+      if (repriced && existing.baselineLabeled) {
+        changes.baselineLabeled = false;
+      }
 
       if (Object.keys(changes).length === 0) {
         return;
