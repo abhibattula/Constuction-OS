@@ -62,8 +62,8 @@ runs on more than one serverless instance.
 | Route | Limit | Window | Keyed on | Implemented in |
 | --- | --- | --- | --- | --- |
 | `POST /api/forms/[companySlug]/leads` | 5 per IP **and** 5 per contact fingerprint | 1 h rolling | company × IP, company × fingerprint | `src/modules/crm/leads.ts` |
-| `POST /api/share/[token]/otp/request` | 10 (OTP counter) + 20 (shared) | 1 h each | proposal | `src/modules/contract/otp.ts` |
-| `POST /api/share/[token]/otp/verify` | 10 (OTP counter) + 20 (shared) | 1 h each | proposal | `src/modules/contract/otp.ts` |
+| `POST /api/share/[token]/otp/request` | 10 (OTP counter only) | 1 h rolling | proposal | `src/modules/contract/otp.ts` |
+| `POST /api/share/[token]/otp/verify` | 10 (OTP counter only) | 1 h rolling | proposal | `src/modules/contract/otp.ts` |
 | `POST /api/share/[token]/sign` | 20 (shared) | 1 h | proposal | `src/modules/contract/sign.ts` |
 | `POST /api/share/[token]/pay` | 20 (shared) | 1 h | proposal | `src/modules/payment/pay.ts` |
 | `POST /api/share/[token]/select-option` | 20 (shared) | 1 h | proposal | `src/modules/proposal/share-actions.ts` |
@@ -77,6 +77,13 @@ Mechanics worth knowing:
   in the trailing hour: `option_selected`, `question_asked`, `refresh_requested`, `otp_requested`,
   `otp_verified`, `signed`, `declined`, `sign_failed`, `payment_started`. `viewed` is deliberately
   **not** counted, so page views do not consume a homeowner's budget.
+- **The two OTP routes do not call the shared limiter.** `src/modules/contract/otp.ts` defines and
+  uses its own `assertNotRateLimited` — 10/hour over `otp_requested`/`otp_verified` only, message
+  "Too many verification attempts on this link — try again later." The shared 20/hour limiter is
+  never invoked on `/otp/request` or `/otp/verify`. The relationship is one-directional: the events
+  those routes write *do* count towards the shared budget that `/sign`, `/pay`, `/select-option`,
+  `/question` and `/request-refresh` read, so heavy OTP use can exhaust the shared allowance for
+  the other five routes — but the OTP routes themselves are capped at 10, not at 10-and-20.
 - The **lead-form limiter** counts `audit_log` rows (`entity_type='lead'`, `action='created'`)
   matched on `new_value->>'clientIp'` and, independently, `new_value->>'dedupeFingerprint'`. IP is
   derived anti-spoof: `x-vercel-forwarded-for`, else the **last** `x-forwarded-for` hop, else

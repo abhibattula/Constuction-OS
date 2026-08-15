@@ -705,10 +705,16 @@ contractor.
 ```
 pnpm typecheck     tsc --noEmit
 pnpm lint          eslint .    (includes the raw-DB-client import ban)
-pnpm test          vitest run  — 95 test files, no env vars required
+pnpm test          vitest run  — no env vars required
 pnpm evals         tsx evals/runner.ts
 pnpm test:e2e      playwright, environment-gated
 ```
+
+No file/test count is quoted here on purpose. `vitest run` prints both on its last two lines, and
+a number nobody re-measures rots into a claim about evidence that does not exist — this file
+carried "95 test files" long after that stopped being true. `specs/001-estimate-to-cash/
+quickstart.md` §11 carries the last measured figure with the date it was measured, which is the
+only form of that claim worth keeping.
 
 ### pglite as real Postgres, in-process
 

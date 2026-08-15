@@ -465,7 +465,8 @@ UI loads with the right company and role.
 
 ### 6.3 Migration hazards handled
 
-- [ ] **0032 — 68 indexes without `CONCURRENTLY`.** Each takes a SHARE lock that blocks writes to
+- [ ] **0032 — 67 indexes without `CONCURRENTLY`** (the file's own header comment says 68; the
+      statements count 67). Each takes a SHARE lock that blocks writes to
       its table. Run it before the database has meaningful data, or schedule a maintenance window.
       Never inherit the pattern for post-launch index additions.
 - [ ] **0031 — edited in place after authoring.** Any environment that ran the earlier version will
@@ -516,6 +517,17 @@ from a baseline-priced line regardless of review state. That means a company tha
 them cannot send anything: the gate is a hard stop, not a nudge. Confirm it lands as onboarding,
 not as a support ticket on the first proposal.
 
+**The procedure this row assumes does not currently work — settle that first.** Nothing in the
+product clears `baseline_labeled` (`docs/known-limitations.md` 7.17): editing a seeded row's cost
+in Settings → Price book leaves the flag, the tag and the FR-008 block exactly where they were, and
+so does a CSV import that matches the same name and unit, and so does **Delete item**. A contractor
+told to "put your own numbers in" will do exactly that and still be unable to send. Today's only
+in-product route is to create *separate* items of their own and then strike and re-enter every
+affected estimate line; retiring the seeded rows themselves is a founder-run SQL update.
+
+- [ ] Decide the fix: either `updatePriceBookItem` clears `origin`/`baseline_labeled` on a real
+      cost change, or the price book page gets an explicit "these are my numbers now" action. Until
+      one exists, onboarding must say the workaround out loud rather than imply an edit is enough.
 - [ ] Onboarding walks each company through Settings → Price book and their own numbers
 - [ ] Assemblies: the founder confirms "Standard Asphalt Replacement" matches how this
       contractor actually works, or authors a replacement by script. There is no in-product
