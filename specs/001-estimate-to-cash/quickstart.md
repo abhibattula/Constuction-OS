@@ -308,8 +308,23 @@ DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres
 ```bash
 pnpm db:migrate     # applies every migration
 pnpm db:seed        # prints the demo company's UUID — paste it into DEV_COMPANY_ID
-pnpm dev            # http://localhost:3000
+pnpm dev:turbo      # http://localhost:3000 — see the note below on why :turbo
 ```
+
+**`next dev` compiles each route the first time you open it, and this app's
+module graph is large** (Sentry pulls in OpenTelemetry). That first visit is
+seconds; every visit after it is milliseconds. It reads like the app hanging,
+and it is not — measured on this repo, webpack `/leads` was 9.8s cold and
+0.18s warm. `pnpm dev:turbo` cuts the cold compile to ~1.9s. A production
+build has no such cost at all: the same route serves in **15ms**, because
+every route is compiled ahead of time.
+
+So if a page feels stuck in dev, open it twice before believing it.
+
+Note that `pnpm start` (production) will NOT let you browse the office app:
+`getDevSession` returns null when `NODE_ENV=production`, by design, so a
+production deploy missing Clerk keys cannot hand a visitor an owner session.
+Production mode is for measuring, not for clicking around.
 
 All office routes, the hosted lead form at `/forms/demo-roofing`, and the share surfaces render.
 
