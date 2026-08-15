@@ -13,6 +13,7 @@
 import { NextRequest } from "next/server";
 import { describe, expect, it } from "vitest";
 import { createRouteMatcher } from "@clerk/nextjs/server";
+import { PRIVACY_POLICY_HREF, TERMS_HREF } from "@/lib/consent-copy";
 import { PUBLIC_ROUTES } from "./middleware";
 
 const isPublicRoute = createRouteMatcher(PUBLIC_ROUTES);
@@ -37,6 +38,13 @@ describe("middleware PUBLIC_ROUTES", () => {
     expect(pathIsPublic("/sign-in")).toBe(true);
     expect(pathIsPublic("/share/some-token")).toBe(true);
     expect(pathIsPublic("/forms/demo-roofing")).toBe(true);
+  });
+
+  it("includes the two pages the SMS consent disclosure links to", () => {
+    // A homeowner reading these has no session and never will — a Clerk
+    // redirect here would be the same dead end the 404 was.
+    expect(pathIsPublic(PRIVACY_POLICY_HREF)).toBe(true);
+    expect(pathIsPublic(TERMS_HREF)).toBe(true);
   });
 
   it("excludes authenticated office API routes", () => {

@@ -81,9 +81,10 @@ ticked, the lead is flagged for one of your people to phone.
   homeowner's own internet connection dropped before the form reached us, they see **"Something
   went wrong — please try again"** instead. Either way, nothing was created.)
 - **The Privacy Policy and Terms links on the form do not go anywhere real yet.** They point at
-  `/privacy-policy` and `/terms`, and **neither page exists** — a homeowner who clicks either gets
-  a Page Not Found, which reads worse than a blank page. Before you run paid advertising or apply
-  for texting approval, those two pages have to exist — the carriers check.
+  `/privacy-policy` and `/terms`. Both pages open, but neither is a policy: each says plainly that
+  it is a placeholder and that your company has to publish its own there. Before you run paid
+  advertising or apply for texting approval, real policies have to be at those two addresses — the
+  carriers check.
 - **You cannot change the form's questions, its wording or its look.** What is described above is
   what you get.
 
@@ -541,7 +542,7 @@ Everything below is stated where it belongs above; this is the summary.
 - No notification bell — alerts reach you by email and on **Today**.
 - No sending photos out from the message thread.
 - No editing the lead form's questions or appearance.
-- The lead form's Privacy Policy and Terms links point at pages that do not exist.
+- The lead form's Privacy Policy and Terms links open placeholder pages, not real policies.
 - A homeowner's STOP text is acted on but never shown in the thread.
 - Quiet-hours refusals are not queued for later — you resend by hand.
 - No **Customers** page, and no menu link for one either. Work through **Leads** and

@@ -51,6 +51,12 @@ export const PUBLIC_ROUTES = [
   "/api/share(.*)",
   "/forms(.*)",
   "/api/forms(.*)",
+  // The two destinations the hosted lead form's SMS consent disclosure links
+  // to (src/lib/consent-copy.ts). A homeowner reading them has no session and
+  // never will — a Clerk redirect here would be the same dead end the 404
+  // was.
+  "/privacy-policy(.*)",
+  "/terms(.*)",
   "/api/webhooks(.*)",
   "/api/inngest(.*)",
 ];

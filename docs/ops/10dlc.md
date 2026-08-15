@@ -111,9 +111,11 @@ copied off. Form and screen now render from a single definition, `src/lib/consen
 sentence is byte-identical to the one the settings screen prints.
 
 One thing about the shipped copy is still a founder action: the `[Privacy Policy]` and `[Terms]`
-links point at `/privacy-policy` and `/terms`, and **neither route exists** — a homeowner who
-clicks either gets a Page Not Found. Real destinations must be wired before the campaign
-application is submitted.
+links point at `/privacy-policy` and `/terms`. Both routes now resolve — but to honest
+placeholders that say, in the first line a reader sees, that the operating company has to publish
+its own before it uses this software with the public. That makes the links non-dead; it does not
+make the policies real, and real destinations must still be wired before the campaign application
+is submitted.
 
 ## STOP / opt-out handling
 

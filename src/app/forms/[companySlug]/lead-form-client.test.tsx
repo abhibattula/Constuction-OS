@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -70,6 +70,18 @@ describe("hosted lead form — SMS consent disclosure", () => {
 
     expect(html).toContain(`href="${PRIVACY_POLICY_HREF}"`);
     expect(html).toContain(`href="${TERMS_HREF}"`);
+  });
+
+  /**
+   * Both links pointed at routes that did not exist, so a homeowner who
+   * clicked one WHILE BEING ASKED TO CONSENT got a Page Not Found. A consent
+   * disclosure pointing at a dead link is worse for a carrier review than one
+   * pointing at a placeholder.
+   */
+  it.each([PRIVACY_POLICY_HREF, TERMS_HREF])("%s is a route that exists, not a dead link", (href) => {
+    const routeFile = fileURLToPath(new URL(`../..${href}/page.tsx`, import.meta.url));
+
+    expect(existsSync(routeFile), `${href} is linked from the SMS consent disclosure but has no page`).toBe(true);
   });
 
   it("leaves the settings page no second copy of the sentence to drift from", () => {

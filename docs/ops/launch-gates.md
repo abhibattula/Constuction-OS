@@ -105,9 +105,12 @@ settings field, and letterhead placement.
 
 ### 0.6 Privacy policy and terms links point somewhere real
 
-**Why.** The hosted lead form's SMS-consent copy links to `/privacy-policy` and `/terms`. Both are
-placeholders. Carriers require a privacy-policy link as part of the 10DLC campaign application, and
-the consent language must match what was submitted.
+**Why.** The hosted lead form's SMS-consent copy links to `/privacy-policy` and `/terms`. Both
+routes now resolve, but to pages whose entire content is a statement that the operating company
+must replace them — the link is no longer dead, and that is all that changed. Carriers require a
+privacy-policy link as part of the 10DLC campaign application, and the consent language must match
+what was submitted. **This gate stays open until real policies are published at those two
+addresses.**
 
 **Verify.** Real URLs, live pages, and the same copy in the Twilio campaign application.
 
