@@ -67,7 +67,7 @@ variables. Set them in `.env.local`:
 | Variable | Required | Notes |
 | --- | --- | --- |
 | `DEV_COMPANY_ID` | yes | The company UUID printed by `pnpm db:seed`. Must be a valid UUID — anything else throws at env parse and the app will not boot |
-| `DEV_USER_EMAIL` | yes | Any address. The user id is derived deterministically as `sha256("construction-os-dev-user:" + email)` formatted as a UUID, so it is stable across restarts and is never looked up in `app_user` |
+| `DEV_USER_EMAIL` | yes | **With a database configured, it must match an `app_user` row in `DEV_COMPANY_ID`** (case-insensitively) — `pnpm db:seed` creates `owner@demo.local` and `sales@demo.local`. No match means no session, and the terminal says so. With NO database, any address works: the id is derived deterministically as `sha256("construction-os-dev-user:" + email)` formatted as a UUID |
 | `DEV_USER_ROLE` | no | `owner_office` (default) or `sales`. `/settings/*` requires `owner_office`; `sales` exercises the assignment-scoped views |
 
 Both required variables must be present or the session is `null` and every office route redirects

@@ -4,7 +4,7 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { and, eq, isNull, or, type SQL } from "drizzle-orm";
+import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Database } from "@/db";
 import { company } from "@/db/schema/company";
@@ -55,11 +55,11 @@ export class AuthError extends Error {
  *
  * `source` is injectable for tests; defaults to the process env singleton.
  */
-export async function getSession(source: Env = processEnv): Promise<Session | null> {
+export async function getSession(source: Env = processEnv, db?: Database): Promise<Session | null> {
   if (hasIntegration("clerk", source)) {
     return getClerkSession(source);
   }
-  return getDevSession(source);
+  return getDevSession(source, db);
 }
 
 async function getClerkSession(source: Env): Promise<Session | null> {
@@ -334,7 +334,7 @@ export async function bindClerkIdentity(
   }
 }
 
-function getDevSession(source: Env): Session | null {
+async function getDevSession(source: Env, db?: Database): Promise<Session | null> {
   // PRODUCTION GUARD: dev sessions exist only for local/no-keys work. A
   // production deploy that is missing Clerk keys but carrying
   // DEV_COMPANY_ID/DEV_USER_EMAIL must NOT hand every anonymous visitor an
@@ -348,18 +348,64 @@ function getDevSession(source: Env): Session | null {
   if (!companyId || !email) {
     return null;
   }
-  return {
-    userId: devUserId(email),
-    companyId,
-    role: source.DEV_USER_ROLE ?? "owner_office",
-  };
+  const role = source.DEV_USER_ROLE ?? "owner_office";
+
+  // ZERO-ENV MODE: no database, so no write is reachable and no foreign key
+  // can be violated. Keep the deterministic synthetic id — this is the path
+  // that lets the app boot and the whole suite run with no variables at all.
+  if (!hasIntegration("database", source)) {
+    return { userId: devUserId(email), companyId, role };
+  }
+
+  // A DATABASE IS CONFIGURED, so writes are reachable — and
+  // `audit_log.actor_user_id` is a foreign key to `app_user.id`. A synthetic
+  // id matching no row does not fail here; it fails later, on the first
+  // audited mutation (create a proposal, approve an estimate, record a
+  // payment), as a 500 whose foreign-key violation names none of this.
+  // Resolve the real seat instead. Case-insensitive because this is an
+  // address a human typed into `.env.local`.
+  const rows = await withoutTenant(
+    (tx) =>
+      tx
+        .select({ id: appUser.id })
+        .from(appUser)
+        .where(and(eq(appUser.companyId, companyId), sql`lower(${appUser.email}) = lower(${email})`))
+        .limit(2),
+    db,
+  );
+
+  // console rather than captureError: this is a local-dev misconfiguration
+  // and captureError is a no-op without Sentry, so it would be silent in the
+  // one environment where a developer needs to read it.
+  if (rows.length === 0) {
+    console.error(
+      `[dev session] No app_user with email "${email}" in company ${companyId}. ` +
+        "Refusing the session: every audited write would fail on audit_log's " +
+        "foreign key. Fix DEV_USER_EMAIL / DEV_COMPANY_ID in .env.local — " +
+        '`pnpm db:seed` creates "owner@demo.local" and prints the company UUID.',
+    );
+    return null;
+  }
+  if (rows.length > 1) {
+    console.error(
+      `[dev session] "${email}" matches more than one app_user in company ${companyId} ` +
+        "(addresses differing only by case). Refusing rather than guessing which seat you meant.",
+    );
+    return null;
+  }
+
+  return { userId: rows[0]!.id, companyId, role };
 }
 
 /**
  * Deterministic UUID-shaped id for dev/no-keys sessions, derived from the
- * email so it is stable across requests/restarts. It intentionally does NOT
- * look up `app_user` (dev mode must work with zero env vars, including no
- * database).
+ * email so it is stable across requests/restarts.
+ *
+ * Used ONLY when no database is configured, where dev mode must still work
+ * (zero env vars is load-bearing) and no write is reachable. With a database
+ * present, `getDevSession` resolves the real `app_user` row instead: this id
+ * matches no row, and `audit_log.actor_user_id` is a foreign key to
+ * `app_user.id`, so it would fail every audited mutation.
  */
 function devUserId(email: string): string {
   const h = createHash("sha256").update(`construction-os-dev-user:${email}`).digest("hex");
