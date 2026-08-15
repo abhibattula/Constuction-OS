@@ -1,6 +1,15 @@
 "use client";
 
 import { useId, useRef, useState, type FormEvent } from "react";
+import {
+  disclosureLead,
+  DISCLOSURE_BETWEEN,
+  DISCLOSURE_TAIL,
+  PRIVACY_POLICY_HREF,
+  PRIVACY_POLICY_LABEL,
+  TERMS_HREF,
+  TERMS_LABEL,
+} from "@/lib/consent-copy";
 import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
 import { Field } from "@/app/_ui/ticket";
 
@@ -22,9 +31,10 @@ interface LeadFormClientProps {
  * The honeypot field is visually hidden and unreachable by tab order —
  * real visitors never see or fill it.
  *
- * The consent paragraph's wording is TCPA-bound and reproduced verbatim from
- * docs/ops/10dlc.md; this pass restyled the type around it and changed not one
- * word of it.
+ * The consent paragraph's wording is TCPA-bound and now lives in ONE place,
+ * src/lib/consent-copy.ts, which Settings > Messaging reads too — the settings
+ * screen used to carry its own copy of the sentence, and the copy had drifted.
+ * This file renders it; it does not author it.
  *
  * Polish audit I13/I14: the submit failure is tied to the FIELD focus returns
  * to (review P-5 — it used to be described by the `<form>`, which is not
@@ -169,30 +179,22 @@ export function LeadFormClient({ companySlug, companyName }: LeadFormClientProps
             <textarea name="notes" rows={3} className="t-field" />
           </Field>
 
-          {/* TCPA-bound. Wording is verbatim from docs/ops/10dlc.md — restyled,
-              never reworded. */}
+          {/* TCPA-bound. Every word comes from src/lib/consent-copy.ts, which
+              is also what Settings > Messaging displays and what a 10DLC
+              campaign application is copied from — the three cannot drift
+              apart. Restyled here, never reworded. */}
           <label className="flex items-start gap-3 border border-rule bg-ground-sunk p-3 text-xs leading-relaxed text-ink">
             <input type="checkbox" name="smsConsent" className="mt-0.5 h-5 w-5 shrink-0" />
             <span>
-              By checking this box, you agree to receive SMS messages from {companyName} about your roofing inquiry.
-              Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help. See
-              our{" "}
-              {/* Placeholder link targets (code review fix round 1, IMPORTANT 7)
-                  — docs/ops/10dlc.md:80's suggested copy requires these two
-                  links; this app has no per-company privacy-policy/terms URL
-                  field yet, so these point at company-neutral, documented
-                  placeholder routes. FOUNDER ACTION before public launch: wire
-                  real destinations (either real pages at these paths, or swap
-                  in per-company URLs once that settings field exists) — see
-                  docs/ops/10dlc.md's status tracker. */}
-              <a href="/privacy-policy" className="t-link">
-                Privacy Policy
-              </a>{" "}
-              and{" "}
-              <a href="/terms" className="t-link">
-                Terms
+              {disclosureLead(companyName)}
+              <a href={PRIVACY_POLICY_HREF} className="t-link">
+                {PRIVACY_POLICY_LABEL}
               </a>
-              .
+              {DISCLOSURE_BETWEEN}
+              <a href={TERMS_HREF} className="t-link">
+                {TERMS_LABEL}
+              </a>
+              {DISCLOSURE_TAIL}
             </span>
           </label>
 

@@ -103,13 +103,17 @@ match the live form, and carriers check that. Whatever is submitted in the Twili
 application's consent/opt-in documentation must be the copy actually shipped; keep them in sync if
 either changes.
 
-Two things about the shipped copy are still founder actions: the `[Privacy Policy]` and `[Terms]`
+**Settings > Messaging is a safe place to copy it from.** That screen used to print its own
+`CONSENT_SNIPPET` beginning "By submitting this form" and describe it as sitting "near the phone
+field" — both wrong about the live form, on the one screen a campaign application actually gets
+copied off. Form and screen now render from a single definition, `src/lib/consent-copy.ts`, and
+`src/app/forms/[companySlug]/lead-form-client.test.tsx` asserts the shipped form's rendered
+sentence is byte-identical to the one the settings screen prints.
+
+One thing about the shipped copy is still a founder action: the `[Privacy Policy]` and `[Terms]`
 links point at `/privacy-policy` and `/terms`, and **neither route exists** — a homeowner who
 clicks either gets a Page Not Found. Real destinations must be wired before the campaign
-application is submitted. Also note that
-`src/app/(office)/settings/messaging/page.tsx` shows a `CONSENT_SNIPPET` beginning "By submitting
-this form" and describes it as the disclosure shown "near the phone field"; both are wrong about
-the live form and that screen should not be the source a campaign application is copied from.
+application is submitted.
 
 ## STOP / opt-out handling
 

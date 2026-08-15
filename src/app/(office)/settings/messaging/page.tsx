@@ -2,6 +2,7 @@ import { and, eq, or } from "drizzle-orm";
 import { withCompany } from "@/db";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireRole } from "@/lib/auth";
+import { smsConsentDisclosure } from "@/lib/consent-copy";
 import { hasIntegration } from "@/lib/env";
 import { getCompanySettings } from "@/modules/company";
 import { ErrorNotice } from "@/app/_ui/error-notice";
@@ -11,18 +12,6 @@ import { updateMessagingSettingsAction } from "./actions";
 interface MessagingSettingsPageProps {
   searchParams: Promise<{ error?: string }>;
 }
-
-/**
- * Consent-language snippet (T061 binding decision 5: "read-only from
- * docs/ops/10dlc.md contents summarized — hardcode the string, cite the
- * doc"). Verbatim from docs/ops/10dlc.md's "Suggested exact copy for the
- * lead form" section — keep these two in sync if either changes (that doc
- * is the source of truth; this is a read-only display of it).
- */
-const CONSENT_SNIPPET =
-  "By submitting this form, you agree to receive SMS messages from {company} about your roofing inquiry. " +
-  "Message and data rates may apply. Message frequency varies. Reply STOP to unsubscribe, HELP for help. " +
-  "See our Privacy Policy and Terms.";
 
 const DEFAULT_ACK_TEMPLATE = "Thanks for reaching out to {{company_name}}! We'll be in touch shortly.";
 
@@ -158,10 +147,14 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
       <TicketBlock title="Consent language (reference)" tone="pink" note="Record copy">
         <div className="flex flex-col gap-3">
           <p className="max-w-[68ch] text-sm text-ink-soft">
-            From docs/ops/10dlc.md — the compliant disclosure shown on the hosted lead form near the phone field.
-            Read-only here; edit the source doc to change it.
+            The exact disclosure printed beside the consent checkbox on your hosted lead form — below the notes
+            field, above the submit button. This is the wording to put in your A2P 10DLC campaign application:
+            carriers check what you file against what the form actually says. Read-only here, and read from the
+            form&apos;s own copy, so the two cannot fall out of step.
           </p>
-          <p className="t-data border border-edge bg-ground-raised px-3 py-2.5 text-sm text-ink">{CONSENT_SNIPPET}</p>
+          <p className="t-data border border-edge bg-ground-raised px-3 py-2.5 text-sm text-ink">
+            {smsConsentDisclosure(settings.name)}
+          </p>
         </div>
       </TicketBlock>
     </div>
