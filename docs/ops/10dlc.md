@@ -78,18 +78,38 @@ terms page only. Required elements:
 - **"Message and data rates may apply."**
 - **Opt-out instructions**: "Reply STOP to unsubscribe."
 - Link to a privacy policy and (recommended) terms of service.
-- Consent must **not** be a condition of purchase/service (a required unchecked checkbox that
-  blocks form submission if unchecked is fine; bundling consent into a single unrelated
-  "I agree to terms" checkbox without SMS-specific language is not).
+- Consent must **not** be a condition of purchase/service. An unchecked-by-default checkbox that
+  does **not** block submission is fine — a checkbox marked `required`, which refuses to submit
+  the form until it is ticked, makes consent a condition of service and is exactly what this rule
+  prohibits. Bundling consent into a single unrelated "I agree to terms" checkbox without
+  SMS-specific language is also not acceptable.
 
-Suggested exact copy for the lead form (near the phone number field):
+**As built:** `src/app/forms/[companySlug]/lead-form-client.tsx:175` deliberately carries no
+`required` attribute — the form submits whether the box is ticked or not, and an unticked box
+routes the lead into the manual-follow-up branch instead of an acknowledgement text. Do not "fix"
+this by adding `required`; the omission is the compliance posture, and the file's own docstring
+says so.
 
-> By submitting this form, you agree to receive SMS messages from {company} about your roofing
+Exact copy shipped on the lead form (`lead-form-client.tsx:177`, below the notes field and above
+the submit button):
+
+> By checking this box, you agree to receive SMS messages from {company} about your roofing
 > inquiry. Message and data rates may apply. Message frequency varies. Reply STOP to
 > unsubscribe, HELP for help. See our [Privacy Policy] and [Terms].
 
-This copy — or the copy actually shipped — must match what's submitted in the Twilio campaign
-application's consent/opt-in documentation; keep them in sync if either changes.
+Because the consent is captured by a checkbox rather than by the act of submitting, the copy says
+"By checking this box" — a campaign application that quotes "By submitting this form" does not
+match the live form, and carriers check that. Whatever is submitted in the Twilio campaign
+application's consent/opt-in documentation must be the copy actually shipped; keep them in sync if
+either changes.
+
+Two things about the shipped copy are still founder actions: the `[Privacy Policy]` and `[Terms]`
+links point at `/privacy-policy` and `/terms`, and **neither route exists** — a homeowner who
+clicks either gets a Page Not Found. Real destinations must be wired before the campaign
+application is submitted. Also note that
+`src/app/(office)/settings/messaging/page.tsx` shows a `CONSENT_SNIPPET` beginning "By submitting
+this form" and describes it as the disclosure shown "near the phone field"; both are wrong about
+the live form and that screen should not be the source a campaign application is copied from.
 
 ## STOP / opt-out handling
 
@@ -107,6 +127,17 @@ application's consent/opt-in documentation; keep them in sync if either changes.
   answered by Twilio's own Advanced Opt-Out defaults on the Messaging Service, which satisfies the
   carrier requirement but means **the reply text is configured in the Twilio console, not in this
   repository**. Set it there during registration, and do not assume application code will do it.
+- **Open question that undercuts both of the above — settle it before campaign registration.**
+  Twilio's native STOP suppression and the Advanced Opt-Out HELP reply are properties of the
+  **Messaging Service**. Lead and reply traffic does not go through one: `sendSms`
+  (`src/integrations/twilio.ts:63-77`) posts `From: <company number>`, a bare long code, and never
+  `MessagingServiceSid`. The only send that uses the Messaging Service is the sign-in verification
+  code (`src/modules/contract/otp.ts:296`) — even though `TWILIO_MESSAGING_SERVICE_SID` being set
+  is what makes `hasIntegration("twilio")` true (`src/lib/env.ts:189-190`) and therefore gates all
+  lead SMS. So the traffic the campaign is registered for is not the traffic travelling under the
+  Messaging Service's opt-out configuration, and campaign attribution is affected too. The app's
+  own `sms_opt_out_registry` still suppresses sends at the application layer either way, but do not
+  rely on the carrier layer for lead traffic until this is resolved.
 - **Status of (a) as built, with one gap:** an inbound STOP from a number with **no customer row in
   that company** is recorded nowhere in the app (`src/jobs/sms.ts` returns `skipped-not-actionable`),
   and inbound routing fails closed when zero or more than one company claims the `To` number. The
