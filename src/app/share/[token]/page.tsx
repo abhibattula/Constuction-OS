@@ -1,6 +1,7 @@
 import type { CSSProperties, ReactNode } from "react";
 import Link from "next/link";
 import { presignMediaUrl } from "@/integrations/r2";
+import type { SignatureVerificationMode } from "@/db/schema/contract";
 import { resolveShareToken, type ShareState } from "@/modules/proposal/share";
 import type { ProposalDocument, ProposalDocumentOption } from "@/modules/proposal/render";
 import { money } from "@/app/_ui/format";
@@ -105,7 +106,15 @@ export default async function SharePage({ params }: SharePageProps) {
   }
 
   // resolved.state === "active"
-  return <ProposalView token={token} document={document} interactive stampWord="Proposal" />;
+  return (
+    <ProposalView
+      token={token}
+      document={document}
+      interactive
+      stampWord="Proposal"
+      signVerificationMode={resolved.signVerificationMode}
+    />
+  );
 }
 
 function UnavailableView({ state }: { state: UnavailableState }) {
@@ -165,12 +174,15 @@ function ProposalView({
   document,
   interactive,
   stampWord,
+  signVerificationMode,
   children,
 }: {
   token: string;
   document: ProposalDocument;
   interactive: boolean;
   stampWord: string;
+  /** Only the `active` state renders the signing panel, so only that call site supplies it. */
+  signVerificationMode?: SignatureVerificationMode;
   children?: ReactNode;
 }) {
   return (
@@ -251,7 +263,9 @@ function ProposalView({
       {/* Signing sits AFTER the schedule and the terms it binds — the
           homeowner has scrolled past what they are agreeing to before the one
           Stamp Red action on the page appears. */}
-      {interactive && document.status === "option_selected" && <SignPanel token={token} />}
+      {interactive && document.status === "option_selected" && signVerificationMode && (
+        <SignPanel token={token} verificationMode={signVerificationMode} />
+      )}
 
       {interactive && (
         <section aria-labelledby="share-question" className="border border-edge bg-ground-raised">

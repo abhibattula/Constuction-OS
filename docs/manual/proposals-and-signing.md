@@ -386,8 +386,12 @@ all until an option is selected.
 
 What they do:
 
-1. Press **Sign this proposal**. The page says: "We'll text or email you a short code first,
-   so we know it's you signing."
+1. Press **Sign this proposal**. Before they do, the page tells them where the code is coming
+   from, and it tells them the truth for the mode you are actually on: "We'll text you a short
+   code first, so we know it's you signing." on `otp_sms`, the same sentence with "email" on
+   `otp_email`, and on the `stub` beta default — where nothing is sent to anybody — "Nothing gets
+   sent to you at this step — your contractor has the short code for this proposal. Ask them for
+   it, then type it in so we know it's you signing."
 2. Type the code into **Verification code** and press **Verify**. On success the page reads
    "Verified — identity confirmed."
 3. Type their name onto the signature line under **Type your full legal name**, tick "I
@@ -401,9 +405,9 @@ Which code works depends on **Settings → Company → Signature verification �
 mode**. There are three: `stub`, `otp_sms`, `otp_email`. Every company starts on `stub`.
 
 - On **`stub`** — the beta default — **nothing is sent to anyone and the code is always
-  `0000`.** The homeowner will not receive a text or an email no matter what the screen
-  says; you have to tell them the code. Real one-time-code delivery is a launch requirement
-  and is not switched on yet.
+  `0000`.** The screen says so rather than promising a message: it sends the homeowner to you
+  for the code. You are the one who has to tell them it is `0000`. Real one-time-code delivery
+  is a launch requirement and is not switched on yet.
 - On **`otp_sms`** or **`otp_email`**, the code is real: six digits, sent to the phone or
   email on the customer record, good for 10 minutes, five wrong tries and it stops
   accepting. These modes are fully built, but they need the vendor's text/email service

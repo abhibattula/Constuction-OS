@@ -2,6 +2,7 @@
 
 import { useId, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
+import type { SignatureVerificationMode } from "@/db/schema/contract";
 import { Announce, FieldError, Outcome, useFocusOnError } from "@/app/_ui/live";
 import { Stamp } from "@/app/_ui/ticket";
 import {
@@ -15,6 +16,36 @@ import {
 
 interface SignPanelProps {
   token: string;
+  /** The company's resolved `sign_verification_mode` (src/modules/proposal/share.ts) — decides what this panel may promise. */
+  verificationMode: SignatureVerificationMode;
+}
+
+/**
+ * What the homeowner is told, before they press anything, about where the
+ * identity code is coming from.
+ *
+ * This used to be one unconditional sentence — "We'll text or email you a
+ * short code first" — rendered in EVERY mode including `stub`, which is the
+ * column default for every company and sends nothing whatsoever
+ * (`requestOtp` returns `{mode: "stub"}` without a delivery attempt). A
+ * homeowner on the legally binding signing step was told a message was on its
+ * way that the product had no intention of sending, and then waited for it.
+ *
+ * docs/manual/proposals-and-signing.md §10 is the honest description and this
+ * is worded to match it: on `stub` the contractor holds the code and has to
+ * read it out; on a real mode exactly one channel is named, because exactly
+ * one is used.
+ *
+ * Exported so it can be asserted directly, mode by mode.
+ */
+export function identityStepLede(mode: SignatureVerificationMode): string {
+  if (mode === "otp_sms") {
+    return "We'll text you a short code first, so we know it's you signing.";
+  }
+  if (mode === "otp_email") {
+    return "We'll email you a short code first, so we know it's you signing.";
+  }
+  return "Nothing gets sent to you at this step — your contractor has the short code for this proposal. Ask them for it, then type it in so we know it's you signing.";
 }
 
 type Step = "start" | "otp" | "native-capture" | "embedded" | "done";
@@ -72,7 +103,7 @@ const SIGN_ATTEMPT: ShareAttempt = {
  * VISUALLY it is the signature block at the foot of a contract: a ruled blank
  * with an X in the margin, and the name typed onto the line in Courier.
  */
-export function SignPanel({ token }: SignPanelProps) {
+export function SignPanel({ token, verificationMode }: SignPanelProps) {
   const router = useRouter();
   const [step, setStep] = useState<Step>("start");
   const [busy, setBusy] = useState(false);
@@ -197,9 +228,7 @@ export function SignPanel({ token }: SignPanelProps) {
 
         {step === "start" && (
           <>
-            <p className="text-sm text-ink-soft">
-              We&apos;ll text or email you a short code first, so we know it&apos;s you signing.
-            </p>
+            <p className="text-sm text-ink-soft">{identityStepLede(verificationMode)}</p>
             <button type="button" onClick={handleStartSigning} disabled={busy} className="t-btn-stamp t-tap w-full">
               {busy ? "Starting…" : "Sign this proposal"}
             </button>

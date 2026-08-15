@@ -5,6 +5,8 @@ import "server-only";
 
 import { and, eq, gte } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
+import { company } from "@/db/schema/company";
+import type { SignatureVerificationMode } from "@/db/schema/contract";
 import { proposal, proposalEvent, type ProposalStatus } from "@/db/schema/proposal";
 import { withoutTenant } from "@/db/tenancy";
 import { writeAudit } from "@/modules/audit";
@@ -43,7 +45,26 @@ import { assembleProposalDocument, type ProposalDocument } from "./render";
  * a draft's `share_token` exists in the row but is not yet a live capability.
  */
 export type ResolvedShareToken =
-  | { state: "active"; document: ProposalDocument }
+  | {
+      state: "active";
+      document: ProposalDocument;
+      /**
+       * The company's `sign_verification_mode`, carried on the ENVELOPE and
+       * deliberately NOT inside `document` — `ProposalDocument`'s exact shape
+       * is what `contract.pending_document_hash` hashes
+       * (src/modules/contract/sign.ts), so a field added there would change
+       * the hash of every pending contract.
+       *
+       * The signing panel needs it BEFORE the homeowner presses anything:
+       * until this landed, `sign-panel.tsx` promised every homeowner "We'll
+       * text or email you a short code first" even on `stub` — the column
+       * default for every company, where `requestOtp` sends nothing at all.
+       * A page that only learns the mode from `requestOtp`'s response cannot
+       * word that sentence honestly, so the mode is resolved here, server-side,
+       * in the same transaction as the rest of the page's data.
+       */
+      signVerificationMode: SignatureVerificationMode;
+    }
   | { state: "signed"; document: ProposalDocument }
   | { state: "paid"; document: ProposalDocument }
   | { state: "expired" }
@@ -234,7 +255,15 @@ export async function resolveShareToken(
           }
         }
         const document = await assembleProposalDocument(tx, row);
-        return { state: "active", document };
+        const [companyRow] = await tx
+          .select({ signVerificationMode: company.signVerificationMode })
+          .from(company)
+          .where(eq(company.id, row.companyId))
+          .limit(1);
+        // Same fallback `requestOtp`/`verifyOtp` use for a missing company
+        // row, so the panel's copy and the OTP path can never disagree about
+        // which mode is in force.
+        return { state: "active", document, signVerificationMode: companyRow?.signVerificationMode ?? "stub" };
       }
     }
   }, db);
