@@ -453,18 +453,29 @@ Nothing is provisioned. Work through `docs/ops/services.md`; each row is founder
 - [ ] Dropbox Sign · [ ] Twilio · [ ] Anthropic · [ ] Google Maps · [ ] Resend · [ ] Sentry
 - [ ] PostHog · [ ] Wisetack (optional — the financing section simply never renders without it)
 
-### 6.2 The Clerk webhook that populates `app_user.clerk_id`
+### 6.2 An invited owner can log in (`app_user.clerk_id` gets populated)
 
-**Why.** This is a functional blocker that appears on no spec task. Provisioning creates mirror
-rows with `clerk_id = null`, and `getSession()` matches on `clerk_id`. **An invited owner who
-accepts their invitation cannot be mapped to their user row and therefore cannot log in.**
+**Resolved in code** (`docs/known-limitations.md` 7.2). Provisioning still writes `clerk_id =
+null`, but `getSession()` no longer dead-ends there: on the first authenticated request whose
+`clerk_id` lookup misses, `bindClerkIdentity` (`src/lib/auth.ts`) binds the identity to its
+pre-provisioned seat. A webhook was **deliberately not** built — a dropped or late delivery fails
+in exactly the shape of the original bug (a locked-out customer with no in-product retry), while
+binding on the request that needs it retries on every subsequent request and adds no new public
+route, secret or signature-verification path. Four guards make it safe to grant a human access to
+a tenant: the tenant comes from Clerk's active org (membership Clerk enforces), only a
+Clerk-**verified** email selects the seat, the write is a guarded `UPDATE … WHERE clerk_id IS
+NULL` with a rowcount check, and it writes an `app_user/clerk_identity_bound` audit row.
+`src/lib/auth.bind.test.ts` pins all of it against real Postgres, including that a second identity
+holding the same verified address cannot take the seat over.
 
-**Verify.** Build the `user.created` / `organizationMembership` webhook (or an equivalent
-backfill), then run a real end-to-end login: invite → accept → `getSession()` resolves → the office
-UI loads with the right company and role.
+**Still a launch gate**, because none of it has run against a real Clerk account (`8.6`):
 
-- [ ] Built — date:
-- [ ] Live login smoke test passed — date:
+- [ ] Live login smoke test passed — invite → accept → session resolves → the office UI loads with
+      the right company and role — date:
+- [ ] Confirmed the `app_user/clerk_identity_bound` audit row was written for that login — date:
+- [ ] A user who is a member of **two** Clerk organizations is either not created, or the
+      `app_user.clerk_id` global unique index is revisited. Today the second bind fails closed
+      (Sentry event, no session) rather than granting the wrong tenant.
 
 ### 6.3 Migration hazards handled
 

@@ -18,6 +18,10 @@
  *      and sends the owner an `org:admin` invitation. Without the key,
  *      provisioning is local-only and Clerk linking can be re-run later.
  *
+ * The owner's `app_user.clerk_id` is left null and is bound by the app on
+ * that user's first authenticated request (`bindClerkIdentity`,
+ * src/lib/auth.ts) — see step 2's comment.
+ *
  * WHY STEP 3 IS NOT OPTIONAL. Before it existed, a real company was
  * provisioned with no price book and no assemblies, and `createAssembly` /
  * `addAssemblyItem` (src/modules/pricebook/index.ts) have no caller anywhere
@@ -117,8 +121,12 @@ try {
       .values({
         companyId: companyRow.id,
         email: ownerEmail,
-        // Placeholder until the user accepts the invite and the mirror row
-        // is enriched from Clerk (webhook task, later).
+        // Placeholder display name until the user accepts the invite.
+        // `clerk_id` stays null here ON PURPOSE: `bindClerkIdentity`
+        // (src/lib/auth.ts) fills it in on the invited user's first
+        // authenticated request, matching this row by the email Clerk has
+        // verified, inside the Clerk organization created below. Provisioning
+        // has no Clerk user id to write — the account does not exist yet.
         name: ownerEmail.split("@")[0] ?? ownerEmail,
         role: "owner_office",
       })

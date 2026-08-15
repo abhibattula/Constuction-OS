@@ -4,12 +4,15 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { and, eq, or, type SQL } from "drizzle-orm";
+import { and, eq, isNull, or, type SQL } from "drizzle-orm";
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import type { Database } from "@/db";
 import { company } from "@/db/schema/company";
 import { appUser, type AppUserRole } from "@/db/schema/user";
-import { withoutTenant } from "@/db/tenancy";
+import { withCompany, withoutTenant } from "@/db/tenancy";
+import { writeAudit } from "@/modules/audit";
 import { env as processEnv, hasIntegration, type Env } from "./env";
+import { captureError } from "./observability";
 
 export type Role = AppUserRole;
 
@@ -39,7 +42,11 @@ export class AuthError extends Error {
  * - Clerk keys present (`hasIntegration("clerk")`): derive from Clerk's
  *   `auth()` — the active Clerk organization maps to `company.clerk_org_id`
  *   and the Clerk user to `app_user.clerk_id`. Role comes from the
- *   `app_user` mirror row (the app's source of truth), not from Clerk.
+ *   `app_user` mirror row (the app's source of truth), not from Clerk. On
+ *   the FIRST request after an invitation `clerk_id` is still null, so the
+ *   lookup misses and `bindClerkIdentity` fills it in — see its docstring
+ *   for why that happens here rather than in a webhook, and for the four
+ *   guards that make it safe.
  * - Keys absent (dev/no-keys mode): a synthetic session from
  *   `DEV_COMPANY_ID`/`DEV_USER_EMAIL` (+ optional `DEV_USER_ROLE`,
  *   default "owner_office") if both are set, else null. NEVER in
@@ -79,10 +86,252 @@ async function getClerkSession(source: Env): Promise<Session | null> {
       .limit(1),
   );
   const row = rows[0];
-  if (!row) {
+  if (row) {
+    return { userId: row.userId, companyId: row.companyId, role: row.role };
+  }
+
+  // FIRST AUTHENTICATED REQUEST AFTER AN INVITATION (docs/known-limitations
+  // 7.2): `clerk_id` has never been written for this person, so the lookup
+  // above cannot match. Bind it now — see `bindClerkIdentity`.
+  return bindClerkIdentity({
+    clerkUserId,
+    clerkOrgId: orgId,
+    loadVerifiedEmails: () => loadClerkVerifiedEmails(clerkUserId),
+  });
+}
+
+/**
+ * The Clerk user's VERIFIED email addresses, read from Clerk's BACKEND API
+ * with the secret key.
+ *
+ * NEVER from the session token's claims: those are shaped by what the
+ * client presents, carry no verification status, and are exactly the
+ * "client-supplied claim" that would turn `bindClerkIdentity` into an
+ * account-takeover primitive. An unverified address is dropped here, so a
+ * stranger who merely TYPES a contractor's email during signup has nothing
+ * to match with.
+ *
+ * Failure returns an empty list (no emails -> no bind -> no session)
+ * rather than throwing: an outage at Clerk's API must degrade to "not
+ * signed in", never to a 500 on the sign-in path.
+ */
+async function loadClerkVerifiedEmails(clerkUserId: string): Promise<string[]> {
+  try {
+    const { clerkClient } = await import("@clerk/nextjs/server");
+    const client = await clerkClient();
+    const user = await client.users.getUser(clerkUserId);
+    return verifiedEmailsOf(user);
+  } catch (error) {
+    captureError(error, { stage: "clerk-verified-emails", clerkUserId });
+    return [];
+  }
+}
+
+/** The shape `verifiedEmailsOf` needs from Clerk's `User` — structurally satisfied by it. */
+export interface ClerkEmailAddressLike {
+  emailAddress: string;
+  verification: { status: string | null } | null;
+}
+
+/**
+ * Keep ONLY addresses Clerk reports as `verified`. Split out from the API
+ * call above so the one line that decides whether an address may claim a
+ * tenant seat is directly testable with zero environment variables — an
+ * unverified/pending/failed/absent verification is what an impostor would
+ * have, and it must never survive this filter.
+ */
+export function verifiedEmailsOf(user: {
+  emailAddresses: readonly ClerkEmailAddressLike[];
+}): string[] {
+  return user.emailAddresses
+    .filter((address) => address.verification?.status === "verified")
+    .map((address) => address.emailAddress);
+}
+
+export interface BindClerkIdentityInput {
+  /** Clerk's `userId` for the authenticated caller. */
+  clerkUserId: string;
+  /** Clerk's ACTIVE organization id for that caller — the tenant selector. */
+  clerkOrgId: string;
+  /**
+   * Loads the addresses Clerk itself reports as verified. A thunk, not an
+   * array, so the (billable, network) backend call is only made once a
+   * company for `clerkOrgId` has actually been found — a Clerk org with no
+   * `company` row must not hammer Clerk's API on every request.
+   */
+  loadVerifiedEmails: () => Promise<readonly string[]>;
+}
+
+/** Lowercased, trimmed, de-duplicated, empties dropped. */
+function normalizeEmails(emails: readonly string[]): string[] {
+  return [...new Set(emails.map((e) => e.trim().toLowerCase()).filter((e) => e.length > 0))];
+}
+
+/**
+ * Bind a Clerk identity to its pre-provisioned `app_user` mirror row, and
+ * return the session that binding creates. Idempotent, and a no-op that
+ * returns `null` in every case it cannot prove is safe.
+ *
+ * WHY THIS EXISTS. Onboarding is invite-only:
+ * `scripts/provision-company.ts` creates the company, the Clerk
+ * organization, the owner's `app_user` row with `clerk_id = null`, and the
+ * Clerk `org:admin` invitation. NOTHING then filled `clerk_id` in, and
+ * `getClerkSession` matches on it — so the very first thing a paying
+ * customer does (accept the invitation, land in the app) resolved to no
+ * session, with no recovery path inside the product. That was
+ * docs/known-limitations.md 7.2.
+ *
+ * WHY BIND ON FIRST REQUEST RATHER THAN IN A CLERK WEBHOOK. A webhook
+ * (`organizationMembership.created`) would work, but it fails in the same
+ * shape as the bug: a delivery that is dropped, mis-signed, or merely late
+ * leaves a locked-out customer and nothing in the product retries it,
+ * while Clerk redirects the user into the app the instant they accept.
+ * Binding here is synchronous with the request that needs it, is retried
+ * by every subsequent request until it succeeds, and adds no new public
+ * route, no new secret (`CLERK_WEBHOOK_SECRET`) and no new signature
+ * verification path — all of which would ship having never run
+ * (known-limitations 8.6). It also covers invited `sales` users, not just
+ * the provisioned owner.
+ *
+ * THE FOUR THINGS THAT MAKE IT SAFE TO GRANT A HUMAN ACCESS TO A TENANT:
+ *
+ *   1. The TENANT is chosen by Clerk's active organization, never by the
+ *      email. `orgId` is only ever set for an organization Clerk itself
+ *      confirms the user belongs to, so the vendor's invitation is the
+ *      authorization; the email only picks WHICH pre-provisioned seat
+ *      inside that already-authorized company.
+ *   2. Only a Clerk-VERIFIED email matches (see `loadClerkVerifiedEmails`)
+ *      — never a claim the client supplied.
+ *   3. The write is a guarded UPDATE with `clerk_id IS NULL` in its own
+ *      predicate plus a rowcount check on the result. A second person
+ *      holding the same verified address finds the row already claimed and
+ *      gets `null`; nothing here can re-point a bound row. (This codebase
+ *      has had four bugs from unguarded writes — the guard is the
+ *      mechanism, not the pre-read.)
+ *   4. It is AUDITED (`app_user/clerk_identity_bound`) in the same
+ *      transaction as the UPDATE, with the pre-image, because it grants a
+ *      human access to a tenant.
+ *
+ * Exported so src/lib/auth.bind.test.ts can drive it against real
+ * Postgres (pglite) with zero environment variables — Clerk's own API is
+ * represented by the `loadVerifiedEmails` thunk, which is the only part
+ * that needs an account.
+ */
+export async function bindClerkIdentity(
+  input: BindClerkIdentityInput,
+  db?: Database,
+): Promise<Session | null> {
+  if (!input.clerkUserId || !input.clerkOrgId) {
     return null;
   }
-  return { userId: row.userId, companyId: row.companyId, role: row.role };
+
+  // Guard 1: the tenant comes from Clerk's membership, not from any email.
+  const [companyRow] = await withoutTenant(
+    (tx) =>
+      tx
+        .select({ id: company.id })
+        .from(company)
+        .where(eq(company.clerkOrgId, input.clerkOrgId))
+        .limit(1),
+    db,
+  );
+  if (!companyRow) {
+    return null;
+  }
+
+  // Guard 2: Clerk-verified addresses only.
+  const emails = normalizeEmails(await input.loadVerifiedEmails());
+  if (emails.length === 0) {
+    return null;
+  }
+
+  try {
+    return await withCompany(
+      companyRow.id,
+      async (tx) => {
+        // Already bound — a concurrent request won the race, or this was
+        // called without the `getClerkSession` lookup in front of it. That
+        // row IS the session; do not write anything.
+        const [bound] = await tx
+          .select({ id: appUser.id, role: appUser.role })
+          .from(appUser)
+          .where(and(eq(appUser.companyId, companyRow.id), eq(appUser.clerkId, input.clerkUserId)))
+          .limit(1);
+        if (bound) {
+          return { userId: bound.id, companyId: companyRow.id, role: bound.role };
+        }
+
+        // One company's seats are a handful of rows (invite-only beta), so
+        // the case-insensitive match happens here rather than as a
+        // dialect-specific `lower(...) = any(...)` predicate. RLS already
+        // scopes this SELECT to the company.
+        const seats = await tx
+          .select({ id: appUser.id, email: appUser.email, role: appUser.role, clerkId: appUser.clerkId })
+          .from(appUser)
+          .where(eq(appUser.companyId, companyRow.id));
+        const candidates = seats.filter((seat) => emails.includes(seat.email.trim().toLowerCase()));
+        if (candidates.length !== 1) {
+          // 0 -> this person has no pre-provisioned seat in this company;
+          //      the founder provisions one, nothing is bound by guessing.
+          // 2+ -> two seats whose emails differ only by case. Refuse rather
+          //      than pick one — there is no safe way to guess which
+          //      identity a tenant seat belongs to.
+          return null;
+        }
+        const candidate = candidates[0]!;
+
+        // Guard 3: the guarded UPDATE + rowcount check is what actually
+        // decides. `clerk_id IS NULL` is in the predicate, so a row already
+        // claimed by ANOTHER Clerk identity matches zero rows here even
+        // though the SELECT above saw it.
+        const claimed = await tx
+          .update(appUser)
+          .set({ clerkId: input.clerkUserId })
+          .where(
+            and(
+              eq(appUser.id, candidate.id),
+              eq(appUser.companyId, companyRow.id),
+              isNull(appUser.clerkId),
+            ),
+          )
+          .returning({ id: appUser.id, role: appUser.role });
+        if (claimed.length !== 1) {
+          return null;
+        }
+
+        // Guard 4: this grants a human access to a tenant — it is audited
+        // in the same transaction that grants it.
+        await writeAudit(tx, {
+          companyId: companyRow.id,
+          entityType: "app_user",
+          entityId: candidate.id,
+          action: "clerk_identity_bound",
+          actor: "system",
+          previousValue: { clerkId: null, email: candidate.email, role: candidate.role },
+          newValue: {
+            clerkId: input.clerkUserId,
+            clerkOrgId: input.clerkOrgId,
+            matchedEmail: candidate.email,
+          },
+        });
+
+        return { userId: claimed[0]!.id, companyId: companyRow.id, role: claimed[0]!.role };
+      },
+      db,
+    );
+  } catch (error) {
+    // `app_user.clerk_id` is globally UNIQUE: one Clerk identity maps to one
+    // seat, product-wide. A user who is a member of two Clerk organizations
+    // and already bound in the first would violate that index here. That —
+    // and any other database failure on this path — degrades to "not signed
+    // in" plus a Sentry event, never a 500 on the sign-in path.
+    captureError(error, {
+      stage: "clerk-identity-bind",
+      clerkOrgId: input.clerkOrgId,
+      companyId: companyRow.id,
+    });
+    return null;
+  }
 }
 
 function getDevSession(source: Env): Session | null {
