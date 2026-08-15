@@ -209,9 +209,10 @@ migrations to an ephemeral Neon branch when `NEON_API_KEY` and `DATABASE_URL` ar
 
 ### Hazard 1 — migration 0032 blocks writes
 
-`0032_performance-indexes.sql` creates **68 indexes without `CONCURRENTLY`**. Each takes a SHARE
+`0032_performance-indexes.sql` creates **67 indexes without `CONCURRENTLY`**. Each takes a SHARE
 lock that blocks writes to its table while the index builds. The migration says so in its own
-header comment.
+header comment — which says 68; count the statements and there are 67. The hazard is the same
+either way, but do not treat that header as a verified figure.
 
 - On an empty or small database this is seconds and harmless.
 - On a database with real tenant data, **schedule a maintenance window.** There is no online
@@ -269,9 +270,18 @@ Standing rules:
 - **R2 is not backed up by Neon.** Photos, imports, logos, rendered contracts, and export bundles
   live in R2 and have their own lifecycle. Enable R2 object versioning before real customer
   documents land there.
-- **The database is not the only record of a signature.** Dropbox Sign holds its own
-  tamper-evident audit trail and copy of every signed document. That is a real second copy and a
-  deliberate part of the design.
+- **The database is the only record of a signature. There is no second copy.** The Dropbox Sign
+  path is wired but unreachable: `embeddedPathAvailable` (`src/modules/contract/sign.ts:299-300`)
+  requires `contract.document_url`, and nothing in the application ever writes that column — the
+  only writers in the repo are tests. Every signature taken so far went down the native
+  typed-name + ESIGN path, and Dropbox Sign has never held a document. Do not tell a contractor
+  they have a provider's tamper-evident trail; see `docs/known-limitations.md` 2.2.
+  What the database does hold, and what a restore must therefore preserve intact, is: the
+  `signature_record` row (signer name, the contact channel used, signed-at, verification mode, and
+  a sha256 `document_hash` of the exact assembled document), the `contract` row it hangs off —
+  immutable once that signature record exists, by trigger — and the append-only `proposal_event`
+  and `audit_log` trails around them. Losing any of that loses the signature evidence outright,
+  which makes this restore path more critical than a normal one, not less.
 
 ### Verifying a restore
 
