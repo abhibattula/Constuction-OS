@@ -26,14 +26,19 @@ import { company } from "@/db/schema/company";
 import { eq } from "drizzle-orm";
 import { captureError } from "@/lib/observability";
 import { hasIntegration } from "@/lib/env";
-import { computeDedupeFingerprint } from "@/modules/crm/dedupe";
+import { computeDedupeFingerprint, isCheckablePhone, UNCHECKABLE_PHONE_MESSAGE } from "@/modules/crm/dedupe";
 import { assertFormNotRateLimited, createLead, LeadDomainError } from "@/modules/crm/leads";
 import { inngest } from "@/jobs/client";
 import { DOMAIN_EVENTS } from "@/jobs/events";
 
 const leadFormSchema = z.object({
   name: z.string().trim().min(1).max(200),
-  phone: z.string().trim().min(7).max(30),
+  // Refined, not just length-checked: `min(7)` counts characters, and a
+  // seven-character five-digit value used to pass here and then bypass the
+  // opt-out registry downstream (see `isCheckablePhone`). Refusing it at the
+  // edge is what turns that into an honest 422 rather than a domain throw
+  // this route would answer with "could not submit — try again".
+  phone: z.string().trim().min(7).max(30).refine(isCheckablePhone, UNCHECKABLE_PHONE_MESSAGE),
   email: z.string().trim().email().optional().or(z.literal("")),
   address: z.object({
     line1: z.string().trim().min(1).max(200),

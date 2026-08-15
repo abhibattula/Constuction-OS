@@ -15,7 +15,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
-import { computeDedupeFingerprint, normalizePhoneDigits } from "./dedupe";
+import { computeDedupeFingerprint, isCheckablePhone, normalizePhoneDigits, UNCHECKABLE_PHONE_MESSAGE } from "./dedupe";
 import { isPhoneOptedOut } from "./optout";
 
 /**
@@ -57,7 +57,10 @@ const createLeadCustomerSchema = z.object({
   primaryName: z.string().trim().min(1),
   secondaryName: z.string().trim().min(1).nullish(),
   email: z.string().trim().email().nullish(),
-  phone: z.string().trim().min(7).nullish(),
+  // `min(7)` counts CHARACTERS, not digits — `"12-34-5"` used to pass here,
+  // normalize to null, and walk straight past the opt-out registry check
+  // below. See `isCheckablePhone`.
+  phone: z.string().trim().min(7).refine(isCheckablePhone, UNCHECKABLE_PHONE_MESSAGE).nullish(),
   smsConsentBasis: z.enum(CUSTOMER_SMS_CONSENT_BASES),
 });
 
@@ -612,6 +615,27 @@ export async function recordVerbalConsent(session: Session, leadId: string, atte
         throw new LeadDomainError(`Lead ${leadId} has no customer record`, "not_found");
       }
       if (customerRow.smsOptOut) {
+        throw new LeadDomainError("This contact has opted out of SMS — consent cannot be recorded over an opt-out.", "invalid");
+      }
+      // The per-row flag above is a MIRROR of the durable registry, and a
+      // mirror can be missing: `createLead` never reuses a customer row, so a
+      // number that texted STOP before this lead existed gets a fresh row
+      // with `sms_opt_out = false` unless the registry was consulted — which
+      // it now is at creation time, but rows written by other paths (import)
+      // never were. `queueOutboundMessageTx` re-checks the registry at send
+      // time, so nothing was ever actually TEXTED over a STOP; what could be
+      // written was the attestation itself — an audit row saying a human
+      // swore this opted-out number consented. That is the row a TCPA
+      // complaint would be answered with, so it is the row that must not
+      // exist.
+      const phoneFingerprint = normalizePhoneDigits(customerRow.phone);
+      if (customerRow.phone && !phoneFingerprint) {
+        throw new LeadDomainError(
+          "This contact's phone number cannot be checked against the opt-out list — correct the number before recording consent.",
+          "invalid",
+        );
+      }
+      if (phoneFingerprint && (await isPhoneOptedOut(tx, session.companyId, phoneFingerprint))) {
         throw new LeadDomainError("This contact has opted out of SMS — consent cannot be recorded over an opt-out.", "invalid");
       }
 

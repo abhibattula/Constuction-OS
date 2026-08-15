@@ -7,6 +7,7 @@ import { AuthError, requireSession } from "@/lib/auth";
 import { inngest } from "@/jobs/client";
 import { DOMAIN_EVENTS } from "@/jobs/events";
 import { captureError } from "@/lib/observability";
+import { isCheckablePhone, UNCHECKABLE_PHONE_MESSAGE } from "@/modules/crm/dedupe";
 import { createLead } from "@/modules/crm/leads";
 
 const PATH = "/leads/new";
@@ -14,7 +15,9 @@ const PATH = "/leads/new";
 const manualLeadSchema = z.object({
   source: z.enum(LEAD_SOURCES).default("manual"),
   primaryName: z.string().trim().min(1),
-  phone: z.string().trim().min(7).optional().or(z.literal("")),
+  // See `isCheckablePhone` — a number with too few DIGITS cannot be checked
+  // against the opt-out registry, so it is refused here rather than stored.
+  phone: z.string().trim().min(7).refine(isCheckablePhone, UNCHECKABLE_PHONE_MESSAGE).optional().or(z.literal("")),
   email: z.string().trim().email().optional().or(z.literal("")),
   addressLine1: z.string().trim().min(1),
   addressLine2: z.string().trim().optional().or(z.literal("")),

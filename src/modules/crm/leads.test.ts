@@ -13,6 +13,7 @@ import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { recordPhoneOptOut } from "./optout";
 import { assertFormNotRateLimited, autoAdvanceLeadStage, createLead, getLeadDetail, LeadDomainError, listLeads, listLeadsBoard, recordVerbalConsent, updateLeadStage } from "./leads";
 
 let testDb: TestDb;
@@ -297,6 +298,81 @@ describe("recordVerbalConsent (IMPORTANT 8, code review fix round 1)", () => {
 
     const session: Session = { userId: ownerId, companyId, role: "owner_office" };
     await expect(recordVerbalConsent(session, created.leadId, true, testDb.db)).rejects.toMatchObject({ code: "invalid" });
+  });
+
+  /**
+   * The check above reads `customer.sms_opt_out`, which is a MIRROR of
+   * `sms_opt_out_registry` and can be missing: `createLead` never reuses a
+   * customer row, and rows written by paths that predate the registry check
+   * carry `sms_opt_out = false` regardless of what the number did. Nothing
+   * was ever actually TEXTED over that gap — `queueOutboundMessageTx`
+   * re-checks the registry at send time — but the ATTESTATION could still be
+   * written, producing an audit row saying a human swore an opted-out number
+   * consented. That row is what a TCPA complaint gets answered with.
+   */
+  it("refuses to record consent over a registry opt-out the customer row does not mirror", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const created = await createLead(companyId, { source: "sms", customer: { primaryName: "Registry Opt Out", phone: "+15125550142", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    // Register the opt-out, then clear the per-row mirror so ONLY the durable
+    // registry knows — the exact shape a customer row created by another path
+    // would have.
+    await withCompany(companyId, (tx) => recordPhoneOptOut(tx, companyId, "5125550142", "stop"), testDb.db);
+    await withCompany(companyId, (tx) => tx.update(customer).set({ smsOptOut: false }).where(eq(customer.id, created.customerId)), testDb.db);
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await expect(recordVerbalConsent(session, created.leadId, true, testDb.db)).rejects.toMatchObject({ code: "invalid" });
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ basis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, created.customerId)), testDb.db);
+    expect(row?.basis).toBe("none");
+  });
+
+  it("refuses to record consent against a phone number it cannot check against the registry", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const created = await createLead(companyId, { source: "manual", customer: { primaryName: "Fine Number", phone: "+15125550143", smsConsentBasis: "none" }, property: VALID_PROPERTY }, {}, testDb.db);
+    // Written straight onto the row, the way an import can: seven characters,
+    // five digits, normalizes to null.
+    await withCompany(companyId, (tx) => tx.update(customer).set({ phone: "12-34-5" }).where(eq(customer.id, created.customerId)), testDb.db);
+
+    const session: Session = { userId: ownerId, companyId, role: "owner_office" };
+    await expect(recordVerbalConsent(session, created.leadId, true, testDb.db)).rejects.toMatchObject({ code: "invalid" });
+  });
+});
+
+/**
+ * `min(7)` counts CHARACTERS. `"12-34-5"` is seven of them and five digits:
+ * it passed every intake validator, normalized to `null`, and both the
+ * creation gate here and the send gate in src/jobs/sms.ts skipped their
+ * `sms_opt_out_registry` lookup entirely for it — treating "cannot check"
+ * as "is not opted out."
+ */
+describe("createLead — a phone number that cannot be checked against the opt-out registry", () => {
+  it("refuses a number with fewer than seven digits, however many characters it has", async () => {
+    const companyId = await makeCompany();
+
+    await expect(
+      createLead(companyId, { source: "web_form", customer: { primaryName: "Digit Poor", phone: "12-34-5", smsConsentBasis: "web_form" }, property: VALID_PROPERTY }, {}, testDb.db),
+    ).rejects.toThrow();
+  });
+
+  it("still accepts a normally-punctuated number", async () => {
+    const companyId = await makeCompany();
+
+    const created = await createLead(companyId, { source: "web_form", customer: { primaryName: "Digit Rich", phone: "(512) 555-0142", smsConsentBasis: "web_form" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    expect(created.leadId).toBeTruthy();
+  });
+
+  it("mirrors a registry opt-out onto the new row, which is what the un-normalizable case was skipping", async () => {
+    const companyId = await makeCompany();
+    await withCompany(companyId, (tx) => recordPhoneOptOut(tx, companyId, "5125550199", "stop"), testDb.db);
+
+    const created = await createLead(companyId, { source: "web_form", customer: { primaryName: "Already Stopped", phone: "(512) 555-0199", smsConsentBasis: "web_form" }, property: VALID_PROPERTY }, {}, testDb.db);
+
+    const [row] = await withCompany(companyId, (tx) => tx.select({ optOut: customer.smsOptOut, basis: customer.smsConsentBasis }).from(customer).where(eq(customer.id, created.customerId)), testDb.db);
+    expect(row).toEqual({ optOut: true, basis: "none" });
   });
 });
 

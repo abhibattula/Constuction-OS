@@ -41,6 +41,26 @@ export function normalizePhoneDigits(phone: string | null | undefined): string |
   return normalized.length >= 7 ? normalized : null;
 }
 
+/**
+ * True when a submitted phone number carries enough digits to be normalized —
+ * and therefore to be CHECKED against `sms_opt_out_registry`, which is keyed
+ * on exactly this normalized form.
+ *
+ * The consent gates used to validate phone with zod's `min(7)`, which counts
+ * CHARACTERS. `"12-34-5"` is seven characters and five digits: it passed
+ * validation, normalized to `null`, and every registry lookup keyed on that
+ * null was skipped — on `createLead`'s creation gate and on
+ * `queueOutboundMessageTx`'s send gate both. A number that cannot be checked
+ * is not a number that is known to be clear, so the gates now refuse it and
+ * this predicate is where the surface schemas say so.
+ */
+export function isCheckablePhone(value: string | null | undefined): boolean {
+  return normalizePhoneDigits(value) !== null;
+}
+
+/** The one wording for that refusal, so all three intake surfaces say the same thing. */
+export const UNCHECKABLE_PHONE_MESSAGE = "Enter a phone number with at least 7 digits.";
+
 /** Trim + lowercase; `null` for empty/absent. */
 export function normalizeEmail(email: string | null | undefined): string | null {
   if (!email) return null;

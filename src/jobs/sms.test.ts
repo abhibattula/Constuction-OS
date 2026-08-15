@@ -172,6 +172,22 @@ describe("sendOutboundMessage — consent + quiet-hours gates", () => {
     expect(sendSmsMock).not.toHaveBeenCalled();
   });
 
+  it("blocks a phone number it cannot normalize, rather than sending because the registry lookup was skipped", async () => {
+    const { companyId } = await makeCompany(NEVER_QUIET);
+    // Seven characters, five digits. It cleared every length check this path
+    // had, `normalizePhoneDigits` returned null for it, and the registry
+    // lookup — which is KEYED on that normalized value — was guarded by
+    // `if (phoneFingerprint && ...)`, so it never ran. The send then went
+    // ahead: "cannot check" silently read as "is not opted out."
+    const { leadId } = await makeLead(companyId, { phone: "12-34-5", dedupeFingerprint: null });
+
+    const result = await sendOutboundMessage({ companyId, leadId, body: "hi", kind: "reply" }, testDb.db);
+
+    expect(result.status).toBe("blocked");
+    expect((result as { reason: string }).reason).toMatch(/cannot be checked against the opt-out list/i);
+    expect(sendSmsMock).not.toHaveBeenCalled();
+  });
+
   it("blocks when there is no recorded consent basis", async () => {
     const { companyId } = await makeCompany(NEVER_QUIET);
     const { leadId } = await makeLead(companyId, { smsConsentBasis: "none" });

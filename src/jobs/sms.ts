@@ -162,7 +162,16 @@ export async function queueOutboundMessageTx(tx: DatabaseTransaction, params: Se
   // creation time; this is the "send" gate's OWN independent check, per
   // the review's explicit "BOTH send gates ... consult the registry").
   const phoneFingerprint = normalizePhoneDigits(customerRow.phone);
-  if (phoneFingerprint && (await isPhoneOptedOut(tx, params.companyId, phoneFingerprint))) {
+  if (!phoneFingerprint) {
+    // FAIL CLOSED on a number that will not normalize. This used to read
+    // `if (phoneFingerprint && ...)`, which skipped the registry lookup
+    // entirely for such a number and fell through to send — the registry is
+    // KEYED on the normalized digits, so "cannot check" was silently treated
+    // as "is not opted out." A value like "12-34-5" is seven characters, five
+    // digits, and passed every validator this path had.
+    return { status: "blocked", reason: "This contact's phone number cannot be checked against the opt-out list." };
+  }
+  if (await isPhoneOptedOut(tx, params.companyId, phoneFingerprint)) {
     return { status: "blocked", reason: "This contact has opted out of SMS." };
   }
   if (!customerRow.smsConsentBasis || customerRow.smsConsentBasis === "none") {
