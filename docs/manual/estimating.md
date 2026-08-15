@@ -46,8 +46,8 @@ You land on the lead's own page. The address you typed is now a property.
 - **You want to add a second roof for an existing customer.** There is no way to add a property on
   its own yet — a property only ever arrives with a lead or with a customer import — so log a
   second lead for that address.
-- **Customers in the left rail does not open anything.** That page has not been built. Customers are
-  reached through their lead or their property.
+- **You are looking for a Customers page.** There isn't one, and there is no menu entry for one
+  either. Customers are reached through their lead or their property.
 
 ---
 
@@ -274,8 +274,11 @@ Each line in the table has its own controls:
 
 - **Ink it** — accept it exactly as drafted. The line moves to **Inked** and stops being grey.
 - **Change it** — opens **Qty** and **Unit cost ($)** on the spot. Type your numbers, click
-  **Save**. The line moves to **Inked — you changed it**. This is the one that matters most: a
-  corrected line is a fully accepted line, and it teaches the product more than an accepted one.
+  **Save**. The line moves to **Inked — you changed it**, which is a fully reviewed line: it stops
+  blocking, it counts in every total, and it is exactly as good as one you inked untouched. What it
+  does *not* do is teach anything — nothing in the product learns from your corrections, and a
+  changed line counts as a miss in the weekly acceptance score rather than a lesson. Change the line
+  because the number is wrong, never because you think it will improve the drafting.
 - **Strike** — delete it. The line moves to **Struck**, stops counting toward every total, and can
   never enter a proposal.
 - **Put back** — on a struck line, restores it as inked.
@@ -294,7 +297,15 @@ There is one bulk action, and it appears at the top only when there is at least 
 high-confidence line: **Ink every high-confidence line**. It inks every high-confidence line still
 in pencil, in one go, each one recorded individually. Medium and low are never touched by it, and —
 by design — no line the server could not check against a formula can ever be high, so this button
-can never bulk-accept a number nothing verified.
+can never bulk-accept a *quantity* nothing verified.
+
+**It says nothing about the price, and on a new company that matters.** You are given one assembly
+out of the box, so on a replacement job this button can appear on your very first estimate — and the
+lines it inks are priced from the 15 industry-baseline items you were given with it. Those are not
+your costs. Inking them in bulk does not make them yours, and **every one of them still blocks the
+proposal**; you will find that out at the **Create proposal** step, not here. See
+[§7](#7-what-blocks-the-next-step). The button is a shortcut through the quantity review, not
+through the pricing review.
 
 ### The measurement plate
 
@@ -335,12 +346,16 @@ will create that proposal**, and it enforces both on the server — not just by 
 **1. No live line may still be in pencil.** Any line still sitting in **In pencil** blocks it. Ink
 it, change it, or strike it. Struck lines never block anything.
 
-**2. No live line may be priced from an industry baseline.** A brand-new company starts with an
-**empty** price book — see [Getting started](getting-started.md#5-your-price-book). If we loaded a
-starter catalog for you before handing over the keys, those rows are real, sensible roofing numbers,
-but they are *somebody else's* numbers. They are labelled **Industry baseline** on the price book
-page and drawn in pencil there for the same reason they are drawn in pencil everywhere else: nobody
-at your company has confirmed them.
+**2. No live line may be priced from an industry baseline.** **Every new company is given a starter
+catalog** — 15 items, loaded when your account was created; see
+[Getting started](getting-started.md#5-your-price-book). Those rows are real, sensible roofing
+numbers, but they are *somebody else's* numbers. They are labelled **Industry baseline** on the
+price book page and drawn in pencil there for the same reason they are drawn in pencil everywhere
+else: nobody at your company has confirmed them.
+
+This is not a hypothetical branch you might avoid. Unless you replaced the starter items before
+your first draft, **your first estimate will be full of baseline-priced lines**, and it will not
+become a proposal until you deal with them.
 
 A line priced from one of those rows blocks the proposal **even after you have inked it**. Inking
 the line says you checked the quantity. It does not say the price is yours.
@@ -370,8 +385,23 @@ price, this is why: replace the item rather than editing it.
 
 The notice gives you a count, not a list — **it does not tell you which lines are baseline-priced,
 and the review screen does not mark them either.** The **Industry baseline** tag lives only on the
-price book page today. If a count will not go away and no line is left in pencil, the remainder are
-baseline lines: open Settings → Price book and check which of your items still carry the tag.
+price book page today.
+
+**So here is how to find them by hand**, because you will need to:
+
+1. Open **Settings → Price book** in a second tab and write down every item still carrying the grey
+   **Industry baseline** tag. On a company that has not replaced anything, that is all 15 starter
+   items: Architectural Shingles (bundle), Ridge Cap Shingles, Synthetic Underlayment (roll), Ice &
+   Water Shield (roll), Drip Edge, Starter Strip, Roofing Nails (box), Pipe Boot, Ridge Vent,
+   Tear-Off Labor, Install Labor, Steep-Slope Labor Adder, Tear-Off Disposal, Roofing Permit,
+   Material Delivery.
+2. Go back to the estimate. Every line whose description matches one of those names is a blocker —
+   including the ones you already inked, and including any that came in from **Insert an assembly**,
+   because the one starter assembly is built from those same items.
+3. Clear each one the way described above: your own item in the price book, then strike the
+   baseline-priced line and add the work back against yours.
+
+If the count will not go down and no line is left in pencil, this is always the reason.
 
 **A third thing gates the proposal, and it is not about lines:** your company must have contract
 terms saved in Settings → Company. Without them the software refuses to create a proposal at all.
@@ -420,10 +450,16 @@ by an assembly formula can earn **high** confidence; an item with no formula beh
 
 **Assemblies cannot be created or edited anywhere in the software** — the price book page says so
 itself ("Formulas are read-only here."), and there is no screen, import, or setting that writes one.
-Ask us to build them and we will. Two consequences worth knowing on day one: until you have
-assemblies, **no drafted line can earn high confidence**, so the **Ink every high-confidence line**
-button never appears and every line is reviewed by hand; and **Insert an assembly** on the builder
-has nothing to offer.
+**You are given exactly one**, *Standard Asphalt Replacement*, and only we can add another. Three
+consequences worth knowing on day one:
+
+- **Insert an assembly** on the builder offers that one recipe and nothing else.
+- On a **replacement** job, drafted lines can reach **high** confidence straight away, so the bulk
+  **Ink every high-confidence line** button can appear on your very first estimate. Read the warning
+  under [Acting on a line](#acting-on-a-line) before you press it.
+- On repairs and anything else, no line can ever reach **high**, so that button never appears and
+  every line is reviewed by hand. That is not a temporary state you grow out of; it lasts until we
+  build you an assembly for that kind of work.
 
 **Every decision you make on the review screen is recorded.** Ink, change, strike — each one is
 written against the draft that produced the line, with your name and the time. Once a week those

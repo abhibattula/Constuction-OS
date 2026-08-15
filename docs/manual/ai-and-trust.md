@@ -257,10 +257,10 @@ lines is not a judgment about anything — it is eight lines. This is also exact
 minimum exists.
 
 **Your rate is low early on.** Expected. The draft is only as good as the catalog and assemblies it
-reasons from, and a new company starts with an empty price book and no assemblies at all — so the
-first drafts have the least to work with and get edited the most. As your own items land and we
-build your assemblies, the drafts sharpen and the score recovers. The 90-day window means an early
-bad patch ages out on its own.
+reasons from, and a new company starts on 15 industry-baseline items and one assembly that were
+written for roofing in general, not for you — so the first drafts price off somebody else's numbers
+and get edited the most. As your own items land and we build your assemblies, the drafts sharpen and
+the score recovers. The 90-day window means an early bad patch ages out on its own.
 
 **The score never moves.** Check that people are actually working the **AI draft review** sheet
 rather than leaving pencil lines behind in the builder. Only decisions made against drafted lines
@@ -296,9 +296,18 @@ line moves to the **Struck** section, counts for nothing, and can be brought bac
 
 **Everything came back at medium confidence.** An item with no matching assembly formula behind it
 is capped at medium no matter how sure the model claimed to be, because there is nothing to check
-its quantity against. A company with no assemblies at all therefore never sees a **high** line, and
-the **Ink every high-confidence line** button never appears. Assemblies cannot be created inside the
-software yet — ask us to build yours, and those items can then earn **high**.
+its quantity against. You are given one assembly, *Standard Asphalt Replacement*, so **high** lines
+are reachable on replacement work and on nothing else — on a repair, or on any job that assembly
+does not cover, the cap fires on every line and the **Ink every high-confidence line** button never
+appears. Assemblies cannot be created inside the software — ask us to build yours, and those items
+can then earn **high** too.
+
+**And a caution in the other direction, for replacement jobs.** Because you do start with an
+assembly, **high** lines and that bulk button can appear on your very first estimate — priced from
+the 15 industry-baseline items you also started with. High confidence is a statement about the
+*quantity*, checked against a formula. It says nothing about whether the price is yours, and a
+baseline-priced line blocks the proposal however confidently it was drafted. See
+[Estimating §7](estimating.md#7-what-blocks-the-next-step).
 
 **A second draft wiped out the first one's lines.** Only the pencil ones. Anything you had already
 inked, changed, or written by hand is never touched by a re-draft. The replaced pencil lines are

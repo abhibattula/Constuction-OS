@@ -274,10 +274,13 @@ the time.
 contractors' numbers, because nothing in the software is allowed to look at more than one
 company's data at a time. If that ever gets built it will be something you opt into deliberately.
 
-**Your own numbers do stay in your own account and get used for you.** Every AI draft records
-whether your estimator accepted, edited or rejected each line. That record is yours — it is in your
-export, in the `ai_events` folder — and it is what makes the drafting get closer to how *you* price
-work over time. It is not pooled with anyone else's.
+**Your own numbers stay in your own account.** Every AI draft records whether your estimator
+accepted, edited or rejected each line. That record is yours — it is in your export, in the
+`ai_events` folder — and it is not pooled with anyone else's. Be clear about what it is and is not:
+it is a record of what your team decided, and it feeds the weekly acceptance score. **It does not
+train anything.** No amount of accepting or correcting makes a future draft come back closer to how
+you price work; the drafting reads your price book, your assemblies and the measurement, and
+nothing else.
 
 **Everything that touches money or a legal document is written down.** Who did it, what changed,
 when, and what the value was before. That trail cannot be edited from inside the software, and it

@@ -29,7 +29,7 @@ about an hour.
 | --- | --- | --- |
 | 1 | **[Contract terms](getting-started.md#4-company-settings--the-sheet-everything-else-waits-on)** — Settings → Company | **Hard stop.** Until Terms text has something in it, the software refuses to create a proposal at all. Nothing downstream works. |
 | 2 | **[Deposit type and value](getting-started.md#4-company-settings--the-sheet-everything-else-waits-on)** — same sheet | Second hard stop, and it fails late: everything looks fine until a homeowner tries to sign and is told to contact you. |
-| 3 | **[Your price book](getting-started.md#5-your-price-book)** | You start with an **empty** price book. Import your own costs before you draft anything — an AI draft with nothing to price from comes back with nothing on it. |
+| 3 | **[Your price book](getting-started.md#5-your-price-book)** | You start with **15 industry-baseline items that are not your costs**. Import your own before you draft anything — otherwise the draft comes back priced from somebody else's numbers, and every such line blocks the proposal. |
 | 4 | **[Connect Stripe](getting-paid.md#connecting-stripe)** — Settings → Payments | So a homeowner can pay you on the same screen they signed on. The money goes straight to your own Stripe account; it never passes through us. |
 | 5 | **[Set up texting](leads-and-texting.md)** — Settings → Messaging | Your sender number, your acknowledgment message, your quiet hours. Read the consent rules before the first send; the fines land on you. |
 | 6 | **[Run one job end to end](getting-started.md#10-before-your-first-real-customer)** | With a made-up homeowner and your own phone. An hour here is the difference between finding a problem yourself and finding it in a customer's kitchen. |
@@ -112,9 +112,12 @@ chapters; this is the list in one place.
 
 **Estimating**
 
-- **You start with an empty price book and no assemblies.** Import your costs; ask us for
-  assemblies. Until an assembly exists, no drafted line can reach *high* confidence.
-- **Assemblies cannot be created or edited** in the product. Formulas are read-only.
+- **You start with 15 industry-baseline price book items and one assembly** — *Standard Asphalt
+  Replacement*. None of the prices are yours, and every estimate line priced from one blocks the
+  proposal until you replace the item, inked or not. Import your own costs first.
+- **Assemblies cannot be created or edited** in the product. Formulas are read-only, and there is
+  exactly one, for replacement jobs. On anything else no drafted line can reach *high* confidence,
+  because there is no formula to check its quantity against. Ask us if you want another.
 - **Ordering an aerial measurement report from inside the software.** You enter measurements
   yourself, by hand or working from photos. Both are fully supported. Ordering from a provider is
   waiting on a business agreement.

@@ -55,11 +55,11 @@ the things waiting on a person, most urgent first, each with a button that takes
 there. On day one it says *"Nothing is waiting on you. New leads land on the top line the moment
 they come in."* That is correct — you have no work yet.
 
-The rest of the list down the left is **Leads**, **Customers**, **Properties**, **Estimates**,
-**Proposals**, and — for owners and office staff only — **Settings**.
+The rest of the list down the left is **Leads**, **Properties**, **Estimates**, **Proposals**,
+and — for owners and office staff only — **Settings**.
 
-**Customers is a known dead link**: the menu item exists, the page does not. Get to customer
-records through **Leads** or **Properties** until it is built.
+**There is no Customers page and no menu entry for one.** Get to customer records through
+**Leads** or **Properties**; every customer is reachable from one or the other.
 
 ### What this does behind the scenes
 
@@ -162,15 +162,33 @@ last month signed the words that were on the page last month, and you can still 
 Open **Settings → Price book**. This is the list of materials, labor, equipment, and disposal
 costs the software prices every estimate line from.
 
-**A brand-new company starts with an empty price book.** The page says so: *"No items yet —
-import a CSV or write the first line below."* Until there is something in it, an AI-drafted
-estimate has nothing to price against and comes back empty, so do this before you try to draft
-anything.
+**A brand-new company is not empty.** When your account was created, 15 starter items were loaded
+for you — shingles, ridge cap, underlayment, ice-and-water, drip edge, starter strip, nails, pipe
+boot, ridge vent, tear-off labor, install labor, a steep-slope adder, disposal, permit, and
+delivery. They show in grey with an **Industry baseline** tag next to them.
 
-If we loaded starter numbers for you, they show in grey with an **Industry baseline** tag next to
-them. Those are not your costs, and **any estimate line still priced from a baseline-tagged item
-blocks the proposal** — the software will not let that estimate turn into a proposal until the
-underlying item is replaced with your own number. Replace them as you go.
+**Those are not your costs.** They are published industry averages, put there so the software has
+something to compute with on day one — not because anybody looked at your invoices. Treat every one
+of them as a placeholder.
+
+The software enforces that. **Any estimate line still priced from a baseline-tagged item blocks the
+proposal.** You can review the line, you can accept it, you can ink it — it still blocks. That is
+deliberate: reviewing a line is not the same as owning the number under it.
+
+**How you actually clear it.** The block is on the price book *item*, not on the estimate line, and
+this is the part people get wrong:
+
+- Changing the cost on a starter item on this page and pressing **Save** does **not** remove its
+  **Industry baseline** tag, and does **not** unblock an estimate that used it. Neither does a CSV
+  import that matches the same name and unit.
+- What works is putting your own items in — by import or by hand (below) — and then, on the
+  estimate, striking each baseline-priced line and adding the work back against your own item.
+  [Estimating §7](estimating.md#7-what-blocks-the-next-step) walks through it.
+- The mark is only ever absent from a row that was created as yours. Replace the item; do not try
+  to edit the starter one into shape.
+
+The practical advice is unchanged, and it is worth doing on day one: **get your own numbers in
+before you draft your first estimate**, and you will never meet the block at all.
 
 ### Writing items by hand
 
@@ -192,15 +210,25 @@ were built with.
 ### Assemblies
 
 Below the items list, **Assemblies** shows bundles whose quantities are worked out from a roof
-measurement — a full replacement assembly, for example, that computes shingle bundles from
-squares and drip edge from eave feet. **The page states plainly that formulas are read-only here,
-and there is no way to create or edit an assembly in the software yet.** A brand-new company has
-none. If you want an assembly built or changed, send us the recipe and we will do it.
+measurement — shingle bundles from squares, drip edge from eave feet, and so on. **The page states
+plainly that formulas are read-only here, and there is no way to create or edit an assembly in the
+software yet.**
 
-Two things follow from having no assemblies, and they matter on day one: **Insert an assembly** on
-the estimate builder has nothing to offer, and no AI-drafted line can reach **high** confidence,
-because there is no formula for the server to check the quantity against. Both are covered in
-[Estimating](estimating.md).
+**You start with exactly one:** *Standard Asphalt Replacement*, a full tear-off and architectural
+shingle replacement, built from the same 15 starter items. One assembly, for one kind of job.
+
+Two things follow, and they matter on day one:
+
+- **Insert an assembly** on the estimate builder offers that one recipe and nothing else.
+- On a replacement job, an AI-drafted line **can** reach **high** confidence, because there is now
+  a formula for the software to check the quantity against. On anything that is not a replacement,
+  nothing can — so the bulk **Ink every high-confidence line** button appears on replacements and
+  stays away everywhere else. Read [Estimating](estimating.md#6-reading-the-review-sheet) before
+  you use it: the lines it inks are priced from the starter numbers, and those still block the
+  proposal.
+
+If you want a second assembly, or this one changed to match how you actually work, send us the
+recipe — it cannot be done from inside the software, now or by an owner.
 
 ### What can go wrong
 
@@ -345,9 +373,14 @@ only the setup.
    [Leads and texting](leads-and-texting.md#5-quiet-hours) has the conversion table.
 4. Press **Save messaging settings**.
 
-At the bottom, **Consent language (reference)** shows the exact disclosure printed on your lead
-form next to the phone field. It is read-only; it is there so you and your attorney can see what
-your customers agreed to.
+At the bottom, **Consent language (reference)** shows a copy of the SMS consent disclosure. It is
+read-only, and it is there so you and your attorney can see the shape of what your customers agree
+to. **Do not treat it as the exact live wording.** Two things about it are currently wrong: it
+opens "By submitting this form", where the live form says "By checking this box", and it says the
+disclosure sits next to the phone field, where in fact it sits beside its tick box just above the
+submit button. If you are quoting the disclosure for a texting registration or for an attorney,
+open your own lead form and copy the words off it — the carriers compare what you submit against
+the live page.
 
 ### What blocks the texts
 
@@ -365,7 +398,8 @@ so **it sends 24 hours a day and ignores your quiet hours**. Quiet hours apply t
 
 **One honest limitation, in the same breath:** quiet hours are currently read as UTC, not your
 local time zone, and the help text on the settings page does not say so. If you are in Central
-time, a `21:00`–`08:00` window is really blocking 4pm to 3am your time. Until we add a time zone
+time, a `21:00`–`08:00` window is really blocking 4pm to 3am in the summer and 3pm to 2am in the
+winter — the offset changes with daylight saving. Until we add a time zone
 setting, enter the window converted to UTC — the table in
 [Leads and texting](leads-and-texting.md#5-quiet-hours) does the arithmetic for every US zone — or
 leave the default alone and rely on the fact that acknowledgment texts, the only ones that fire
@@ -395,7 +429,7 @@ automatically, are exempt anyway.
 | **Contract terms** (Settings → Company) | No proposal can be created at all, so nothing can be sent |
 | **Deposit type and value** (Settings → Company) | The homeowner cannot finish signing — they are told to contact you |
 | **Stripe: Accepting charges = Enabled** | The homeowner can sign but has no way to pay a deposit |
-| **Price book items** | An AI-drafted estimate comes back with nothing on it |
+| **Your own price book items** | Drafts come back priced from the 15 starter items, which are not your costs |
 | **Any line still priced from an "Industry baseline" item** | That estimate cannot become a proposal until the item is replaced |
 | **Sender number** (Settings → Messaging) | No automatic text to a new lead; every lead is flagged for a manual call |
 | **Verification mode still `stub`** | Signing works, but the homeowner's identity code is the fixed `0000` — beta testing only |
@@ -411,8 +445,16 @@ Run one job all the way through with a made-up homeowner and your own phone numb
 2. Build an estimate and review every line.
 3. Build a Good/Better/Best proposal, press **Approve & Send**, then press **Copy link** — the
    software does not deliver the link, you do — and text or email it to yourself.
-4. Open the link on your phone, pick an option, sign it (the code is `0000` while you are on
-   `stub` verification), and pay a $1 deposit with a real card.
+4. Open the link on your phone, pick an option, sign it, and pay a $1 deposit with a real card.
+
+   **Check this before you start.** If your account is on `stub` verification — the setting every
+   company starts on — the code is the fixed `0000` and this step works on a demo or practice copy
+   of the software. On a live account, `stub` is refused: the signing step simply fails, with
+   nothing on the homeowner's screen explaining why. So before you rehearse, ask whoever set your
+   account up which verification mode you are on and whether stub signing is permitted on your
+   deploy. If it is not, they need to switch you to `otp_sms` or `otp_email` — with the text or
+   email service actually configured — and the code will arrive on the phone or email on the
+   customer record instead.
 5. Check the money landed in your Stripe account.
 
 That hour is the difference between finding a problem yourself and finding it in a customer's
