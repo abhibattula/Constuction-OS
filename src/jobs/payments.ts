@@ -62,6 +62,17 @@ function stringField(object: Record<string, unknown>, key: string): string | nul
 }
 
 /**
+ * Stripe money fields are integer minor units (cents). Returns `null` for
+ * anything else — a missing, non-numeric, or fractional value is "Stripe did
+ * not tell us an amount", which is NOT the same as "the amount is zero" and
+ * must never be compared as though it were.
+ */
+function integerField(object: Record<string, unknown>, key: string): number | null {
+  const value = object[key];
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
+}
+
+/**
  * A single PaymentIntent offers BOTH `card` and `us_bank_account`
  * (src/modules/payment/pay.ts creates it with both `payment_method_types`).
  * Reads the event payload's own `payment_method_types` array — matching
@@ -125,6 +136,7 @@ async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?
 
   const method = derivePaymentMethod(object);
   const latestChargeId = stringField(object, "latest_charge");
+  const chargedAmountCents = integerField(object, "amount");
 
   return withCompany(
     paymentRow.companyId,
@@ -167,6 +179,60 @@ async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?
       });
 
       const link = await loadProposalLinkForContract(tx, paymentRow.contractId);
+
+      // MONEY INTEGRITY. Everything else in this handler is about the
+      // payment's STATUS; nothing here ever looked at what Stripe actually
+      // CHARGED. `object.amount` is the authoritative figure from the
+      // platform's own signature-verified event; `payment.amount_cents` is
+      // what this app recorded when it created the intent (from
+      // `contract.deposit_due_cents`). If those ever disagree — a mutated
+      // intent, a partial capture, a currency/units bug, an intent this app
+      // created against a since-changed contract — the old code carried on as
+      // if nothing had happened and marked the deposit settled at OUR figure.
+      // Constitution VII names silent failure on money data a release
+      // blocker, so it is recorded instead.
+      //
+      // Deliberately NOT reconciled: rewriting `amount_cents` to match Stripe
+      // would destroy the evidence that they ever differed, and deciding
+      // which figure is correct is a human's call, not this job's. Also
+      // deliberately NOT thrown: throwing discards a genuine succeeded event
+      // and would grind through Inngest's retries into
+      // `markPaymentProcessingStuck`, mislabelling a payment that actually
+      // succeeded as stuck. The succeeded transition stands (the money DID
+      // arrive) and the anomaly is raised on the three channels a human
+      // watches — Sentry, a durable `audit_log` row carrying BOTH figures,
+      // and the same sales notification every other money-path anomaly uses.
+      if (chargedAmountCents !== null && chargedAmountCents !== paymentRow.amountCents) {
+        const reason =
+          `Stripe charged ${chargedAmountCents} cents on ${paymentIntentId}, but this app recorded ` +
+          `${paymentRow.amountCents} cents for payment ${paymentRow.id}. The payment is marked succeeded — ` +
+          `reconcile the difference in Stripe before treating the deposit as settled.`;
+        captureError(new Error(reason), {
+          stage: "payments-amount-mismatch",
+          paymentId: paymentRow.id,
+          paymentIntentId,
+          recordedAmountCents: paymentRow.amountCents,
+          chargedAmountCents,
+        });
+        await writeAudit(tx, {
+          companyId: paymentRow.companyId,
+          entityType: "payment",
+          entityId: paymentRow.id,
+          action: "amount_mismatch",
+          previousValue: { amountCents: paymentRow.amountCents },
+          newValue: { chargedAmountCents, paymentIntentId, note: reason },
+        });
+        if (link) {
+          await notifySalesOnProposalEvent(tx, {
+            companyId: paymentRow.companyId,
+            proposalId: link.proposalId,
+            kind: SALES_NOTIFICATION_KINDS.amountMismatch,
+            title: "Payment amount does not match",
+            body: reason,
+          });
+        }
+      }
+
       if (!link) {
         return { status: "succeeded" };
       }

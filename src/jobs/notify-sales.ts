@@ -49,6 +49,15 @@ export const SALES_NOTIFICATION_KINDS = {
   signed: "proposal_signed",
   depositPaid: "deposit_paid",
   paymentFailed: "payment_failed",
+  /**
+   * Money-integrity anomaly, not a lifecycle moment: the amount Stripe
+   * reported charging on a succeeded PaymentIntent disagrees with the amount
+   * this app recorded (src/jobs/payments.ts). Constitution VII forbids
+   * letting that pass silently, and Sentry + `audit_log` alone reach only
+   * whoever is watching them — this puts it in front of the person who owns
+   * the job. One per proposal, like the rest; the FIRST notice is the signal.
+   */
+  amountMismatch: "payment_amount_mismatch",
 } as const;
 export type SalesNotificationKind = (typeof SALES_NOTIFICATION_KINDS)[keyof typeof SALES_NOTIFICATION_KINDS];
 

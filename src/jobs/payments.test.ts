@@ -236,6 +236,67 @@ describe("runPaymentsWebhook — payment_intent.succeeded", () => {
     expect(paymentRow).toEqual({ status: "succeeded", receiptUrl: null });
   });
 
+  it("records a loud, durable anomaly when Stripe's charged amount disagrees with the amount this app recorded — and stays quiet when they agree", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    const paymentId = await makePaymentRow(fixture, "pi_amount_mismatch");
+
+    // Stripe reports a DIFFERENT amount than the deposit row holds — the one
+    // thing this handler never used to look at.
+    const chargedCents = fixture.depositDueCents + 2_500;
+    const id = await makeWebhookEvent(
+      "evt_amount_mismatch",
+      "payment_intent.succeeded",
+      paymentIntentEvent("pi_amount_mismatch", chargedCents, "succeeded", { latest_charge: "ch_mismatch" }),
+    );
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+
+    // The webhook is NOT thrown away: the money did arrive, so the succeeded
+    // transition stands (throwing would grind through Inngest's retries and
+    // end up mislabelling a successful payment as stuck).
+    expect(result).toEqual({ status: "succeeded" });
+
+    // ...and our own figure is NOT silently reconciled to Stripe's, which
+    // would erase the evidence that they ever differed.
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status, amountCents: payment.amountCents }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
+    expect(paymentRow).toEqual({ status: "succeeded", amountCents: fixture.depositDueCents });
+
+    // Channel 1: a durable audit row carrying BOTH figures.
+    const auditRows = await withCompany(
+      companyId,
+      (tx) => tx.select({ action: auditLog.action, previousValue: auditLog.previousValue, newValue: auditLog.newValue }).from(auditLog).where(eq(auditLog.entityId, paymentId)),
+      testDb.db,
+    );
+    const mismatchAudit = auditRows.find((r) => r.action === "amount_mismatch");
+    expect(mismatchAudit).toBeDefined();
+    expect(mismatchAudit!.previousValue).toEqual({ amountCents: fixture.depositDueCents });
+    expect(mismatchAudit!.newValue).toMatchObject({ chargedAmountCents: chargedCents, paymentIntentId: "pi_amount_mismatch" });
+
+    // Channel 2: Sentry, with both figures on the breadcrumb.
+    expect(captureErrorMock).toHaveBeenCalledWith(
+      expect.any(Error),
+      expect.objectContaining({ stage: "payments-amount-mismatch", paymentId, recordedAmountCents: fixture.depositDueCents, chargedAmountCents: chargedCents }),
+    );
+
+    // Channel 3: the in-app notification the responsible user actually sees.
+    const notifications = await withCompany(companyId, (tx) => tx.select({ kind: notification.kind }).from(notification).where(eq(notification.userId, ownerId)), testDb.db);
+    expect(notifications.map((n) => n.kind)).toContain("payment_amount_mismatch");
+
+    // No false positives: an agreeing amount records nothing extra.
+    captureErrorMock.mockClear();
+    const matched = await makeSignedContract(companyId);
+    const matchedPaymentId = await makePaymentRow(matched, "pi_amount_match");
+    const matchedId = await makeWebhookEvent(
+      "evt_amount_match",
+      "payment_intent.succeeded",
+      paymentIntentEvent("pi_amount_match", matched.depositDueCents, "succeeded", { latest_charge: "ch_match" }),
+    );
+    expect(await runPaymentsWebhook({ webhookEventId: matchedId }, testDb.db)).toEqual({ status: "succeeded" });
+    expect(captureErrorMock).not.toHaveBeenCalled();
+    const matchedAudits = await withCompany(companyId, (tx) => tx.select({ action: auditLog.action }).from(auditLog).where(eq(auditLog.entityId, matchedPaymentId)), testDb.db);
+    expect(matchedAudits.map((r) => r.action)).not.toContain("amount_mismatch");
+  });
+
   it("never regresses an already-refunded payment back to succeeded", async () => {
     const companyId = await makeCompany();
     const fixture = await makeSignedContract(companyId);
