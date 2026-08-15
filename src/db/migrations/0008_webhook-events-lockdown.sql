@@ -1,0 +1,17 @@
+-- Custom migration (hand-written): lock webhook_events away from app_user
+-- entirely. No drizzle-kit diff produces this (see src/db/schema/webhook-
+-- events.ts's doc comment for the full rationale) — meta/0008_snapshot.json
+-- carries the schema state forward unchanged from 0007.
+--
+-- webhook_events is intentionally NOT a tenant table (no company_id exists
+-- at ingest time), so it gets no RLS policy. Without this REVOKE, migration
+-- 0002's `ALTER DEFAULT PRIVILEGES` would still hand app_user full DML on
+-- it (like every other table) — with no RLS policy to filter rows, that
+-- would let ANY tenant-scoped request that ever touched this table (by
+-- accident or a future bug) read or write every provider's raw webhook
+-- payloads across every company. Locking app_user out entirely removes
+-- that surface instead of relying on "nobody queries it from app_user"
+-- as a convention: route handlers write through `withoutTenant(...)`
+-- (the connection's own, non-app_user role) — see the webhook route
+-- handlers in src/app/api/webhooks/*/route.ts.
+REVOKE ALL ON TABLE "webhook_events" FROM "app_user";

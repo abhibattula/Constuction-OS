@@ -1,0 +1,1 @@
+ALTER TABLE "proposal" ADD COLUMN "expiring_soon_notified_at" timestamp with time zone;

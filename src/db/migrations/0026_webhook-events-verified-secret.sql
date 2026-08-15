@@ -1,0 +1,2 @@
+ALTER TABLE "webhook_events" ADD COLUMN "verified_secret" text;--> statement-breakpoint
+ALTER TABLE "webhook_events" ADD CONSTRAINT "webhook_events_verified_secret_check" CHECK ("webhook_events"."verified_secret" is null or "webhook_events"."verified_secret" in ('platform', 'connect'));

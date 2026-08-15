@@ -1,0 +1,216 @@
+import { sql } from "drizzle-orm";
+import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { appUserRole } from "./roles";
+
+/** `company.deposit_type` — flat cents amount or a percentage of contract price. */
+export const COMPANY_DEPOSIT_TYPES = ["flat", "percent"] as const;
+export type CompanyDepositType = (typeof COMPANY_DEPOSIT_TYPES)[number];
+
+/** `company.assignment_rule` — how new leads are assigned to sales users. */
+export const COMPANY_ASSIGNMENT_RULES = ["round_robin", "fixed"] as const;
+export type CompanyAssignmentRule = (typeof COMPANY_ASSIGNMENT_RULES)[number];
+
+/**
+ * `company.sign_verification_mode` — mirrors `signature_record.
+ * verification_mode`'s vocabulary (src/db/schema/contract.ts's
+ * `SIGNATURE_VERIFICATION_MODES`), declared independently here rather than
+ * imported from contract.ts to keep `company` (foundational, referenced by
+ * nearly everything) from depending on a downstream domain table. Hardened
+ * with an explicit enum + CHECK (group-K-brief.md, T048) — previously a
+ * bare `text` column with no DB-level validation, even though
+ * src/modules/contract/otp.ts's mode dispatch (`stub` vs `otp_sms` vs
+ * `otp_email`) depends on it never holding any other value.
+ */
+export const COMPANY_SIGN_VERIFICATION_MODES = ["stub", "otp_sms", "otp_email"] as const;
+export type CompanySignVerificationMode = (typeof COMPANY_SIGN_VERIFICATION_MODES)[number];
+
+/**
+ * The tenant root. Every tenant table references `company.id` via the
+ * `company_id` column added by `tenantTable(...)` (see `tenant.ts`).
+ *
+ * `company` itself is not a tenant table (it has no `company_id`), but it
+ * still carries an RLS policy so the non-privileged `app_user` role can only
+ * see/write the single row matching the current tenant context
+ * (`app.company_id`). Cross-company lookups (login-time `clerk_org_id`
+ * mapping, provisioning, system jobs) run outside `withCompany(...)` as the
+ * connection's own role and are therefore not subject to this policy.
+ *
+ * Settings columns (data-model.md "company: Settings"): all nullable except
+ * where a spec default is given, so a freshly provisioned company (before
+ * the owner visits Settings) has sane fallbacks applied in application code
+ * rather than a required onboarding step. Money fields are integer cents
+ * (`deposit_value`); rate fields are basis points (`tax_rate_bps`,
+ * `default_markup_bps`) per the project-wide money convention.
+ */
+export const company = pgTable(
+  "company",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    slug: text("slug").notNull().unique(),
+    /**
+     * Clerk organization backing this company (null until provisioned with
+     * Clerk keys present — see scripts/provision-company.ts).
+     */
+    clerkOrgId: text("clerk_org_id").unique(),
+    /**
+     * "stub": signature OTP is always `0000`, flagged in the audit trail
+     * (beta default). "live": real OTP delivery. Mirrors the
+     * SIGN_VERIFICATION_MODE env default in src/lib/env.ts.
+     */
+    signVerificationMode: text("sign_verification_mode", { enum: COMPANY_SIGN_VERIFICATION_MODES })
+      .notNull()
+      .default("stub"),
+
+    // --- Settings (T015) ---------------------------------------------------
+    depositType: text("deposit_type", { enum: COMPANY_DEPOSIT_TYPES }),
+    depositValue: integer("deposit_value"),
+    taxRateBps: integer("tax_rate_bps"),
+    defaultMarkupBps: integer("default_markup_bps"),
+    proposalExpiryDays: integer("proposal_expiry_days").notNull().default(30),
+    ackMessageTemplate: text("ack_message_template"),
+    financingEnabled: boolean("financing_enabled").notNull().default(false),
+    termsText: text("terms_text"),
+    assignmentRule: text("assignment_rule", { enum: COMPANY_ASSIGNMENT_RULES }),
+    logoUrl: text("logo_url"),
+    brandColor: text("brand_color"),
+
+    // --- Messaging (T059/T060/T061, data-model.md "Integration refs: twilio_number?") ---
+    /**
+     * Per-company Twilio sender number (E.164), set once by Settings >
+     * Messaging (T061) — research.md D6 / docs/ops/10dlc.md: "one platform
+     * campaign for the beta with per-company sender numbers."
+     * `sendOutboundMessage` (src/jobs/sms.ts) refuses to send without this
+     * set.
+     *
+     * Polish audit C1: `company_twilio_number_unique` (partial unique index
+     * below) makes it PHYSICALLY impossible for a second tenant to claim
+     * another tenant's sender number — inbound SMS is routed cross-tenant by
+     * this column (src/jobs/sms.ts `handleInboundMessage`), so a duplicate
+     * claim would thread another company's homeowner replies (and STOP
+     * opt-outs) into the wrong tenant. The settings action additionally
+     * validates E.164 shape and, when Twilio is configured, verifies the
+     * number is actually provisioned on the platform account.
+     */
+    twilioNumber: text("twilio_number"),
+    /**
+     * TRUE quiet hours — the window during which NON-transactional sends
+     * are BLOCKED — "HH:MM" 24h local-time strings (group-M-brief.md
+     * binding decision 5). Default 21:00-08:00 (an overnight wrap, the
+     * TCPA-conventional "don't text at night" window — src/jobs/sms.ts's
+     * `isWithinQuietHours` handles the wrap).
+     *
+     * Code review fix round 1, IMPORTANT 5: this column previously stored
+     * the ALLOWED-to-send window (inverted from what "quiet hours" means
+     * everywhere else — TCPA/CTIA usage, this codebase's own docs/ops/
+     * 10dlc.md, and the Settings > Messaging UI's own labels) — a company
+     * naturally entering "21:00 to 08:00" meaning "don't text me then"
+     * would have been silently interpreted as the OPPOSITE: "only send
+     * between 9pm and 8am." Flipped storage + `isWithinQuietHours`'s sense
+     * so the column name, the UI label, and the behavior all agree — the
+     * safer fix for TCPA-adjacent behavior, since it holds even if a caller
+     * never reads the corrected UI copy. See the migration for the
+     * accompanying backfill of any row still holding the OLD literal
+     * default (08:00/21:00 under the old, inverted meaning).
+     *
+     * KNOWN LIMITATION (documented, not silently assumed): this slice has
+     * no per-company timezone column, so src/jobs/sms.ts interprets these
+     * strings against UTC, not a real local timezone — acceptable for the
+     * beta (quiet hours gate NON-transactional sends only; ack SMS, FR-003's
+     * 2-minute SLA, is transactional/24-7 and never checks this). A future
+     * slice should add `company.timezone` and interpret these properly.
+     */
+    quietHoursStart: text("quiet_hours_start").notNull().default("21:00"),
+    quietHoursEnd: text("quiet_hours_end").notNull().default("08:00"),
+    /**
+     * `assignment_rule = 'fixed'`'s target user (group-M-brief.md binding
+     * decision 3: "'fixed' = company default assignee column, add if
+     * missing"). Deliberately a BARE uuid, no `.references()` FK — company
+     * is a foundational table nearly everything else depends on, and adding
+     * a forward reference to `app_user` here would create a real import
+     * cycle (company -> user -> tenant -> company, since `tenantTable`
+     * lives in tenant.ts which company.ts itself defines); the same
+     * reasoning `COMPANY_SIGN_VERIFICATION_MODES`'s docstring above gives
+     * for not importing contract.ts. Validity is an application-layer
+     * concern (settings/messaging's action validates the selected user is a
+     * `sales`/`owner_office` member of this company before saving).
+     */
+    defaultAssigneeUserId: uuid("default_assignee_user_id"),
+    /**
+     * Round-robin rotation cursor (group-M-brief.md binding decision 3:
+     * "persist rotation cursor on company") — the last-assigned user's id.
+     * `src/modules/crm/assignment.ts` picks the NEXT active sales user after
+     * this one (ordered, wrapping) on every new lead. Bare uuid, same
+     * no-FK reasoning as `defaultAssigneeUserId` above.
+     */
+    assignmentRotationCursor: uuid("assignment_rotation_cursor"),
+
+    /**
+     * T078 (SC-002): whether AI drafting is DEFAULT-ON for this company's
+     * eligible estimates. Starts false; may only be enabled once the
+     * company's latest acceptance rollup meets the >=80% SC-002 gate —
+     * enforced in the DOMAIN layer (src/modules/ai/rollup.ts's
+     * `setAiDraftingDefaultOn`), not just the settings UI. Manual "Draft
+     * with AI" stays available regardless of this flag.
+     */
+    aiDraftingDefaultOn: boolean("ai_drafting_default_on").notNull().default(false),
+
+    // --- Stripe Connect (T050, data-model.md "Integration refs: stripe_account_id?") ---
+    /** Standard Connect account id (`acct_...`) — set once by `POST /settings/payments` (src/app/(office)/settings/payments/actions.ts) the first time an owner starts onboarding. Never cleared afterward (a company keeps the same connected account across re-onboarding attempts). */
+    stripeAccountId: text("stripe_account_id"),
+    /**
+     * Cached mirror of the connected account's `charges_enabled`/
+     * `details_submitted` flags (Stripe Account object) — refreshed by
+     * `account.updated` webhook events (src/jobs/payments.ts's
+     * `runAccountUpdated`) and by an explicit "refresh status" action on the
+     * settings page (an Account retrieve call). `stripe_status_refreshed_at`
+     * records when that cache was last known-fresh, so the settings UI can
+     * show "as of ..." rather than implying it is always live. Direct-charge
+     * PaymentIntents (src/modules/payment/pay.ts) require `charges_enabled`
+     * before they will attempt to create one — never inferred from
+     * `stripe_account_id` merely being present, since a Standard account
+     * can exist long before Stripe finishes verifying it.
+     */
+    stripeChargesEnabled: boolean("stripe_charges_enabled").notNull().default(false),
+    stripeDetailsSubmitted: boolean("stripe_details_submitted").notNull().default(false),
+    stripeStatusRefreshedAt: timestamp("stripe_status_refreshed_at", { withTimezone: true }),
+    /**
+     * Basis points of every deposit PaymentIntent's amount the platform
+     * retains as Stripe's direct-charge `application_fee_amount`
+     * (data-model.md payment rules: "0 during founding cohort" — hence the
+     * default). Fed straight into src/modules/payment/deposit.ts's
+     * `computeApplicationFeeCents`.
+     */
+    applicationFeeBps: integer("application_fee_bps").notNull().default(0),
+
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdate(() => new Date()),
+  },
+  (t) => [
+    // Polish audit C1: one sender number belongs to at most ONE company —
+    // see the `twilioNumber` column docstring. Partial (NULLs excluded) so
+    // companies without SMS configured don't collide on NULL.
+    uniqueIndex("company_twilio_number_unique").on(t.twilioNumber).where(sql`${t.twilioNumber} is not null`),
+    pgPolicy("company_tenant_isolation", {
+      as: "permissive",
+      for: "all",
+      to: appUserRole,
+      // Same shape as the tenant-isolation predicate in tenant.ts (see there
+      // for why nullif), but compared against this table's own id.
+      using: sql`id = nullif(current_setting('app.company_id', true), '')::uuid`,
+      withCheck: sql`id = nullif(current_setting('app.company_id', true), '')::uuid`,
+    }),
+    check("company_deposit_type_check", sql`${t.depositType} in ('flat', 'percent')`),
+    check(
+      "company_assignment_rule_check",
+      sql`${t.assignmentRule} in ('round_robin', 'fixed')`,
+    ),
+    check(
+      "company_sign_verification_mode_check",
+      sql`${t.signVerificationMode} in ('stub', 'otp_sms', 'otp_email')`,
+    ),
+  ],
+).enableRLS();

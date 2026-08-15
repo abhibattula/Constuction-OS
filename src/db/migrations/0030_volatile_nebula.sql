@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "export_job_company_id_live_unique" ON "export_job" USING btree ("company_id") WHERE "export_job"."status" in ('queued', 'building');

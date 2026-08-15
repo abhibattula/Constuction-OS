@@ -1,0 +1,611 @@
+@import "tailwindcss";
+
+/*
+ * ─────────────────────────────────────────────────────────────────────────────
+ * THE COUNTER TICKET — Construction OS's visual world.
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Every money document in this product is a modern carbon-copy triplicate: the
+ * same ruled artifact in white / canary / pink copy logic, where AI drafts in
+ * PENCIL and only a human makes it INK. Confidence, source, review state and
+ * audience are carried by the paper grammar the trade already believes.
+ *
+ * Six colors, each with a job. None is decorative:
+ *   ground   ticket stock          the paper every surface is printed on
+ *   ink      carbon black          verified values, rules, body text
+ *   pencil   graphite              AI-drafted / unverified / not-yet-filled
+ *   stamp    stamp red             primary actions, needs-attention, blocked
+ *   canary   canary copy           customer-facing regions (share, sent docs)
+ *   pink     pink copy             record / audit regions (history, exports)
+ *
+ * Light is the committed default because of the scene: an owner at a desk or a
+ * truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is
+ * the same ticket under a work light — the carbon sheet rather than the top
+ * copy — and is held to the same AA floor, both modes, verified by
+ * src/app/_ui/contrast.test.ts (polish audit C9/I16).
+ */
+
+:root {
+  color-scheme: light;
+
+  /* Paper */
+  --ground: #fbfaf7; /* Ticket Stock — warm white, not cream */
+  --ground-sunk: #f2efe6; /* the shaded band on a printed form */
+  --ground-raised: #ffffff; /* the top copy, lifted off the stack */
+
+  /* Marks */
+  --ink: #23211c; /* Carbon Black — verified values, rules, body */
+  --ink-soft: #4a4740; /* secondary body text, still AA on ground */
+  --pencil: #6e6a61; /* Pencil Graphite — drafted / unverified / unfilled */
+
+  /* Structure */
+  --rule: #c9c3b4; /* the printed hairline a row sits on */
+  --edge: #8b8375; /* control boundaries — WCAG 1.4.11 needs >= 3:1 */
+
+  /* Stamp */
+  --stamp: #c8372d; /* Stamp Red — fills: primary action, attention */
+  --stamp-text: #a82a21; /* Stamp Red for TEXT, AA on ground and on wash */
+  --stamp-ink: #fbfaf7; /* what sits ON a stamp fill (the C9 token) */
+  --stamp-wash: #fbe9e7;
+
+  /* Copies */
+  --canary: #f2d678; /* Canary Copy — the customer's copy */
+  --canary-wash: #fdf4d8;
+  --pink: #efc3bd; /* Pink Copy — the record / audit copy */
+  --pink-wash: #fbeae7;
+
+  /* The ink printed ON a canary or pink band. Those two are PAPER: they are
+     byte-identical in both modes below, so anything printed on them must be
+     pinned to a fixed ink too. An ink that theme-swaps re-resolves to
+     near-white under the dark palette and disappears on a yellow band — the
+     review measured exactly that at 1.25:1 (P-1). These two never appear in
+     the dark block; src/app/_ui/contrast.test.ts asserts both facts. */
+  --band-ink: #23211c; /* 11.23:1 on canary, 10.12:1 on pink */
+  --band-stamp: #9c261e; /* Stamp Red that survives a band: 5.41:1 / 4.88:1 */
+
+  /* Geometry — a counter ticket is cut square. */
+  --radius: 0px;
+  --rule-pitch: 2.75rem; /* guided surfaces: tall lines, generous blanks */
+  --hairline: 1px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --ground: #191713;
+    --ground-sunk: #221f1a;
+    --ground-raised: #201d18;
+
+    --ink: #f2efe7;
+    --ink-soft: #c4bfb2;
+    --pencil: #9a9384;
+
+    --rule: #3a3630;
+    --edge: #726b5e;
+
+    --stamp: #f0705f;
+    --stamp-text: #f0705f;
+    --stamp-ink: #191713;
+    --stamp-wash: #331916;
+
+    --canary: #f2d678;
+    --canary-wash: #2e2716;
+    --pink: #efc3bd;
+    --pink-wash: #2f211f;
+    /* --band-ink and --band-stamp are deliberately NOT overridden here: the
+       paper they print on is the same in both modes, so the ink is too. */
+  }
+}
+
+@theme inline {
+  --color-ground: var(--ground);
+  --color-ground-sunk: var(--ground-sunk);
+  --color-ground-raised: var(--ground-raised);
+  --color-ink: var(--ink);
+  --color-ink-soft: var(--ink-soft);
+  --color-pencil: var(--pencil);
+  --color-rule: var(--rule);
+  --color-edge: var(--edge);
+  --color-stamp: var(--stamp);
+  --color-stamp-text: var(--stamp-text);
+  --color-stamp-ink: var(--stamp-ink);
+  --color-stamp-wash: var(--stamp-wash);
+  --color-canary: var(--canary);
+  --color-canary-wash: var(--canary-wash);
+  --color-pink: var(--pink);
+  --color-pink-wash: var(--pink-wash);
+  --color-band-ink: var(--band-ink);
+  --color-band-stamp: var(--band-stamp);
+
+  --font-display: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+  --font-ui: var(--font-ui), ui-sans-serif, system-ui, sans-serif;
+  --font-data: var(--font-data), ui-monospace, SFMono-Regular, monospace;
+
+  --radius-default: var(--radius);
+}
+
+/* ── The surface itself ───────────────────────────────────────────────────── */
+
+html {
+  scrollbar-color: var(--edge) var(--ground-sunk);
+}
+
+body {
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-ui), ui-sans-serif, system-ui, sans-serif;
+  font-feature-settings: "tnum" 1; /* lining tabular figures in every grid */
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Browser surfaces belong to the design too. */
+::selection {
+  background: var(--canary);
+  color: var(--band-ink);
+}
+
+:root {
+  caret-color: var(--stamp);
+  accent-color: var(--stamp);
+}
+
+:focus-visible {
+  outline: 2px solid var(--stamp);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-track {
+  background: var(--ground-sunk);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--edge);
+  border: 3px solid var(--ground-sunk);
+}
+
+@layer components {
+  /* ── Voices ─────────────────────────────────────────────────────────────── */
+
+  .t-display {
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    line-height: 0.95;
+  }
+
+  /* Small condensed caps — the label printed above a ruled blank. */
+  .t-label {
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 0.875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.11em;
+    line-height: 1.2;
+  }
+
+  /* Values typed into the blanks. */
+  .t-data {
+    font-family: var(--font-data), ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums lining-nums;
+    letter-spacing: -0.01em;
+  }
+
+  /* ── Paper ──────────────────────────────────────────────────────────────── */
+
+  /* A ticket: a square-cut block of stock with a printed border. */
+  .ticket {
+    background: var(--ground-raised);
+    border: var(--hairline) solid var(--edge);
+  }
+
+  .ticket-sunk {
+    background: var(--ground-sunk);
+    border: var(--hairline) solid var(--rule);
+  }
+
+  /* The masthead strip across the top of a counter ticket: a double rule. */
+  .ticket-head {
+    border-bottom: 3px double var(--ink);
+  }
+
+  /* One printed hairline. Rows register to it; that is the whole density system. */
+  .ruled > * + * {
+    border-top: var(--hairline) solid var(--rule);
+  }
+
+  .ruled-row {
+    min-height: var(--rule-pitch);
+  }
+
+  /* The density system IS the rule pitch: the same grammar at two
+     line-heights, no mode switch. Guided surfaces keep the tall default;
+     the places pros live — the estimate ledger, the price book, the pipeline —
+     tighten the identical rules. */
+  [data-density="ledger"] {
+    --rule-pitch: 2rem;
+  }
+
+  /* At ledger pitch the blanks tighten with the rules — an estimator scanning
+     forty lines should get forty lines on screen, not twenty. */
+  [data-density="ledger"] .t-field {
+    min-height: 1.85rem;
+    padding: 0.2rem 0.4rem;
+    font-size: 0.8125rem;
+  }
+
+  /* Blank ruled lines waiting to be filled — an empty ticket, not an empty box. */
+  .ruled-blank {
+    background-image: repeating-linear-gradient(
+      to bottom,
+      transparent 0,
+      transparent calc(var(--rule-pitch) - 1px),
+      var(--rule) calc(var(--rule-pitch) - 1px),
+      var(--rule) var(--rule-pitch)
+    );
+  }
+
+  /* The tear line between copies. Only ever drawn where one region genuinely
+     belongs to a different audience than the one above it. */
+  .perforated-top,
+  .perforated-bottom {
+    position: relative;
+  }
+  .perforated-top::before,
+  .perforated-bottom::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background-image: radial-gradient(circle at 3px 1.5px, var(--edge) 0 1.6px, transparent 1.7px);
+    background-size: 9px 3px;
+    background-repeat: repeat-x;
+  }
+  .perforated-top::before {
+    top: -2px;
+  }
+  .perforated-bottom::after {
+    bottom: -2px;
+  }
+
+  /* ── Marks ──────────────────────────────────────────────────────────────── */
+
+  /* A rubber stamp: boxed condensed caps, struck slightly off-square. Carries
+     terminal, human-confirmed state — never a decoration. */
+  .stamp-mark {
+    display: inline-block;
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 700;
+    font-size: 0.8125rem;
+    text-transform: uppercase;
+    letter-spacing: 0.16em;
+    line-height: 1;
+    padding: 0.3rem 0.5rem 0.22rem;
+    border: 2px solid currentColor;
+    transform: rotate(-2.5deg);
+  }
+
+  .stamp-mark-lg {
+    font-size: 1.375rem;
+    letter-spacing: 0.2em;
+    padding: 0.5rem 0.9rem 0.38rem;
+    border-width: 3px;
+  }
+
+  /* Pencil: never color alone. Graphite + a dotted stroke under the value, and
+     always a written state beside it. */
+  .pencil-mark {
+    color: var(--pencil);
+    text-decoration-line: underline;
+    text-decoration-style: dotted;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+
+  /* A blank a human has not filled in yet. */
+  .unfilled {
+    color: var(--pencil);
+    border-bottom: 1px dashed var(--pencil);
+  }
+
+  /* The counter-tape rail: a narrow column of running figures that sums visibly.
+     It is torn off a roll rather than cut square, so its foot is serrated —
+     which is also what says the tape keeps running past the figures on it. */
+  .tape {
+    position: relative;
+    background: var(--ground-sunk);
+    border-left: var(--hairline) solid var(--rule);
+    border-bottom: 0;
+  }
+  .tape::after {
+    content: "";
+    position: absolute;
+    inset-inline: -1px;
+    bottom: -8px;
+    height: 8px;
+    background-image:
+      linear-gradient(135deg, var(--ground-sunk) 50%, transparent 50%),
+      linear-gradient(-135deg, var(--ground-sunk) 50%, transparent 50%);
+    background-size: 8px 8px;
+    background-position:
+      0 0,
+      4px 0;
+    background-repeat: repeat-x;
+  }
+
+  /* ── Controls, in the form's own vocabulary ─────────────────────────────── */
+
+  /* A ruled blank you type into. */
+  .t-field {
+    font-family: var(--font-data), ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums lining-nums;
+    font-size: 0.875rem;
+    color: var(--ink);
+    background: var(--ground-raised);
+    border: var(--hairline) solid var(--edge);
+    border-radius: 0;
+    padding: 0.4rem 0.5rem;
+    min-height: 2.25rem;
+    width: 100%;
+  }
+  .t-field::placeholder {
+    color: var(--pencil);
+  }
+  .t-field:hover:not(:disabled) {
+    border-color: var(--ink-soft);
+  }
+  .t-field:disabled {
+    background: var(--ground-sunk);
+    color: var(--pencil);
+    cursor: not-allowed;
+  }
+  .t-field[aria-invalid="true"] {
+    border-color: var(--stamp);
+    border-width: 2px;
+    background: var(--stamp-wash);
+  }
+
+  /* The one unmissable action: a stamped box. */
+  .t-btn-stamp {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 2.75rem;
+    padding: 0.5rem 1.1rem;
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 700;
+    font-size: 1.0625rem;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--stamp-ink);
+    background: var(--stamp);
+    border: 2px solid var(--stamp);
+    border-radius: 0;
+    cursor: pointer;
+  }
+  .t-btn-stamp:hover:not(:disabled) {
+    background: var(--stamp-text);
+    border-color: var(--stamp-text);
+  }
+  .t-btn-stamp:disabled {
+    background: transparent;
+    color: var(--pencil);
+    border-color: var(--pencil);
+    border-style: dashed;
+    cursor: not-allowed;
+  }
+
+  /* The everyday action: an inked box on stock. */
+  .t-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-height: 2.25rem;
+    padding: 0.35rem 0.75rem;
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 0.9375rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink);
+    background: var(--ground-raised);
+    border: var(--hairline) solid var(--edge);
+    border-radius: 0;
+    cursor: pointer;
+  }
+  .t-btn:hover:not(:disabled) {
+    background: var(--ground-sunk);
+    border-color: var(--ink);
+  }
+  .t-btn:disabled {
+    color: var(--pencil);
+    border-color: var(--rule);
+    border-style: dashed;
+    cursor: not-allowed;
+  }
+
+  /* Voiding a line is a red pen action, not a button. */
+  .t-btn-void {
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 0.875rem;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--stamp-text);
+    background: none;
+    border: 0;
+    border-bottom: 1px solid currentColor;
+    padding: 0.1rem 0;
+    /* Matches `.t-btn` so a struck-line action sits on the same baseline as
+       the ink action beside it. */
+    min-height: 2.25rem;
+    cursor: pointer;
+  }
+  .t-btn-void:hover {
+    background: var(--stamp-wash);
+  }
+
+  /* Links read as ruled underlines, the way a form cross-references itself. */
+  .t-link {
+    color: var(--ink);
+    text-decoration: underline;
+    text-decoration-color: var(--stamp);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+  .t-link:hover {
+    text-decoration-thickness: 2px;
+  }
+
+  /* The same cross-reference, printed on a canary or pink band. `.t-link`
+     resolves its colour through `--ink`/`--stamp`, which theme-swap; the band
+     under it does not. Declared after `.t-link` so equal specificity resolves
+     here (review P-1: this pairing shipped at 1.38:1 in dark). */
+  .t-link-band {
+    color: var(--band-ink);
+    text-decoration-color: var(--band-stamp);
+  }
+
+  /* A written-in state tag in the ticket's margin. */
+  .t-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-family: var(--font-display), ui-sans-serif, system-ui, sans-serif;
+    font-weight: 600;
+    font-size: 0.8125rem;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    line-height: 1;
+    padding: 0.25rem 0.4rem 0.18rem;
+    border: var(--hairline) solid currentColor;
+    white-space: nowrap;
+  }
+
+  /* Tap targets on the homeowner's phone: 44px floor, one-handed.
+     WHY 44 AND NOT 48. Constitution IV says "minimum 48px touch targets",
+     and the subject of that sentence is FIELD SURFACES — the same sentence
+     also requires gloves, sunlight legibility, camera and voice as primary
+     inputs, Spanish, and a visible offline/sync indicator. Those are one
+     scoped requirement list, not five separate rules, and this slice ships
+     no field surface (the field PWA is Phase 2). 44px is the standard for
+     the surfaces that DO ship here — WCAG 2.5.5 Level AAA and Apple's HIG
+     both put the floor at 44 — so this is the right number for a
+     homeowner's phone and for the office UI.
+     THE PART THAT IS NOT SETTLED: this class is what the field slice will
+     inherit by reflex. It MUST be raised to 48px (3rem) for any field
+     surface, or given a `.t-tap-field` sibling. That is a hard gate on the
+     field slice — docs/ops/launch-gates.md 3.7 — not a nice-to-have, and
+     it is 4px now versus a re-litigation later. */
+  .t-tap {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+
+  /* ── The signature moment: the ticket prints ────────────────────────────── */
+
+  /* A ruled line feeds in and its value lands. Transform + opacity only, so it
+     stays on the compositor at 60fps. `both` fill keeps every line's state
+     intact under the reduced-motion override below — but only because that
+     override also neutralises `animation-delay`; `both` alone would hold the
+     `from` keyframe for the length of the stagger. */
+  @keyframes ticket-feed {
+    from {
+      /* Not `0`. Blink's TextPaintTimingDetector permanently disqualifies a
+         text node that paints at opacity 0 from being an LCP candidate, and
+         `both` fill means the first paint IS the `from` keyframe — so the
+         homeowner's price could never be reported as the largest paint on its
+         own page (review P-10). 0.04 is indistinguishable from 0 across a
+         420ms fade and keeps the node a candidate. */
+      opacity: 0.04;
+      transform: translate3d(0, 0.5rem, 0);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+  }
+
+  .feeds-in {
+    animation: ticket-feed 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+    /* Clamped (review P-4). `--feed-index` is a raw array index and the
+       estimate ledger is unbounded, so an uncapped stagger left row 59 of a
+       60-line estimate blank for ~3.6s — including a row the estimator had
+       just typed. Twelve steps is the whole gesture; past that the sheet has
+       already read as printing. */
+    animation-delay: calc(min(var(--feed-index, 0), 12) * 55ms);
+  }
+
+  /* The printer's live head while a draft is still coming off the roll. */
+  @keyframes ticket-advance {
+    from {
+      transform: translate3d(-100%, 0, 0);
+    }
+    to {
+      transform: translate3d(100%, 0, 0);
+    }
+  }
+
+  .advancing::after {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    width: 40%;
+    background: linear-gradient(90deg, transparent, var(--canary), transparent);
+    animation: ticket-advance 1400ms linear infinite;
+  }
+}
+
+/*
+ * Polish audit I17. The constitution states `prefers-reduced-motion respected`
+ * as a hard standard; this is the global guard, so no future transition can
+ * ignore the OS setting by omission. Animations keep `both` fill, so the
+ * signature moment appears already settled with every state intact rather than
+ * disappearing.
+ *
+ * The delay override is load-bearing, not belt-and-braces (review P-3): the
+ * BACKWARDS half of `both` fill applies the `from` keyframe for the whole of
+ * `animation-delay`, so zeroing only the duration removed the tween and kept
+ * the stagger — a 40-line estimate held row 40 at opacity 0 for 2.145s and
+ * then popped it in with no transition at all, which is harsher than the
+ * default, and left focusable inputs sitting in an invisible row. A NEGATIVE
+ * delay starts every animation already past its end, so every line is settled
+ * in the first frame.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: -1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The print view is the ticket's own natural output. */
+@media print {
+  :root {
+    color-scheme: light;
+    --ground: #ffffff;
+    --ground-raised: #ffffff;
+    --ground-sunk: #f2efe6;
+    --ink: #000000;
+    --ink-soft: #333333;
+    --pencil: #666666;
+    --rule: #999999;
+    --edge: #444444;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

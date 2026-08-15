@@ -1,0 +1,265 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1786178266472,
+      "tag": "0000_app-role",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1786178413969,
+      "tag": "0001_tenancy-auth-core",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1786178415440,
+      "tag": "0002_app-role-grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1786207928831,
+      "tag": "0003_audit-log",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1786207930000,
+      "tag": "0004_audit-log-append-only",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1786208147115,
+      "tag": "0005_spine-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1786208237529,
+      "tag": "0006_ai-governance",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1786208672434,
+      "tag": "0007_webhook-events",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1786208673000,
+      "tag": "0008_webhook-events-lockdown",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1786210841925,
+      "tag": "0009_webhook-events-enqueued-at",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1786212144119,
+      "tag": "0010_notification",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1786214749972,
+      "tag": "0011_romantic_praxagora",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1786218143003,
+      "tag": "0012_wide_queen_noir",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1786221751126,
+      "tag": "0013_estimate-draft-status",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1786225845330,
+      "tag": "0014_proposal-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1786225846500,
+      "tag": "0015_proposal-event-append-only",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1786229040390,
+      "tag": "0016_proposal-live-unique-index",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1786231590659,
+      "tag": "0017_contract-signature-payment-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1786231591000,
+      "tag": "0018_contract-immutable-after-signature",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1786231592000,
+      "tag": "0019_signature-record-insert-lock",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1786236702359,
+      "tag": "0020_contract-otp-schema-refresh-event",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1786236880835,
+      "tag": "0021_company-sign-verification-mode-check",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1786237221860,
+      "tag": "0022_sign-failed-event-pending-document-hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1786238010554,
+      "tag": "0023_proposal-expiring-soon-notified-flag",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1786241813915,
+      "tag": "0024_company-stripe-connect-columns",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1786246129831,
+      "tag": "0025_payment-contract-live-unique-index",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1786246488371,
+      "tag": "0026_webhook-events-verified-secret",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1786248741482,
+      "tag": "0027_group-m-crm-messaging-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1786252174818,
+      "tag": "0028_group-m-fix-round-1-schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1786254353430,
+      "tag": "0029_wooden_sway",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1786259612232,
+      "tag": "0030_volatile_nebula",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1786264098461,
+      "tag": "0031_company-twilio-number-unique",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1786265678652,
+      "tag": "0032_performance-indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1786266736952,
+      "tag": "0033_audit-actor-column",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1786266737952,
+      "tag": "0034_governance-delete-guards",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1786268007583,
+      "tag": "0035_ai-acceptance-rollup",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1786268008583,
+      "tag": "0036_governance-guard-refinements",
+      "breakpoints": true
+    }
+  ]
+}

@@ -1,0 +1,502 @@
+import type { CSSProperties } from "react";
+import Link from "next/link";
+import { inArray } from "drizzle-orm";
+import { notFound } from "next/navigation";
+import { withCompany } from "@/db";
+import { aiEvent } from "@/db/schema/ai";
+import { AuthError, requireSession, type Session } from "@/lib/auth";
+import { hasIntegration } from "@/lib/env";
+import { presignMediaUrl } from "@/integrations/r2";
+import { estimateDraftOutputSchema } from "@/modules/ai/prompts/estimate";
+import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getMeasurementReport } from "@/modules/measurement";
+import { listPropertyPhotos } from "@/modules/measurement/photos";
+import { money, ticketNo } from "@/app/_ui/format";
+import { MeasurementPlate } from "@/app/_ui/plate";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Chip, Masthead, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { acceptAllHighConfidenceAction, acceptLineAction, editLineAction, rejectLineAction } from "./actions";
+import { DraftStatusPoller } from "./draft-status-poller";
+
+interface ReviewPageProps {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ error?: string }>;
+}
+
+/**
+ * Confidence is an inspection tag, not a vibe: the word is the label, and the
+ * tone only reinforces what the word already says. Low confidence gets the same
+ * stamp red as everything else on this ticket that needs a human.
+ */
+const CONFIDENCE_TONE: Record<string, "ink" | "pencil" | "red"> = {
+  high: "ink",
+  medium: "pencil",
+  low: "red",
+};
+
+const REVIEW_STATE_SECTIONS = [
+  { key: "unreviewed", label: "In pencil", blurb: "Drafted by AI. Nothing here counts until you re-ink it." },
+  { key: "accepted", label: "Inked", blurb: null },
+  { key: "edited", label: "Inked — you changed it", blurb: null },
+  { key: "rejected", label: "Struck", blurb: "Deleted lines. They count for nothing in the estimate — put one back to restore it." },
+] as const;
+
+/** The one sentence the persistent live region carries through every draft phase. */
+const DRAFT_PHASE_SENTENCE: Record<string, string> = {
+  queued: "Your AI draft is queued…",
+  drafting: "Drafting line items from the linked measurement and price book…",
+  ready: "The draft is ready — every line landed in pencil and is waiting for your review.",
+  failed: "The AI draft failed. The estimate is untouched and fully editable.",
+  none: "",
+};
+
+/**
+ * Map each AI-drafted line to the rationale the model gave for it. One
+ * `ai_event` row covers every line from a single draft RUN (its `output`
+ * is `{lines: [{price_book_item_id, quantity, rationale, confidence}]}` —
+ * see src/modules/ai/prompts/estimate.ts) — a line's own `source` embeds
+ * the price_book_item_id (`price_book:<id>`), so joining line -> event ->
+ * rationale is a lookup, not a query per line.
+ */
+async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAmounts[]): Promise<Map<string, string>> {
+  const aiEventIds = [...new Set(lines.map((line) => line.aiEventId).filter((id): id is string => id !== null))];
+  if (aiEventIds.length === 0) return new Map();
+
+  const rows = await withCompany(session.companyId, (tx) =>
+    tx.select({ id: aiEvent.id, output: aiEvent.output }).from(aiEvent).where(inArray(aiEvent.id, aiEventIds)),
+  );
+
+  const rationalesByEvent = new Map<string, Map<string, string>>();
+  for (const row of rows) {
+    const parsed = estimateDraftOutputSchema.safeParse(row.output);
+    if (!parsed.success) continue;
+    rationalesByEvent.set(row.id, new Map(parsed.data.lines.map((line) => [line.price_book_item_id, line.rationale])));
+  }
+
+  const result = new Map<string, string>();
+  for (const line of lines) {
+    if (!line.aiEventId || !line.source.startsWith("price_book:")) continue;
+    const priceBookItemId = line.source.slice("price_book:".length);
+    const rationale = rationalesByEvent.get(line.aiEventId)?.get(priceBookItemId);
+    if (rationale) result.set(line.id, rationale);
+  }
+  return result;
+}
+
+/**
+ * The plate's own data, from the reads the measurement page already exports:
+ * the linked report's quantities plus the newest property photo, presigned at
+ * render time because the bucket is private.
+ */
+async function loadPlate(session: Session, measurementReportId: string | null, propertyId: string) {
+  if (!measurementReportId) return null;
+  const report = await getMeasurementReport(session, measurementReportId);
+  if (!report) return null;
+  const photos = await listPropertyPhotos(session, propertyId);
+  const photoSrc = photos[0] ? await presignMediaUrl(session.companyId, photos[0].storageKey) : null;
+  return {
+    photoSrc,
+    provenance: `${report.provenance} · ${report.status}`,
+    verified: report.verifiedBy !== null,
+    quantities: {
+      totalAreaSqft: report.totalAreaSqft,
+      squares: report.squares,
+      predominantPitch: report.predominantPitch,
+      ridgeFt: report.ridgeFt,
+      hipFt: report.hipFt,
+      valleyFt: report.valleyFt,
+      eaveFt: report.eaveFt,
+      rakeFt: report.rakeFt,
+      penetrationsCount: report.penetrationsCount,
+    },
+  };
+}
+
+/**
+ * THE SIGNATURE MOMENT — "the estimate assembles itself."
+ *
+ * The ticket prints. While the draft is queued or drafting, the roll advances
+ * over blank ruled lines waiting to be filled — real state, polled, not a fake
+ * progress bar. When it lands, the lines feed in one at a time IN PENCIL, each
+ * with its confidence tag and source note in the margin, and every "Ink it" is
+ * a real server round trip that re-inks exactly one line pencil -> ink. When no
+ * line is left in pencil, a REVIEWED stamp hits the ticket.
+ *
+ * Nothing here is decorative: the stagger is the arrival of data that genuinely
+ * arrived together, pencil is a review state the domain layer stores, and under
+ * `prefers-reduced-motion` (globals.css) the whole composition appears settled
+ * with every state intact.
+ */
+/** The plate's measured values as ticket rows — what types into the blanks while a first draft is still running. */
+function plateRowsFor(plate: Awaited<ReturnType<typeof loadPlate>>): { label: string; value: string }[] {
+  if (!plate) return [];
+  const q = plate.quantities;
+  const measured: { label: string; amount: number | null; unit: string }[] = [
+    { label: "Squares", amount: q.squares, unit: "sq" },
+    { label: "Total area", amount: q.totalAreaSqft, unit: "sqft" },
+    { label: "Ridge", amount: q.ridgeFt, unit: "ft" },
+    { label: "Hip", amount: q.hipFt, unit: "ft" },
+    { label: "Valley", amount: q.valleyFt, unit: "ft" },
+    { label: "Eave", amount: q.eaveFt, unit: "ft" },
+    { label: "Rake", amount: q.rakeFt, unit: "ft" },
+    { label: "Penetrations", amount: q.penetrationsCount, unit: "" },
+  ];
+  return measured
+    .filter((row) => row.amount != null)
+    .slice(0, 5)
+    .map((row) => ({ label: row.label, value: row.unit ? `${row.amount} ${row.unit}` : String(row.amount) }));
+}
+
+export default async function EstimateReviewPage({ params, searchParams }: ReviewPageProps) {
+  let session;
+  try {
+    session = await requireSession();
+  } catch (error) {
+    if (error instanceof AuthError) {
+      return null;
+    }
+    throw error;
+  }
+
+  const { id: estimateId } = await params;
+  const { error } = await searchParams;
+
+  if (!hasIntegration("database")) {
+    notFound();
+  }
+
+  const result = await getWithLines(session, estimateId);
+  if (!result) {
+    notFound();
+  }
+  const { estimate, lines } = result;
+  const isLocked = estimate.status === "approved";
+
+  const [rationaleByLineId, plate] = await Promise.all([
+    estimate.draftStatus === "ready" ? loadRationaleByLineId(session, lines) : Promise.resolve(new Map<string, string>()),
+    // The plate the estimate is priced from. Composed from the same scoped
+    // reads the measurement page already uses — no new domain query — and only
+    // fetched when this estimate actually has a measurement linked.
+    loadPlate(session, estimate.measurementReportId, estimate.propertyId),
+  ]);
+
+  const hasUnreviewedHighConfidence = lines.some((line) => line.reviewState === "unreviewed" && line.confidence === "high");
+  const pencilCount = lines.filter((line) => line.reviewState === "unreviewed").length;
+  const inkedCount = lines.filter((line) => line.reviewState === "accepted" || line.reviewState === "edited").length;
+  const printing = estimate.draftStatus === "queued" || estimate.draftStatus === "drafting";
+  // What the roll has actually put on the ticket so far. On a re-draft the
+  // estimate already carries lines; on the ordinary path — a new estimate whose
+  // first draft is still running — it carries none, so what prints is the
+  // measurement quantities feeding off the plate into the blanks. Either way the
+  // block shows real values landing rather than an empty box behind a bar.
+  const printedRows = lines.length > 0
+    ? lines.slice(0, 4).map((line) => ({ label: line.description, value: money(line.customerPriceCents) }))
+    : plateRowsFor(plate);
+
+  // Fix round 3 (review N8): the REJECTED section — the only surface that
+  // can restore a soft-deleted line — is not gated on a draft being `ready`.
+  // The builder filters rejected lines out of its live rows and links here, so
+  // gating this behind `draft_status = 'ready'` left lines with no surface at
+  // all whenever a later re-draft was queued, drafting or failed: struck on
+  // the builder, invisible here, and the builder's restore link led nowhere.
+  // Restoring a line the contractor struck has nothing to do with whether a
+  // NEW draft succeeded. The rest of the review workflow stays gated.
+  const visibleSections = REVIEW_STATE_SECTIONS.filter(
+    (section) => estimate.draftStatus === "ready" || section.key === "rejected",
+  );
+
+  return (
+    <div className="flex flex-col gap-6">
+      <Masthead
+        backHref={`/estimates/${estimate.id}`}
+        backLabel="Back to builder"
+        title="AI draft review"
+        meta={ticketNo(estimate.id)}
+        chips={
+          <>
+            {pencilCount > 0 ? (
+              <Chip tone="pencil">{pencilCount} in pencil</Chip>
+            ) : inkedCount > 0 && estimate.draftStatus === "ready" ? (
+              <Stamp>Reviewed</Stamp>
+            ) : null}
+            {inkedCount > 0 && <Chip>{inkedCount} inked</Chip>}
+          </>
+        }
+        lede="AI drafts in pencil. A line counts only once a human re-inks it — that approval is the product's spine, and it is recorded against the draft that produced it."
+      />
+
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
+      {/* One live region at a stable position, filled as the draft's real state
+          changes under the poller (polish audit I14) — never a fresh status
+          paragraph mounted alongside its own text. */}
+      <div role="status" aria-live="polite" aria-atomic="true">
+        {DRAFT_PHASE_SENTENCE[estimate.draftStatus] ? (
+          <p className="text-sm text-ink-soft">{DRAFT_PHASE_SENTENCE[estimate.draftStatus]}</p>
+        ) : null}
+      </div>
+
+      {/* While the ticket is printing the plate LEADS: it is the document every
+          line is being read from. Once the draft is ready it drops to the foot
+          of the sheet, so the action this screen exists for — inking the
+          lines — stays in the first viewport. */}
+      {plate && printing && (
+        <MeasurementPlate
+          photoSrc={plate.photoSrc}
+          quantities={plate.quantities}
+          provenance={plate.provenance}
+          verified={plate.verified}
+          printing
+        />
+      )}
+
+      {printing && (
+        <TicketBlock title="The ticket is printing" tone="pencil">
+          <div className="flex flex-col gap-3">
+            {/* The roll advancing — bounded, transform-only, and gone the
+                moment the poller stops. */}
+            <div aria-hidden="true" className="advancing relative h-1 overflow-hidden bg-ground-sunk" />
+            {/* The lines already on the ticket keep printing; the blanks under
+                them are the ones still to come off the roll. */}
+            <ul aria-hidden="true" className="ruled">
+              {printedRows.map((row, index) => (
+                <li
+                  key={row.label}
+                  className="feeds-in ruled-row flex items-baseline justify-between gap-4 py-1.5"
+                  style={{ "--feed-index": index } as CSSProperties}
+                >
+                  <span className="pencil-mark text-sm">{row.label}</span>
+                  <span className="t-data pencil-mark text-sm">{row.value}</span>
+                </li>
+              ))}
+            </ul>
+            <div aria-hidden="true" className="ruled-blank h-24 border-t border-dashed border-pencil" />
+            <DraftStatusPoller estimateId={estimate.id} updatedAt={estimate.updatedAt.toISOString()} />
+          </div>
+        </TicketBlock>
+      )}
+
+      {estimate.draftStatus === "none" && (
+        <TicketBlock title="No draft requested" tone="pencil">
+          <p className="text-sm text-ink-soft">
+            No AI draft has been requested for this estimate yet.{" "}
+            <Link href={`/estimates/${estimate.id}`} className="t-link">
+              Go to the builder
+            </Link>{" "}
+            to draft one.
+          </p>
+        </TicketBlock>
+      )}
+
+      {estimate.draftStatus === "failed" && (
+        <TicketBlock title="Draft failed" tone="stamp">
+          <div className="flex flex-col items-start gap-3">
+            <p className="text-sm text-ink">{estimate.draftError ?? "An unexpected error occurred."}</p>
+            <p className="text-sm text-ink">The estimate is untouched and fully editable — build it manually instead.</p>
+            <Link href={`/estimates/${estimate.id}`} className="t-btn-stamp">
+              Build manually
+            </Link>
+          </div>
+        </TicketBlock>
+      )}
+
+      {estimate.draftStatus === "ready" && hasUnreviewedHighConfidence && !isLocked && (
+        <form action={acceptAllHighConfidenceAction}>
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <button type="submit" className="t-btn-stamp">
+            Ink every high-confidence line
+          </button>
+        </form>
+      )}
+
+      {visibleSections.map((section) => {
+        const sectionLines = lines.filter((line) => line.reviewState === section.key);
+        if (sectionLines.length === 0) return null;
+        return (
+          <TicketFrame
+            key={section.key}
+            title={section.label}
+            note={`${sectionLines.length} line${sectionLines.length === 1 ? "" : "s"}`}
+            tone={section.key === "rejected" ? "stock" : section.key === "unreviewed" ? "pencil" : "stock"}
+          >
+            {section.blurb && <p className="border-b border-rule px-4 py-2 text-sm text-ink-soft">{section.blurb}</p>}
+            <div className="overflow-x-auto" data-density="ledger">
+              <table className="w-full min-w-[860px] border-collapse text-left text-sm">
+                <thead className="border-b border-ink bg-ground-sunk">
+                  <tr>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Line
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Confidence
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Qty
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Unit cost
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Price
+                    </th>
+                    {!isLocked && (
+                      <th scope="col" className="t-label px-2 py-2">
+                        Actions
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {sectionLines.map((line, index) => (
+                    <ReviewLineRow
+                      key={line.id}
+                      line={line}
+                      index={index}
+                      estimateId={estimate.id}
+                      isLocked={isLocked}
+                      rationale={rationaleByLineId.get(line.id)}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </TicketFrame>
+        );
+      })}
+
+      {plate && !printing && (
+        <MeasurementPlate
+          photoSrc={plate.photoSrc}
+          quantities={plate.quantities}
+          provenance={plate.provenance}
+          verified={plate.verified}
+        />
+      )}
+    </div>
+  );
+}
+
+function ReviewLineRow({
+  line,
+  index,
+  estimateId,
+  isLocked,
+  rationale,
+}: {
+  line: EstimateLineWithAmounts;
+  index: number;
+  estimateId: string;
+  isLocked: boolean;
+  rationale?: string;
+}) {
+  const isAiLine = line.aiEventId !== null;
+  const isRejected = line.reviewState === "rejected";
+  const inPencil = line.reviewState === "unreviewed";
+  const struck = isRejected ? "line-through text-pencil" : "";
+  const valueClass = `t-data ${inPencil ? "pencil-mark" : isRejected ? "text-pencil" : "text-ink"}`;
+
+  return (
+    <tr
+      className="feeds-in ruled-row border-b border-rule align-top last:border-0"
+      style={{ "--feed-index": index } as CSSProperties}
+    >
+      <th scope="row" className="px-2 py-2 text-left font-normal">
+        <span className="flex flex-col gap-1">
+          <span className={`font-medium ${inPencil ? "pencil-mark" : isRejected ? "text-pencil" : "text-ink"} ${struck}`}>
+            {line.description}
+          </span>
+          {/* The margin note: whose hand wrote this line, and what it was
+              priced from. */}
+          <span className="t-data text-xs text-ink-soft">
+            {isAiLine ? "AI suggested" : "Manual"}
+            {line.source ? ` · ${line.source}` : ""}
+          </span>
+          {rationale && (
+            <details className="text-xs text-ink-soft">
+              <summary className="t-label w-fit cursor-pointer select-none text-ink-soft">Why?</summary>
+              <p className="mt-1 max-w-[52ch] leading-relaxed">{rationale}</p>
+            </details>
+          )}
+        </span>
+      </th>
+      <td className="px-2 py-2">
+        {line.confidence ? (
+          <Chip tone={CONFIDENCE_TONE[line.confidence] ?? "ink"}>{line.confidence}</Chip>
+        ) : (
+          <span className="t-data text-xs text-ink-soft">
+            &mdash;<span className="sr-only">no confidence recorded</span>
+          </span>
+        )}
+      </td>
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={valueClass}>
+          {line.quantity} {line.unit}
+        </span>
+      </td>
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={valueClass}>{money(line.unitCostCents)}</span>
+      </td>
+      <td className={`px-2 py-2 text-right ${struck}`}>
+        <span className={`${valueClass} ${isRejected || inPencil ? "" : "font-bold"}`}>{money(line.customerPriceCents)}</span>
+      </td>
+      {!isLocked && (
+        <td className="px-2 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {line.reviewState !== "accepted" && (
+              <form action={acceptLineAction} className="contents">
+                <input type="hidden" name="estimateId" value={estimateId} />
+                <input type="hidden" name="estimateLineId" value={line.id} />
+                <button type="submit" className="t-btn" aria-label={`${isRejected ? "Put back" : "Ink"} ${line.description}`}>
+                  {isRejected ? "Put back" : "Ink it"}
+                </button>
+              </form>
+            )}
+            {line.reviewState !== "rejected" && (
+              <form action={rejectLineAction} className="contents">
+                <input type="hidden" name="estimateId" value={estimateId} />
+                <input type="hidden" name="estimateLineId" value={line.id} />
+                <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
+                  Strike
+                </button>
+              </form>
+            )}
+            {!isRejected && (
+              <details className="w-full">
+                <summary className="t-btn w-fit cursor-pointer select-none">Change it</summary>
+                <form action={editLineAction} className="mt-2 flex flex-wrap items-end gap-2">
+                  <input type="hidden" name="estimateId" value={estimateId} />
+                  <input type="hidden" name="estimateLineId" value={line.id} />
+                  <label className="flex flex-col gap-1">
+                    <span className="t-label text-ink-soft">Qty</span>
+                    <input
+                      type="number"
+                      step="0.001"
+                      name="quantity"
+                      defaultValue={line.quantity}
+                      aria-label={`Quantity for ${line.description}`}
+                      className="t-field w-24 text-right"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="t-label text-ink-soft">Unit cost ($)</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      name="unitCostDollars"
+                      defaultValue={(line.unitCostCents / 100).toFixed(2)}
+                      aria-label={`Unit cost for ${line.description}`}
+                      className="t-field w-28 text-right"
+                    />
+                  </label>
+                  <button type="submit" className="t-btn" aria-label={`Save ${line.description}`}>
+                    Save
+                  </button>
+                </form>
+              </details>
+            )}
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+}

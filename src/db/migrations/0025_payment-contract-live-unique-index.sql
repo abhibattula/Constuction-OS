@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "payment_contract_id_live_unique" ON "payment" USING btree ("contract_id") WHERE "payment"."status" in ('requires_payment', 'processing');

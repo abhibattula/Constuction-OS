@@ -1,0 +1,639 @@
+import type { CSSProperties } from "react";
+import Link from "next/link";
+import { eq } from "drizzle-orm";
+import { notFound } from "next/navigation";
+import { withCompany } from "@/db";
+import { company } from "@/db/schema/company";
+import { property } from "@/db/schema/property";
+import { appUser } from "@/db/schema/user";
+import { AuthError, requireSession } from "@/lib/auth";
+import { hasIntegration } from "@/lib/env";
+import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getProposalReadiness } from "@/modules/estimate/dispositions";
+import { listAssemblies } from "@/modules/pricebook";
+import { money, percentFromBps, relativeTime, ticketNo } from "@/app/_ui/format";
+import { ConfirmSubmitButton } from "@/app/_ui/confirm-submit-button";
+import { ErrorNotice } from "@/app/_ui/error-notice";
+import { Chip, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { createProposalFromEstimateAction } from "../../proposals/actions";
+import {
+  addLineAction,
+  approveAction,
+  deleteLineAction,
+  insertAssemblyAction,
+  newRevisionAction,
+  requestAiDraftAction,
+  submitForReviewAction,
+  updateLineAction,
+} from "./actions";
+
+interface EstimatePageProps {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ error?: string }>;
+}
+
+/** Human names for the five editable blanks — used verbatim inside each input's accessible name (polish audit C8). */
+const LINE_FIELD_LABELS = {
+  description: "Description",
+  quantity: "Quantity",
+  unit: "Unit",
+  unitCostDollars: "Unit cost",
+  markupPercent: "Markup",
+} as const;
+
+export default async function EstimatePage({ params, searchParams }: EstimatePageProps) {
+  let session;
+  try {
+    session = await requireSession();
+  } catch (error) {
+    if (error instanceof AuthError) {
+      return null;
+    }
+    throw error;
+  }
+
+  const { id: estimateId } = await params;
+  const { error } = await searchParams;
+
+  if (!hasIntegration("database")) {
+    notFound();
+  }
+
+  const result = await getWithLines(session, estimateId);
+  if (!result) {
+    notFound();
+  }
+  const { estimate, lines, totals } = result;
+
+  // Polish audit M2 (minimum fix): `getProposalReadiness` only depends on
+  // `isLocked`, known before this Promise.all — run it here instead of
+  // serialized after (a full collapse into one withCompany transaction is
+  // deferred; each of these helpers still opens its own).
+  const isLockedForReadiness = estimate.status === "approved";
+  const [propertyRow, companyRow, assemblies, lineAuthors, readiness] = await Promise.all([
+    withCompany(session.companyId, async (tx) => {
+      const [row] = await tx
+        .select({ addressLine1: property.addressLine1, city: property.city, state: property.state })
+        .from(property)
+        .where(eq(property.id, estimate.propertyId))
+        .limit(1);
+      return row ?? null;
+    }),
+    withCompany(session.companyId, async (tx) => {
+      const [row] = await tx.select({ taxRateBps: company.taxRateBps }).from(company).where(eq(company.id, session.companyId)).limit(1);
+      return row ?? null;
+    }),
+    listAssemblies(session),
+    withCompany(session.companyId, (tx) => tx.select({ id: appUser.id, name: appUser.name }).from(appUser)),
+    isLockedForReadiness ? getProposalReadiness(session, estimateId) : Promise.resolve(null),
+  ]);
+
+  const authorNameById = new Map(lineAuthors.map((u) => [u.id, u.name]));
+  // Fix round 2 (review N1): a `rejected` line is a DELETED line here — the
+  // totals below already exclude it (getWithLines), so rendering it as an
+  // ordinary editable row made the table disagree with its own subtotal, and
+  // its live Save silently put the money back.
+  //
+  // Group P (inherited UX defect 2): rather than hiding those lines behind a
+  // footnote, the ticket now prints them as what they are — a STRUCK line,
+  // voided, priced at nothing, with no live control on it and a route back to
+  // the review screen that owns the audited restore. The table and its
+  // subtotal agree, and a contractor can see exactly what was taken off.
+  const liveLines = lines.filter((line) => line.reviewState !== "rejected");
+  const voidedLines = lines.filter((line) => line.reviewState === "rejected");
+  const isLocked = estimate.status === "approved";
+  // Same predicate as the domain layer's access gate (owner_office, or the
+  // estimate's creator) — matches src/modules/estimate/index.ts's
+  // `isAccessible`/`assertAccessible`, which is what actually enforces this;
+  // this is only the UI's "should I show the button" mirror of that rule.
+  const canTransitionStatus = !isLocked && (session.role === "owner_office" || estimate.createdBy === session.userId);
+  const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
+  const taxNotConfigured = companyRow?.taxRateBps == null;
+
+  // Mirrors requestAiDraft's own guard (group-H-brief.md binding decision 1;
+  // group-H fix-round-1 Finding 1b: a stale queued/drafting draft no longer
+  // counts as "in flight") — this is only the UI's "should I show the
+  // button" reflection of that rule; requestAiDraft enforces it server-side
+  // regardless.
+  const draftInFlight =
+    (estimate.draftStatus === "queued" || estimate.draftStatus === "drafting") && !isAiDraftStale(estimate.updatedAt);
+  const canRequestAiDraft = estimate.jobType === "replacement" && Boolean(estimate.measurementReportId) && !isLocked && !draftInFlight;
+
+  // "Create proposal" (group-I-brief.md binding decision 3): visible only
+  // once the estimate is approved AND FR-008-ready — mirrors the SAME gate
+  // src/modules/proposal's `createProposal` enforces server-side; this is
+  // only the UI's "should I show the button" reflection of it. (Fetched in
+  // the Promise.all above — polish audit M2.)
+  const canCreateProposal = isLocked && (readiness?.ready ?? false);
+  const unreviewedCount = liveLines.filter((line) => line.reviewState === "unreviewed").length;
+
+  return (
+    <div className="flex flex-col gap-6">
+      <Masthead
+        backHref={`/properties/${estimate.propertyId}`}
+        backLabel={propertyRow ? `${propertyRow.addressLine1}, ${propertyRow.city} ${propertyRow.state}` : "Property"}
+        title={`Estimate · ${estimate.jobType}`}
+        meta={
+          <span className="flex flex-wrap items-center gap-x-3">
+            <span>{ticketNo(estimate.id)}</span>
+            <span aria-hidden="true">·</span>
+            <span>REV {estimate.revision}</span>
+          </span>
+        }
+        chips={
+          <>
+            <Stamp tone={isLocked ? "ink" : "pencil"}>{estimate.status}</Stamp>
+            {estimate.draftStatus !== "none" && (
+              <Link href={`/estimates/${estimate.id}/review`} className="t-link text-sm">
+                AI draft: {estimate.draftStatus}
+              </Link>
+            )}
+            {unreviewedCount > 0 && (
+              <Chip tone="pencil">
+                {unreviewedCount} in pencil
+              </Chip>
+            )}
+          </>
+        }
+      />
+
+      {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
+      {taxNotConfigured && (
+        <Notice tone="pencil" heading="Tax rate not filled in" role="status">
+          This estimate is untaxed until a rate is set.{" "}
+          <Link href="/settings/company" className="t-link">
+            Configure it in Settings
+          </Link>
+          .
+        </Notice>
+      )}
+
+      {isLocked && (
+        <TicketBlock title="Approved" tone="stock">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-ink">Approved — create a new revision to edit its lines.</p>
+            <form action={newRevisionAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className="t-btn">
+                Create new revision
+              </button>
+            </form>
+          </div>
+        </TicketBlock>
+      )}
+
+      {isLocked && !canCreateProposal && readiness && readiness.blockers.length > 0 && (
+        <Notice tone="pencil" heading="Still in pencil" role="status">
+          {readiness.blockers.length} line{readiness.blockers.length === 1 ? "" : "s"} still need review (unreviewed or
+          industry-baseline) before a proposal can be created.
+        </Notice>
+      )}
+
+      {canRequestAiDraft && (
+        <TicketBlock title="Draft this estimate with AI" tone="pencil">
+          <form action={requestAiDraftAction} className="flex flex-wrap items-center justify-between gap-4">
+            <p className="max-w-[52ch] text-sm text-ink-soft">
+              Proposes line items from the linked measurement and your price book. Every line lands{" "}
+              <span className="pencil-mark">in pencil</span> — you re-ink each one before it counts.
+            </p>
+            <input type="hidden" name="estimateId" value={estimate.id} />
+            <button type="submit" className="t-btn">
+              Draft with AI
+            </button>
+          </form>
+        </TicketBlock>
+      )}
+
+      {canCreateProposal && (
+        <TicketBlock title="Ready for the customer's copy" tone="canary">
+          <form action={createProposalFromEstimateAction} className="flex flex-wrap items-center justify-between gap-4">
+            <p className="max-w-[52ch] text-sm text-ink">
+              Creates a starter Good option from every line here — refine tiers, upgrades, and pricing in the builder.
+            </p>
+            <input type="hidden" name="estimateId" value={estimate.id} />
+            <button type="submit" className="t-btn-stamp">
+              Create proposal
+            </button>
+          </form>
+        </TicketBlock>
+      )}
+
+      <div className="grid gap-6 2xl:grid-cols-[minmax(0,1fr)_16rem] 2xl:items-start">
+        <div className="flex min-w-0 flex-col gap-4">
+          <TicketFrame
+            title="Lines"
+            note={`${liveLines.length} live${voidedLines.length > 0 ? ` · ${voidedLines.length} void` : ""}`}
+          >
+            <div className="overflow-x-auto" data-density="ledger">
+              <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+                <thead className="border-b border-ink bg-ground-sunk">
+                  <tr>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Description
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Qty
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Unit
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Unit cost
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Markup
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2 text-right">
+                      Price
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Source
+                    </th>
+                    <th scope="col" className="t-label px-2 py-2">
+                      Updated
+                    </th>
+                    {!isLocked && (
+                      <th scope="col" className="px-2 py-2">
+                        <span className="sr-only">Actions</span>
+                      </th>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveLines.length === 0 && voidedLines.length === 0 ? (
+                    <tr>
+                      <td colSpan={isLocked ? 8 : 9} className="ruled-blank px-4 py-6 text-sm text-ink-soft">
+                        No lines yet — add one below, or draft the ticket with AI.
+                      </td>
+                    </tr>
+                  ) : (
+                    <>
+                      {liveLines.map((line, index) => (
+                        <EstimateLineRow
+                          key={line.id}
+                          line={line}
+                          index={index}
+                          estimateId={estimate.id}
+                          isLocked={isLocked}
+                          authorNameById={authorNameById}
+                        />
+                      ))}
+                      {voidedLines.map((line) => (
+                        <VoidedLineRow key={line.id} line={line} estimateId={estimate.id} isLocked={isLocked} />
+                      ))}
+                    </>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </TicketFrame>
+
+          {voidedLines.length > 0 && (
+            <p className="text-sm text-ink-soft">
+              Struck lines count for nothing in the totals.{" "}
+              <Link href={`/estimates/${estimate.id}/review`} className="t-link">
+                Put one back from AI draft review
+              </Link>
+              .
+            </p>
+          )}
+
+          {!isLocked && (
+            <TicketBlock title="Write a line" tone="stock">
+              <form action={addLineAction} className="flex flex-wrap items-end gap-3">
+                <input type="hidden" name="estimateId" value={estimate.id} />
+                <Field label="Description" className="min-w-[14rem] flex-1">
+                  <input type="text" name="description" required className="t-field" />
+                </Field>
+                <Field label="Qty" className="w-24">
+                  <input type="number" step="0.001" name="quantity" required className="t-field" />
+                </Field>
+                <Field label="Unit" className="w-20">
+                  <input type="text" name="unit" required className="t-field" />
+                </Field>
+                <Field label="Unit cost ($)" className="w-28">
+                  <input type="number" step="0.01" name="unitCostDollars" required className="t-field" />
+                </Field>
+                <Field label="Markup (%)" className="w-24">
+                  <input type="number" step="0.01" name="markupPercent" defaultValue={0} className="t-field" />
+                </Field>
+                <button type="submit" className="t-btn">
+                  Add line
+                </button>
+              </form>
+            </TicketBlock>
+          )}
+
+          {!isLocked && (
+            <TicketBlock title="Insert an assembly" tone="stock">
+              <form action={insertAssemblyAction} className="flex flex-wrap items-end gap-3">
+                <input type="hidden" name="estimateId" value={estimate.id} />
+                <Field
+                  label="Assembly"
+                  className="min-w-[16rem] flex-1"
+                  hint={!estimate.measurementReportId ? "Link a measurement to this estimate to insert assemblies." : undefined}
+                >
+                  <select name="assemblyId" required className="t-field" disabled={!estimate.measurementReportId}>
+                    <option value="">Choose an assembly&hellip;</option>
+                    {assemblies.map((asm) => (
+                      <option key={asm.id} value={asm.id}>
+                        {asm.name} ({asm.jobType})
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <button type="submit" className="t-btn" disabled={!estimate.measurementReportId}>
+                  Insert
+                </button>
+              </form>
+            </TicketBlock>
+          )}
+        </div>
+
+        <Tape
+          title="Totals"
+          rows={[
+            { label: "Subtotal", value: money(totals.subtotalCents) },
+            { label: "Tax", value: money(totals.taxCents) },
+            { label: "Cost", value: money(totals.totalCostCents), muted: true },
+            { label: "Gross profit", value: money(totals.grossProfitCents), muted: true },
+            { label: "Margin", value: percentFromBps(totals.marginBps), muted: true },
+          ]}
+          total={{ label: "Total", value: money(totals.totalCents) }}
+          // Cost, gross profit and margin are decompositions of the total, not
+          // addends of it (`totals.ts`: total = subtotal + tax) — printed above
+          // the double rule they made the visible column add to twice the
+          // printed TOTAL. They tear off below it under their own name.
+          asideLabel="Cost basis"
+          stamp={isLocked ? <Stamp size="lg">Approved</Stamp> : null}
+        />
+      </div>
+
+      {(canSubmitForReview || canTransitionStatus) && (
+        <div className="flex flex-wrap gap-3 border-t-[3px] border-double border-ink pt-4">
+          {canSubmitForReview && (
+            <form action={submitForReviewAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className="t-btn">
+                Submit for review
+              </button>
+            </form>
+          )}
+          {canTransitionStatus && (
+            <form action={approveAction}>
+              <input type="hidden" name="estimateId" value={estimate.id} />
+              <button type="submit" className="t-btn-stamp">
+                Approve
+              </button>
+            </form>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * One ruled line of the estimate.
+ *
+ * Polish audit C8: every one of the five blanks now carries an accessible name
+ * built from the field and the line it belongs to, so a screen reader user
+ * hears "Unit cost for Ridge cap, edit" rather than five identical "edit,
+ * blank"s on a figure that drives what the customer is charged.
+ */
+function EstimateLineRow({
+  line,
+  index,
+  estimateId,
+  isLocked,
+  authorNameById,
+}: {
+  line: EstimateLineWithAmounts;
+  index: number;
+  estimateId: string;
+  isLocked: boolean;
+  authorNameById: Map<string, string>;
+}) {
+  const formId = `line-${line.id}`;
+  // Pencil is AI's hand: a line the model drafted that no human has re-inked.
+  // Marked by graphite, by a dotted stroke under the value, AND by the word in
+  // the margin — never by color alone.
+  const inPencil = line.reviewState === "unreviewed";
+  const valueClass = `t-data ${inPencil ? "pencil-mark" : "text-ink"}`;
+  // Which delete this row actually performs. `deleteLine` soft-marks an
+  // AI-drafted line `rejected` (restorable, and it prints below as a Void row);
+  // a line with no `aiEventId` — anything a human wrote or an assembly
+  // inserted — is removed outright. See the action cell at the foot of the row.
+  const isAiLine = line.aiEventId !== null;
+
+  return (
+    <tr
+      className="feeds-in ruled-row border-b border-rule align-middle last:border-0"
+      style={{ "--feed-index": index } as CSSProperties}
+    >
+      {/* Polish audit C8's remaining sub-item (review P-12): on an APPROVED
+          estimate every cell in this row is a bare `<span>` and the
+          `${FIELD} for ${description}` names live only on the editable
+          inputs — so line identity vanished entirely for table navigation.
+          The locked description cell is the row's header, as it already is in
+          `VoidedLineRow` and on the review screen. The editable branch stays a
+          `<td>`: the row's form and its hidden inputs live in it. */}
+      {isLocked ? (
+        <th scope="row" className="px-2 py-1 text-left font-normal">
+          <span className="flex flex-col gap-0.5">
+            <span className={inPencil ? "pencil-mark" : "text-ink"}>{line.description}</span>
+            {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+          </span>
+        </th>
+      ) : (
+        <td className="px-2 py-1">
+          {/*
+           * Empty `<form>` with the row's inputs/buttons wired to it via the
+           * HTML `form="line-<id>"` attribute rather than DOM nesting — a
+           * `<form>` cannot itself wrap a `<tr>`/span across `<td>`
+           * boundaries (only `<td>`/`<th>` may be a direct child of `<tr>`),
+           * so this is the standard "one form per table row" technique: the
+           * (empty, invisible) form element just needs to exist somewhere
+           * valid in the document; every cell's input/button below points at
+           * it by id regardless of DOM position.
+           */}
+          <form action={updateLineAction} id={formId} />
+          <input type="hidden" name="estimateId" value={estimateId} form={formId} />
+          <input type="hidden" name="estimateLineId" value={line.id} form={formId} />
+          <span className="flex flex-col gap-0.5">
+            <input
+              type="text"
+              name="description"
+              defaultValue={line.description}
+              form={formId}
+              aria-label={`${LINE_FIELD_LABELS.description} for ${line.description}`}
+              className="t-field w-full min-w-[10rem]"
+            />
+            {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+          </span>
+        </td>
+      )}
+      <td className="px-2 py-1 text-right">
+        {isLocked ? (
+          <span className={valueClass}>{line.quantity}</span>
+        ) : (
+          <input
+            type="number"
+            step="0.001"
+            name="quantity"
+            defaultValue={line.quantity}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.quantity} for ${line.description}`}
+            className="t-field w-20 text-right"
+          />
+        )}
+      </td>
+      <td className="px-2 py-1">
+        {isLocked ? (
+          <span className={valueClass}>{line.unit}</span>
+        ) : (
+          <input
+            type="text"
+            name="unit"
+            defaultValue={line.unit}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.unit} for ${line.description}`}
+            className="t-field w-16"
+          />
+        )}
+      </td>
+      <td className="px-2 py-1 text-right">
+        {isLocked ? (
+          <span className={valueClass}>{money(line.unitCostCents)}</span>
+        ) : (
+          <input
+            type="number"
+            step="0.01"
+            name="unitCostDollars"
+            defaultValue={(line.unitCostCents / 100).toFixed(2)}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.unitCostDollars} for ${line.description}`}
+            className="t-field w-24 text-right"
+          />
+        )}
+      </td>
+      <td className="px-2 py-1 text-right">
+        {isLocked ? (
+          <span className={valueClass}>{percentFromBps(line.markupBps)}</span>
+        ) : (
+          <input
+            type="number"
+            step="0.01"
+            name="markupPercent"
+            defaultValue={(line.markupBps / 100).toFixed(2)}
+            form={formId}
+            aria-label={`${LINE_FIELD_LABELS.markupPercent} for ${line.description}`}
+            className="t-field w-20 text-right"
+          />
+        )}
+      </td>
+      <td className={`px-2 py-1 text-right ${inPencil ? "" : "font-bold"}`}>
+        <span className={valueClass}>{money(line.customerPriceCents)}</span>
+      </td>
+      <td className="px-2 py-1 text-xs text-ink-soft">{line.source}</td>
+      <td className="t-data px-2 py-1 text-xs text-ink-soft">
+        {authorNameById.get(line.updatedBy) ?? "unknown"} · {relativeTime(line.updatedAt)}
+      </td>
+      {!isLocked && (
+        // Polish audit C8: this cell used to be `<td className="flex …">`,
+        // which overrides `display: table-cell` and strips the implicit `cell`
+        // role in every major browser — the row then exposed 8 cells against a
+        // 9-column header and table navigation derailed from there down,
+        // dropping exactly the cell holding Save and Delete. The flexbox moved
+        // inward.
+        <td className="px-2 py-1">
+          <div className="flex items-center gap-3">
+            <button type="submit" form={formId} className="t-btn" aria-label={`Save ${line.description}`}>
+              Save
+            </button>
+            {/*
+             * Two different acts behind one button, so they carry two
+             * different words (review P-6). `deleteLine` soft-marks an
+             * AI-drafted line `rejected`: it stays on the ticket as a Void
+             * row, counts for nothing, and the review screen puts it back.
+             * That is what "Strike" means in this product — the footnote
+             * under this table says so. A line with no `aiEventId` — anything
+             * typed into "Write a line", anything an assembly inserted with a
+             * quantity derived from the measurement report — takes the other
+             * branch and is removed outright: no Void row, no restore, no
+             * undo. Calling that "Strike" told an estimator their line was
+             * recoverable at the moment it stopped being. Domain behaviour is
+             * unchanged; this is the label telling the truth about it, with a
+             * confirmation in front of the irreversible branch.
+             */}
+            <form action={deleteLineAction} className="contents">
+              <input type="hidden" name="estimateId" value={estimateId} />
+              <input type="hidden" name="estimateLineId" value={line.id} />
+              {isAiLine ? (
+                <button type="submit" className="t-btn-void" aria-label={`Strike ${line.description}`}>
+                  Strike
+                </button>
+              ) : (
+                <ConfirmSubmitButton
+                  className="t-btn-void"
+                  ariaLabel={`Delete ${line.description}`}
+                  message={`Delete "${line.description}"? This line was written by hand, so it is removed outright — it cannot be put back.`}
+                >
+                  Delete
+                </ConfirmSubmitButton>
+              )}
+            </form>
+          </div>
+        </td>
+      )}
+    </tr>
+  );
+}
+
+/**
+ * A struck line: deleted from the estimate, still on the ticket.
+ *
+ * Inherited UX defect 2. A rejected line is excluded from every total, so it
+ * must not look editable and live — it carries no input, no Save, no price.
+ * Printing it struck rather than hiding it is the honest version: the
+ * contractor sees what came off, and the table agrees with its own subtotal.
+ */
+function VoidedLineRow({
+  line,
+  estimateId,
+  isLocked,
+}: {
+  line: EstimateLineWithAmounts;
+  estimateId: string;
+  isLocked: boolean;
+}) {
+  return (
+    <tr className="border-b border-rule bg-ground-sunk align-middle last:border-0">
+      <th scope="row" className="px-2 py-1.5 text-left font-normal">
+        <span className="flex flex-col gap-0.5">
+          <span className="text-pencil line-through">{line.description}</span>
+          <Stamp tone="red" className="w-fit">
+            Void
+          </Stamp>
+        </span>
+      </th>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{line.quantity}</td>
+      <td className="t-data px-2 py-1.5 text-pencil line-through">{line.unit}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{money(line.unitCostCents)}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil line-through">{percentFromBps(line.markupBps)}</td>
+      <td className="t-data px-2 py-1.5 text-right text-pencil">
+        &mdash;<span className="sr-only">counts nothing</span>
+      </td>
+      <td className="px-2 py-1 text-xs text-pencil">{line.source}</td>
+      <td className="px-2 py-1 text-xs text-pencil">struck</td>
+      {!isLocked && (
+        <td className="px-2 py-1">
+          <Link href={`/estimates/${estimateId}/review`} className="t-link text-sm">
+            Put back
+          </Link>
+        </td>
+      )}
+    </tr>
+  );
+}

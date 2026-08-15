@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "proposal_estimate_id_live_unique" ON "proposal" USING btree ("estimate_id") WHERE "proposal"."status" <> 'superseded';
