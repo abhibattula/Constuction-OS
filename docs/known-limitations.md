@@ -20,8 +20,12 @@ document and is labeled as such.
 
 1. **"A green suite is evidence only where the test can fail."** Two vacuous assertions were caught
    during the build — a payment race test that asserted on calls nobody counted, and an export
-   fixture that seeded none of the three columns it checked. A targeted sweep for assertions that
-   cannot fail is still owed.
+   fixture that seeded none of the three columns it checked. Both were repaired, and **the sweep
+   this line used to say was owed has now been run**: the final review mutated 13 sites across the
+   money math, the four state machines, tenancy, storage, consent and webhook verification and
+   found no third vacuous assertion, and the fix round after it mutated 10 more. Treat the
+   *practice* as the thing to keep, not the sweep as a finished task — a new assertion is only
+   evidence once someone has watched it go red.
 2. **Dropbox Sign runs with `test_mode` hardcoded `true` — inside a branch nothing enters.** No
    signature has ever gone through the provider (2.2), so the trap is dormant, not live: it fires
    the day the PDF pipeline lands and the embedded path starts running. What signs today is the

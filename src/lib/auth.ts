@@ -266,7 +266,7 @@ export async function bindClerkIdentity(
         // dialect-specific `lower(...) = any(...)` predicate. RLS already
         // scopes this SELECT to the company.
         const seats = await tx
-          .select({ id: appUser.id, email: appUser.email, role: appUser.role, clerkId: appUser.clerkId })
+          .select({ id: appUser.id, email: appUser.email, role: appUser.role })
           .from(appUser)
           .where(eq(appUser.companyId, companyRow.id));
         const candidates = seats.filter((seat) => emails.includes(seat.email.trim().toLowerCase()));
