@@ -14,6 +14,7 @@ import {
 } from "@/db/schema/measurement";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
+import { isChanged } from "@/lib/patch";
 import { assertOwnedStorageKey } from "@/lib/storage-keys";
 import { writeAudit } from "@/modules/audit";
 
@@ -192,8 +193,10 @@ export interface UpdateMeasurementQuantitiesParams {
 
 /**
  * Update a measurement_report's quantities. `entered_by` is reset to the
- * calling session's user on every update (data-model.md: "quantities
- * editable with attribution").
+ * calling session's user on every update that genuinely changes a quantity
+ * (data-model.md: "quantities editable with attribution"); a patch whose
+ * values all equal the stored ones changes nothing at all — see the no-op
+ * guard in the body.
  *
  * Verified-values rule (group-F-brief.md binding decision 5, data-model.md
  * "provider ingestion never overwrites human-verified values silently"): a
@@ -209,14 +212,11 @@ export async function updateMeasurementQuantities(
   params: UpdateMeasurementQuantitiesParams,
   db?: Database,
 ): Promise<void> {
-  // Empty-patch no-op (Group F deferred minor, in-scope for group-G): a
-  // `quantities` patch with no keys means "nothing to change." Without this
-  // guard the code below would still unconditionally reset `entered_by` to
-  // the calling user (and, on a previously-verified report, clear
-  // `verified_by`) even though no quantity actually moved — misattributing
-  // entry and destroying verification for a no-op call. So an empty patch
-  // returns immediately: no DB write, no audit row, `entered_by`/
-  // `verified_by` untouched.
+  // Empty-patch fast path (Group F deferred minor, in-scope for group-G): a
+  // `quantities` patch with no keys means "nothing to change," and there is
+  // nothing worth a database round-trip to compare. The general
+  // value-comparison guard below covers this case too; this just skips the
+  // transaction entirely.
   if (Object.keys(params.quantities).length === 0) {
     return;
   }
@@ -232,12 +232,52 @@ export async function updateMeasurementQuantities(
         throw new Error(`updateMeasurementQuantities: measurement report ${params.measurementReportId} not found`);
       }
 
+      // No-op-write guard (the fourth instance of this class; the predicate
+      // is shared — `isChanged` in @/lib/patch, review N9). A key-presence
+      // test alone is not enough here: the measurement form posts ALL
+      // quantity fields on every Save (updateQuantitiesAction), so a
+      // contractor who opened a VERIFIED report and pressed Save without
+      // touching a number used to reset `entered_by` to themselves, CLEAR
+      // `verified_by` — destroying a human's sign-off on the roof numbers —
+      // and append a `quantities_updated_verification_cleared` audit row
+      // claiming a change that never happened. Clearing verification when
+      // the numbers genuinely move is the rule documented above and stays;
+      // it must simply not fire when they do not.
+      //
+      // `quantityColumns` first, so each candidate is the value that would
+      // actually be written (its `null` normalisation included); then
+      // `isChanged` against the stored row. Quantity columns are
+      // `numeric(..., { mode: "number" })`/`integer` — plain JS numbers on
+      // both sides, which is the only shape `isChanged` compares
+      // numerically — and `facets` is `jsonb`, compared structurally.
+      const patched = quantityColumns(params.quantities);
+      const changes: Partial<typeof measurementReport.$inferInsert> = {};
+      if (isChanged(existing.totalAreaSqft, patched.totalAreaSqft)) changes.totalAreaSqft = patched.totalAreaSqft;
+      if (isChanged(existing.squares, patched.squares)) changes.squares = patched.squares;
+      if (isChanged(existing.predominantPitch, patched.predominantPitch)) changes.predominantPitch = patched.predominantPitch;
+      if (isChanged(existing.ridgeFt, patched.ridgeFt)) changes.ridgeFt = patched.ridgeFt;
+      if (isChanged(existing.hipFt, patched.hipFt)) changes.hipFt = patched.hipFt;
+      if (isChanged(existing.valleyFt, patched.valleyFt)) changes.valleyFt = patched.valleyFt;
+      if (isChanged(existing.eaveFt, patched.eaveFt)) changes.eaveFt = patched.eaveFt;
+      if (isChanged(existing.rakeFt, patched.rakeFt)) changes.rakeFt = patched.rakeFt;
+      if (isChanged(existing.penetrationsCount, patched.penetrationsCount)) changes.penetrationsCount = patched.penetrationsCount;
+      if (isChanged(existing.wasteSuggestedBps, patched.wasteSuggestedBps)) changes.wasteSuggestedBps = patched.wasteSuggestedBps;
+      if (isChanged(existing.facets, patched.facets)) changes.facets = patched.facets;
+
+      // Nothing genuinely moved: no UPDATE (so `updated_at`, `entered_by`
+      // and `verified_by` all survive untouched) and no audit row (one whose
+      // previous value equals its new value is noise in a trail that exists
+      // to show what changed). A no-op save is not an error.
+      if (Object.keys(changes).length === 0) {
+        return;
+      }
+
       const wasVerified = existing.verifiedBy !== null;
 
       await tx
         .update(measurementReport)
         .set({
-          ...quantityColumns(params.quantities),
+          ...changes,
           enteredBy: session.userId,
           ...(wasVerified ? { verifiedBy: null } : {}),
         })

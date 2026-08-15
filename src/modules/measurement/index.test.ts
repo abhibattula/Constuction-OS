@@ -3,7 +3,9 @@
  * vars): create/read round-trip, and — the rule data-model.md calls out
  * explicitly — updating quantities on an already-verified report clears
  * `verified_by` (and audits it) rather than silently leaving a stale
- * verifier's name attached to numbers nobody actually verified.
+ * verifier's name attached to numbers nobody actually verified. Plus that
+ * rule's converse, which matters just as much: re-saving a verified
+ * report's OWN numbers is not an update, so the sign-off survives.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
@@ -24,6 +26,8 @@ import { eq } from "drizzle-orm";
 
 let testDb: TestDb;
 let session: Session;
+/** A second, distinct user in the same company — so "entered_by unchanged" is a real assertion. */
+let otherSession: Session;
 let propertyId: string;
 
 beforeAll(async () => {
@@ -44,6 +48,10 @@ beforeAll(async () => {
         .insert(appUser)
         .values({ companyId, email: "owner@juliet-roofing.test", name: "Owner", role: "owner_office" })
         .returning({ id: appUser.id });
+      const [other] = await tx
+        .insert(appUser)
+        .values({ companyId, email: "estimator@juliet-roofing.test", name: "Estimator", role: "owner_office" })
+        .returning({ id: appUser.id });
       const [cust] = await tx
         .insert(customer)
         .values({ companyId, primaryName: "Measurement Test Customer" })
@@ -52,12 +60,13 @@ beforeAll(async () => {
         .insert(property)
         .values({ companyId, customerId: cust!.id, addressLine1: "1 Roof Ln", city: "Testville", state: "TX", zip: "78700" })
         .returning({ id: property.id });
-      return { userId: user!.id, propertyId: prop!.id };
+      return { userId: user!.id, otherUserId: other!.id, propertyId: prop!.id };
     },
     testDb.db,
   );
 
   session = { userId: setup.userId, companyId, role: "owner_office" };
+  otherSession = { userId: setup.otherUserId, companyId, role: "owner_office" };
   propertyId = setup.propertyId;
 }, 60_000);
 
@@ -173,5 +182,101 @@ describe("verified-values rule", () => {
     );
     // Only "created" + "verified" — no "quantities_updated*" audit row from the no-op call.
     expect(audits.every((a) => !a.action.startsWith("quantities_updated"))).toBe(true);
+  });
+
+  /**
+   * The measurement form posts EVERY quantity field on each Save
+   * (updateQuantitiesAction), so a non-empty patch is not evidence that
+   * anything changed. Re-saving a verified report's own numbers must leave
+   * the human sign-off — and the attribution, the timestamp and the audit
+   * trail — completely alone.
+   */
+  it("re-saving a VERIFIED report's IDENTICAL quantities changes nothing: verified_by survives, no audit row, updated_at unmoved", async () => {
+    const quantities = {
+      totalAreaSqft: 2400,
+      squares: 24,
+      predominantPitch: "6/12",
+      ridgeFt: 40,
+      hipFt: 0,
+      valleyFt: 12,
+      eaveFt: 80,
+      rakeFt: 60,
+      penetrationsCount: 3,
+      wasteSuggestedBps: 1000,
+    };
+    const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);
+    await verifyMeasurementReport(session, id, testDb.db);
+    const before = await getMeasurementReport(session, id, testDb.db);
+    expect(before?.verifiedBy).toBe(session.userId);
+    expect(before?.enteredBy).toBe(session.userId);
+
+    // A DIFFERENT user re-saves the same numbers — the shape of "opened the
+    // report and pressed Save without typing anything".
+    await updateMeasurementQuantities(otherSession, { measurementReportId: id, quantities: { ...quantities } }, testDb.db);
+
+    const after = await getMeasurementReport(session, id, testDb.db);
+    expect(after?.verifiedBy).toBe(session.userId); // sign-off NOT destroyed
+    expect(after?.enteredBy).toBe(session.userId); // attribution not stolen by the no-op saver
+    expect(after?.squares).toBe(24);
+    expect(after?.updatedAt.getTime()).toBe(before?.updatedAt.getTime()); // no UPDATE was issued
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.every((a) => !a.action.startsWith("quantities_updated"))).toBe(true);
+  });
+
+  it("changing ONE quantity of a verified report still clears verified_by and audits a true pre-image", async () => {
+    const quantities = { totalAreaSqft: 2400, squares: 24, ridgeFt: 40, eaveFt: 80, wasteSuggestedBps: 1000 };
+    const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);
+    await verifyMeasurementReport(session, id, testDb.db);
+
+    // Same patch as above except a single moved number.
+    await updateMeasurementQuantities(
+      otherSession,
+      { measurementReportId: id, quantities: { ...quantities, ridgeFt: 41 } },
+      testDb.db,
+    );
+
+    const after = await getMeasurementReport(session, id, testDb.db);
+    expect(after?.ridgeFt).toBe(41);
+    expect(after?.verifiedBy).toBeNull();
+    expect(after?.enteredBy).toBe(otherSession.userId);
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    const cleared = audits.filter((a) => a.action === "quantities_updated_verification_cleared");
+    expect(cleared).toHaveLength(1);
+    const previous = cleared[0]!.previousValue as Record<string, unknown>;
+    expect(previous.ridgeFt).toBe(40); // the value this write actually replaced
+    expect(previous.verifiedBy).toBe(session.userId); // and the sign-off it actually destroyed
+  });
+
+  it("changing an UNVERIFIED report's quantities audits as quantities_updated", async () => {
+    const quantities = { totalAreaSqft: 2400, squares: 24, ridgeFt: 40 };
+    const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);
+
+    await updateMeasurementQuantities(
+      otherSession,
+      { measurementReportId: id, quantities: { ...quantities, squares: 25 } },
+      testDb.db,
+    );
+
+    const after = await getMeasurementReport(session, id, testDb.db);
+    expect(after?.squares).toBe(25);
+    expect(after?.verifiedBy).toBeNull();
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "quantities_updated")).toHaveLength(1);
+    expect(audits.some((a) => a.action === "quantities_updated_verification_cleared")).toBe(false);
   });
 });
