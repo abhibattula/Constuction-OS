@@ -11,10 +11,11 @@
  */
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { DatabaseTransaction } from "@/db";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
-import { otpChallenge } from "@/db/schema/otp";
+import { OTP_CHALLENGE_MAX_ATTEMPTS, otpChallenge } from "@/db/schema/otp";
 import { proposal, proposalEvent } from "@/db/schema/proposal";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
@@ -139,7 +140,9 @@ describe("requestOtp — real modes (zero env vars: always deliveryUnavailable)"
     const challenges = await withCompany(companyId, (tx) => tx.select().from(otpChallenge).where(eq(otpChallenge.proposalId, proposalId)), testDb.db);
     expect(challenges).toHaveLength(1);
     expect(challenges[0]).toMatchObject({ mode: "otp_sms", attempts: 0, consumedAt: null });
-    expect(challenges[0]!.codeHash).toMatch(/^[0-9a-f]{64}$/); // sha256 hex — plaintext never stored
+    // Scheme-tagged KEYED digest — plaintext never stored, and (unlike the
+    // bare sha256 hex this used to assert) not enumerable from the row alone.
+    expect(challenges[0]!.codeHash).toMatch(/^hmac-sha256-v1:[0-9a-f]{64}$/);
 
     const events = await withCompany(companyId, (tx) => tx.select({ type: proposalEvent.type, metadata: proposalEvent.metadata }).from(proposalEvent).where(eq(proposalEvent.proposalId, proposalId)), testDb.db);
     expect(events).toContainEqual({ type: "otp_requested", metadata: { mode: "otp_sms", delivered: false } });
@@ -246,6 +249,129 @@ describe("verifyOtp — real modes", () => {
     await withoutTenant((tx) => tx.update(otpChallenge).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(otpChallenge.proposalId, proposalId)), testDb.db);
 
     await expect(verifyOtp(shareToken, "000000", testDb.db)).rejects.toMatchObject({ code: "expired" });
+  });
+});
+
+/**
+ * RACE HARNESS for the attempt cap.
+ *
+ * pglite is a SINGLE, non-concurrent connection (src/test/db.ts) — two
+ * `verifyOtp` transactions cannot genuinely interleave in-process, the same
+ * limitation src/modules/proposal/index.test.ts documents for its own guarded
+ * UPDATE. Firing verifications with `Promise.all` therefore proves nothing
+ * about the race: they simply run one after another and the old check-then-act
+ * code looks fine.
+ *
+ * So instead of faking concurrency, this reproduces the STATE the race
+ * produces, which is what the fix has to survive. Under READ COMMITTED an
+ * UPDATE that blocks on a row lock re-evaluates its WHERE against the value
+ * the rival transaction committed — while the blocked transaction's own
+ * earlier SELECT still holds the stale pre-image. These proxies place exactly
+ * that: the code under test reads the challenge normally, then rival
+ * verifications land their increments, and only then does the code under test
+ * issue its own UPDATE against `otp_challenge`.
+ *
+ * The read-then-write version could not survive it: having read
+ * `attempts = 0`, it wrote back the absolute value `0 + 1`, erasing the
+ * rivals' increments and reopening the cap for another five guesses. The
+ * atomic version computes `attempts + 1` in Postgres under an
+ * `attempts < cap` predicate, so it sees the rivals' work and refuses.
+ */
+function withRivalAttemptsBetweenReadAndWrite(
+  db: TestDb["db"],
+  rival: (tx: DatabaseTransaction) => Promise<void>,
+): TestDb["db"] {
+  const bind = (target: object, value: unknown) => (typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value);
+
+  /** Wraps a drizzle query builder so awaiting it runs `before()` first. */
+  const defer = <T extends object>(query: T, before: () => Promise<void>): T =>
+    new Proxy(query, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown;
+        if (prop === "then") {
+          return (onOk?: (v: unknown) => unknown, onErr?: (e: unknown) => unknown) =>
+            before()
+              .then(() => target as unknown as PromiseLike<unknown>)
+              .then(onOk, onErr);
+        }
+        if ((prop === "where" || prop === "returning") && typeof value === "function") {
+          return (...args: unknown[]) => defer((value as (...a: unknown[]) => object).apply(target, args), before);
+        }
+        return bind(target, value);
+      },
+    });
+
+  const wrapTx = (tx: DatabaseTransaction): DatabaseTransaction => {
+    let landed = false;
+    // One-shot: the rivals commit exactly once, immediately before the first
+    // otp_challenge UPDATE the code under test issues.
+    const once = async () => {
+      if (landed) return;
+      landed = true;
+      await rival(tx);
+    };
+    return new Proxy(tx as object, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown;
+        if (prop !== "update" || typeof value !== "function") return bind(target, value);
+        return (table: unknown) => {
+          const builder = (value as (t: unknown) => { set: (v: unknown) => object }).call(target, table);
+          if (table !== otpChallenge || landed) return builder;
+          return { set: (values: unknown) => defer(builder.set(values), once) };
+        };
+      },
+    }) as DatabaseTransaction;
+  };
+
+  return new Proxy(db as object, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown;
+      if (prop !== "transaction" || typeof value !== "function") return bind(target, value);
+      return (fn: (tx: DatabaseTransaction) => Promise<unknown>, ...rest: unknown[]) =>
+        (value as (...a: unknown[]) => unknown).call(target, (tx: DatabaseTransaction) => fn(wrapTx(tx)), ...rest);
+    },
+  }) as TestDb["db"];
+}
+
+describe("verifyOtp — the attempt cap is atomic, not check-then-act", () => {
+  it("refuses when rival verifications fill the cap between this one's read and its write — and never writes their increments away", async () => {
+    const companyId = await makeCompany("otp_sms");
+    const { shareToken, proposalId } = await makeOptionSelectedProposal(companyId);
+    await requestOtp(shareToken, testDb.db);
+
+    const readAttempts = async () => {
+      const [row] = await withoutTenant(
+        (tx) => tx.select({ attempts: otpChallenge.attempts }).from(otpChallenge).where(eq(otpChallenge.proposalId, proposalId)),
+        testDb.db,
+      );
+      return row!.attempts;
+    };
+
+    // Five rival wrong guesses land while this verification is mid-flight,
+    // having already read `attempts = 0`.
+    const racyDb = withRivalAttemptsBetweenReadAndWrite(testDb.db, async (tx) => {
+      await tx.update(otpChallenge).set({ attempts: OTP_CHALLENGE_MAX_ATTEMPTS }).where(eq(otpChallenge.proposalId, proposalId));
+    });
+
+    await expect(verifyOtp(shareToken, "000000", racyDb)).rejects.toMatchObject({ code: "attempts_exceeded" });
+    // The rivals' count stands. (Read-then-write clobbered this back to 1.)
+    expect(await readAttempts()).toBe(OTP_CHALLENGE_MAX_ATTEMPTS);
+    // ...so the cap is still shut for the next guess, rather than reopened.
+    await expect(verifyOtp(shareToken, "000000", testDb.db)).rejects.toMatchObject({ code: "attempts_exceeded" });
+
+    // Regression half (not the race proof — pglite serialises these): an
+    // ordinary burst of verifications still stops exactly at the cap.
+    const second = await makeOptionSelectedProposal(companyId);
+    await requestOtp(second.shareToken, testDb.db);
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: OTP_CHALLENGE_MAX_ATTEMPTS + 3 }, (_, i) => verifyOtp(second.shareToken, String(100000 + i), testDb.db)),
+    );
+    expect(outcomes.every((o) => o.status === "rejected")).toBe(true);
+    const [secondRow] = await withoutTenant(
+      (tx) => tx.select({ attempts: otpChallenge.attempts }).from(otpChallenge).where(eq(otpChallenge.proposalId, second.proposalId)),
+      testDb.db,
+    );
+    expect(secondRow!.attempts).toBe(OTP_CHALLENGE_MAX_ATTEMPTS);
   });
 });
 

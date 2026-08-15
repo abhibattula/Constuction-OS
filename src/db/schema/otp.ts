@@ -23,9 +23,14 @@ export const OTP_CHALLENGE_MAX_ATTEMPTS = 5;
  * decision 1, since FR-013a's real-mode OTP provision needs somewhere to
  * hold a hashed, expiring, attempt-capped code): one row per OTP
  * request/verify cycle for a proposal's signing step. `code_hash` is a
- * SHA-256 digest of the plaintext 6-digit code — the plaintext itself is
- * NEVER stored, only ever held in memory long enough to send it and hash it
- * (src/modules/contract/otp.ts). `consumed_at` is set the moment a code is
+ * KEYED digest of the plaintext 6-digit code, stored as
+ * `<scheme>:<hex>` (currently `hmac-sha256-v1:` — HMAC-SHA256 under
+ * `APP_SECRET`). It is keyed rather than a bare hash because 6 digits is a
+ * 10^6 keyspace: an unkeyed digest is enumerable offline by anyone who can
+ * read this column, which would hand them a live signing code. The
+ * plaintext itself is NEVER stored, only ever held in memory long enough to
+ * send it and hash it (src/modules/contract/otp.ts, which also documents
+ * how a pre-scheme unkeyed row is retired). `consumed_at` is set the moment a code is
  * successfully verified (or superseded by a fresh request), so a consumed
  * or expired row is never usable again even if its `attempts` count hasn't
  * hit the cap. A tenant table (not append-only) — normal mutable rows;

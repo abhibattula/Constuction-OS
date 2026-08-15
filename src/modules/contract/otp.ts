@@ -4,8 +4,8 @@
 // empty stub — see vitest.config.ts.
 import "server-only";
 
-import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto";
-import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { and, desc, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withoutTenant } from "@/db/tenancy";
 import { company } from "@/db/schema/company";
@@ -268,8 +268,69 @@ function assertStubModePermitted(): void {
 
 // --- Code generation / hashing -------------------------------------------------------
 
+/**
+ * Scheme tag stored INLINE in `otp_challenge.code_hash`, as
+ * `<scheme>:<hex digest>`. Two jobs:
+ *
+ *   1. It records WHICH keyed scheme produced the digest, so a future key
+ *      rotation or algorithm change can be introduced without ambiguity.
+ *   2. It makes a pre-fix row (a bare 64-char hex SHA-256, no prefix)
+ *      IDENTIFIABLE rather than merely "not matching" — see
+ *      `isLegacyUnkeyedCodeHash` below for why that distinction is the
+ *      whole migration story.
+ */
+const OTP_CODE_HASH_SCHEME = "hmac-sha256-v1";
+
+/**
+ * Keyed hash of a plaintext OTP code.
+ *
+ * A 6-digit code has a 10^6 keyspace — an UNKEYED digest (what this used to
+ * be: `createHash("sha256").update(code)`) is therefore trivially reversible
+ * offline by ANYONE who can read a `code_hash` value: a backup dump, a
+ * support query over the row, a compromised read replica. Enumerating a
+ * million SHA-256s takes well under a second, and the plaintext that falls
+ * out is a live signing code for a legally binding contract. Keying the
+ * digest with `signingSecret()` removes that: the digest is now worthless
+ * without `APP_SECRET`, which never lives in the database.
+ *
+ * Deliberately reuses `signingSecret()` — the SAME key, guard, and
+ * dev-fallback behaviour the signing grant already relies on — rather than a
+ * separate one. That means this function INHERITS the production guard: a
+ * production deploy with no `APP_SECRET` throws here (loudly, on every OTP
+ * request AND verify) instead of silently hashing under the public dev-only
+ * constant, which would leave the digest exactly as enumerable as it was
+ * before this fix. Outside production the dev fallback keeps the zero-env
+ * demo/e2e flows working, unchanged.
+ */
 function hashCode(code: string): string {
-  return createHash("sha256").update(code).digest("hex");
+  return `${OTP_CODE_HASH_SCHEME}:${createHmac("sha256", signingSecret()).update(code).digest("hex")}`;
+}
+
+/**
+ * MIGRATION (hash-scheme transition): rows written before the keyed-hash fix
+ * hold a bare unkeyed SHA-256 digest with no scheme prefix. They can never
+ * verify again — `hashCode` no longer produces that shape, and re-deriving
+ * the old digest to keep accepting it would defeat the entire fix.
+ *
+ * The chosen transition is therefore to INVALIDATE outstanding challenges
+ * rather than dual-verify them. That is safe precisely because a challenge
+ * is short-lived by design (`OTP_CHALLENGE_TTL_MINUTES` = 10, and
+ * `expiresAt` is enforced on every verify), so the blast radius is at most
+ * one 10-minute window of homeowners at deploy time — each of whom simply
+ * taps "resend".
+ *
+ * The prefix is what makes that invalidation HONEST instead of silent. A
+ * legacy row is detected explicitly and answered with the `expired`
+ * "request a new one" outcome — the same message a genuinely timed-out code
+ * gets, which is what actually happened to it — never with "Incorrect
+ * verification code", which would be a lie about a code the homeowner typed
+ * correctly. It is also why this is a code-side transition rather than a
+ * one-shot data migration: a rolling deploy can still have old instances
+ * writing unkeyed rows for a few minutes AFTER any migration ran, and those
+ * rows get the same honest answer.
+ */
+function isLegacyUnkeyedCodeHash(storedHash: string): boolean {
+  return !storedHash.startsWith(`${OTP_CODE_HASH_SCHEME}:`);
 }
 
 function generateSixDigitCode(): string {
@@ -533,14 +594,70 @@ export async function verifyOtp(token: string, code: string, db?: Database): Pro
       if (challenge.expiresAt.getTime() < Date.now()) {
         return { kind: "error", code: "expired", message: "This verification code has expired — request a new one." };
       }
-      if (challenge.attempts >= OTP_CHALLENGE_MAX_ATTEMPTS) {
+      if (isLegacyUnkeyedCodeHash(challenge.codeHash)) {
+        // See `isLegacyUnkeyedCodeHash`. Consumed here (this "error" outcome
+        // still COMMITS — see this function's docstring) so the unkeyed
+        // digest is retired from the live set on first touch rather than
+        // lingering as an enumerable row, and answered as `expired` so the
+        // homeowner is told what to do instead of being called wrong.
+        await tx.update(otpChallenge).set({ consumedAt: new Date() }).where(eq(otpChallenge.id, challenge.id));
+        return { kind: "error", code: "expired", message: "This verification code is no longer valid — request a new one." };
+      }
+
+      // ATOMIC ATTEMPT RESERVATION. This used to be a check-then-act — read
+      // `challenge.attempts`, compare it to the cap, then write back
+      // `attempts + 1` computed in JS — which is a lost update: two
+      // verifications that read the same value both pass the cap check and
+      // both write the same number, so N concurrent requests get N guesses
+      // against a cap of 5. On a 10^6 keyspace that is the difference
+      // between a cap and a formality.
+      //
+      // The UPDATE itself is now the arbiter, exactly the
+      // guarded-UPDATE-plus-rowcount discipline every payment/proposal
+      // transition uses (src/modules/proposal/send.ts, src/jobs/payments.ts):
+      // the increment is computed BY POSTGRES (`attempts = attempts + 1`, so
+      // nothing stale can be written back) under a `attempts < cap`
+      // predicate, and `.returning()`'s rowcount is the answer. Concurrent
+      // UPDATEs serialise on the row lock and re-evaluate that predicate
+      // against the freshly committed value, so the cap is a hard budget.
+      //
+      // Note the ordering: the slot is reserved BEFORE the code is compared.
+      // Reserving afterwards would still let every concurrent request get its
+      // guess in before any of them wrote — the counter would be right and
+      // the cap would still be bypassed. One reserved slot per comparison is
+      // the property that matters; a SUCCESSFUL verification therefore also
+      // spends one, which is correct (it, too, was an attempt).
+      const reserved = await tx
+        .update(otpChallenge)
+        .set({ attempts: sql`${otpChallenge.attempts} + 1` })
+        .where(
+          and(
+            eq(otpChallenge.id, challenge.id),
+            isNull(otpChallenge.consumedAt),
+            lt(otpChallenge.attempts, OTP_CHALLENGE_MAX_ATTEMPTS),
+          ),
+        )
+        .returning({ id: otpChallenge.id });
+      if (reserved.length === 0) {
+        // Zero rows means the row moved between the SELECT above and this
+        // UPDATE. Re-read to say WHICH — same distinguish-on-rowcount-zero
+        // shape src/jobs/payments.ts's `handleChargeRefunded` uses — rather
+        // than reporting one cause for both.
+        const [current] = await tx
+          .select({ consumedAt: otpChallenge.consumedAt })
+          .from(otpChallenge)
+          .where(eq(otpChallenge.id, challenge.id))
+          .limit(1);
+        if (current?.consumedAt) {
+          return { kind: "error", code: "invalid_code", message: "This verification code has already been used — request a new one." };
+        }
         return { kind: "error", code: "attempts_exceeded", message: "Too many incorrect attempts — request a new code." };
       }
+
       if (!safeEqual(hashCode(code), challenge.codeHash)) {
-        // Persisted below (the transaction still COMMITS on this "error"
-        // outcome — see this function's docstring) rather than lost to a
-        // rollback.
-        await tx.update(otpChallenge).set({ attempts: challenge.attempts + 1 }).where(eq(otpChallenge.id, challenge.id));
+        // The reservation above is already persisted (the transaction still
+        // COMMITS on this "error" outcome — see this function's docstring)
+        // rather than lost to a rollback.
         return { kind: "error", code: "invalid_code", message: "Incorrect verification code." };
       }
       await tx.update(otpChallenge).set({ consumedAt: new Date() }).where(eq(otpChallenge.id, challenge.id));
