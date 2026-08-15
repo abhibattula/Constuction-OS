@@ -10,7 +10,7 @@
  * `account.updated` Connect status cache, and never-regress-succeeded
  * guards on replay.
  */
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { retrieveChargeMock, captureErrorMock } = vi.hoisted(() => ({ retrieveChargeMock: vi.fn(), captureErrorMock: vi.fn() }));
@@ -309,6 +309,52 @@ describe("runPaymentsWebhook — payment_intent.succeeded", () => {
 
     const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ status: payment.status }).from(payment).where(eq(payment.id, paymentId)), testDb.db);
     expect(paymentRow).toEqual({ status: "refunded" });
+  });
+
+  /**
+   * FINDING I-1. `docs/architecture.md` states categorically: "Never call an
+   * external API inside an open transaction." This handler did exactly
+   * that — `retrieveCharge` (a 10 s Stripe client timeout) ran inside the
+   * open `withCompany` transaction, BEFORE the guarded status UPDATE, to
+   * fetch a receipt link the code itself calls "a convenience, not the
+   * money-critical fact". A Stripe incident meant every
+   * `payment_intent.succeeded` delivery — plus Inngest's retries of the
+   * same events — held a pooled Neon connection and an open tenant
+   * transaction for ten seconds. The deposit still recorded; the app
+   * stopped answering for every other tenant.
+   *
+   * `withCompany` sets `SET LOCAL ROLE app_user` and `app.company_id` for
+   * the life of its transaction; both revert at COMMIT. pglite is a single
+   * connection, so a query issued from inside the mock observes whichever
+   * state that connection is in.
+   */
+  it("calls Stripe with NO tenant transaction open (I-1)", async () => {
+    const companyId = await makeCompany();
+    const fixture = await makeSignedContract(companyId);
+    await makePaymentRow(fixture, "pi_no_open_tx");
+
+    let observed: { role: string; companySetting: string } | null = null;
+    retrieveChargeMock.mockImplementation(async () => {
+      const result = await testDb.db.execute(
+        sql`select current_user::text as role, coalesce(current_setting('app.company_id', true), '') as company_setting`,
+      );
+      const row = (result.rows as unknown as { role: string; company_setting: string }[])[0]!;
+      observed = { role: row.role, companySetting: row.company_setting };
+      return { receiptUrl: "https://pay.stripe.com/receipts/split" };
+    });
+
+    const id = await makeWebhookEvent("evt_no_open_tx", "payment_intent.succeeded", paymentIntentEvent("pi_no_open_tx", fixture.depositDueCents, "succeeded", { latest_charge: "ch_split" }));
+    const result = await runPaymentsWebhook({ webhookEventId: id }, testDb.db);
+
+    expect(result).toEqual({ status: "succeeded" });
+    expect(observed).not.toBeNull();
+    expect(observed!.role).not.toBe("app_user");
+    expect(observed!.companySetting).toBe("");
+
+    // The hoist did not cost the receipt: it is still recorded, by the
+    // guarded UPDATE that now runs with the value already in hand.
+    const [paymentRow] = await withCompany(companyId, (tx) => tx.select({ receiptUrl: payment.receiptUrl }).from(payment).where(eq(payment.contractId, fixture.contractId)), testDb.db);
+    expect(paymentRow).toEqual({ receiptUrl: "https://pay.stripe.com/receipts/split" });
   });
 });
 

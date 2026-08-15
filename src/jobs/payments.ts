@@ -128,6 +128,52 @@ async function loadProposalLinkForContract(tx: DatabaseTransaction, contractId: 
 
 // --- payment_intent.succeeded ----------------------------------------------------------
 
+/**
+ * Fetch the hosted receipt page URL for a charge — the ONE field Stripe's
+ * PaymentIntent event payload does not carry (see this file's docstring).
+ *
+ * THREE-PHASE SPLIT (the rule at docs/architecture.md's "Never call an
+ * external API inside an open transaction", and the same discipline
+ * src/modules/payment/pay.ts and src/jobs/sms.ts already document). This
+ * ran INSIDE `handlePaymentIntentSucceeded`'s open `withCompany`
+ * transaction, before the guarded UPDATE: a Stripe incident degrading
+ * `GET /v1/charges/:id` to the 10 s client timeout would have every
+ * `payment_intent.succeeded` delivery — including Inngest's retries of the
+ * same events — hold a pooled Neon connection and an open tenant
+ * transaction for ten seconds while fetching a link. The deposit still
+ * recorded; the app stopped answering for every other tenant.
+ *
+ * Now it is phase 2: the account-id read is its own short transaction,
+ * Stripe is called with NOTHING open, and the guarded UPDATE opens a fresh
+ * transaction with `receiptUrl` already in hand. Nothing in the guard
+ * depends on the fetch, so a failure here (or a missing/unconfigured
+ * account) yields `null` and the payment is still recorded as succeeded —
+ * the receipt URL is a convenience, not the money-critical fact.
+ */
+async function fetchReceiptUrlOutsideTransaction(
+  companyId: string,
+  paymentId: string,
+  latestChargeId: string | null,
+  db?: Database,
+): Promise<string | null> {
+  if (!latestChargeId) return null;
+
+  const [companyRow] = await withCompany(
+    companyId,
+    (tx) => tx.select({ stripeAccountId: company.stripeAccountId }).from(company).where(eq(company.id, companyId)).limit(1),
+    db,
+  );
+  if (!companyRow?.stripeAccountId) return null;
+
+  try {
+    const charge = await retrieveCharge(companyRow.stripeAccountId, latestChargeId);
+    return charge.receiptUrl;
+  } catch (error) {
+    captureError(error, { stage: "payments-fetch-receipt", paymentId });
+    return null;
+  }
+}
+
 async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?: Database): Promise<RunPaymentsWebhookResult> {
   const paymentIntentId = stringField(object, "id");
   if (!paymentIntentId) return { status: "skipped-not-actionable" };
@@ -138,24 +184,13 @@ async function handlePaymentIntentSucceeded(object: Record<string, unknown>, db?
   const latestChargeId = stringField(object, "latest_charge");
   const chargedAmountCents = integerField(object, "amount");
 
+  // Phase 2 — the Stripe round trip, with no transaction open.
+  const receiptUrl = await fetchReceiptUrlOutsideTransaction(paymentRow.companyId, paymentRow.id, latestChargeId, db);
+
+  // Phase 3 — record the outcome in a fresh transaction.
   return withCompany(
     paymentRow.companyId,
     async (tx) => {
-      let receiptUrl: string | null = null;
-      if (latestChargeId) {
-        const [companyRow] = await tx.select({ stripeAccountId: company.stripeAccountId }).from(company).where(eq(company.id, paymentRow.companyId)).limit(1);
-        if (companyRow?.stripeAccountId) {
-          try {
-            const charge = await retrieveCharge(companyRow.stripeAccountId, latestChargeId);
-            receiptUrl = charge.receiptUrl;
-          } catch (error) {
-            // Receipt URL is a convenience, not the money-critical fact —
-            // never let a failure here block recording success.
-            captureError(error, { stage: "payments-fetch-receipt", paymentId: paymentRow.id });
-          }
-        }
-      }
-
       // DB-level guard (never trust the pre-read `paymentRow.status` alone —
       // this transaction's UPDATE must be the thing that decides, in case
       // another concurrent delivery raced ahead of it): only ever transitions

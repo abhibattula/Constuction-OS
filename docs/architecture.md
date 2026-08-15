@@ -563,6 +563,20 @@ Conventions worth keeping:
   inside a transaction that later rolled back, a retry would see no trace and send a second,
   real, billable message.
 
+  Every provider call in the tree now obeys it, and the two that did not are worth naming
+  because they show what the rule is actually for. `src/jobs/payments.ts` fetched a **receipt
+  link** from Stripe (10 s client timeout) inside the open tenant transaction that records a
+  deposit succeeded — a Stripe incident would have had every `payment_intent.succeeded`
+  delivery, plus Inngest's retries of the same events, hold a pooled connection for ten seconds
+  each. The deposit still recorded; the app stopped answering for everyone else. `src/jobs/
+  geocode.ts` held one across a 5 s Google Maps call. Both are now three-phase, and both splits
+  are pinned structurally: their tests probe `current_user` / `app.company_id` from inside the
+  integration mock, which report `app_user` + the tenant id if a `withCompany` transaction is
+  still open around the call and `postgres` + `""` if it is not. Copy that probe for the next
+  one. Note the second obligation the split creates — a real window opens between reading and
+  writing, so phase 3 needs a **guarded** UPDATE (geocode's is `geocode_status IS DISTINCT FROM
+  'manual_pin'`, so a pin dropped mid-call is not clobbered).
+
 ### Idempotency keys on the money path
 
 | Path | Key / marker | Kind |

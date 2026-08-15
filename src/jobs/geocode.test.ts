@@ -4,7 +4,7 @@
  * (success write, failure write, manual_pin protection, not-found) without
  * touching the network or requiring GOOGLE_MAPS_KEY.
  */
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { geocodeAddress } = vi.hoisted(() => ({ geocodeAddress: vi.fn() }));
@@ -122,5 +122,85 @@ describe("runGeocodeProperty", () => {
     const result = await runGeocodeProperty({ companyId, propertyId: missingId }, testDb.db);
     expect(result).toEqual({ status: "skipped-not-found" });
     expect(geocodeAddress).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * FINDING I-1. `docs/architecture.md` states categorically: "Never call an
+ * external API inside an open transaction." This job did exactly that —
+ * `geocodeAddress` (5 s client timeout) ran inside `runGeocodeProperty`'s
+ * open `withCompany` transaction, holding a pooled Neon connection for the
+ * duration of a Google Maps round trip. A Maps incident during a
+ * lead-intake burst starves the pool for every tenant.
+ *
+ * These two tests are the regression guard, and neither can pass on a
+ * single-transaction implementation.
+ */
+describe("the Google Maps call happens with NO transaction open (I-1)", () => {
+  /**
+   * `withCompany` sets `SET LOCAL ROLE app_user` and `app.company_id` for
+   * the life of its transaction; both revert at COMMIT. pglite is a single
+   * connection, so a query issued from inside the mock observes whichever
+   * state that connection is in — `app_user` + the company id if a tenant
+   * transaction is still open around the call, `postgres` + `""` if not.
+   */
+  async function connectionState(): Promise<{ role: string; companySetting: string }> {
+    const result = await testDb.db.execute(
+      sql`select current_user::text as role, coalesce(current_setting('app.company_id', true), '') as company_setting`,
+    );
+    const row = (result.rows as unknown as { role: string; company_setting: string }[])[0]!;
+    return { role: row.role, companySetting: row.company_setting };
+  }
+
+  it("no tenant transaction is open at the moment geocodeAddress is called", async () => {
+    let observed: { role: string; companySetting: string } | null = null;
+    geocodeAddress.mockImplementation(async () => {
+      observed = await connectionState();
+      return { lat: 1, lng: 2, confidence: "ROOFTOP" };
+    });
+
+    const result = await runGeocodeProperty({ companyId, propertyId }, testDb.db);
+
+    expect(result).toEqual({ status: "ok" });
+    expect(observed).not.toBeNull();
+    expect(observed!.role).not.toBe("app_user");
+    expect(observed!.companySetting).toBe("");
+  });
+
+  it("a human dropping a pin while the call is in flight is not clobbered by the write that follows", async () => {
+    // Only reachable BECAUSE of the split: the window between reading the
+    // address and writing the result is now real, so phase 3's UPDATE is
+    // guarded on `geocode_status <> 'manual_pin'` and the rowcount decides.
+    geocodeAddress.mockImplementation(async () => {
+      await withCompany(
+        companyId,
+        (tx) =>
+          tx.update(property).set({ geocodeStatus: "manual_pin", lat: 9, lng: 9 }).where(eq(property.id, propertyId)),
+        testDb.db,
+      );
+      return { lat: 1, lng: 2, confidence: "ROOFTOP" };
+    });
+
+    const result = await runGeocodeProperty({ companyId, propertyId }, testDb.db);
+
+    expect(result).toEqual({ status: "skipped-manual-pin" });
+    expect(await readProperty()).toEqual({ lat: 9, lng: 9, geocodeStatus: "manual_pin" });
+  });
+
+  it("the same guard protects the FAILURE write — a fresh pin is not overwritten with failed", async () => {
+    geocodeAddress.mockImplementation(async () => {
+      await withCompany(
+        companyId,
+        (tx) =>
+          tx.update(property).set({ geocodeStatus: "manual_pin", lat: 7, lng: 7 }).where(eq(property.id, propertyId)),
+        testDb.db,
+      );
+      return null; // zero results
+    });
+
+    const result = await runGeocodeProperty({ companyId, propertyId }, testDb.db);
+
+    expect(result).toEqual({ status: "skipped-manual-pin" });
+    expect(await readProperty()).toEqual({ lat: 7, lng: 7, geocodeStatus: "manual_pin" });
   });
 });
