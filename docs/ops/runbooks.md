@@ -211,8 +211,8 @@ migrations to an ephemeral Neon branch when `NEON_API_KEY` and `DATABASE_URL` ar
 
 `0032_performance-indexes.sql` creates **67 indexes without `CONCURRENTLY`**. Each takes a SHARE
 lock that blocks writes to its table while the index builds. The migration says so in its own
-header comment — which says 68; count the statements and there are 67. The hazard is the same
-either way, but do not treat that header as a verified figure.
+header comment, and `src/db/index-coverage.test.ts` fails if that header ever stops matching the
+statements below it — the header used to say 68, and three documents inherited the wrong figure.
 
 - On an empty or small database this is seconds and harmless.
 - On a database with real tenant data, **schedule a maintenance window.** There is no online

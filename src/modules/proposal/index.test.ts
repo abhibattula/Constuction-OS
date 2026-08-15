@@ -367,6 +367,23 @@ describe("T055 version guard: signed/deposit_paid live proposals can never be su
     await expect(createProposal(session, estimateId, optionsParam, testDb.db)).rejects.toMatchObject({ code: "already_contracted" });
   });
 
+  it("words the refusal in English rather than interpolating the column value", async () => {
+    const session = await ownerSession();
+    const { estimateId, lineIds } = await makeEstimate(session, [{}]);
+    const optionsParam = { options: [{ tier: "good" as const, title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }], paymentSchedule: [{ label: "Due", percentBps: 10_000 }] };
+    const first = await createProposal(session, estimateId, optionsParam, testDb.db);
+    await withoutTenant((tx) => tx.update(proposal).set({ status: "deposit_paid" }).where(eq(proposal.id, first.id)), testDb.db);
+
+    // It used to read "already has a deposit_paid contract" — the raw enum,
+    // underscore and all, in front of the user.
+    const error = await createProposal(session, estimateId, optionsParam, testDb.db).then(
+      () => new Error("createProposal resolved; expected it to refuse"),
+      (e: unknown) => e as Error,
+    );
+    expect(error.message).toMatch(/already has a signed contract with its deposit paid/);
+    expect(error.message).not.toMatch(/deposit_paid/);
+  });
+
   it.each(["expired", "declined"] as const)(
     "still allows createProposal to supersede a live proposal that is %s (the 'request a fresh link' path)",
     async (status) => {

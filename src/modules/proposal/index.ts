@@ -25,7 +25,7 @@ import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estima
 import { computeEstimateTotals, computeLineAmounts } from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
-import { CONTRACTED_PROPOSAL_STATUSES, findContractedProposal } from "./versions";
+import { CONTRACTED_PROPOSAL_STATUSES, contractedStatusPhrase, findContractedProposal } from "./versions";
 
 /**
  * Proposal domain module (T042, group-I-brief.md binding decision 2):
@@ -354,7 +354,7 @@ async function attemptCreateProposal(
       const contracted = findContractedProposal(existing);
       if (contracted) {
         throw new ProposalDomainError(
-          `Estimate ${estimateId} already has a ${contracted.status} contract (proposal ${contracted.id}) — a new proposal version cannot be created until that contract is resolved.`,
+          `Estimate ${estimateId} already has ${contractedStatusPhrase(contracted.status)} (proposal ${contracted.id}) — a new proposal version cannot be created until that contract is resolved.`,
           "already_contracted",
         );
       }

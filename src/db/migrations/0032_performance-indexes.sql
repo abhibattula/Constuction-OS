@@ -1,4 +1,4 @@
--- MAINTENANCE WINDOW NOTE (fix round 1, review finding 10): these 68
+-- MAINTENANCE WINDOW NOTE (fix round 1, review finding 10): these 67
 -- CREATE INDEX statements run WITHOUT CONCURRENTLY — each takes a SHARE
 -- lock that blocks writes to its table for the duration of the build.
 -- Acceptable as a one-time pre-launch migration on small tables; do NOT

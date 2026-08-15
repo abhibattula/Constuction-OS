@@ -20,6 +20,8 @@
  * Runs on real Postgres (pglite, zero env vars) against the actual migrated
  * schema — not a mock of the catalog.
  */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -101,5 +103,45 @@ describe("every foreign-key column has a supporting index (catalog-derived)", ()
     ]) {
       expect(names, expected).toContain(expected);
     }
+  });
+});
+
+/**
+ * Migration 0032's header comment states how many `CREATE INDEX` statements
+ * follow it — a real operational number, because they run WITHOUT
+ * CONCURRENTLY and the count is what an operator sizes the maintenance
+ * window against. It said 68; the file holds 67. Three documents
+ * (`runbooks.md`, `known-limitations.md` 7.3, `launch-gates.md` 6.3)
+ * inherited the wrong figure from it.
+ *
+ * The count is easy to get wrong by hand — a naive `grep -c "CREATE INDEX"`
+ * over the file reports 69, because the header comment itself mentions the
+ * phrase twice. This derives it from the statements.
+ */
+const PERF_MIGRATION = readFileSync(
+  fileURLToPath(new URL("./migrations/0032_performance-indexes.sql", import.meta.url)),
+  "utf8",
+);
+
+describe("migration 0032 counts its own statements correctly", () => {
+  it("the header's figure is the number of CREATE INDEX statements in the file", () => {
+    const statements = PERF_MIGRATION.split("--> statement-breakpoint")
+      .map((chunk) =>
+        chunk
+          .split("\n")
+          .filter((line) => !line.trim().startsWith("--"))
+          .join("\n")
+          .trim(),
+      )
+      .filter((chunk) => chunk.length > 0);
+    const created = statements.filter((s) => s.toUpperCase().startsWith("CREATE INDEX"));
+
+    // Every statement in this file is a CREATE INDEX — if that ever stops
+    // being true, the header's phrasing needs revisiting too.
+    expect(created).toHaveLength(statements.length);
+
+    const claimed = /these\s+(\d+)\s*\r?\n--\s*CREATE INDEX statements/.exec(PERF_MIGRATION)?.[1];
+    expect(claimed, "migration 0032's header no longer states a count").toBeDefined();
+    expect(Number(claimed)).toBe(created.length);
   });
 });

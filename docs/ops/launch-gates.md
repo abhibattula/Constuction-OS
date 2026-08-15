@@ -465,8 +465,7 @@ UI loads with the right company and role.
 
 ### 6.3 Migration hazards handled
 
-- [ ] **0032 — 67 indexes without `CONCURRENTLY`** (the file's own header comment says 68; the
-      statements count 67). Each takes a SHARE lock that blocks writes to
+- [ ] **0032 — 67 indexes without `CONCURRENTLY`**. Each takes a SHARE lock that blocks writes to
       its table. Run it before the database has meaningful data, or schedule a maintenance window.
       Never inherit the pattern for post-launch index additions.
 - [ ] **0031 — edited in place after authoring.** Any environment that ran the earlier version will

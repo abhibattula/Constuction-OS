@@ -41,6 +41,19 @@ export function isContractedStatus(status: ProposalStatus): boolean {
   return (CONTRACTED_PROPOSAL_STATUSES as readonly ProposalStatus[]).includes(status);
 }
 
+/**
+ * How a contracted status is NAMED in a sentence a human reads.
+ *
+ * `createProposal`'s refusal used to interpolate the column value straight
+ * into its message, so a deposit-paid proposal produced "already has a
+ * deposit_paid contract" — the raw enum, underscore and all, in front of the
+ * user. The wording here matches the share flow's own: the homeowner's copy
+ * stamps **Signed** and then **Paid**, and says "Deposit received."
+ */
+export function contractedStatusPhrase(status: ProposalStatus): string {
+  return status === "deposit_paid" ? "a signed contract with its deposit paid" : "a signed contract";
+}
+
 export interface SupersedeCandidate {
   id: string;
   status: ProposalStatus;

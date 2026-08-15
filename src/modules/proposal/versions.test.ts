@@ -6,8 +6,23 @@
  * behavior — this file is only the I/O-free classification logic.
  */
 import { describe, expect, it } from "vitest";
-import { CONTRACTED_PROPOSAL_STATUSES, findContractedProposal, isContractedStatus } from "./versions";
+import { CONTRACTED_PROPOSAL_STATUSES, contractedStatusPhrase, findContractedProposal, isContractedStatus } from "./versions";
 import { PROPOSAL_STATUSES, type ProposalStatus } from "@/db/schema/proposal";
+
+describe("contractedStatusPhrase", () => {
+  it("never puts a raw column value in a sentence a human reads", () => {
+    for (const status of CONTRACTED_PROPOSAL_STATUSES) {
+      // `signed` happens to be an ordinary English word; `deposit_paid` is
+      // the one that gave the game away. No snake_case reaches a reader.
+      expect(contractedStatusPhrase(status)).not.toMatch(/_/);
+    }
+  });
+
+  it("distinguishes a signed contract from one whose deposit has been paid", () => {
+    expect(contractedStatusPhrase("signed")).toBe("a signed contract");
+    expect(contractedStatusPhrase("deposit_paid")).toBe("a signed contract with its deposit paid");
+  });
+});
 
 describe("isContractedStatus", () => {
   it("is true for signed and deposit_paid", () => {

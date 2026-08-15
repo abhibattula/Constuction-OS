@@ -849,7 +849,7 @@ Stated here so nobody infers capability from the surrounding structure.
 - **`APP_SECRET` has a dev fallback constant that is public in this repo's source.** Anyone who
   read `src/modules/contract/otp.ts` could forge a signing grant without passing OTP. Set a real
   random value before any public deploy.
-- **Migration `0032` builds ~68 indexes without `CONCURRENTLY`** — each takes a SHARE lock that
+- **Migration `0032` builds 67 indexes without `CONCURRENTLY`** — each takes a SHARE lock that
   blocks writes to its table for the build. Acceptable as a one-time pre-launch migration on
   small tables; do **not** inherit the pattern for post-launch index additions on hot tables.
 - **Migration `0031` was edited in place after it had already been authored.** Any environment
