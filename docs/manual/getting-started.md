@@ -175,19 +175,35 @@ The software enforces that. **Any estimate line still priced from a baseline-tag
 proposal.** You can review the line, you can accept it, you can ink it — it still blocks. That is
 deliberate: reviewing a line is not the same as owning the number under it.
 
-**How you actually clear it.** The block is on the price book *item*, not on the estimate line, and
-this is the part people get wrong:
+**How you clear it.** The block is on the price book *item*, not on the estimate line — so you clear
+it on this page, by putting your own number on the row:
 
-- Changing the cost on a starter item on this page and pressing **Save** does **not** remove its
-  **Industry baseline** tag, and does **not** unblock an estimate that used it. Neither does a CSV
-  import that matches the same name and unit.
-- What works is putting your own items in — by import or by hand (below) — and then, on the
-  estimate, striking each baseline-priced line and adding the work back against your own item.
-  [Estimating §7](estimating.md#7-what-blocks-the-next-step) walks through it.
-- The mark is only ever absent from a row that was created as yours. Replace the item; do not try
-  to edit the starter one into shape.
+- **Open a starter item, type your own Unit cost (or Markup), and press Save.** The **Industry
+  baseline** tag comes off that row there and then, and every estimate line priced from it stops
+  blocking. This is the whole procedure. Do it for all 15 and you are done.
+- **A CSV import does it too.** Settings → Price book → **Import from CSV**, and at the apply step
+  pick **Update it in place** rather than the default **Skip it**: any starter row your file matches
+  by name and unit gets your cost and loses its tag. Rows your file does not match keep theirs, and
+  under **Skip it** nothing on an existing row is touched at all.
+- **Adding your own item instead also works** — a row you create is never tagged. But an estimate
+  already drafted from a starter row will not switch to it on its own; see the last bullet.
 
-The practical advice is unchanged, and it is worth doing on day one: **get your own numbers in
+**Two things do not clear it, and both catch people out:**
+
+- **Renaming a row, or typing a SKU into it.** Only the cost or the markup counts. Calling the item
+  what you call it at the counter does not make the price under it yours, and the software will not
+  pretend otherwise.
+- **Delete item.** An estimate line keeps the number it was built with, so deleting the starter row
+  leaves that industry-baseline price sitting on the line — it still blocks, on purpose. If you
+  would rather delete than reprice, you also have to go to the estimate, strike each affected line,
+  and add the work back against your own item.
+  [Estimating §7](estimating.md#7-what-blocks-the-next-step) walks through that.
+
+One more thing worth knowing: **repricing a row does not reprice estimates already built from it.**
+Lines hold the price they were drafted at. The block lifts, but if you want the new number on an
+existing estimate, edit the line (or re-draft it).
+
+The practical advice is unchanged, and it is still worth doing on day one: **get your own numbers in
 before you draft your first estimate**, and you will never meet the block at all.
 
 ### Writing items by hand
@@ -292,7 +308,9 @@ in your audit trail, and rows that were skipped are recorded with the reason, so
 never silently partial.
 
 Everything you import is marked as **your** number. Imported rows are never tagged industry
-baseline and never block a proposal.
+baseline and never block a proposal — and if you chose **Update it in place**, a starter row your
+file matched loses its **Industry baseline** tag along with its old price, because the cost on it
+is now yours.
 
 ### What can go wrong
 
@@ -430,7 +448,7 @@ automatically, are exempt anyway.
 | **Deposit type and value** (Settings → Company) | The homeowner cannot finish signing — they are told to contact you |
 | **Stripe: Accepting charges = Enabled** | The homeowner can sign but has no way to pay a deposit |
 | **Your own price book items** | Drafts come back priced from the 15 starter items, which are not your costs |
-| **Any line still priced from an "Industry baseline" item** | That estimate cannot become a proposal until the item is replaced |
+| **Any line still priced from an "Industry baseline" item** | That estimate cannot become a proposal until your own unit cost or markup is on that item (a rename or a SKU does not count, and deleting the item does not either) |
 | **Sender number** (Settings → Messaging) | No automatic text to a new lead; every lead is flagged for a manual call |
 | **Verification mode still `stub`** | Signing works, but the homeowner's identity code is the fixed `0000` — beta testing only |
 | **Tax rate** | Nothing is blocked; estimates go out untaxed with a notice on the page |

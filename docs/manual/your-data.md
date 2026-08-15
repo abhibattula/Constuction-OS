@@ -222,10 +222,11 @@ while a line priced from your imported rates never blocks anything. Bringing you
 what turns that gate off. The full rule is in
 [Estimating](estimating.md#7-what-blocks-the-next-step).
 
-One sharp edge in the same breath: **updating an existing baseline item in place through this
-import does not clear its "industry baseline" mark**, and neither does editing it by hand on the
-price book page. Only a row that was *created* by an import or typed in fresh counts as yours. If a
-line keeps blocking after you have corrected the price, add the item as a new row and use that.
+That applies to starter rows your file *matches*, too, as long as you pick **Update it in place**
+at the apply step: the row takes your cost and **loses its "industry baseline" mark**, the same way
+editing its unit cost by hand on the price book page does. Under the default **Skip it**, nothing
+on an existing row is touched — mark included. One thing that never clears the mark is a change to
+the item's name or SKU alone: the gate is about the price, so type a cost.
 
 ---
 

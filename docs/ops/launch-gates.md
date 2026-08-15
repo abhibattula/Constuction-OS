@@ -517,18 +517,26 @@ from a baseline-priced line regardless of review state. That means a company tha
 them cannot send anything: the gate is a hard stop, not a nudge. Confirm it lands as onboarding,
 not as a support ticket on the first proposal.
 
-**The procedure this row assumes does not currently work — settle that first.** Nothing in the
-product clears `baseline_labeled` (`docs/known-limitations.md` 7.17): editing a seeded row's cost
-in Settings → Price book leaves the flag, the tag and the FR-008 block exactly where they were, and
-so does a CSV import that matches the same name and unit, and so does **Delete item**. A contractor
-told to "put your own numbers in" will do exactly that and still be unable to send. Today's only
-in-product route is to create *separate* items of their own and then strike and re-enter every
-affected estimate line; retiring the seeded rows themselves is a founder-run SQL update.
+**The procedure this row assumes now works** (`5c77901` / `2dc19a8`, `docs/known-limitations.md`
+7.17 and 5.7). It did not before: nothing in the product could clear `baseline_labeled`, so a
+contractor told to "put your own numbers in" did exactly that and still could not send. Editing a
+seeded row's **unit cost or markup** in Settings → Price book now retires the label, the tag and
+the FR-008 block together, and so does a CSV import that matches the same name and unit with
+update-in-place selected. Two things deliberately do **not** clear it, and onboarding has to say
+both out loud:
 
-- [ ] Decide the fix: either `updatePriceBookItem` clears `origin`/`baseline_labeled` on a real
-      cost change, or the price book page gets an explicit "these are my numbers now" action. Until
-      one exists, onboarding must say the workaround out loud rather than imply an edit is enough.
-- [ ] Onboarding walks each company through Settings → Price book and their own numbers
+- **A name or SKU edit alone.** Renaming a row, or filling in the part number you order it by, does
+  not make the cost under it yours. Type a real cost.
+- **Delete item.** An estimate line keeps the price it was built with, so deleting the catalog row
+  leaves the industry-baseline *number* on the line — it still blocks, correctly. A line already
+  drafted from a seeded row is cleared by repricing that row, or by striking the line and adding
+  the work back against your own item.
+
+- [x] Fix decided and shipped — `updatePriceBookItem` clears `baseline_labeled` on a genuine
+      reprice; `origin` is left as `baseline` (provenance, not a claim about whose number it is).
+      No "these are my numbers now" button was added: typing your own cost IS that action.
+- [ ] Onboarding walks each company through Settings → Price book and their own numbers, and says
+      the two exceptions above rather than letting a contractor discover them at **Create proposal**
 - [ ] Assemblies: the founder confirms "Standard Asphalt Replacement" matches how this
       contractor actually works, or authors a replacement by script. There is no in-product
       assembly editor (`docs/known-limitations.md` 7.15).

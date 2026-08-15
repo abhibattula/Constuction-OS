@@ -364,18 +364,34 @@ This is the one rule in the product that is not about convenience. The software 
 number in front of a homeowner, over your name, that was derived from somebody else's cost data and
 presented as your own price.
 
-**How to clear a baseline line.** Put your own price book row in and use it instead:
+**How to clear a baseline line.** Put your own number on the price book row it came from. That is
+the fastest route and it needs no work on the estimate at all:
 
-- Import your real costs — Settings → Price book → **Import from CSV**. Imported rows are your own
-  numbers and are never baseline-labelled.
-- Or add the item by hand on the price book page under **Write a new item** and click **Add item**.
-- Then, on the estimate, strike the baseline-priced line and add or re-draft the line against your
-  own item.
+- **Open Settings → Price book, open the starter item, type your own Unit cost (or Markup), and
+  press Save.** The **Industry baseline** tag comes off the row, and every line on every estimate
+  priced from it stops blocking immediately. Nothing on the estimate has to be touched.
+- **Or import your real costs** — Settings → Price book → **Import from CSV**, choosing **Update it
+  in place** at the apply step so rows matching a starter item by name and unit take your cost and
+  lose the tag. (Brand-new imported rows are your own numbers and are never tagged in the first
+  place.)
+- **Or add your own item by hand** under **Write a new item** — and then, on the estimate, strike
+  the baseline-priced line and add or re-draft the line against your item. This is the long way
+  round, and it is only necessary if you would rather not touch the starter row.
 
-**Editing a baseline row's price on the price book page does not clear its Industry baseline mark**,
-and neither does updating it through a CSV import that matches it by name and unit. The mark is only
-ever absent from a row that was created as yours. If a line keeps blocking after you fixed the
-price, this is why: replace the item rather than editing it.
+**Two edits that look like they should clear it and do not.** Both are deliberate:
+
+- **A name or SKU change alone.** Renaming "Architectural Shingles (bundle)" to whatever you call it
+  at the counter, or filling in the part number you order it by, leaves the tag exactly where it
+  was. The block is about the *price*, and neither of those is a price. Type a cost.
+- **Delete item.** A line holds the price it was drafted at, so deleting the starter row leaves that
+  industry-baseline number sitting on the line and it keeps blocking — deleting is not a way out.
+  If you delete rather than reprice, you also have to strike each affected line and add the work
+  back against your own item.
+
+**Repricing the row does not reprice estimates already built from it.** Lines keep the number they
+were drafted at. The block lifts, but if you want your new cost on an existing estimate, edit the
+line or re-draft it. If a line keeps blocking after you fixed the price, check that what you changed
+was the cost or the markup — not just the name.
 
 ### Where you will see the block
 
@@ -387,21 +403,27 @@ The notice gives you a count, not a list — **it does not tell you which lines 
 and the review screen does not mark them either.** The **Industry baseline** tag lives only on the
 price book page today.
 
-**So here is how to find them by hand**, because you will need to:
+**You do not have to find them, though.** Because the block lives on the price book item and is
+cleared there, the reliable move is to go and clear the items — not to work out which lines they
+are attached to:
 
-1. Open **Settings → Price book** in a second tab and write down every item still carrying the grey
-   **Industry baseline** tag. On a company that has not replaced anything, that is all 15 starter
-   items: Architectural Shingles (bundle), Ridge Cap Shingles, Synthetic Underlayment (roll), Ice &
-   Water Shield (roll), Drip Edge, Starter Strip, Roofing Nails (box), Pipe Boot, Ridge Vent,
-   Tear-Off Labor, Install Labor, Steep-Slope Labor Adder, Tear-Off Disposal, Roofing Permit,
-   Material Delivery.
-2. Go back to the estimate. Every line whose description matches one of those names is a blocker —
-   including the ones you already inked, and including any that came in from **Insert an assembly**,
-   because the one starter assembly is built from those same items.
-3. Clear each one the way described above: your own item in the price book, then strike the
-   baseline-priced line and add the work back against yours.
+1. Open **Settings → Price book** in a second tab. Every item still carrying the grey **Industry
+   baseline** tag is a potential blocker. On a company that has not replaced anything, that is all
+   15 starter items: Architectural Shingles (bundle), Ridge Cap Shingles, Synthetic Underlayment
+   (roll), Ice & Water Shield (roll), Drip Edge, Starter Strip, Roofing Nails (box), Pipe Boot,
+   Ridge Vent, Tear-Off Labor, Install Labor, Steep-Slope Labor Adder, Tear-Off Disposal, Roofing
+   Permit, Material Delivery.
+2. Put your own **Unit cost** (or **Markup**) on each one and press **Save**. The tag comes off as
+   you go. Clearing all 15 clears the block on every estimate at once, including lines you already
+   inked and lines that came in from **Insert an assembly** — the one starter assembly is built from
+   those same items, so it stops blocking too.
+3. Go back to the estimate and refresh. The count should be zero. Nothing on the estimate needed
+   striking or re-entering.
 
-If the count will not go down and no line is left in pencil, this is always the reason.
+If the count will not go down and no line is left in pencil, one of those items still has its tag —
+usually because what was edited on it was the name rather than the cost, or because it was deleted
+instead of repriced (a deleted item leaves its price on the lines already drafted from it, and those
+still block; strike and re-add those lines against your own item).
 
 **A third thing gates the proposal, and it is not about lines:** your company must have contract
 terms saved in Settings → Company. Without them the software refuses to create a proposal at all.
@@ -438,9 +460,10 @@ The first estimate you write in this software is the worst one it will ever prod
 design.
 
 **Your price book becomes yours.** Every item you import or write by hand is yours from the moment
-it exists. Every drafted line priced from one of your own items stops blocking proposals. The more
-of your catalog is yours, the less friction the review screen has — and there is a point where
-baseline lines stop appearing at all, because there is nothing baseline left to price from.
+it exists, and every starter item becomes yours the moment you put your own cost on it. Every
+drafted line priced from one of your own items stops blocking proposals. The more of your catalog is
+yours, the less friction the review screen has — and there is a point where baseline lines stop
+appearing at all, because there is nothing baseline left to price from.
 
 **Your assemblies make the draft sharper.** An assembly is a bundle of items with a quantity formula
 against the measurement. The draft is shown your assemblies and told to use them as its primary

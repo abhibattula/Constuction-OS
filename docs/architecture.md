@@ -381,6 +381,15 @@ guards (`getProposalReadinessInTx`), so it is not a TOCTOU pre-check. Two indepe
   over-approximation: the schema has no line-level item reference for that source form, and for
   a safety gate over-blocking is the correct failure direction.
 
+What clears `baseline_labeled` is a human supplying their own price: `updatePriceBookItem`
+retires it when `unit_cost_cents` or `default_markup_bps` genuinely changes (`@/lib/patch`'s
+`isChanged`, so a no-op Save clears nothing), and the CSV importer's update-in-place path
+retires it on a matched row. A name or SKU edit does not — the flag is a claim about the price,
+not the label on it. `origin` is never rewritten: it records how the row entered the catalog and
+nothing reads it for this gate. Neither query filters `deleted_at`, deliberately —
+`estimate_line` snapshots its cost from the catalog row, so soft-deleting the row leaves the
+baseline *number* on the line, and filtering would make **Delete item** a one-click bypass.
+
 `terms_snapshot` is copied from the company at creation and re-checked at send. A proposal
 without contract terms cannot exist, and cannot be sent — the UPL guardrail's real enforcement
 point.
