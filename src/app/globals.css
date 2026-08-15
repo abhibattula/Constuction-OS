@@ -488,7 +488,21 @@ body {
     white-space: nowrap;
   }
 
-  /* Tap targets on the homeowner's phone: 44px floor, one-handed. */
+  /* Tap targets on the homeowner's phone: 44px floor, one-handed.
+     WHY 44 AND NOT 48. Constitution IV says "minimum 48px touch targets",
+     and the subject of that sentence is FIELD SURFACES — the same sentence
+     also requires gloves, sunlight legibility, camera and voice as primary
+     inputs, Spanish, and a visible offline/sync indicator. Those are one
+     scoped requirement list, not five separate rules, and this slice ships
+     no field surface (the field PWA is Phase 2). 44px is the standard for
+     the surfaces that DO ship here — WCAG 2.5.5 Level AAA and Apple's HIG
+     both put the floor at 44 — so this is the right number for a
+     homeowner's phone and for the office UI.
+     THE PART THAT IS NOT SETTLED: this class is what the field slice will
+     inherit by reflex. It MUST be raised to 48px (3rem) for any field
+     surface, or given a `.t-tap-field` sibling. That is a hard gate on the
+     field slice — docs/ops/launch-gates.md 3.7 — not a nice-to-have, and
+     it is 4px now versus a re-litigation later. */
   .t-tap {
     min-height: 2.75rem;
     min-width: 2.75rem;

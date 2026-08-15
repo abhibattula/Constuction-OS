@@ -232,6 +232,8 @@ The briefing's first viewport is a `minmax(0,1fr) 16rem` grid at `lg` — the ru
 
 The share surface is mobile-first and single-column, with `2.75rem` minimum tap targets (`.t-tap`) on every homeowner control.
 
+**44px, and why it is not 48.** Constitution IV requires "minimum 48px touch targets" — of **field surfaces**, which is the subject of that sentence and of everything else in it (gloves, sunlight, camera and voice as primary inputs, Spanish, a visible offline indicator). This slice ships no field surface; the field PWA is Phase 2. For a homeowner's phone and the office UI, 44px is the governing standard — WCAG 2.5.5 Level AAA and Apple's HIG both — and `.t-tap` is set to it deliberately. **`.t-tap` must not be inherited by a field surface as-is.** The field slice raises it to `3rem`, or adds a `.t-tap-field` sibling; it is a hard gate on that slice (`docs/ops/launch-gates.md` 3.7).
+
 ### Named Rules
 **The Density Is Rule Pitch Rule.** There is one grammar at two line-heights, never two modes. `[data-density="ledger"]` retunes `--rule-pitch` from `2.75rem` to `2rem` and tightens `.t-field` with it (`1.85rem` min-height, `0.8125rem` type) so an estimator scanning forty lines gets forty lines. It is applied to the list and table regions where pros live — the estimate ledger, price book, pipeline, proposal lines — and never to guided or homeowner-facing surfaces. Nothing else changes: same colors, same components, same borders.
 

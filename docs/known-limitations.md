@@ -220,7 +220,15 @@ Not defects. Listed so nobody promises them.
 - **AI drafting for repair jobs.** Replacements only. Repairs use the manual builder and assemblies.
 - **Self-serve signup and in-product subscription billing.** Invite-only; the vendor provisions
   companies and bills outside the product.
-- **The field PWA.** Phase 2. Nothing in this slice runs on a roof.
+- **The field PWA.** Phase 2. Nothing in this slice runs on a roof. Constitution IV's whole
+  requirement list — 48px touch targets, ≤3 taps to a capture action, camera and voice primary,
+  English/Spanish, visible offline/sync status — is scoped to **field surfaces** by the sentence's
+  own subject, so none of it governs what ships here; the design system's `.t-tap` is 44px (WCAG
+  2.5.5 AAA / Apple HIG), which is the right floor for a homeowner's phone and the office UI. The
+  one thing to watch is that `.t-tap` is the token a field surface would inherit by reflex, so
+  raising it to 48px is a hard gate on that slice — `docs/ops/launch-gates.md` 3.7, with the
+  reasoning also recorded at the class itself and in `DESIGN.md`. This is a scope ruling, not a
+  drift being tolerated.
 - **Scheduling, production management, job costing, invoicing, QuickBooks sync.** Later slices.
   `job_actuals` exists as a table with no writers — which is a *schema* convenience, not a
   satisfied obligation. Constitution VI is unimplemented until something writes it; see 1.12

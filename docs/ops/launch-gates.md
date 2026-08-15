@@ -58,6 +58,12 @@ is built, close `docs/known-limitations.md` 2.6 first: a repeat embedded-sign ca
 homeowner because `signatureId` is not persisted, and the ledger's stated trigger for that fix is
 "before the PDF pipeline lands".
 
+**Governance.** The in-house signature path is now recorded as a deliberate commodity build in
+`specs/001-estimate-to-cash/plan.md`'s Complexity Tracking, as principle V requires — until the
+final review that table read "No constitution violations — table intentionally empty", so the
+product's actual signature mechanism had never been reviewed as the commodity build it is. This
+gate is where that decision gets closed one way or the other.
+
 - [ ] Decided and, if built, verified — date:
 
 ### 0.3 Real one-time-code delivery replaces the `0000` stub (FR-013a)
@@ -377,6 +383,30 @@ estimating is sold on a loop that is currently open at one end.**
 
 - [ ] Not yet applicable (no job-completion flow in this slice) — re-checked on the slice that
       closes a job. Date re-checked:
+
+### 3.7 Constitution IV — `.t-tap` is 44px and the field slice needs 48px
+
+**The ruling, so it is not re-litigated.** Constitution IV requires "minimum 48px touch targets",
+and the subject of that sentence is **field surfaces** — the same sentence also requires gloves,
+sunlight legibility, camera and voice as primary inputs, English/Spanish, and a visible
+offline/sync indicator. That is one scoped requirement list, not five free-standing rules. This
+slice ships **no field surface** (the field PWA is Phase 2, and Spanish and offline status arrive
+with it), so principle IV does not govern the surfaces here, and 44px — WCAG 2.5.5 Level AAA and
+Apple's HIG — is the correct standard for a homeowner's phone and the office UI. `.t-tap` is
+`2.75rem` deliberately, and the reasoning is recorded at the class itself
+(`src/app/globals.css`) and in `DESIGN.md`, which is where someone would otherwise inherit it by
+reflex.
+
+**What is NOT settled**, and is the reason this row exists: `.t-tap` is the design system's tap
+token, so the field slice inherits 44px unless someone acts. That is exactly where the
+constitution does apply, and 4px now is cheaper than a re-litigation later.
+
+- [ ] The field slice raises `.t-tap` to `3rem` for field surfaces, or adds a `.t-tap-field`
+      sibling at `3rem` and uses it on every field control. Date:
+- [ ] The rest of principle IV re-checked for that slice at the same time: ≤3 taps to any capture
+      action, camera/voice primary, English/Spanish selectable, visible offline/sync status. All
+      four are absent today and correctly so — there is no field surface — and all four become
+      binding the moment one exists.
 
 ---
 
