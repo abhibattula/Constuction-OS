@@ -11,7 +11,9 @@ is the truth — fix this file.
 Optional, only if you want to run the app against real data:
 
 - A Postgres 16 database (Neon, or local). `pgvector` is **not** used by anything in this build;
-  it appears in the plan as future RAG scope only.
+  it appears in the plan as future RAG scope only. **No Postgres and no Docker on your machine?**
+  See "Running the app with no Postgres installed" below — it takes about a minute and gives you a
+  real Postgres, not a substitute.
 - Test/sandbox accounts for any integration you want to exercise. The canonical variable list is
   `.env.example`; what to create at each provider is `docs/ops/services.md`. Every integration
   feature-flags itself off when its variables are absent (`src/lib/env.ts`, `hasIntegration()`).
@@ -252,6 +254,74 @@ The public-launch gate is **not** in this file. It is `docs/ops/launch-gates.md`
   `--rule-pitch` density variable). Do not introduce an ad-hoc visual identity. Note that
   shadcn/ui is **not** actually used — there is no `src/components/ui` directory and none of its
   dependencies are installed; the root `components.json` is vestigial.
+
+## Running the app with no Postgres installed
+
+Verified on Windows with neither Postgres nor Docker present. `embedded-postgres` downloads the
+official PostgreSQL binaries and runs them as an ordinary child process, so this is real Postgres
+— connection pooling, RLS roles and concurrent queries all behave as they will in production.
+
+Do **not** add it to this repo's dependencies; it is a local convenience, not part of the app.
+
+```bash
+# 1. In a scratch directory OUTSIDE the repo:
+mkdir pg && cd pg && npm init -y && npm i embedded-postgres
+```
+
+Write `server.mjs` there:
+
+```js
+import EmbeddedPostgres from "embedded-postgres";
+import { existsSync } from "node:fs";
+
+const pg = new EmbeddedPostgres({
+  databaseDir: "./pgdata", user: "postgres", password: "postgres",
+  port: 55432, persistent: true,
+});
+if (!existsSync("./pgdata")) await pg.initialise();
+await pg.start();
+
+// migration 0002 grants to `app_user`; create the role so migrations can run
+const client = pg.getPgClient();
+await client.connect();
+await client.query(`DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user')
+  THEN CREATE ROLE app_user LOGIN PASSWORD 'app_user'; END IF;
+END $$;`);
+await client.end();
+console.log("ready on 127.0.0.1:55432");
+setInterval(() => {}, 1 << 30);
+```
+
+```bash
+# 2. Start it (leave running):
+node server.mjs
+```
+
+Then back in the repo, put this in `.env.local` (gitignored) and follow "Signing in with no Clerk
+keys" above for the `DEV_*` variables:
+
+```bash
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres
+```
+
+```bash
+pnpm db:migrate     # applies every migration
+pnpm db:seed        # prints the demo company's UUID — paste it into DEV_COMPANY_ID
+pnpm dev            # http://localhost:3000
+```
+
+All office routes, the hosted lead form at `/forms/demo-roofing`, and the share surfaces render.
+
+**What does not work without more setup**, and it is not a bug: sending anything (no Twilio,
+Stripe or Resend keys), AI drafting (no `ANTHROPIC_API_KEY` — the manual "Draft with AI" action
+reports the integration is off), and geocoding (no Maps key). Every one of these feature-flags
+itself off rather than failing; see `hasIntegration()` in `src/lib/env.ts`.
+
+**Do not use pglite for this.** It is the right tool for the test suite, which runs it in-process,
+but it serves one connection at a time — the app's pool opens several and the extras are reset
+(`ECONNRESET`). Only the dashboard, which was deliberately reduced to a single transaction,
+survives that.
 
 ## Known local-environment traps
 
