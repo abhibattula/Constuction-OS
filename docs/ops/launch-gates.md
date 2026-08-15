@@ -368,6 +368,12 @@ estimating is sold on a loop that is currently open at one end.**
       today. Decide append-a-correction versus relax-the-lock **before** the first row lands.
 - [ ] A reader that closes the loop — the estimate-versus-actual comparison that feeds
       calibration. A write path with no reader satisfies the letter and not the point.
+- [ ] An export folder for `job_actuals`, in the SAME change that gives it a writer, or
+      constitution VII's portability guarantee silently narrows. This is now enforced rather
+      than remembered: `job_actuals` sits in `EXPORT_DELIBERATELY_OMITTED`
+      (`src/modules/export/index.ts`) purely because it is empty for every tenant, and
+      `src/modules/export/coverage.test.ts` goes red the moment the exemption is removed
+      without a folder replacing it.
 
 - [ ] Not yet applicable (no job-completion flow in this slice) — re-checked on the slice that
       closes a job. Date re-checked:

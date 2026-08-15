@@ -5,7 +5,7 @@
 import "server-only";
 
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, gt, gte, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, getTableName, gt, gte, inArray } from "drizzle-orm";
 import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -367,6 +367,13 @@ type ExportRow = Record<string, unknown> & { id: string };
 
 interface ExportEntitySpec {
   folder: string;
+  /**
+   * The database table this entry covers. Carried on the spec so
+   * `exportedTableNames()` — and therefore the catalog-derived coverage
+   * invariant in `coverage.test.ts` — reads the SAME array that does the
+   * exporting, rather than a second list someone maintains alongside it.
+   */
+  table: PgTable;
   fetchPage: (tx: DatabaseTransaction, afterId: string | null) => Promise<ExportRow[]>;
   /** Harvest media-manifest entries while this entity's rows are in hand (so no second pass re-materializes them). */
   collectMedia?: (row: ExportRow, media: MediaManifestEntry[]) => void;
@@ -389,6 +396,7 @@ function exportEntities(): ExportEntitySpec[] {
   // order is fine, output ordering was never part of the bundle contract).
   const simple = (folder: string, table: PgTable & { id: AnyPgColumn }): ExportEntitySpec => ({
     folder,
+    table,
     fetchPage: async (tx, afterId) =>
       (await tx
         .select()
@@ -412,6 +420,7 @@ function exportEntities(): ExportEntitySpec[] {
       // "users (sans clerk ids)" (binding decision 5) — clerk_id is a
       // third-party account linkage, not the company's own data.
       folder: "users",
+      table: appUser,
       fetchPage: async (tx, afterId) =>
         (await tx
           .select({
@@ -482,6 +491,54 @@ function exportEntities(): ExportEntitySpec[] {
 }
 
 /**
+ * Every database table `exportEntities()` covers, derived from the specs
+ * themselves. Read by `src/modules/export/coverage.test.ts`, never
+ * hand-maintained.
+ */
+export function exportedTableNames(): string[] {
+  return exportEntities().map((spec) => getTableName(spec.table));
+}
+
+/**
+ * THE COVERAGE INVARIANT'S OTHER HALF (finding I-2). Constitution VII calls
+ * the export "a contractual guarantee" and FR-018 calls it "complete", and
+ * until now that guarantee stood behind a hand-written array. A new tenant
+ * table gets RLS coverage automatically — `src/db/rls-coverage.test.ts`
+ * reads the migrated Postgres catalog — but nothing noticed when one was
+ * missing from the bundle. A contractor exercising the portability
+ * guarantee would have got a bundle quietly missing their data.
+ *
+ * `coverage.test.ts` now enumerates every catalog table carrying a
+ * `company_id` column and requires each to be either an `exportEntities()`
+ * entry or a member of THIS set. Adding a tenant table without a folder is
+ * a red test and a visible diff to this list — never a silent omission.
+ *
+ * Each entry is a deliberate decision, restated from the prose below:
+ *
+ *   - `otp_challenge` — ephemeral verification codes (security artifact).
+ *     Exporting live signing codes would be a defect, not completeness.
+ *   - `ai_acceptance_rollup` — the SC-002 gate's derived acceptance
+ *     snapshots, recomputable from `ai_event`, which IS exported.
+ *   - `job_actuals` — schema-only in this slice (zero writers, so empty for
+ *     every tenant). It MUST gain a folder in the same change that gives it
+ *     a writer, or constitution VII's guarantee silently narrows — that is
+ *     launch gate 3.6's condition and known-limitations §10's, and this
+ *     entry is the third place it is written down.
+ *
+ * NOT listed, because the catalog query cannot reach them and the test
+ * asserts that directly: `webhook_events` has no `company_id` at all (raw
+ * third-party payloads, an infra artifact), and
+ * `contested_twilio_number_claim` (migration 0031, raw SQL) is keyed
+ * `claimant_company_id` — a claim spans two companies, so there is no
+ * single tenant it belongs to.
+ */
+export const EXPORT_DELIBERATELY_OMITTED: ReadonlySet<string> = new Set([
+  "otp_challenge",
+  "ai_acceptance_rollup",
+  "job_actuals",
+]);
+
+/**
  * Assembles the full export bundle for `companyId` — CSV + JSON per entity
  * (binding decision 5's list, plus `import_batch`/`export_job` themselves
  * for genuine completeness — the enumerated list predates T067/T071
@@ -493,7 +550,11 @@ function exportEntities(): ExportEntitySpec[] {
  *
  * WHAT THE BUNDLE OMITS — the full list, because FR-018 promises
  * "complete" and an understated exclusion list is how that promise quietly
- * stops being true. Whole tables:
+ * stops being true. The whole-table omissions below are ALSO checked in as
+ * `EXPORT_DELIBERATELY_OMITTED` above, and `coverage.test.ts` requires
+ * every tenant table in the migrated catalog to be either an entity folder
+ * or a member of that set — so this prose can no longer drift from what
+ * actually ships. Whole tables:
  *
  *   - `otp_challenge` — ephemeral verification codes (security artifact).
  *   - `webhook_events` — raw third-party payloads (infra artifact).
