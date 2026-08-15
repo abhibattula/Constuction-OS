@@ -456,6 +456,28 @@ discovered after the first real customer onboards.**
 
 - [ ] Checked and cleared — date:
 
+### 4.5 A property address can be corrected
+
+**Why.** It cannot be today. There is **no `updateProperty` function anywhere in
+`src/modules`** — confirm with `grep -rn "updateProperty" src` — and no UI exposes one. The only
+writes to `property` after creation are the geocode job's status/lat/lng and a customer re-point
+on merge. A sales rep who types `123 Oakk St` on a manual lead can never fix it, and an
+SMS-origin lead is created with a deliberate placeholder (`Address unknown — captured from
+inbound text`, `Unknown`/`XX`/`00000`) that is equally permanent. The workaround is a second
+property, which splits the accreted history constitution I says properties are for; a lead
+recorded against the wrong property is also a geocode that can never succeed.
+
+This was recorded as an inbound-SMS problem (`docs/known-limitations.md` 4.6). It is universal,
+and it was never carried into this checklist despite being marked launch-blocking.
+
+**Verify.** Build an edit path — a domain function with an audit row carrying the pre-image, like
+every other correction in the product — and prove a typed address can be corrected on a manual
+lead and on an SMS-origin lead, with the geocode re-running after the change.
+
+- [ ] Built — date:
+- [ ] Or: accepted for the beta cohort in writing, with the founder correcting addresses directly
+      in the database on request — date, and who was told:
+
 ---
 
 ## Tier 5 — Security
@@ -473,8 +495,12 @@ These are the launch-specific rows.
       `GET /share/[token]`, which writes, and `POST /api/uploads`, which is unlimited.
 - [ ] **5.5** A share-token revoke path exists, or the absence is an accepted, recorded risk.
       Tokens are stored raw, never rotate, and signed/paid links never expire.
-- [ ] **5.6** OTP hashing upgraded from unsalted SHA-256 to `HMAC(APP_SECRET, code)` — described in
-      the ledger as a one-liner, on a legal-evidence path.
+- [x] **5.6** OTP hashing upgraded from unsalted SHA-256 to `HMAC(APP_SECRET, code)`. **Done in
+      `2f9a7c3`** — `code_hash` is now `hmac-sha256-v1:<HMAC(...)>`, keyed with the same
+      `signingSecret()` the signing grant uses, so a production deploy with no `APP_SECRET`
+      throws loudly on every OTP request and verify instead of silently hashing under the public
+      dev constant. Left here, checked, rather than deleted: `APP_SECRET` must actually be set in
+      production, and that is still a founder action on `docs/ops/services.md`.
 - [ ] **5.7** `/security-review` run against the branch (the second half of T077).
 
 ---

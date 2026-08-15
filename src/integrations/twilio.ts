@@ -15,8 +15,9 @@ import { env, hasIntegration } from "@/lib/env";
  * "decide whether/what to write."
  *
  * Every export throws `TwilioUnavailableError` when Twilio isn't
- * configured (`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` — see
- * `hasIntegration("twilio")`, src/lib/env.ts) — callers treat that as
+ * configured (`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN`/
+ * `TWILIO_MESSAGING_SERVICE_SID` — see `hasIntegration("twilio")`,
+ * src/lib/env.ts, which requires all three) — callers treat that as
  * "render/route the honest not-configured state," never a crash. TCPA/
  * A2P-10DLC compliance is a constitutional release blocker (docs/ops/
  * 10dlc.md): this module NEVER simulates a send when unconfigured.
@@ -26,7 +27,13 @@ const API_BASE = "https://api.twilio.com/2010-04-01";
 const TIMEOUT_MS = 10_000;
 
 export class TwilioUnavailableError extends Error {
-  constructor(message = "Twilio is not configured (TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN absent).") {
+  // The message names ALL THREE variables `hasIntegration("twilio")`
+  // actually requires (src/lib/env.ts). It used to name only the first two,
+  // which sent an operator debugging a silent no-send to check the two
+  // variables that were already set.
+  constructor(
+    message = "Twilio is not configured (TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_MESSAGING_SERVICE_SID — all three are required; check for the one that is absent).",
+  ) {
     super(message);
     this.name = "TwilioUnavailableError";
   }

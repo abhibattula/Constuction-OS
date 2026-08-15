@@ -35,6 +35,23 @@ describe("sendSms", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("names every variable hasIntegration('twilio') requires — an operator debugging a silent no-send is not sent to the wrong two", async () => {
+    // The message used to list only ACCOUNT_SID/AUTH_TOKEN, so a deploy that
+    // had set both and forgotten MESSAGING_SERVICE_SID sent nothing and said
+    // to go check the two variables that were already there.
+    mockEnv.TWILIO_ACCOUNT_SID = "AC_test";
+    mockEnv.TWILIO_AUTH_TOKEN = "auth_test";
+    // MESSAGING_SERVICE_SID deliberately still unset — the real-world case.
+
+    const error = await sendSms({ to: "+15125551111", from: "+15125552222", body: "hi" }).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(TwilioUnavailableError);
+    for (const variable of ["TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_MESSAGING_SERVICE_SID"]) {
+      expect((error as Error).message).toContain(variable);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("POSTs to the Messages endpoint with To/From/MessagingServiceSid/Body and Basic auth, returning sid/status", async () => {
     mockEnv.TWILIO_ACCOUNT_SID = "AC_test";
     mockEnv.TWILIO_AUTH_TOKEN = "auth_test";

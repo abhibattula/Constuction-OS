@@ -100,7 +100,14 @@ export async function assertNotRateLimited(tx: DatabaseTransaction, proposalId: 
         ]),
         gte(proposalEvent.createdAt, windowStart),
       ),
-    );
+    )
+    // Bounded (final review c3): the question is only "are there at least
+    // RATE_LIMIT_MAX_PER_HOUR of these", so materializing every event in the
+    // window was work with no answer in it. At or above the cap the select
+    // returns exactly RATE_LIMIT_MAX_PER_HOUR rows and the `>=` below still
+    // holds; below it, fewer, and it still holds. Same verdict, bounded
+    // cost, on an UNAUTHENTICATED path where the caller chooses the volume.
+    .limit(RATE_LIMIT_MAX_PER_HOUR);
   if (rows.length >= RATE_LIMIT_MAX_PER_HOUR) {
     throw new ShareActionError("Too many requests on this link — try again later.", "rate_limited");
   }

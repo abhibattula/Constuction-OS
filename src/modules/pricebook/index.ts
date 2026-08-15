@@ -191,11 +191,21 @@ export async function updatePriceBookItem(
   await withCompany(
     session.companyId,
     async (tx) => {
+      // FOR UPDATE, for the same reason `softDeletePriceBookItem` twenty
+      // lines below takes it: pre-image freshness. This row's `unit_cost_cents`
+      // is what an estimate line snapshots and what decides whether a
+      // proposal may be sent (FR-008), so the audited `previousValue` must
+      // be the row this write actually updates, not one another transaction
+      // has since moved. Without the lock the VALUE was already safe —
+      // `isChanged` against a stale pre-image declines to write rather than
+      // clobbering — but the audit row could name a cost that was never
+      // there, on the one field that gates what reaches a homeowner.
       const [existing] = await tx
         .select()
         .from(priceBookItem)
         .where(eq(priceBookItem.id, params.priceBookItemId))
-        .limit(1);
+        .limit(1)
+        .for("update");
       if (!existing) {
         throw new PriceBookDomainError(
           `updatePriceBookItem: price book item ${params.priceBookItemId} not found`,

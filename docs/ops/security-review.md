@@ -143,7 +143,7 @@ Checks:
 | Property | Value |
 | --- | --- |
 | Code | 6 digits, `randomInt(0, 1_000_000)` (CSPRNG) |
-| At rest | **SHA-256 hash only**, unsalted. The plaintext is never stored |
+| At rest | **`hmac-sha256-v1:<HMAC(APP_SECRET, code)>`** (fixed in `2f9a7c3` — it was an unsalted SHA-256). The plaintext is never stored, and the digest is worthless without `APP_SECRET`, which never lives in the database. The scheme prefix keeps a pre-fix bare-hex row identifiable rather than merely non-matching |
 | TTL | 10 minutes (`OTP_CHALLENGE_TTL_MINUTES`) |
 | Attempts | 5, then `attempts_exceeded` (HTTP 429) and a new code must be requested |
 | Lockout | No timed lockout. The 10/hour per-proposal limiter is the cap |
@@ -346,8 +346,11 @@ it during an incident. All of them also appear in `docs/known-limitations.md`.
    tokens never expire.
 6. `export_job.bundle_url` persists a 7-day presigned URL at rest.
 7. `company.sign_verification_mode` defaults to `stub`; production safety depends on `NODE_ENV`.
-8. OTP codes are hashed with unsalted SHA-256 over a 6-digit space. The 10-minute TTL, 5-attempt
-   cap, and per-proposal rate limit are what make that acceptable.
+8. ~~OTP codes are hashed with unsalted SHA-256 over a 6-digit space.~~ **Closed in `2f9a7c3`**:
+   the digest is now keyed with `APP_SECRET`, so a `code_hash` read out of a backup, a support
+   query or a read replica cannot be enumerated offline. The 10-minute TTL, 5-attempt cap and
+   per-proposal rate limit still stand behind it. What remains is operational, not code:
+   `APP_SECRET` must be set in production, or the keyed hash throws (deliberately, loudly).
 9. No Content-Security-Policy, HSTS, `X-Frame-Options`, or `Referrer-Policy` headers.
    `next.config.ts` has no `headers()` block.
 10. There is no explicit CSRF token or Origin check. The app relies on Next.js server-action origin
