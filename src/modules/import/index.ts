@@ -1065,10 +1065,15 @@ function priceBookDuplicateKey(name: string, unit: string): string {
 }
 
 /**
- * Row applier for a `price_book` batch (T067/T068). `origin: "imported"`,
- * `baseline_labeled: false` always (data-model.md/FR-008: imported rows are
- * the contractor's OWN numbers, never industry baseline — only the seeded
- * starter catalog is baseline-labeled). Duplicate = an existing,
+ * Row applier for a `price_book` batch (T067/T068). `baseline_labeled` ends
+ * up `false` either way (data-model.md/FR-008: imported rows are the
+ * contractor's OWN numbers, never industry baseline — only the seeded
+ * starter catalog is baseline-labeled): a new row inserts with
+ * `origin: "imported"` and the flag clear, and an update-in-place CLEARS
+ * the flag on a matched row that still had it, because the price this
+ * import just wrote over it is the contractor's. `origin` is left alone on
+ * the update path — it records how the row entered the catalog, which an
+ * import does not retroactively change. Duplicate = an existing,
  * non-deleted item with the same (case-insensitive) name AND unit.
  */
 export async function applyPriceBookImportRow(
@@ -1129,7 +1134,19 @@ export async function applyPriceBookImportRow(
       return { ok: false, reason: `duplicate of existing item "${name}" (${unit}) — skipped (update-in-place not selected)` };
     }
     const [previous] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, existingId)).limit(1);
-    await tx.update(priceBookItem).set({ kind, unitCostCents, defaultMarkupBps, sku }).where(eq(priceBookItem.id, existingId));
+    // An imported cost is the contractor's OWN number, so a matched row
+    // that was still carrying the industry-baseline label stops being ours
+    // the moment this import writes over its price — the same rule
+    // `updatePriceBookItem` applies to a hand edit (see its docstring, and
+    // `docs/known-limitations.md` 5.7/7.17). Every price_book row that
+    // reaches here has a parsed `unitCostCents` (a row without one is
+    // rejected above), so an update-in-place ALWAYS supplies a price;
+    // there is no "nothing was repriced" case to guard for. Conditioned on
+    // the pre-image so the audit's `newValue` names the flag only on the
+    // write that actually cleared it.
+    const clearsBaselineLabel = previous?.baselineLabeled === true;
+    const patch = { kind, unitCostCents, defaultMarkupBps, sku, ...(clearsBaselineLabel ? { baselineLabeled: false } : {}) };
+    await tx.update(priceBookItem).set(patch).where(eq(priceBookItem.id, existingId));
     await writeAudit(tx, {
       companyId: session.companyId,
       entityType: "price_book_item",
@@ -1137,7 +1154,7 @@ export async function applyPriceBookImportRow(
       action: "updated",
       actorUserId: session.userId,
       previousValue: previous,
-      newValue: { kind, unitCostCents, defaultMarkupBps, sku, importUpdated: true },
+      newValue: { ...patch, importUpdated: true },
     });
     return markupNote ? { ok: true, note: markupNote } : { ok: true };
   }

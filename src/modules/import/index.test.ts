@@ -9,6 +9,7 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
+import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
@@ -586,6 +587,98 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
     );
     expect(items).toHaveLength(1);
     expect(items[0]?.unitCostCents).toBe(1500);
+  });
+
+  /**
+   * `docs/known-limitations.md` 5.7 / 7.17. An imported cost is the
+   * contractor's OWN number, so an update-in-place over one of the 15
+   * seeded rows has to retire the industry-baseline label with it —
+   * otherwise the contractor's real price still trips the FR-008 block,
+   * which is the exact friction US4 exists to remove.
+   */
+  async function seedLabeledBaselineItem(name: string): Promise<string> {
+    return withCompany(
+      session.companyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: session.companyId,
+            kind: "material",
+            name,
+            unit: "ea",
+            unitCostCents: 1000,
+            origin: "baseline",
+            baselineLabeled: true,
+          })
+          .returning({ id: priceBookItem.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+  }
+
+  it("an update-in-place over a labeled-baseline row clears baseline_labeled and audits the clear", async () => {
+    const itemId = await seedLabeledBaselineItem("Seeded Ridge Cap");
+
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nSeeded Ridge Cap,ea,22.50\n");
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "update" }, testDb.db, fetchText);
+    expect(result.appliedCount).toBe(1);
+
+    const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.id, itemId)), testDb.db);
+    expect(item?.unitCostCents).toBe(2250);
+    expect(item?.baselineLabeled).toBe(false);
+    // Provenance is how the row ENTERED the catalog and is not rewritten by
+    // a later import (same ruling as `updatePriceBookItem`).
+    expect(item?.origin).toBe("baseline");
+
+    const updates = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(and(eq(auditLog.entityId, itemId), eq(auditLog.action, "updated"))),
+      testDb.db,
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.previousValue).toMatchObject({ baselineLabeled: true, unitCostCents: 1000 });
+    expect(updates[0]!.newValue).toMatchObject({ baselineLabeled: false, unitCostCents: 2250, importUpdated: true });
+  });
+
+  it("CONTROL: the same file under 'skip' touches nothing — the row keeps its label", async () => {
+    // Proves the assertion above is capable of failing: the clear is a
+    // property of the update path, not of merely naming a baseline row in a
+    // CSV.
+    const itemId = await seedLabeledBaselineItem("Seeded Drip Edge");
+
+    const { batchId, fetchText } = await makeReviewBatch("Name,Unit,Cost\nSeeded Drip Edge,ea,22.50\n");
+    const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+    expect(result.unmatchedCount).toBe(1);
+
+    const [item] = await withCompany(session.companyId, (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.id, itemId)), testDb.db);
+    expect(item?.baselineLabeled).toBe(true);
+    expect(item?.unitCostCents).toBe(1000);
+  });
+
+  it("an update-in-place over a row that was never labeled writes no baselineLabeled field at all", async () => {
+    // The audit trail names the flag only on the write that actually
+    // cleared it — an ordinary re-import must not restate it as if it had
+    // been touched.
+    const first = await makeReviewBatch("Name,Unit,Cost\nPlain Reimport Item,ea,10\n");
+    await applyPriceBookImportBatch(session, first.batchId, { duplicateStrategy: "skip" }, testDb.db, first.fetchText);
+
+    const second = await makeReviewBatch("Name,Unit,Cost\nPlain Reimport Item,ea,12\n");
+    await applyPriceBookImportBatch(session, second.batchId, { duplicateStrategy: "update" }, testDb.db, second.fetchText);
+
+    const [item] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(priceBookItem).where(and(eq(priceBookItem.name, "Plain Reimport Item"), isNull(priceBookItem.deletedAt))),
+      testDb.db,
+    );
+    const updates = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(and(eq(auditLog.entityId, item!.id), eq(auditLog.action, "updated"))),
+      testDb.db,
+    );
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.newValue).not.toHaveProperty("baselineLabeled");
   });
 
   it("rejects re-applying an already-applied batch (status is no longer 'review')", async () => {
