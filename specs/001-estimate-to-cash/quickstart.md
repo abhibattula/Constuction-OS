@@ -261,27 +261,33 @@ Verified on Windows with neither Postgres nor Docker present. `embedded-postgres
 official PostgreSQL binaries and runs them as an ordinary child process, so this is real Postgres
 — connection pooling, RLS roles and concurrent queries all behave as they will in production.
 
-Do **not** add it to this repo's dependencies; it is a local convenience, not part of the app.
+It lives in `.localdev/`, which is gitignored in full: the binaries, the cluster data, and its own
+`node_modules`. Deleting that directory loses your local data and nothing else — `pnpm db:migrate
+&& pnpm db:seed` rebuilds it. It is deliberately NOT a dependency of this repo; it is a
+machine-local convenience, and CI never needs it.
+
+**One-time setup** (a fresh clone will not have `.localdev/` — that is the point):
 
 ```bash
-# 1. In a scratch directory OUTSIDE the repo:
-mkdir pg && cd pg && npm init -y && npm i embedded-postgres
+mkdir .localdev && cd .localdev && npm init -y && npm i embedded-postgres && cd ..
 ```
 
-Write `server.mjs` there:
+Then create `.localdev/server.mjs`:
 
 ```js
 import EmbeddedPostgres from "embedded-postgres";
 import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const databaseDir = join(dirname(fileURLToPath(import.meta.url)), "pgdata");
 const pg = new EmbeddedPostgres({
-  databaseDir: "./pgdata", user: "postgres", password: "postgres",
-  port: 55432, persistent: true,
+  databaseDir, user: "postgres", password: "postgres", port: 55432, persistent: true,
 });
-if (!existsSync("./pgdata")) await pg.initialise();
+if (!existsSync(databaseDir)) await pg.initialise();
 await pg.start();
 
-// migration 0002 grants to `app_user`; create the role so migrations can run
+// migration 0002 grants to `app_user`, so the role must exist before db:migrate
 const client = pg.getPgClient();
 await client.connect();
 await client.query(`DO $$ BEGIN
@@ -289,42 +295,32 @@ await client.query(`DO $$ BEGIN
   THEN CREATE ROLE app_user LOGIN PASSWORD 'app_user'; END IF;
 END $$;`);
 await client.end();
-console.log("ready on 127.0.0.1:55432");
+
+console.log("postgres ready on 127.0.0.1:55432");
+process.on("SIGINT", async () => { await pg.stop(); process.exit(0); });
 setInterval(() => {}, 1 << 30);
 ```
 
+**Every day after that — two terminals:**
+
 ```bash
-# 2. Start it (leave running):
-node server.mjs
+pnpm dev:db         # terminal 1: leave it running
+pnpm dev:turbo      # terminal 2: http://localhost:3000
 ```
 
-Then back in the repo, put this in `.env.local` (gitignored) and follow "Signing in with no Clerk
-keys" above for the `DEV_*` variables:
+First run only, once the database is up:
+
+```bash
+pnpm db:migrate     # applies every migration
+pnpm db:seed        # prints the demo company's UUID
+```
+
+and put this in `.env.local` (gitignored), with the `DEV_*` variables from "Signing in with no
+Clerk keys" above:
 
 ```bash
 DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55432/postgres
 ```
-
-```bash
-pnpm db:migrate     # applies every migration
-pnpm db:seed        # prints the demo company's UUID — paste it into DEV_COMPANY_ID
-pnpm dev:turbo      # http://localhost:3000 — see the note below on why :turbo
-```
-
-**`next dev` compiles each route the first time you open it, and this app's
-module graph is large** (Sentry pulls in OpenTelemetry). That first visit is
-seconds; every visit after it is milliseconds. It reads like the app hanging,
-and it is not — measured on this repo, webpack `/leads` was 9.8s cold and
-0.18s warm. `pnpm dev:turbo` cuts the cold compile to ~1.9s. A production
-build has no such cost at all: the same route serves in **15ms**, because
-every route is compiled ahead of time.
-
-So if a page feels stuck in dev, open it twice before believing it.
-
-Note that `pnpm start` (production) will NOT let you browse the office app:
-`getDevSession` returns null when `NODE_ENV=production`, by design, so a
-production deploy missing Clerk keys cannot hand a visitor an owner session.
-Production mode is for measuring, not for clicking around.
 
 All office routes, the hosted lead form at `/forms/demo-roofing`, and the share surfaces render.
 
@@ -333,10 +329,25 @@ Stripe or Resend keys), AI drafting (no `ANTHROPIC_API_KEY` — the manual "Draf
 reports the integration is off), and geocoding (no Maps key). Every one of these feature-flags
 itself off rather than failing; see `hasIntegration()` in `src/lib/env.ts`.
 
+**Why `dev:turbo`, and why a page can feel stuck.** `next dev` compiles each route the first time
+you open it, and this module graph is large (Sentry pulls in OpenTelemetry). Measured on this
+repo: `/leads` took 9.8s cold and 0.18s warm under webpack, ~1.9s cold under Turbopack. A
+production build serves the same route in **15ms**, because nothing compiles on demand. Each
+detail page (`/estimates/[id]`, `/proposals/[id]`) compiles separately on its first open, which is
+why clicking into a record is the slowest moment. Open a page twice before believing it is broken.
+
+`pnpm start` (production) will NOT let you browse the office app: `getDevSession` returns null when
+`NODE_ENV=production`, by design, so a production deploy missing Clerk keys cannot hand a visitor
+an owner session. Production mode is for measuring, not for clicking around.
+
 **Do not use pglite for this.** It is the right tool for the test suite, which runs it in-process,
-but it serves one connection at a time — the app's pool opens several and the extras are reset
-(`ECONNRESET`). Only the dashboard, which was deliberately reduced to a single transaction,
-survives that.
+but it serves one connection at a time — the app's pool gets `ECONNRESET` on everything except the
+dashboard, which survives only because it was deliberately reduced to a single transaction.
+
+**If a page dies with "Jest worker encountered N child process exceptions"**, that is Next's render
+worker being killed, not your code. Two causes: something stopped the dev server mid-request, or
+the machine ran out of memory (the dev server alone holds ~2 GB). Check free memory before
+debugging the page.
 
 ## Known local-environment traps
 

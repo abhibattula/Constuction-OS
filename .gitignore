@@ -51,3 +51,8 @@ Thumbs.db
 
 # Impeccable design-tool caches (decision records ARE committed; caches are not)
 .impeccable/hook.cache.json
+
+# Local dev database (embedded-postgres binaries + cluster data + its own
+# node_modules). Never committed: it is a machine-local convenience, and the
+# data is rebuildable with `pnpm db:migrate && pnpm db:seed`.
+.localdev/
