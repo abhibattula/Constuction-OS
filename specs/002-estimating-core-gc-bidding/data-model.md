@@ -94,8 +94,17 @@ Everything is **snapshotted at pricing time** — a later catalog change must no
 `estimate_line_id` (cascade delete), `condition_modifier_id` (nullable reference, for provenance
 only), `code`, `name`, `target`, `factor_bps`, `apply_order`, `basis_cents` (the running per-unit
 component cost this modifier multiplied), `delta_cents` (per unit), `line_delta_cents`
-(`delta × quantity`), `reason` (the human sentence), `source` (`auto` \| `manual` \| `ai_suggested`),
-`baseline_labeled`.
+(**the change this modifier made to that component's line cost**), `reason` (the human sentence),
+`source` (`auto` \| `manual` \| `ai_suggested`), `baseline_labeled`.
+
+**`line_delta_cents` is NOT `delta_cents × quantity`**, which this document said until Group D
+disproved it. The product does not telescope, so the closure invariant below cannot hold under it:
+at quantity 0.333 with a 100-cent labour component and a +1000 bps modifier, the per-unit delta is
+`round(10.0) = 10` and the product is `round(3.33) = 3`, while the line cost moves from
+`round(33.3) = 33` to `round(36.63) = 37` — a change of 4. Where the two disagree the invariant
+wins, because the invariant is what the "why is this number what it is" panel rests on. They agree
+at every whole quantity, which is how the wrong definition survives a long time before anyone
+notices.
 
 **The closure invariant**: for each target component,
 `final = base + Σ delta_cents` exactly, and `Σ line_delta_cents` equals the change in that
