@@ -33,6 +33,7 @@ import {
   parsePitchRise,
   pitchMultiplier,
   referencedVariables,
+  requiredVariables,
   validateFormula,
   type FormulaNode,
 } from "./formula";
@@ -396,53 +397,99 @@ describe("buildFormulaValues: field_squares", () => {
 // T028's scope option — assembly variables share one value bag
 // ---------------------------------------------------------------------------
 
-describe("referencedVariables reports what EVERY path needs, not every name in the text", () => {
-  // Review finding 4. A static walk over the AST reports a variable that a
-  // lazy branch may never read, and the moment something refuses an
-  // assembly for a "missing" measurement field (T117's
-  // `missing_measurement:<var>`) that over-report becomes a refusal to
-  // price an assembly that prices fine.
-  it("drops a variable only ONE branch of an if() reads", () => {
+describe("referencedVariables (union) and requiredVariables (intersection) are different questions", () => {
+  /**
+   * Review N2, fix round 2. One name answered both questions and got one of
+   * them wrong: `referencedVariables` was made branch-aware, which inverted
+   * its failure mode — `validateFormula` reported `["pitch_rise"]` for
+   * `if(pitch_rise >= 8, squares, 0)` and then evaluating with only that
+   * threw on the missing `squares`.
+   *
+   * The two probes below are the properties the two names actually promise,
+   * and they are opposite: over-reporting a REQUIREMENT blocks work that
+   * would have succeeded; under-reporting a REFERENCE silently drops a fact.
+   */
+  const probes = [
+    "if(chimney_count > 0, flashing_ft, 0)",
+    "if(pitch_rise >= 8, squares * 2, squares)",
+    "and(squares > 0, hip_ft > 0)",
+    "or(squares > 0, hip_ft > 0)",
+    "if(stories > 1, if(layer_count > 1, steep_sqft, low_slope_sqft), 0)",
+    "ceil((squares + hip_ft) / max(3, valley_ft))",
+    "squares * (1 + waste_bps/10000)",
+  ];
+
+  it("SUPPLYING every referenced variable is always enough to evaluate", () => {
+    // The promise `validateFormula`'s docstring makes, checked rather than
+    // asserted. The intersection cannot make this promise and briefly did.
+    for (const formula of probes) {
+      const values: Record<string, number> = {};
+      for (const key of referencedVariables(formula)) values[key] = 2;
+      expect(() => evaluateFormula(formula, values), formula).not.toThrow();
+    }
+  });
+
+  it("supplying only the REQUIRED variables is NOT always enough — which is why they are two names", () => {
+    // `if(chimney_count > 0, flashing_ft, 0)` requires only
+    // `chimney_count`, and with `chimney_count = 2` it needs `flashing_ft`
+    // after all. A refusal keyed on `requiredVariables` is right; a promise
+    // keyed on it is a lie.
     const formula = "if(chimney_count > 0, flashing_ft, 0)";
-    expect(referencedVariables(formula)).toEqual(["chimney_count"]);
-    // And the claim is true: it evaluates with `flashing_ft` absent.
+    expect(requiredVariables(formula)).toEqual(["chimney_count"]);
+    expect(() => evaluateFormula(formula, { chimney_count: 2 })).toThrow(FormulaError);
     expect(evaluateFormula(formula, { chimney_count: 0 })).toBe(0);
   });
 
-  it("keeps a variable BOTH branches read, because every path needs it", () => {
-    expect(referencedVariables("if(pitch_rise >= 8, squares * 2, squares)")).toEqual(["squares", "pitch_rise"]);
+  it("requiredVariables drops what only one branch reads; referencedVariables keeps it", () => {
+    expect(requiredVariables("if(chimney_count > 0, flashing_ft, 0)")).toEqual(["chimney_count"]);
+    expect(referencedVariables("if(chimney_count > 0, flashing_ft, 0)")).toEqual(["flashing_ft", "chimney_count"]);
+
+    expect(requiredVariables("and(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
+    expect(referencedVariables("and(squares > 0, hip_ft > 0)")).toEqual(["squares", "hip_ft"]);
+
+    expect(requiredVariables("or(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
+    expect(referencedVariables("or(squares > 0, hip_ft > 0)")).toEqual(["squares", "hip_ft"]);
   });
 
-  it("keeps the condition's own variables — those are always read", () => {
-    expect(referencedVariables("if(stories > 1, 1, 0)")).toEqual(["stories"]);
+  it("keeps a variable BOTH branches read, and the condition's own, in either answer", () => {
+    for (const answer of [requiredVariables, referencedVariables]) {
+      expect(answer("if(pitch_rise >= 8, squares * 2, squares)")).toEqual(["squares", "pitch_rise"]);
+      expect(answer("if(stories > 1, 1, 0)")).toEqual(["stories"]);
+      // `not` is strict, so its operand is always needed.
+      expect(answer("not(hip_ft > 0)")).toEqual(["hip_ft"]);
+    }
   });
 
-  it("drops the right-hand side of and()/or(), which is reached only sometimes", () => {
-    expect(referencedVariables("and(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
-    expect(referencedVariables("or(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
-    // `not` is strict, so its operand is always needed.
-    expect(referencedVariables("not(hip_ft > 0)")).toEqual(["hip_ft"]);
-  });
-
-  it("is the plain union for every formula that contains no lazy node", () => {
-    // Which is every formula that existed before T022 — so no answer moved.
+  it("agree exactly for every formula with no lazy node — so no pre-T022 answer moved", () => {
+    for (const formula of [
+      "ceil((squares + hip_ft) / max(3, valley_ft))",
+      "min(eave_ft, rake_ft) + abs(ridge_ft - hip_ft)",
+      "squares * (1 + waste_bps/10000)",
+      "eave_ft + rake_ft",
+    ]) {
+      expect(requiredVariables(formula), formula).toEqual(referencedVariables(formula));
+    }
     expect(referencedVariables("ceil((squares + hip_ft) / max(3, valley_ft))")).toEqual([
       "squares",
       "hip_ft",
       "valley_ft",
     ]);
-    expect(referencedVariables("min(eave_ft, rake_ft) + abs(ridge_ft - hip_ft)")).toEqual([
-      "ridge_ft",
-      "hip_ft",
-      "eave_ft",
-      "rake_ft",
-    ]);
   });
 
-  it("validateFormula answers the same question", () => {
+  it("required is always a SUBSET of referenced, over every probe", () => {
+    for (const formula of probes) {
+      const required = requiredVariables(formula);
+      const referenced = referencedVariables(formula);
+      expect(referenced, formula).toEqual(expect.arrayContaining(required));
+    }
+    // And the two genuinely differ somewhere, or the subset claim is vacuous.
+    expect(probes.some((f) => requiredVariables(f).length < referencedVariables(f).length)).toBe(true);
+  });
+
+  it("validateFormula answers the UNION, because that is the promise it makes", () => {
     expect(validateFormula("if(chimney_count > 0, flashing_ft, 0)")).toEqual({
       valid: true,
-      variables: ["chimney_count"],
+      variables: ["flashing_ft", "chimney_count"],
     });
   });
 });

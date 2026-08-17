@@ -734,10 +734,28 @@ function intersect(a: Set<string>, b: Set<string>): Set<string> {
   return both;
 }
 
+/** Every variable name the text mentions, whatever path evaluation takes. Backs `referencedVariables`. */
+function mentionedVariables(node: FormulaNode): Set<string> {
+  switch (node.kind) {
+    case "number":
+      return new Set();
+    case "variable":
+      return new Set([node.name]);
+    case "binary":
+    case "compare":
+      return union([mentionedVariables(node.left), mentionedVariables(node.right)]);
+    case "unary":
+      return mentionedVariables(node.operand);
+    case "call":
+      return union(node.args.map(mentionedVariables));
+  }
+}
+
 /**
  * The variables an evaluation is GUARANTEED to need — the ones referenced
  * on every path through the formula, not every identifier that appears in
- * its text.
+ * its text. Backs `requiredVariables`; `mentionedVariables` above is the
+ * other half of the pair.
  *
  * BRANCH-AWARE BECAUSE THE EVALUATOR IS (review finding 4). A static walk
  * reports `flashing_ft` for `if(chimney_count > 0, flashing_ft, 0)`, which
@@ -788,15 +806,45 @@ function collectVariables(node: FormulaNode): Set<string> {
 }
 
 /**
- * Which measurement keys a formula needs a value for, deduplicated and
- * returned in `MEASUREMENT_FORMULA_KEYS` declaration order — canonical, so
- * two formulas reading the same fields produce the same list however they
- * were written, and a caller may compare or persist it.
+ * TWO QUESTIONS, TWO NAMES (fix round 2, review N2).
  *
- * The question `insertAssembly` actually wants to ask. Today it can only
- * find out that an assembly needs `hip_ft` by evaluating it and catching the
- * failure, which reports one missing field per attempt and reports it as an
- * error rather than as a requirement.
+ * "Which variables does this formula mention?" and "which will evaluating it
+ * definitely need?" are different questions once the grammar has lazy nodes,
+ * and one name answering both gets one of them wrong. The first round made
+ * `referencedVariables` answer the SECOND question, which inverted its
+ * failure mode: `validateFormula("if(pitch_rise >= 8, squares, 0)")` reported
+ * `["pitch_rise"]`, and evaluating with only `pitch_rise` throws on the
+ * missing `squares`. A promise of "given values for these, it evaluates"
+ * became false.
+ *
+ *   - `referencedVariables` — the UNION. A SUPERSET of what any single
+ *     evaluation needs, so "supply all of these and it will evaluate" is
+ *     true. What a price-book editor should show, and what a capability
+ *     question ("does this formula involve waste at all?") must ask.
+ *   - `requiredVariables` — the INTERSECTION over branches. What every path
+ *     needs. What a "you are missing a measurement" refusal must ask, or it
+ *     refuses an assembly it could have priced.
+ *
+ * Getting these the wrong way round is safe in one direction and unsafe in
+ * the other: over-reporting a requirement blocks work that would succeed,
+ * under-reporting a reference silently drops a fact.
+ */
+
+function measurementKeysOf(found: Set<string>): MeasurementFormulaKey[] {
+  return MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key));
+}
+
+/**
+ * Every measurement key the formula MENTIONS, deduplicated and returned in
+ * `MEASUREMENT_FORMULA_KEYS` declaration order — canonical, so two formulas
+ * reading the same fields produce the same list however they were written,
+ * and a caller may compare or persist it.
+ *
+ * A superset of what any one evaluation needs: for a conditional formula it
+ * includes variables only one branch reads. That is the right answer for
+ * "what could this formula ever look at" — telling an estimator which fields
+ * a formula involves, or asking whether it involves a particular one at all.
+ * For "what must I have before this will evaluate", use `requiredVariables`.
  *
  * Names from `options.scope` are deliberately EXCLUDED from the answer: an
  * assembly variable is resolved by the assembly itself before any item
@@ -807,8 +855,25 @@ function collectVariables(node: FormulaNode): Set<string> {
  * nothing".
  */
 export function referencedVariables(formula: string, options?: FormulaScopeOptions): MeasurementFormulaKey[] {
-  const found = collectVariables(parseFormula(formula, options));
-  return MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key));
+  return measurementKeysOf(mentionedVariables(parseFormula(formula, options)));
+}
+
+/**
+ * The measurement keys evaluation is GUARANTEED to need — the ones on every
+ * path through the formula. Same order and same scope rule as
+ * `referencedVariables`; a SUBSET of it, and equal to it for any formula
+ * with no lazy node (every formula that existed before T022).
+ *
+ * The question a refusal must ask. `insertAssembly` can only discover today
+ * that an assembly needs `hip_ft` by evaluating it and catching the failure;
+ * when T117 turns that into `missing_measurement:<var>` up front, it has to
+ * key on THIS, because `if(chimney_count > 0, flashing_ft, 0)` prices
+ * perfectly well on a roof with no chimneys and no flashing recorded, and
+ * refusing it for a "missing" `flashing_ft` would refuse a priceable
+ * assembly.
+ */
+export function requiredVariables(formula: string, options?: FormulaScopeOptions): MeasurementFormulaKey[] {
+  return measurementKeysOf(collectVariables(parseFormula(formula, options)));
 }
 
 export type FormulaValidation =
@@ -823,9 +888,18 @@ export type FormulaValidation =
  * normal outcome of validation, not an exceptional one; `error` is the
  * `FormulaError` message, already written for a human.
  *
- * A `valid` result carries `variables` (same contract as
- * `referencedVariables`) so the editor can tell the contractor which
- * measurement fields the formula will require — one call, not two parses.
+ * A `valid` result carries `variables` — the same answer
+ * `referencedVariables` gives, the UNION — so the editor can tell the
+ * contractor which measurement fields the formula involves, in one call
+ * rather than two parses.
+ *
+ * THE UNION, not `requiredVariables`, and the sentence below is why: "given
+ * values for `variables`, evaluate" is only true of a superset. The first
+ * fix round briefly made this the intersection, which made that promise
+ * false for every conditional formula — `if(pitch_rise >= 8, squares, 0)`
+ * reported `["pitch_rise"]` and then threw on the missing `squares` (review
+ * N2). A caller wanting the narrower answer asks `requiredVariables` by
+ * name.
  *
  * "Valid" means it will parse and, given values for `variables`, evaluate.
  * It does NOT mean every evaluation will succeed: division by zero and a
@@ -836,8 +910,7 @@ export type FormulaValidation =
  */
 export function validateFormula(formula: string, options?: FormulaScopeOptions): FormulaValidation {
   try {
-    const found = collectVariables(parseFormula(formula, options));
-    return { valid: true, variables: MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key)) };
+    return { valid: true, variables: measurementKeysOf(mentionedVariables(parseFormula(formula, options))) };
   } catch (error) {
     if (error instanceof FormulaError) {
       return { valid: false, error: error.message };
