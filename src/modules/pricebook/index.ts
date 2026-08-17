@@ -12,8 +12,10 @@ import {
   assemblyItem,
   assemblyVariable,
   costComponentsForKind,
+  crew,
   priceBookItem,
   type AssemblyJobType,
+  type CrewOrigin,
   type PriceBookItemKind,
   type PriceBookItemOrigin,
   type PriceBookItemUnit,
@@ -21,6 +23,16 @@ import {
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
+import {
+  crewHoursPerUnit,
+  derivedLaborCostCents,
+  isDerivedLaborStale,
+  LaborError,
+  loadedDailyCostCents,
+  loadedHourlyCostCents,
+  type CrewCostInputs,
+  type LaborDerivation,
+} from "./labor";
 import {
   evaluateAst,
   FormulaError,
@@ -39,7 +51,15 @@ import {
 export class PriceBookDomainError extends Error {
   constructor(
     message: string,
-    readonly code: "not_found" | "soft_deleted" | "invalid_variable" | "invalid_formula",
+    readonly code:
+      | "not_found"
+      | "soft_deleted"
+      | "invalid_variable"
+      | "invalid_formula"
+      /** A role that may not do this (contracts/api.md §2: `recomputeDerivedLabor` is owner_office). The refusal names the role required, never a bare 403. */
+      | "forbidden"
+      /** A crew or rate that cannot produce a cost — the `LaborError` message, surfaced with the domain's own code so the settings form can show it beside the input. */
+      | "invalid_labor_basis",
   ) {
     super(message);
     this.name = "PriceBookDomainError";
@@ -265,6 +285,23 @@ export async function updatePriceBookItem(
         for (const [column, value] of Object.entries(components) as [keyof typeof components, number][]) {
           if (isChanged(existing[column], value)) changes[column] = value;
         }
+        // FR-002's second half, made real: "MUST allow an estimator to
+        // override the derived value." Typing a cost over a DERIVED labour
+        // figure IS that override — the number in the column is now the
+        // human's, so the row stops claiming to be derived and stops
+        // appearing in the staleness list. Its `crew_id` and rate stay
+        // exactly where they are: they record what the figure was once
+        // derived FROM, which a later edit does not change (the same
+        // reasoning that leaves `origin` at `baseline` after a reprice).
+        //
+        // Without this the re-split above would silently discard a derived
+        // labour cost and leave `labor_cost_source = 'derived'` asserting it
+        // was still the crew's number — an item permanently "stale" against
+        // a figure nobody would recognise.
+        if (existing.laborCostSource === "derived") {
+          changes.laborCostSource = "override";
+          changes.laborCostRecomputedAt = null;
+        }
       }
 
       // Rule 3 (see docstring). Reads off `changes`, never off `params`, so
@@ -340,6 +377,519 @@ export async function softDeletePriceBookItem(session: Session, priceBookItemId:
     db,
   );
 }
+
+// --- crew (T035) -----------------------------------------------------------------
+
+export interface CreateCrewParams {
+  name: string;
+  size: number;
+  baseHourlyCents: number;
+  burdenBps?: number;
+  hoursPerDay?: number;
+  origin?: CrewOrigin;
+  baselineLabeled?: boolean;
+}
+
+/**
+ * Create a crew. The CHECK constraints on `crew` are the real gate (size > 0,
+ * hours > 0, burden >= 0); this validates first only so the caller gets the
+ * message a settings form can show beside the offending input rather than a
+ * constraint-violation string.
+ */
+export async function createCrew(session: Session, params: CreateCrewParams, db?: Database): Promise<PriceBookItemResult> {
+  const inputs: CrewCostInputs = {
+    size: params.size,
+    baseHourlyCents: params.baseHourlyCents,
+    burdenBps: params.burdenBps ?? 0,
+    hoursPerDay: params.hoursPerDay ?? 8,
+  };
+  try {
+    loadedDailyCostCents(inputs);
+  } catch (error) {
+    if (error instanceof LaborError) {
+      throw new PriceBookDomainError(`createCrew: ${error.message}`, "invalid_labor_basis");
+    }
+    throw error;
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(crew)
+        .values({
+          companyId: session.companyId,
+          name: params.name,
+          size: inputs.size,
+          baseHourlyCents: inputs.baseHourlyCents,
+          burdenBps: inputs.burdenBps,
+          hoursPerDay: inputs.hoursPerDay,
+          origin: params.origin ?? "manual",
+          baselineLabeled: params.baselineLabeled ?? false,
+        })
+        .returning({ id: crew.id });
+      if (!row) {
+        throw new Error("createCrew: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "crew",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: params,
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+export async function listCrews(session: Session, db?: Database): Promise<(typeof crew.$inferSelect)[]> {
+  return withCompany(
+    session.companyId,
+    (tx) => tx.select().from(crew).where(isNull(crew.deletedAt)).orderBy(crew.name, crew.id),
+    db,
+  );
+}
+
+export interface UpdateCrewParams {
+  crewId: string;
+  name?: string;
+  size?: number;
+  baseHourlyCents?: number;
+  burdenBps?: number;
+  hoursPerDay?: number;
+}
+
+/**
+ * Update a crew — the wage rise that makes every item derived from it stale.
+ *
+ * IT DOES NOT REPRICE ANYTHING (FR-004, research.md D2). Not the catalog rows
+ * derived from this crew, and emphatically not the estimate lines priced from
+ * those rows. `labor_cost_recomputed_at` on the dependent items simply falls
+ * behind this row's `updated_at`, `listStaleDerivedLaborItems` starts naming
+ * them, and a human runs `recomputeDerivedLabor` when they mean to. Repricing
+ * here would move money on drafted estimates with no audit row and no act by
+ * anybody, which is exactly the silent movement the audit trail exists to
+ * prevent.
+ *
+ * `baseline_labeled` is CLEARED by any change to the numbers, on the same
+ * rule `updatePriceBookItem` applies to a reprice: the flag means "this came
+ * from us, not from you", and a contractor who has typed their own wage and
+ * burden has made it theirs. A rename does not clear it.
+ */
+export async function updateCrew(session: Session, params: UpdateCrewParams, db?: Database): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const [existing] = await tx.select().from(crew).where(eq(crew.id, params.crewId)).limit(1).for("update");
+      if (!existing) {
+        throw new PriceBookDomainError(`updateCrew: crew ${params.crewId} not found`, "not_found");
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(`updateCrew: crew ${params.crewId} is deleted and cannot be updated`, "soft_deleted");
+      }
+
+      const changes: Partial<typeof crew.$inferInsert> = {};
+      if (isChanged(existing.name, params.name)) changes.name = params.name;
+      if (isChanged(existing.size, params.size)) changes.size = params.size;
+      if (isChanged(existing.baseHourlyCents, params.baseHourlyCents)) changes.baseHourlyCents = params.baseHourlyCents;
+      if (isChanged(existing.burdenBps, params.burdenBps)) changes.burdenBps = params.burdenBps;
+      if (isChanged(existing.hoursPerDay, params.hoursPerDay)) changes.hoursPerDay = params.hoursPerDay;
+
+      if (Object.keys(changes).length === 0) {
+        return;
+      }
+
+      // Validate the RESULT, not the patch: a size of 0 arriving on its own
+      // is as fatal as one arriving with a wage.
+      try {
+        loadedDailyCostCents({
+          size: changes.size ?? existing.size,
+          baseHourlyCents: changes.baseHourlyCents ?? existing.baseHourlyCents,
+          burdenBps: changes.burdenBps ?? existing.burdenBps,
+          hoursPerDay: changes.hoursPerDay ?? existing.hoursPerDay,
+        });
+      } catch (error) {
+        if (error instanceof LaborError) {
+          throw new PriceBookDomainError(`updateCrew: ${error.message}`, "invalid_labor_basis");
+        }
+        throw error;
+      }
+
+      const repriced = "size" in changes || "baseHourlyCents" in changes || "burdenBps" in changes || "hoursPerDay" in changes;
+      if (repriced && existing.baselineLabeled) {
+        changes.baselineLabeled = false;
+      }
+
+      await tx.update(crew).set(changes).where(eq(crew.id, params.crewId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "crew",
+        entityId: params.crewId,
+        action: "updated",
+        actorUserId: session.userId,
+        previousValue: existing,
+        newValue: changes,
+      });
+    },
+    db,
+  );
+}
+
+// --- derived labour (T035) --------------------------------------------------------
+
+/** The crew columns the arithmetic reads, projected off a row. */
+function crewInputs(row: typeof crew.$inferSelect): CrewCostInputs {
+  return {
+    size: row.size,
+    baseHourlyCents: row.baseHourlyCents,
+    burdenBps: row.burdenBps,
+    hoursPerDay: row.hoursPerDay,
+  };
+}
+
+/**
+ * The item's derivation, read off its own columns — or null when it derives
+ * nothing (`labor_basis` of `none` or `flat`). The DB CHECKs already
+ * guarantee a crew and a positive rate accompany a crew basis, so the null
+ * branches here are about a row that never opted in, not about a broken one.
+ */
+export function laborDerivationOf(item: typeof priceBookItem.$inferSelect): LaborDerivation | null {
+  if (item.laborBasis === "crew_production" && item.productionRate !== null) {
+    return { basis: "crew_production", productionRate: item.productionRate };
+  }
+  if (item.laborBasis === "crew_hours" && item.crewHoursPerUnit !== null) {
+    return { basis: "crew_hours", crewHoursPerUnit: item.crewHoursPerUnit };
+  }
+  return null;
+}
+
+/**
+ * Crew-hours ONE unit of this item consumes — contracts/api.md §1 step 10's
+ * input, and zero for an item that derives no labour.
+ *
+ * Reads the crew rather than the item's own `crew_hours_per_unit` column,
+ * because an item on the PRODUCTION basis has no such column value and would
+ * otherwise report zero hours: per-labour-hour overhead (FR-005, FR-017)
+ * would then recover nothing on exactly the lines carrying the labour. See
+ * `crewHoursPerUnit` in ./labor.ts.
+ */
+export function itemCrewHoursPerUnit(
+  item: typeof priceBookItem.$inferSelect,
+  crewRow: typeof crew.$inferSelect | null,
+): number {
+  const derivation = laborDerivationOf(item);
+  if (!derivation || !crewRow) return 0;
+  return crewHoursPerUnit(crewInputs(crewRow), derivation);
+}
+
+export interface SetDerivedLaborParams {
+  priceBookItemId: string;
+  crewId: string;
+  basis: "crew_production" | "crew_hours";
+  /** Units of `unit` per crew-day. Required (and > 0) for `crew_production`. */
+  productionRate?: number;
+  /** CREW-hours, not person-hours. Required (and > 0) for `crew_hours`. */
+  crewHoursPerUnit?: number;
+}
+
+export interface DerivedLaborResult {
+  laborCostCents: number;
+  unitCostCents: number;
+}
+
+/**
+ * Point an item's labour component at a crew and MATERIALISE the result
+ * (research.md D2: derived labour is stored, never computed on read).
+ *
+ * The unit cost moves with it, because the five components are CHECK-enforced
+ * to sum: replacing the labour component necessarily replaces the total. That
+ * is the honest outcome — an item whose labour now comes from a real crew has
+ * a different cost than one whose labour was a number somebody typed.
+ *
+ * `baseline_labeled` is CLEARED, for the reason `updatePriceBookItem` clears
+ * it on a reprice: the flag asserts "this number came from us", and a labour
+ * cost derived from the contractor's own crew, wage and burden is as much
+ * their own number as one they typed. Leaving it set would block proposals
+ * (FR-008) on precisely the rows a contractor has just made theirs.
+ */
+export async function setDerivedLabor(
+  session: Session,
+  params: SetDerivedLaborParams,
+  db?: Database,
+): Promise<DerivedLaborResult> {
+  const derivation: LaborDerivation =
+    params.basis === "crew_production"
+      ? { basis: "crew_production", productionRate: params.productionRate ?? 0 }
+      : { basis: "crew_hours", crewHoursPerUnit: params.crewHoursPerUnit ?? 0 };
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(priceBookItem)
+        .where(eq(priceBookItem.id, params.priceBookItemId))
+        .limit(1)
+        .for("update");
+      if (!existing) {
+        throw new PriceBookDomainError(`setDerivedLabor: price book item ${params.priceBookItemId} not found`, "not_found");
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(
+          `setDerivedLabor: price book item ${params.priceBookItemId} is soft-deleted and cannot be updated`,
+          "soft_deleted",
+        );
+      }
+
+      const [crewRow] = await tx.select().from(crew).where(eq(crew.id, params.crewId)).limit(1);
+      if (!crewRow || crewRow.deletedAt !== null) {
+        throw new PriceBookDomainError(`setDerivedLabor: crew ${params.crewId} not found`, "not_found");
+      }
+
+      let laborCostCents: number;
+      try {
+        laborCostCents = derivedLaborCostCents(crewInputs(crewRow), derivation);
+      } catch (error) {
+        if (error instanceof LaborError) {
+          throw new PriceBookDomainError(`setDerivedLabor: ${error.message}`, "invalid_labor_basis");
+        }
+        throw error;
+      }
+
+      const unitCostCents =
+        existing.materialCostCents + laborCostCents + existing.equipmentCostCents + existing.subCostCents + existing.otherCostCents;
+
+      const changes: Partial<typeof priceBookItem.$inferInsert> = {
+        laborBasis: params.basis,
+        crewId: params.crewId,
+        productionRate: derivation.basis === "crew_production" ? derivation.productionRate : null,
+        crewHoursPerUnit: derivation.basis === "crew_hours" ? derivation.crewHoursPerUnit : null,
+        laborCostSource: "derived",
+        laborCostRecomputedAt: new Date(),
+        laborCostCents,
+        unitCostCents,
+      };
+      if (existing.baselineLabeled) {
+        changes.baselineLabeled = false;
+      }
+
+      await tx.update(priceBookItem).set(changes).where(eq(priceBookItem.id, params.priceBookItemId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "price_book_item",
+        entityId: params.priceBookItemId,
+        action: "labor_derived",
+        actorUserId: session.userId,
+        previousValue: existing,
+        newValue: changes,
+      });
+
+      return { laborCostCents, unitCostCents };
+    },
+    db,
+  );
+}
+
+export interface StaleDerivedLaborItem {
+  priceBookItemId: string;
+  name: string;
+  crewId: string;
+  crewName: string;
+  laborCostCents: number;
+  laborCostRecomputedAt: Date | null;
+  crewUpdatedAt: Date;
+}
+
+/**
+ * Every live item whose derived labour cost has fallen behind the crew it was
+ * derived from (FR-003). A READ — it changes nothing and reprices nothing.
+ * The staleness rule itself lives in ./labor.ts so it is unit-testable
+ * without a database.
+ */
+export async function listStaleDerivedLaborItems(session: Session, db?: Database): Promise<StaleDerivedLaborItem[]> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const rows = await tx
+        .select({ item: priceBookItem, crewRow: crew })
+        .from(priceBookItem)
+        .innerJoin(crew, eq(crew.id, priceBookItem.crewId))
+        .where(
+          and(
+            isNull(priceBookItem.deletedAt),
+            isNull(crew.deletedAt),
+            eq(priceBookItem.laborCostSource, "derived"),
+          ),
+        )
+        .orderBy(priceBookItem.name, priceBookItem.id);
+
+      return rows
+        .filter((row) => isDerivedLaborStale(row.item.laborCostRecomputedAt, row.crewRow.updatedAt))
+        .map((row) => ({
+          priceBookItemId: row.item.id,
+          name: row.item.name,
+          crewId: row.crewRow.id,
+          crewName: row.crewRow.name,
+          laborCostCents: row.item.laborCostCents,
+          laborCostRecomputedAt: row.item.laborCostRecomputedAt,
+          crewUpdatedAt: row.crewRow.updatedAt,
+        }));
+    },
+    db,
+  );
+}
+
+export interface RecomputeDerivedLaborParams {
+  /** Omitted means every stale derived item. Supplied means exactly these, stale or not — "recompute this one now" is a legitimate act. */
+  priceBookItemIds?: string[];
+}
+
+export interface RecomputedLaborItem {
+  priceBookItemId: string;
+  name: string;
+  previousLaborCostCents: number;
+  laborCostCents: number;
+  previousUnitCostCents: number;
+  unitCostCents: number;
+}
+
+export interface RecomputeDerivedLaborResult {
+  recomputed: RecomputedLaborItem[];
+  /** Items examined whose derived cost had not moved — recorded, but neither written nor audited. */
+  unchangedItemIds: string[];
+}
+
+/**
+ * THE EXPLICIT, AUDITED RECOMPUTE (FR-004, contracts/api.md §2:
+ * "`recomputeDerivedLabor` | owner_office | Explicit, audited, per-item
+ * pre-image. **Never implicit**").
+ *
+ * Three properties, each of which is the reason this is a function rather
+ * than a read-time join:
+ *
+ *   - EXPLICIT. Nothing calls this on a crew edit, on a page load, or on an
+ *     estimate open. Somebody with the authority to move the company's costs
+ *     asks for it.
+ *   - AUDITED, WITH A TRUE PRE-IMAGE. Each item gets its own `audit_log` row
+ *     carrying the whole row as it was, not a summary and not a count. "The
+ *     shingle labour went from $61.60 to $67.20 on the 3rd because the crew's
+ *     wage moved" has to be answerable a year later.
+ *   - IT TOUCHES NO ESTIMATE. `estimate_line` snapshots its costs at pricing
+ *     time; nothing here reads or writes one. An approved estimate is not
+ *     merely protected by its lock — it is not in this function's reach.
+ *
+ * An item whose recomputed cost equals the one already stored is refreshed
+ * WITHOUT an update or an audit row (the no-op-write rule this codebase paid
+ * for four times), but its `labor_cost_recomputed_at` does move: the answer
+ * genuinely was recomputed against the new crew, and leaving the timestamp
+ * behind would keep it in the staleness list forever.
+ */
+export async function recomputeDerivedLabor(
+  session: Session,
+  params: RecomputeDerivedLaborParams = {},
+  db?: Database,
+): Promise<RecomputeDerivedLaborResult> {
+  if (session.role !== "owner_office") {
+    throw new PriceBookDomainError(
+      `recomputeDerivedLabor: repricing the catalog from a crew requires the owner/office role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const requested = params.priceBookItemIds;
+      if (requested !== undefined && requested.length === 0) {
+        return { recomputed: [], unchangedItemIds: [] };
+      }
+
+      const rows = await tx
+        .select({ item: priceBookItem, crewRow: crew })
+        .from(priceBookItem)
+        .innerJoin(crew, eq(crew.id, priceBookItem.crewId))
+        .where(
+          and(
+            isNull(priceBookItem.deletedAt),
+            isNull(crew.deletedAt),
+            eq(priceBookItem.laborCostSource, "derived"),
+            ...(requested === undefined ? [] : [inArray(priceBookItem.id, requested)]),
+          ),
+        )
+        .orderBy(priceBookItem.name, priceBookItem.id)
+        .for("update", { of: priceBookItem });
+
+      const candidates =
+        requested === undefined
+          ? rows.filter((row) => isDerivedLaborStale(row.item.laborCostRecomputedAt, row.crewRow.updatedAt))
+          : rows;
+
+      const recomputed: RecomputedLaborItem[] = [];
+      const unchangedItemIds: string[] = [];
+      const now = new Date();
+
+      for (const { item, crewRow } of candidates) {
+        const derivation = laborDerivationOf(item);
+        if (!derivation) {
+          // `labor_cost_source = 'derived'` with no usable basis is a row
+          // that cannot say what it was derived from. Skipped rather than
+          // guessed at — inventing a basis here would write a cost nobody
+          // authored.
+          unchangedItemIds.push(item.id);
+          continue;
+        }
+
+        const laborCostCents = derivedLaborCostCents(crewInputs(crewRow), derivation);
+        const unitCostCents =
+          item.materialCostCents + laborCostCents + item.equipmentCostCents + item.subCostCents + item.otherCostCents;
+
+        const changes: Partial<typeof priceBookItem.$inferInsert> = { laborCostRecomputedAt: now };
+        if (isChanged(item.laborCostCents, laborCostCents)) changes.laborCostCents = laborCostCents;
+        if (isChanged(item.unitCostCents, unitCostCents)) changes.unitCostCents = unitCostCents;
+
+        await tx.update(priceBookItem).set(changes).where(eq(priceBookItem.id, item.id));
+
+        if (changes.laborCostCents === undefined && changes.unitCostCents === undefined) {
+          unchangedItemIds.push(item.id);
+          continue;
+        }
+
+        recomputed.push({
+          priceBookItemId: item.id,
+          name: item.name,
+          previousLaborCostCents: item.laborCostCents,
+          laborCostCents,
+          previousUnitCostCents: item.unitCostCents,
+          unitCostCents,
+        });
+
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "price_book_item",
+          entityId: item.id,
+          action: "labor_recomputed",
+          actorUserId: session.userId,
+          // THE TRUE PRE-IMAGE: the whole row as it stood, not a summary.
+          previousValue: item,
+          newValue: { ...changes, crewId: crewRow.id, crewName: crewRow.name },
+        });
+      }
+
+      return { recomputed, unchangedItemIds };
+    },
+    db,
+  );
+}
+
+/** Re-exported so a settings page can show the loaded cost beside the inputs without importing two modules. */
+export { isDerivedLaborStale, loadedDailyCostCents, loadedHourlyCostCents };
 
 // --- assembly / assembly_item --------------------------------------------------
 

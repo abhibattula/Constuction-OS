@@ -15,6 +15,7 @@ import { describe, expect, it } from "vitest";
 import {
   crewHoursPerUnit,
   derivedLaborCostCents,
+  isDerivedLaborStale,
   LaborError,
   loadedDailyCostCents,
   loadedHourlyCostCents,
@@ -244,5 +245,39 @@ describe("crew-hours per unit", () => {
   it("refuses the same inputs the cost derivation refuses", () => {
     expect(() => crewHoursPerUnit(CREW, { basis: "crew_production", productionRate: 0 })).toThrow(LaborError);
     expect(() => crewHoursPerUnit({ ...CREW, hoursPerDay: 0 }, { basis: "crew_hours", crewHoursPerUnit: 1 })).toThrow(LaborError);
+  });
+});
+
+/**
+ * FR-003's flag, pinned on its own terms rather than through the domain
+ * module that uses it — both boundary cases below survived a mutation run
+ * against `derived-labor.test.ts` alone, because a database fixture cannot
+ * easily produce two timestamps one millisecond apart or a NULL one.
+ */
+describe("derived labour staleness", () => {
+  const CREW_TOUCHED = new Date("2026-08-17T12:00:00.000Z");
+
+  it("treats a row that cannot say when it was derived as stale", () => {
+    // `labor_cost_source = 'derived'` with no timestamp is a row claiming
+    // to follow a crew while unable to say since when. That is not
+    // something to present as current.
+    expect(isDerivedLaborStale(null, CREW_TOUCHED)).toBe(true);
+  });
+
+  it("is stale once the crew has been touched since the derivation", () => {
+    expect(isDerivedLaborStale(new Date("2026-08-16T12:00:00.000Z"), CREW_TOUCHED)).toBe(true);
+    expect(isDerivedLaborStale(new Date(CREW_TOUCHED.getTime() - 1), CREW_TOUCHED)).toBe(true);
+  });
+
+  it("is fresh when the derivation is the later of the two", () => {
+    expect(isDerivedLaborStale(new Date("2026-08-18T12:00:00.000Z"), CREW_TOUCHED)).toBe(false);
+    expect(isDerivedLaborStale(new Date(CREW_TOUCHED.getTime() + 1), CREW_TOUCHED)).toBe(false);
+  });
+
+  it("treats equal timestamps as FRESH", () => {
+    // The recompute and the crew edit that provoked it can land in the same
+    // transaction and share a timestamp. Calling that stale would leave a
+    // permanent warning that no recompute could ever clear.
+    expect(isDerivedLaborStale(new Date(CREW_TOUCHED.getTime()), CREW_TOUCHED)).toBe(false);
   });
 });

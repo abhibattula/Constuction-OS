@@ -233,3 +233,28 @@ export function crewHoursPerUnit(crew: CrewCostInputs, derivation: LaborDerivati
     ? derivation.crewHoursPerUnit
     : crew.hoursPerDay / derivation.productionRate;
 }
+
+/**
+ * Has this item's derived labour cost fallen behind the crew it came from
+ * (FR-003: "MUST flag derived costs as out of date when their inputs
+ * change")?
+ *
+ * A COMPARISON, NOT A RECOMPUTE, and that is the whole design (research.md
+ * D2). Deriving on read would mean editing one crew's wage silently reprices
+ * every drafted estimate — with no audit row, in defiance of the
+ * approved-lock, and making `newRevision` non-deterministic. So the derived
+ * number is materialised on the catalog row next to the timestamp it was
+ * derived at, this function says when that timestamp has been overtaken, and
+ * a human decides what to do about it.
+ *
+ * A NULL `labor_cost_recomputed_at` is stale: a row claiming to be derived
+ * that cannot say when is not something to trust as current.
+ *
+ * Equal timestamps are FRESH — the recompute and the crew edit that provoked
+ * it can commit in the same transaction, and a recompute that immediately
+ * reported itself out of date would be a permanent, unclearable warning.
+ */
+export function isDerivedLaborStale(recomputedAt: Date | null, crewUpdatedAt: Date): boolean {
+  if (recomputedAt === null) return true;
+  return recomputedAt.getTime() < crewUpdatedAt.getTime();
+}
