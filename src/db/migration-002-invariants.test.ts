@@ -175,6 +175,23 @@ const IDS = {
   aiEditedFormula: "b0000000-0000-4000-8000-0000000000f3",
   aiManualOrigin: "b0000000-0000-4000-8000-0000000000f4",
   aiUnderRedescribed: "b0000000-0000-4000-8000-0000000000f5",
+  /** Same name as the seeded assembly's description but a different NAME — excluded by `a."name"` alone. */
+  steepAssemblyRenamed: "b0000000-0000-4000-8000-0000000000a3",
+  itemUnderRenamed: "b0000000-0000-4000-8000-0000000000e6",
+  aiUnderRenamed: "b0000000-0000-4000-8000-0000000000f6",
+  /** A DIFFERENT seeded item that legitimately bills per square — excluded by `pbi."name"` alone. */
+  itemTearOffBaseline: "b0000000-0000-4000-8000-0000000000e7",
+  aiTearOffOnPristine: "b0000000-0000-4000-8000-0000000000f7",
+  /** A second tenant with its own perfectly pristine seed — the positive control for the join predicates. */
+  otherSteepCompany: "b0000000-0000-4000-8000-0000000000d0",
+  otherSteepOwner: "b0000000-0000-4000-8000-0000000000d1",
+  otherSteepAssembly: "b0000000-0000-4000-8000-0000000000a4",
+  otherSteepItem: "b0000000-0000-4000-8000-0000000000e8",
+  aiOtherCompanyPristine: "b0000000-0000-4000-8000-0000000000f8",
+  /** Company A's row pointing at company B's ITEM — excluded by `pbi."company_id" = ai."company_id"` alone. */
+  aiCrossTenantItem: "b0000000-0000-4000-8000-0000000000f9",
+  /** Company A's row pointing at company B's ASSEMBLY — excluded by `a."company_id" = ai."company_id"` alone. */
+  aiCrossTenantAssembly: "b0000000-0000-4000-8000-0000000000fa",
 } as const;
 
 /** SQL literal escaping — the ONLY transformation applied to the real constants below. */
@@ -200,14 +217,24 @@ const STEEP_MATRIX: readonly (readonly [string, string, boolean, string])[] = [
   [IDS.aiPristine, LEGACY_STEEP_FORMULA, true, "the seeded row, untouched — the one this migration exists for"],
   [IDS.aiRelabeled, LEGACY_STEEP_FORMULA, false, "baseline_labeled cleared: the contractor typed their own price over ours"],
   [IDS.aiEditedFormula, "squares * 1.05", false, "the formula itself has been edited"],
-  // `origin = 'manual'` is the ONLY thing excluding this one — it is
-  // baseline-labelled, on the seeded assembly, still on the legacy formula.
-  // Proved by mutation: with it also unlabelled, deleting the `origin`
-  // clause from 0042 turned NOTHING red, because `baseline_labeled` was
-  // already excluding it. A clause nothing tests is a clause a later edit
-  // removes.
-  [IDS.aiManualOrigin, LEGACY_STEEP_FORMULA, false, "a same-named item the contractor created themselves (origin is the only thing excluding it)"],
-  [IDS.aiUnderRedescribed, LEGACY_STEEP_FORMULA, false, "the assembly has been re-described"],
+  // EVERY ROW BELOW IS EXCLUDED BY EXACTLY ONE CLAUSE, deliberately. The
+  // first version of this matrix had four rows each failing two conditions
+  // at once, so four of 0042's eight clauses could be deleted with the
+  // suite staying green — including `pbi."name"`, whose removal converts
+  // Tear-Off, Install and Disposal into steep-only charges on every
+  // provisioned company. A clause nothing tests is a clause a later edit
+  // removes, and this project has now shipped that shape three times.
+  [IDS.aiManualOrigin, LEGACY_STEEP_FORMULA, false, "origin='manual' is the only thing excluding it"],
+  [IDS.aiUnderRedescribed, LEGACY_STEEP_FORMULA, false, "the assembly description is the only thing excluding it"],
+  [IDS.aiUnderRenamed, LEGACY_STEEP_FORMULA, false, "the assembly NAME is the only thing excluding it"],
+  [
+    IDS.aiTearOffOnPristine,
+    LEGACY_STEEP_FORMULA,
+    false,
+    "a different seeded item that legitimately bills per square — the ITEM NAME is the only thing excluding it, and without that clause tear-off, install and disposal all become steep-only",
+  ],
+  [IDS.aiCrossTenantItem, LEGACY_STEEP_FORMULA, false, "its price book item belongs to another tenant"],
+  [IDS.aiCrossTenantAssembly, LEGACY_STEEP_FORMULA, false, "its assembly belongs to another tenant"],
 ];
 
 /**
@@ -376,12 +403,43 @@ beforeAll(async () => {
       ('${IDS.itemManualOrigin}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2800,2000,'manual',true),
       ('${IDS.itemUnderRedescribed}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true);
 
+    -- Same baseline description, different NAME.
+    insert into "assembly" ("id","company_id","name","job_type","description") values
+      ('${IDS.steepAssemblyRenamed}','${IDS.steepCompany}','Our Steep Package','replacement','${BASELINE_ASSEMBLY_DESCRIPTION_SQL}');
+
+    insert into "price_book_item" ("id","company_id","kind","name","unit","unit_cost_cents","default_markup_bps","origin","baseline_labeled") values
+      ('${IDS.itemUnderRenamed}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true),
+      -- A DIFFERENT seeded item, equally baseline and equally on squares.
+      -- Tear-off, install and disposal all price per square unconditionally,
+      -- and the item-name clause is the only thing between them and being
+      -- rewritten into steep-only charges.
+      ('${IDS.itemTearOffBaseline}','${IDS.steepCompany}','labor','Tear-Off Labor','sq',6000,2000,'baseline',true);
+
+    -- A SECOND TENANT with its own perfectly pristine seed. Its own row is
+    -- the positive control (the join predicates must not over-exclude), and
+    -- company A borrows its item and its assembly below to give each join
+    -- predicate a row it alone excludes.
+    insert into "company" ("id","name","slug") values ('${IDS.otherSteepCompany}','Other Steep Roofing','other-steep-roofing');
+    insert into "app_user" ("id","company_id","email","name","role")
+      values ('${IDS.otherSteepOwner}','${IDS.otherSteepCompany}','owner@other-steep.test','Owner','owner_office');
+    insert into "assembly" ("id","company_id","name","job_type","description")
+      values ('${IDS.otherSteepAssembly}','${IDS.otherSteepCompany}','${BASELINE_ASSEMBLY_NAME}','replacement','${BASELINE_ASSEMBLY_DESCRIPTION_SQL}');
+    insert into "price_book_item" ("id","company_id","kind","name","unit","unit_cost_cents","default_markup_bps","origin","baseline_labeled")
+      values ('${IDS.otherSteepItem}','${IDS.otherSteepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true);
+
     insert into "assembly_item" ("id","company_id","assembly_id","price_book_item_id","quantity_formula") values
       ('${IDS.aiPristine}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemPristine}','${LEGACY_STEEP_FORMULA}'),
       ('${IDS.aiRelabeled}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemRelabeled}','${LEGACY_STEEP_FORMULA}'),
       ('${IDS.aiEditedFormula}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemEditedFormula}','squares * 1.05'),
       ('${IDS.aiManualOrigin}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemManualOrigin}','${LEGACY_STEEP_FORMULA}'),
-      ('${IDS.aiUnderRedescribed}','${IDS.steepCompany}','${IDS.steepAssemblyRedescribed}','${IDS.itemUnderRedescribed}','${LEGACY_STEEP_FORMULA}');
+      ('${IDS.aiUnderRedescribed}','${IDS.steepCompany}','${IDS.steepAssemblyRedescribed}','${IDS.itemUnderRedescribed}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiUnderRenamed}','${IDS.steepCompany}','${IDS.steepAssemblyRenamed}','${IDS.itemUnderRenamed}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiTearOffOnPristine}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemTearOffBaseline}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiOtherCompanyPristine}','${IDS.otherSteepCompany}','${IDS.otherSteepAssembly}','${IDS.otherSteepItem}','${LEGACY_STEEP_FORMULA}'),
+      -- Company A's row, company B's ITEM. Everything else matches.
+      ('${IDS.aiCrossTenantItem}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.otherSteepItem}','${LEGACY_STEEP_FORMULA}'),
+      -- Company A's row, company B's ASSEMBLY. Everything else matches.
+      ('${IDS.aiCrossTenantAssembly}','${IDS.steepCompany}','${IDS.otherSteepAssembly}','${IDS.itemPristine}','${LEGACY_STEEP_FORMULA}');
   `);
 
   // One measurement report per `predominant_pitch` shape, for 0040's
@@ -959,7 +1017,15 @@ describe("feature 002's migrations, applied to a database that already has data"
       expect(formulaById.get(id), why).toBe(shouldChange ? FIXED_STEEP_FORMULA : originalFormula);
     }
 
-    // And nothing outside this company moved: company A's `Tear-Off Labor`
+    // The POSITIVE control for the two tenant-join predicates: a second
+    // company's own pristine row is fixed. Without it, dropping both joins
+    // would look identical to keeping them.
+    const { rows: otherTenant } = await client.query<{ quantity_formula: string }>(
+      `select "quantity_formula" from "assembly_item" where "id" = '${IDS.aiOtherCompanyPristine}'`,
+    );
+    expect(otherTenant[0]!.quantity_formula, "another tenant's own pristine row is fixed too").toBe(FIXED_STEEP_FORMULA);
+
+    // And nothing outside these companies moved: company A's `Tear-Off Labor`
     // assembly item is also on the bare `squares` formula, and it is not a
     // steep-slope adder.
     const { rows: elsewhere } = await client.query<{ n: string }>(
@@ -1006,9 +1072,19 @@ describe("feature 002's migrations, applied to a database that already has data"
       expect(formulaById.get(id)).toBe(shouldChange ? FIXED_STEEP_FORMULA : originalFormula);
     }
 
-    const { rows: audits } = await client.query<{ n: string }>(
-      `select count(*)::text as n from "audit_log" where "action" = 'steep_slope_formula_corrected'`,
+    // Two rows were fixed across the whole database — company A's pristine
+    // one and company B's — so two audit rows, and still two after a
+    // re-run. Counted globally on purpose: a per-company count would not
+    // notice a second run writing a duplicate under a different tenant.
+    const { rows: audits } = await client.query<{ company_id: string; n: string }>(
+      `select "company_id", count(*)::text as n from "audit_log"
+       where "action" = 'steep_slope_formula_corrected' group by "company_id" order by "company_id"`,
     );
-    expect(Number(audits[0]!.n)).toBe(1);
+    expect(audits.map((r) => [r.company_id, Number(r.n)])).toEqual(
+      [
+        [IDS.steepCompany, 1],
+        [IDS.otherSteepCompany, 1],
+      ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    );
   });
 });
