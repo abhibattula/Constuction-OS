@@ -73,7 +73,7 @@ so the eval harness can import them under `tsx`.
 - [ ] T018 [P] [US1] `src/modules/pricebook/conditions.test.ts`: predicate evaluation, the human-readable reason string, and `missingVars` when a measurement field is absent
 - [ ] T019 [P] [US1] `src/modules/pricebook/labor.test.ts`: burdened crew math, and a case pinning the published 54.2 vs 156.5 labor-minutes-per-square spread reproducing a 2.89× labor cost ratio
 - [ ] T020 [US1] `src/modules/estimate/modifiers.test.ts`: **the closure invariant** — `final == base + Σ delta_cents` exactly, and `Σ line_delta_cents == (post − pre)` line component cost, over ≥1000 generated cases (SC-002)
-- [ ] T021 [P] [US1] Assert all 33 existing cases in `src/modules/pricebook/formula.test.ts` still pass **unmodified** — the backward-compatibility proof
+- [ ] T021 [P] [US1] Assert all 31 existing cases in `src/modules/pricebook/formula.test.ts` still pass **unmodified** — the backward-compatibility proof. (The count was written as 33 from an eyeball estimate; Group A measured it. Assert the real number, and never grow the file to match a number in prose)
 
 ### Implementation for User Story 1
 
@@ -227,6 +227,11 @@ so the eval harness can import them under `tsx`.
 - [ ] T108 Update `docs/manual/estimating.md` and add `docs/manual/bidding.md` describing conditions, line types and the bid package in contractor language
 - [ ] T109 [P] Update `docs/architecture.md` with the pricing computation order and the condition snapshot model
 - [ ] T110 Update `docs/known-limitations.md`: legacy uncategorised lines, the on-demand retrieval trade-off, and constitution VI still deferred with its binding condition
+- [ ] T111 Consolidate `roundHalfUpDivNonNegative` in `src/modules/payment/deposit.ts` into `src/lib/money.ts` — plan.md calls money.ts "the single rounding primitive" and a second restatement of the same rule on the shipped deposit path is how the two drift. Behaviour-preserving for non-negative operands; prove it with a differential test over both implementations before deleting either
+- [ ] T112 [P] Decide whether `quantityToMilliBigInt` moves from `src/modules/estimate/totals.ts` into `src/lib/money.ts` — component pricing (T013) needs the same conversion, and restating it is the same mistake as T111 one layer down
+- [ ] T113 [P] Use `Object.hasOwn` for the function-arity lookup in `src/modules/pricebook/formula.ts` (~:138, :267) — `FUNCTION_ARITY[name]` currently reaches `Object.prototype`, so `toString(squares)` produces an error message containing native code. Pre-existing and byte-identical to the old implementation, but Group C is editing this file anyway
+- [ ] T114 [P] Wire `validateFormula` into `addAssemblyItem` in `src/modules/pricebook/index.ts` — it currently writes `quantity_formula` to the database with no validation at all, and T004 built the validator precisely so it need not be evaluated against a fabricated measurement to be checked
+- [ ] T115 [P] Replace the vacuous assertion at `src/lib/money.test.ts:117` — a `.not.toBe` on a fact about IEEE doubles cannot fail. Feature 001 shipped four such assertions; this one was caught by mutation testing before it could join them
 
 ---
 
