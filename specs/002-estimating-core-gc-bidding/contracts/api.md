@@ -121,6 +121,16 @@ No wording may imply coverage of private bid networks.
 
 ## 5. AI contract (extends feature 001)
 
+> **⚠ KNOWN DIVERGENCE, deliberate, closes in T099/T103.** This section specifies a **pre-waste**
+> `base_quantity`. The shipped prompt asks the model for a **post-waste** quantity — rule 3 says
+> "adjust for waste factor", rule 4's worked example is "40 ridge ft + 10% waste", the schema field
+> is `quantity`, the eval runner grades against post-waste formulas, and the repo's own fixture is
+> `quantity: 63` against a formula yielding 60. Group D briefly implemented this section against
+> that prompt and produced a **10.6% overcharge** — 73 bundles where 66 is correct — because waste
+> was then applied a second time. The code now follows what the model is *actually asked for*.
+> Moving to pre-waste requires the prompt, the output schema and all ten golden fixtures to change
+> together; until then, **this section describes the destination, not the code**.
+
 **Model output** — quantities and judgement, never money:
 
 ```jsonc
