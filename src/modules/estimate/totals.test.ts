@@ -457,7 +457,7 @@ describe("optional cost components and pricing context (T013)", () => {
     expect(result.costCents).toBe(30_000);
     expect(result.customerPriceCents).toBe(36_000);
     // Step 9: round_half_up(3 * 3500) = 10500.
-    expect(result.laborCostCents).toBe(10_500);
+    expect(result.lineLaborCostCents).toBe(10_500);
     // Step 19's material share: round_half_up(36000 * 6000 / 10000) = 21600.
     expect(result.materialPriceCents).toBe(21_600);
     expect(result.laborHours).toBe(4.5);
@@ -520,8 +520,8 @@ describe("optional cost components and pricing context (T013)", () => {
 
   it("sums labor cost and labor hours across lines, treating an unsplit line as contributing neither", () => {
     const lines: LineAmounts[] = [
-      { costCents: 30_000, customerPriceCents: 36_000, laborCostCents: 10_500, laborHours: 4.5 },
-      { costCents: 10_000, customerPriceCents: 12_000, laborCostCents: 0, laborHours: 0 },
+      { costCents: 30_000, customerPriceCents: 36_000, lineLaborCostCents: 10_500, laborHours: 4.5 },
+      { costCents: 10_000, customerPriceCents: 12_000, lineLaborCostCents: 0, laborHours: 0 },
       // A line migrated by 0038 with an unattributable cost: no split, so no
       // labor. Silently inventing labor here is the failure FR-038d names.
       { costCents: 420_000, customerPriceCents: 420_000 },

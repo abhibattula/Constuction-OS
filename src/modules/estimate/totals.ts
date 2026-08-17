@@ -124,8 +124,21 @@ export interface LineAmounts {
    * today and must keep returning an object with exactly two keys, or
    * "identical output" is only true of the numbers and not of the value.
    */
-  /** contracts/api.md §1 step 9: round_half_up(quantity * labor component). */
-  laborCostCents?: number;
+  /**
+   * contracts/api.md §1 step 9's `line_labor_cents`:
+   * round_half_up(quantity * labor component) — the LINE's labour cost, not
+   * the per-unit component.
+   *
+   * Named in full for the same reason `crew_hours_per_unit` is: callers
+   * merge these amounts onto the `estimate_line` row they came from
+   * (`getWithLines` does exactly that), and the row already has a
+   * `laborCostCents` column meaning the PER-UNIT component. Two fields, one
+   * name, different magnitudes — the shorter name silently overwrote the
+   * column for a split line and was silently overwritten BY it for an
+   * unsplit one, so `lineAmountsFromRow` fed back a corrupted component.
+   * Caught by call-site-agreement.test.ts before it could reach money.
+   */
+  lineLaborCostCents?: number;
   /** The taxable share under a `material_only` tax basis: round_half_up(price * material/unitCost). */
   materialPriceCents?: number;
   /** contracts/api.md §1 step 10's result, carried through to the estimate's Σ. */
@@ -171,7 +184,7 @@ export function computeLineAmounts(input: LineMoneyInput): LineAmounts {
     // cent. That is the contract's choice and it is the right one: a labor
     // figure that is a residual of four other roundings is not a labor
     // figure anyone can defend.
-    amounts.laborCostCents = Number(roundHalfUpDiv(quantityMilli * BigInt(parsed.components.laborCents), 1000n));
+    amounts.lineLaborCostCents = Number(roundHalfUpDiv(quantityMilli * BigInt(parsed.components.laborCents), 1000n));
     // The `material_only` tax base, per contracts/api.md §1 step 19:
     // `round(price x m'/unit_cost)`. A zero unit cost has no material share
     // to take (and the division would be undefined), so it contributes zero.
@@ -267,7 +280,7 @@ export function computeEstimateTotals(
 
   const subtotalCents = lines.reduce((sum, line) => sum + line.customerPriceCents, 0);
   const totalCostCents = lines.reduce((sum, line) => sum + line.costCents, 0);
-  const totalLaborCostCents = lines.reduce((sum, line) => sum + (line.laborCostCents ?? 0), 0);
+  const totalLaborCostCents = lines.reduce((sum, line) => sum + (line.lineLaborCostCents ?? 0), 0);
   const totalLaborHours = lines.reduce((sum, line) => sum + (line.laborHours ?? 0), 0);
 
   // `taxable` ABSENT means taxable (see `lineMoneyInputSchema`), so under
@@ -308,6 +321,73 @@ export function computeEstimateTotals(
     grossProfitCents,
     marginBps,
   };
+}
+
+// --- The one row -> LineAmounts conversion ---------------------------------------
+
+/** The `estimate_line` columns the money math reads. A full row satisfies it. */
+export interface EstimateLineMoneyRow {
+  quantity: number;
+  unitCostCents: number;
+  markupBps: number;
+  materialCostCents: number;
+  laborCostCents: number;
+  equipmentCostCents: number;
+  subCostCents: number;
+  otherCostCents: number;
+  laborHours: number;
+  taxable: boolean;
+}
+
+/**
+ * THE SINGLE CONVERSION FROM A STORED LINE TO PRICED AMOUNTS. Every call
+ * site that turns `estimate_line` rows into money goes through this —
+ * `recomputeEstimateTotalsInTx` below, `getWithLines` (the builder's read
+ * path, src/modules/estimate/index.ts) and `priceOptions` (the proposal
+ * pricing authority, src/modules/proposal/index.ts).
+ *
+ * It is one function because the three used to be three: T013 taught only
+ * this one to read components, and the other two went on quietly dropping
+ * them, so `totalLaborCostCents` was 132,000 down one path and 0 down
+ * another for the same estimate. Nothing read it yet, which is the only
+ * reason it was not already a wrong number on a document someone signs. Two
+ * individually-correct halves with no test across the seam is the shape
+ * every Critical in feature 001 took;
+ * `src/modules/estimate/call-site-agreement.test.ts` is the test across
+ * this one.
+ *
+ * A LINE MAY LEGITIMATELY HAVE NO SPLIT YET, and this is the one place that
+ * has to know it. `estimate_line`'s sum CHECK does not arrive until the
+ * enforce migration (see src/db/schema/estimate.ts), so a row written before
+ * the writers were taught to attribute costs carries five zeros against a
+ * non-zero unit cost. Passing that to `computeLineAmounts` would (correctly)
+ * throw on its sum invariant, and a totals call that throws is an estimate
+ * nobody can open. So: pass the split only when it IS a split. The line then
+ * prices exactly as it did before feature 002 — the required answer.
+ */
+export function lineAmountsFromRow(row: EstimateLineMoneyRow): LineAmounts {
+  const components: LineCostComponents = {
+    materialCents: row.materialCostCents,
+    laborCents: row.laborCostCents,
+    equipmentCents: row.equipmentCostCents,
+    subCents: row.subCostCents,
+    otherCents: row.otherCostCents,
+  };
+  const componentsSum =
+    components.materialCents +
+    components.laborCents +
+    components.equipmentCents +
+    components.subCents +
+    components.otherCents;
+
+  return computeLineAmounts({
+    quantity: row.quantity,
+    unitCostCents: row.unitCostCents,
+    markupBps: row.markupBps,
+    ...(componentsSum === row.unitCostCents ? { components } : {}),
+    laborHours: row.laborHours,
+    taxable: row.taxable,
+  });
 }
 
 // --- Persistence: transactional recompute ---------------------------------------
@@ -384,39 +464,7 @@ export async function recomputeEstimateTotalsInTx(
     .from(estimateLine)
     .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
 
-  const lineAmounts = lineRows.map((row) => {
-    const components: LineCostComponents = {
-      materialCents: row.materialCostCents,
-      laborCents: row.laborCostCents,
-      equipmentCents: row.equipmentCostCents,
-      subCents: row.subCostCents,
-      otherCents: row.otherCostCents,
-    };
-    // A LINE MAY LEGITIMATELY HAVE NO SPLIT YET, and this is the one place
-    // that has to know it. `estimate_line`'s sum CHECK does not arrive until
-    // the line writers set components (see src/db/schema/estimate.ts), so a
-    // row written by the shipped `addLine`/`insertAssembly`/AI-draft path
-    // after migration 0038 carries five zeros against a non-zero unit cost.
-    // Passing that to `computeLineAmounts` would (correctly) throw on its
-    // sum invariant, and a totals call that throws is an estimate nobody can
-    // open. So: pass the split only when it IS a split. The line then prices
-    // exactly as it did before feature 002 — which is the required answer.
-    const componentsSum =
-      components.materialCents +
-      components.laborCents +
-      components.equipmentCents +
-      components.subCents +
-      components.otherCents;
-
-    return computeLineAmounts({
-      quantity: row.quantity,
-      unitCostCents: row.unitCostCents,
-      markupBps: row.markupBps,
-      ...(componentsSum === row.unitCostCents ? { components } : {}),
-      laborHours: row.laborHours,
-      taxable: row.taxable,
-    });
-  });
+  const lineAmounts = lineRows.map(lineAmountsFromRow);
   const totals = computeEstimateTotals(lineAmounts, estimateRow.taxRateBps);
 
   return { ...totals, lineCount: lineRows.length };

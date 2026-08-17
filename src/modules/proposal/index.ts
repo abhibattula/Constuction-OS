@@ -22,7 +22,7 @@ import {
 import { property } from "@/db/schema/property";
 import { isAccessible, requireEstimate } from "@/modules/estimate";
 import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estimate/dispositions";
-import { computeEstimateTotals, computeLineAmounts } from "@/modules/estimate/totals";
+import { computeEstimateTotals, lineAmountsFromRow } from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { CONTRACTED_PROPOSAL_STATUSES, contractedStatusPhrase, findContractedProposal } from "./versions";
@@ -246,7 +246,13 @@ function priceOptions(
   return options.map((option) => {
     const lineAmounts = option.includedLineIds.map((id) => {
       const line = lineById.get(id)!;
-      return computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps });
+      // Through totals.ts's ONE row -> amounts conversion, so an option's
+      // price cannot be computed on a different basis from the estimate it
+      // is drawn from. Dropping the row's components here is how a proposal
+      // option would come to tax a line the estimate treats as non-taxable
+      // once FR-022 makes that flag settable — in real money, on a document
+      // a homeowner signs.
+      return lineAmountsFromRow(line);
     });
     const totals = computeEstimateTotals(lineAmounts, taxRateBps);
     return { ...option, totalPriceCents: totals.totalCents };
@@ -706,8 +712,7 @@ export async function getProposalBuilderData(
           description: line.description,
           quantity: line.quantity,
           unit: line.unit,
-          customerPriceCents: computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps })
-            .customerPriceCents,
+          customerPriceCents: lineAmountsFromRow(line).customerPriceCents,
         }));
 
       const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
