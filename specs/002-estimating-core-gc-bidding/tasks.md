@@ -127,20 +127,20 @@ so the eval harness can import them under `tsx`.
 
 ### Tests for User Story 2
 
-- [ ] T051 [P] [US2] `src/modules/estimate/totals.overhead.test.ts`: per-labor-hour overhead, markup-vs-margin profit, and a property test over ≥1000 estimates asserting allocated line prices sum **exactly** to the subtotal (SC-004)
-- [ ] T052 [P] [US2] Test line-type totals treatment: a `unit_price` line changes no total; an `allowance` changes it by exactly its amount; an `alternate` is priced but out of the base
-- [ ] T053 [P] [US2] Test that `cost_plus` is refused while any line carries a non-zero markup, naming the offending lines (FR-021)
+- [X] T051 [P] [US2] `src/modules/estimate/totals.overhead.test.ts`: per-labor-hour overhead, markup-vs-margin profit, and a property test over ≥1000 estimates asserting allocated line prices sum **exactly** to the subtotal (SC-004)
+- [X] T052 [P] [US2] Test line-type totals treatment: a `unit_price` line changes no total; an `allowance` changes it by exactly its amount; an `alternate` is priced but out of the base
+- [X] T053 [P] [US2] Test that `cost_plus` is refused while any line carries a non-zero markup, naming the offending lines (FR-021)
 - [ ] T054 [P] [US2] Test the submission guard: a package with an unacknowledged addendum cannot be submitted, and the refusal names it (SC-006)
 - [ ] T055 [P] [US2] Test role enforcement: an estimator can price and assemble but cannot submit, and the refusal names owner/office (SC-011)
 - [ ] T056 [P] [US2] Test that no bid package surface carries a share token, signature request or payment affordance (SC-012)
 
 ### Implementation for User Story 2
 
-- [ ] T057 [US2] Implement line types in `src/modules/estimate/index.ts` and their totals treatment in `src/modules/estimate/totals.ts`
-- [ ] T058 [US2] Migration `0050_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
-- [ ] T059 [US2] Implement overhead, profit, contingency and tax basis in `src/modules/estimate/totals.ts` per the computation order in contracts/api.md
-- [ ] T060 [US2] Implement largest-remainder allocation in `src/modules/estimate/totals.ts` so allocated prices reconcile exactly
-- [ ] T061 [US2] Enforce the mode invariant in `src/modules/estimate/index.ts`: `cost_plus` requires every line markup at zero
+- [X] T057 [US2] Implement line types in `src/modules/estimate/index.ts` and their totals treatment in `src/modules/estimate/totals.ts`
+- [X] T058 [US2] Migration `0050_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
+- [X] T059 [US2] Implement overhead, profit, contingency and tax basis in `src/modules/estimate/totals.ts` per the computation order in contracts/api.md
+- [X] T060 [US2] Implement largest-remainder allocation in `src/modules/estimate/totals.ts` so allocated prices reconcile exactly
+- [X] T061 [US2] Enforce the mode invariant in `src/modules/estimate/index.ts`: `cost_plus` requires every line markup at zero
 - [ ] T062 [US2] Migration `0051_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
 - [ ] T063 [P] [US2] Create `src/db/schema/bidding.ts` for the four tables
 - [ ] T064 [US2] Create `src/modules/bidding/index.ts`: package lifecycle with guarded transitions and rowcount checks, following the discipline established in the proposal and payment modules
@@ -149,7 +149,7 @@ so the eval harness can import them under `tsx`.
 - [ ] T067 [US2] Implement the submit action in `src/modules/bidding/index.ts`: owner/office only, refusing on unacknowledged addenda, on an expired **designated-required** compliance document, and on any **baseline-labelled condition or price** on the attached estimate — a bid binds the sub once a GC relies on it, so it must not be the weaker gate (FR-010, FR-032a)
 - [ ] T067a [P] [US2] Test that a bid carrying a baseline-labelled condition is refused at submission, naming it (FR-010)
 - [ ] T067b [US2] Implement subcontract recording in `src/modules/bidding/index.ts` and the bid detail page: value and execution date against an awarded package, recorded and never generated (FR-029b)
-- [ ] T067c [US2] Enforce FR-021a in `src/modules/estimate/index.ts`: switching a company to estimate-level pricing is refused while estimates carry per-line markup, naming them; existing estimates keep the mode they were created under
+- [X] T067c [US2] Enforce FR-021a in `src/modules/estimate/index.ts`: switching a company to estimate-level pricing is refused while estimates carry per-line markup, naming them; existing estimates keep the mode they were created under
 - [ ] T068 [US2] Add the `estimator` role to `src/db/schema/user.ts` and `src/lib/auth.ts`, asserting it does not widen what `sales` can see (FR-029h)
 - [ ] T069 [US2] Build the bid package document renderer in `src/modules/bidding/render.ts` per the ordered contract in contracts/api.md §3
 - [ ] T070 [P] [US2] Bid packages list at `src/app/(office)/bids/page.tsx`
