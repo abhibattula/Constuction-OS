@@ -325,6 +325,138 @@ function evaluate(predicate: ConditionPredicate, values: FormulaValues, missing:
   }
 }
 
+// --- The predicate as a FORM (T042, research.md D6) -----------------------------
+
+/**
+ * WHY THIS SECTION EXISTS AT ALL. D6's whole argument for structured JSON over
+ * a string expression was that a condition has to be three things: renderable
+ * as a FORM, explainable after the fact, and answerable about missing data.
+ * `evaluateCondition` above is the second and third. This is the first — and
+ * without it the settings page would have shipped a `<textarea>` full of JSON,
+ * which is a mini-language with worse ergonomics and no validation, i.e. the
+ * thing D6 rejected wearing a different hat.
+ *
+ * The form covers ONE clause: always, manual-only, a comparison, or a band.
+ * That is deliberate rather than a first cut — every band the industry
+ * actually uses is one clause (Xactimate's `RFG STEEP` is 7/12-9/12; `RFG
+ * HIGH` is storeys >= 2; `ARMV` is layers = 2), and a form that could express
+ * arbitrary nesting would be a visual programming language a roofer has to
+ * learn. A stored predicate the form cannot represent is shown READ-ONLY with
+ * its own sentence rather than silently flattened, so an imported or
+ * hand-written nested predicate is never destroyed by opening its editor.
+ */
+export const CONDITION_FORM_KINDS = ["always", "manual", "compare", "between"] as const;
+export type ConditionFormKind = (typeof CONDITION_FORM_KINDS)[number];
+
+/** The one-clause shape a form round-trips. `manual` is a NULL predicate — deliberately not `always`. */
+export interface ConditionForm {
+  kind: ConditionFormKind;
+  var?: string;
+  op?: ConditionCompareOp;
+  value?: number;
+  lower?: number;
+  upper?: number;
+}
+
+/**
+ * The stored predicate as form fields, or `null` when the form cannot
+ * represent it (`all`, `any`, `not`, or anything nested).
+ *
+ * `null` INPUT is `{kind: "manual"}`, not `{kind: "always"}`. The column's
+ * NULL means "only applied by hand", and a form that offered "applies to every
+ * job" for it would turn a dormant band into one that fires on every estimate
+ * the first time somebody pressed Save.
+ */
+export function conditionFormOf(value: unknown): ConditionForm | null {
+  if (value === null || value === undefined) return { kind: "manual" };
+  const parsed = parseConditionPredicate(value);
+  if (!parsed.valid) return null;
+  const predicate = parsed.predicate;
+  switch (predicate.kind) {
+    case "always":
+      return { kind: "always" };
+    case "compare":
+      return { kind: "compare", var: predicate.var, op: predicate.op, value: predicate.value };
+    case "between":
+      return { kind: "between", var: predicate.var, lower: predicate.lower, upper: predicate.upper };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Form fields back to a predicate — `null` meaning MANUAL ONLY, which is what
+ * the column stores for a band a human attaches deliberately.
+ *
+ * Throws `ConditionError` on a clause that cannot be built, naming the field,
+ * because the caller is a form and the message goes beside an input.
+ */
+export function predicateFromForm(form: ConditionForm): ConditionPredicate | null {
+  switch (form.kind) {
+    case "manual":
+      return null;
+    case "always":
+      return ALWAYS;
+    case "compare": {
+      if (!form.var) throw new ConditionError("Choose which measurement this condition looks at.");
+      if (!form.op) throw new ConditionError("Choose how to compare it.");
+      if (form.value === undefined || !Number.isFinite(form.value)) {
+        throw new ConditionError("Enter the number to compare against.");
+      }
+      return { kind: "compare", var: form.var, op: form.op, value: form.value };
+    }
+    case "between": {
+      if (!form.var) throw new ConditionError("Choose which measurement this band looks at.");
+      if (form.lower === undefined || !Number.isFinite(form.lower) || form.upper === undefined || !Number.isFinite(form.upper)) {
+        throw new ConditionError("Enter both ends of the band.");
+      }
+      if (form.lower > form.upper) {
+        // Refused here as well as in the schema, so the message a contractor
+        // sees names the two fields rather than a zod path. An inverted band
+        // matches nothing, ever — and somebody who typed 9 and 7 the wrong way
+        // round would otherwise wonder for a month why their steep band never
+        // fires.
+        throw new ConditionError("The low end of a band cannot be above the high end.");
+      }
+      return { kind: "between", var: form.var, lower: form.lower, upper: form.upper };
+    }
+  }
+}
+
+/**
+ * WHAT A BAND DOES, in one sentence, WITHOUT a measurement to evaluate it
+ * against — the settings page's job, where there is no roof in hand.
+ *
+ * Distinct from `evaluateCondition`'s `reason`, which says what happened on a
+ * PARTICULAR roof ("pitch rise is 10, which is between 10 and 12"). This says
+ * what the rule IS ("applies when pitch rise is between 10 and 12"), and it
+ * handles the nested shapes the form cannot author, so a predicate that
+ * arrived some other way is still readable rather than printed as JSON.
+ */
+export function describeCondition(value: unknown): string {
+  if (value === null || value === undefined) return "applied by hand only";
+  const parsed = parseConditionPredicate(value);
+  if (!parsed.valid) return `cannot be read (${parsed.error})`;
+  return `applies when ${describePredicate(parsed.predicate)}`;
+}
+
+function describePredicate(predicate: ConditionPredicate): string {
+  switch (predicate.kind) {
+    case "always":
+      return "every job";
+    case "compare":
+      return `${variableLabel(predicate.var)} is ${OP_PHRASES[predicate.op]} ${num(predicate.value)}`;
+    case "between":
+      return `${variableLabel(predicate.var)} is between ${num(predicate.lower)} and ${num(predicate.upper)}`;
+    case "not":
+      return `it is not the case that ${describePredicate(predicate.of)}`;
+    case "all":
+      return predicate.of.map(describePredicate).join(" and ");
+    case "any":
+      return predicate.of.map(describePredicate).join(" or ");
+  }
+}
+
 /**
  * Does this predicate hold for this measurement?
  *

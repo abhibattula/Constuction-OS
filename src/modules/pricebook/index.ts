@@ -30,6 +30,7 @@ import {
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
+import { BASELINE_CONDITION_MODIFIERS } from "./baseline";
 import { parseConditionPredicate } from "./conditions";
 import {
   crewHoursPerUnit,
@@ -1221,6 +1222,202 @@ export async function updateConditionModifier(
         previousValue: existing,
         newValue: changes,
       });
+    },
+    db,
+  );
+}
+
+/**
+ * Retire a condition band (T042, known-limitations 1.20).
+ *
+ * `condition_modifier.deleted_at` shipped with no writer at all, so three
+ * paths that read it were unreachable and untestable: `listConditionModifiers`'s
+ * filter, `updateConditionModifier`'s `soft_deleted` refusal, and
+ * `loadLinePricingContext`'s live-rows filter — which is the one that decides
+ * money, since it is what stops a retired band from pricing the next line.
+ *
+ * CORRECTING WHAT 1.20 LISTS AS THE FOURTH. The FR-010 blocker's fallback to
+ * the line's own snapshot fires when `estimate_line_modifier.condition_modifier_id`
+ * is NULL, and a SOFT delete does not null it — the FK still points at the
+ * retired row, so `getProposalReadinessInTx`'s left join finds it and reads
+ * its (still `true`) `baseline_labeled` directly. The block therefore survives
+ * a retirement without needing the fallback at all, which is the stronger
+ * outcome and the one worth testing. The fallback remains the narrower case:
+ * a modifier applied with no catalog row behind it.
+ *
+ * SOFT, and for a stronger reason than tidiness: `estimate_line_modifier`
+ * carries `condition_modifier_id` as provenance, and an estimate a customer
+ * has been shown must keep pointing at the thing that moved its money. The
+ * band stops applying to new pricing the moment this runs; every line already
+ * priced keeps its own copy of the factor, the reason and the cents.
+ *
+ * Guarded UPDATE with a rowcount check, exactly as `softDeletePriceBookItem`
+ * does it: a replayed delete must not reset the timestamp or append a second
+ * misleading audit row.
+ */
+export async function deleteConditionModifier(
+  session: Session,
+  conditionModifierId: string,
+  db?: Database,
+): Promise<void> {
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      // FOR UPDATE for pre-image freshness — the audited snapshot has to be
+      // the row this write actually retires, on a table whose factor decides
+      // money and whose label decides what may reach a homeowner.
+      const [existing] = await tx
+        .select()
+        .from(conditionModifier)
+        .where(eq(conditionModifier.id, conditionModifierId))
+        .limit(1)
+        .for("update");
+      if (!existing) {
+        throw new PriceBookDomainError(
+          `deleteConditionModifier: condition ${conditionModifierId} not found`,
+          "not_found",
+        );
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(
+          `deleteConditionModifier: condition ${conditionModifierId} is already deleted`,
+          "soft_deleted",
+        );
+      }
+
+      const result = await tx
+        .update(conditionModifier)
+        .set({ deletedAt: new Date() })
+        .where(and(eq(conditionModifier.id, conditionModifierId), isNull(conditionModifier.deletedAt)))
+        .returning({ id: conditionModifier.id });
+      if (result.length === 0) {
+        throw new PriceBookDomainError(
+          `deleteConditionModifier: condition ${conditionModifierId} is already deleted`,
+          "soft_deleted",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "condition_modifier",
+        entityId: conditionModifierId,
+        action: "deleted",
+        actorUserId: session.userId,
+        previousValue: existing,
+      });
+    },
+    db,
+  );
+}
+
+export interface AddBaselineConditionBandsResult {
+  /** Codes written by this call. Empty on a replay. */
+  addedCodes: string[];
+  /** Codes the company already had, live, and which were therefore left exactly as they are. */
+  skippedCodes: string[];
+}
+
+/**
+ * T042a — ADD THE INDUSTRY BANDS TO A COMPANY THAT HAS NONE.
+ *
+ * Every company provisioned before feature 002 has zero `condition_modifier`
+ * rows, permanently: `applyBaselineCatalog` skips a company that already has a
+ * catalog, and no migration backfills them. So the headline capability of this
+ * feature — a price that reflects the job — is invisible to every existing
+ * tenant unless somebody goes looking.
+ *
+ * WHY NO MIGRATION DOES THIS, stated here because two wrong reasons have
+ * already been offered for the right decision and both are recorded in
+ * `docs/known-limitations.md` 1.17 so a third is not.
+ *
+ *   - NOT "it would newly block in-flight proposals under FR-010". That was
+ *     checked and is false: FR-010 keys off `estimate_line_modifier` rows on
+ *     the LINE, existing lines have none, and nothing reprices them when a
+ *     catalog row appears.
+ *   - NOT Constitution VI. VI is a LABELLING obligation, and it is the very
+ *     rule under which the seed already writes fifteen labelled baseline items
+ *     into every new company — so it cannot forbid writing labelled bands into
+ *     an existing one.
+ *   - The ground that holds is this codebase's own principle: a change to a
+ *     contractor's PRICING CONFIGURATION must be an explicit, audited human
+ *     act and never a migration side effect. It is the same rule that makes
+ *     `recomputeDerivedLabor` "never implicit" (research.md D2, FR-004).
+ *
+ * So: owner_office only, one audit row per band with the whole band as its
+ * `newValue`, and IDEMPOTENT BY CODE. A company that already carries `ARMV_2`
+ * — its own, retuned, or ours — keeps exactly the row it has; this never
+ * overwrites a factor somebody set. A code that was soft-deleted is treated as
+ * absent and re-added, which is the honest reading of "add the industry
+ * bands" for someone who deleted one and changed their mind; the unique index
+ * is scoped to live rows, so that is also the only thing it can mean.
+ *
+ * Every band lands `baseline_labeled`, so FR-008/FR-010 block both a proposal
+ * and a bid until a human has looked at the factor and made it theirs. That is
+ * the whole point of adding them: they are the SHAPE of the industry rule, not
+ * this contractor's measured cost of steep work.
+ */
+export async function addBaselineConditionBands(
+  session: Session,
+  db?: Database,
+): Promise<AddBaselineConditionBandsResult> {
+  if (session.role !== "owner_office") {
+    throw new PriceBookDomainError(
+      `addBaselineConditionBands: adding industry bands to the catalog requires the owner/office role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const live = await tx
+        .select({ code: conditionModifier.code })
+        .from(conditionModifier)
+        .where(isNull(conditionModifier.deletedAt));
+      const held = new Set(live.map((row) => row.code));
+
+      const missing = BASELINE_CONDITION_MODIFIERS.filter((band) => !held.has(band.code));
+      const skippedCodes = BASELINE_CONDITION_MODIFIERS.filter((band) => held.has(band.code)).map((band) => band.code);
+      if (missing.length === 0) {
+        return { addedCodes: [], skippedCodes };
+      }
+
+      const inserted = await tx
+        .insert(conditionModifier)
+        .values(
+          missing.map((band) => ({
+            companyId: session.companyId,
+            code: band.code,
+            name: band.name,
+            category: band.category,
+            target: band.target,
+            factorBps: band.factorBps,
+            applyOrder: band.applyOrder,
+            condition: band.condition,
+            appliesToKinds: band.appliesToKinds,
+            active: band.active,
+            origin: "baseline" as const,
+            baselineLabeled: true,
+          })),
+        )
+        .returning({ id: conditionModifier.id, code: conditionModifier.code });
+
+      // One audit row per band, carrying the whole band. "Where did this 10%
+      // storey surcharge come from and who accepted it" has to be answerable
+      // a year later, per row rather than as a count.
+      const bandByCode = new Map(missing.map((band) => [band.code, band]));
+      for (const row of inserted) {
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "condition_modifier",
+          entityId: row.id,
+          action: "created",
+          actorUserId: session.userId,
+          newValue: { ...bandByCode.get(row.code), origin: "baseline", baselineLabeled: true, addedByAction: "add_industry_bands" },
+        });
+      }
+
+      return { addedCodes: inserted.map((row) => row.code), skippedCodes };
     },
     db,
   );

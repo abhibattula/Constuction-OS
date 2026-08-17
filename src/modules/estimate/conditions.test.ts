@@ -23,7 +23,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { updateConditionModifier } from "@/modules/pricebook";
+import { createConditionModifier, deleteConditionModifier, updateConditionModifier } from "@/modules/pricebook";
 import { editLine, getProposalReadiness } from "./dispositions";
 import { addLine, approve, createEstimate, getWithLines, insertAssembly, newRevision, updateLine } from "./index";
 
@@ -1429,6 +1429,79 @@ describe("the FR-008/FR-010 gate covers conditions too (T040)", () => {
       (tx) => tx.update(conditionModifier).set({ baselineLabeled: false, name: "Tear-off, two layers" }).where(eq(conditionModifier.id, band!.id)),
       testDb.db,
     );
+  });
+
+  /**
+   * T042 gave `condition_modifier.deleted_at` its first writer, so this state
+   * is producible for the first time. Two things follow, and both are worth
+   * pinning because the obvious guess about each is wrong.
+   */
+  /**
+   * A BAND OF ITS OWN for each case below, created and retired inside the
+   * test. Retiring one of the three shared fixture bands would silently
+   * change what every later case in this file prices — the kind of coupling
+   * that makes a suite pass or fail on the order it happens to run in.
+   */
+  async function ownBand(code: string, options: { factorBps: number; baselineLabeled?: boolean }): Promise<string> {
+    const { id } = await createConditionModifier(
+      session,
+      {
+        code,
+        name: `Own band ${code}`,
+        category: "story",
+        target: "labor",
+        factorBps: options.factorBps,
+        applyOrder: 40,
+        condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+        appliesToKinds: ["labor"],
+        baselineLabeled: options.baselineLabeled ?? false,
+      },
+      testDb.db,
+    );
+    return id;
+  }
+
+  it("stops pricing the NEXT line the moment a band is retired, and leaves the priced one alone", async () => {
+    const bandId = await ownBand("RETIRE_LIVE", { factorBps: 500 });
+
+    const before = await bandedEstimate("retire-before");
+    const [priced] = await linesOf(before);
+    const beforeCodes = (await modifiersOf(priced!.id)).map((m) => m.code);
+    expect(beforeCodes, "the band was live when this line was priced").toContain("RETIRE_LIVE");
+
+    await deleteConditionModifier(session, bandId, testDb.db);
+
+    // `loadLinePricingContext` filters on `deleted_at` — a filter nothing in
+    // the product could exercise until a delete existed.
+    const after = await bandedEstimate("retire-after");
+    const [freshLine] = await linesOf(after);
+    expect((await modifiersOf(freshLine!.id)).map((m) => m.code)).not.toContain("RETIRE_LIVE");
+    // And the line priced before the retirement is untouched, snapshot and
+    // cost alike: retiring a band is not a re-price.
+    expect((await modifiersOf(priced!.id)).map((m) => m.code)).toEqual(beforeCodes);
+    expect(freshLine!.unitCostCents).toBeLessThan(priced!.unitCostCents);
+  });
+
+  it("keeps blocking a priced line after its baseline band is retired — through the catalog row, not the fallback", async () => {
+    // CORRECTING known-limitations 1.20, which lists the FR-010 fallback as
+    // the thing a delete makes reachable. It is not: a SOFT delete leaves
+    // `estimate_line_modifier.condition_modifier_id` pointing at the retired
+    // row, so the readiness join still finds it and reads its still-`true`
+    // `baseline_labeled` directly. The block survives without the fallback,
+    // which is the stronger outcome — and the one that matters, because a
+    // retired band cannot be un-labelled and "Retire" must not become a
+    // one-click bypass of the FR-010 gate.
+    const bandId = await ownBand("RETIRE_BASELINE", { factorBps: 500, baselineLabeled: true });
+    const estimateId = await bandedEstimate("retire-baseline");
+    expect((await getProposalReadiness(session, estimateId, testDb.db)).blockers.map((b) => b.reason)).toEqual([
+      "baseline_modifier",
+    ]);
+
+    await deleteConditionModifier(session, bandId, testDb.db);
+
+    const afterRetirement = await getProposalReadiness(session, estimateId, testDb.db);
+    expect(afterRetirement.ready).toBe(false);
+    expect(afterRetirement.blockers.map((b) => b.reason)).toEqual(["baseline_modifier"]);
   });
 
   it("keeps blocking when the band itself has been deleted, on the snapshot's own word", async () => {

@@ -16,8 +16,11 @@ import { buildFormulaValues, type FormulaValues } from "./formula";
 import {
   ALWAYS,
   ConditionError,
+  conditionFormOf,
+  describeCondition,
   evaluateCondition,
   parseConditionPredicate,
+  predicateFromForm,
   requireConditionPredicate,
   variableLabel,
   type ConditionPredicate,
@@ -343,5 +346,97 @@ describe("variableLabel", () => {
     expect(evaluateCondition({ kind: "compare", var: "steep_squares", op: "gt", value: 0 }, {}).reason).toBe(
       "no value was supplied for steep squares",
     );
+  });
+});
+
+/**
+ * T042 — the predicate as a FORM (research.md D6).
+ *
+ * D6's argument for structured JSON over a string expression was that a
+ * condition must be renderable as a form, explainable after the fact, and
+ * answerable about missing data. The cases above are the second and third.
+ * These are the first, and they are worth pinning as arithmetic rather than
+ * as a UI detail: an editor that round-trips a band WRONG silently retunes a
+ * factor that decides money.
+ */
+describe("a predicate a form can author (T042)", () => {
+  it("round-trips every one-clause shape", () => {
+    const cases: ConditionPredicate[] = [
+      ALWAYS,
+      { kind: "compare", var: "stories", op: "gte", value: 2 },
+      { kind: "compare", var: "layer_count", op: "eq", value: 2 },
+      { kind: "between", var: "pitch_rise", lower: 7, upper: 9 },
+    ];
+    for (const predicate of cases) {
+      const form = conditionFormOf(predicate);
+      expect(form, JSON.stringify(predicate)).not.toBeNull();
+      expect(predicateFromForm(form!), JSON.stringify(predicate)).toEqual(predicate);
+    }
+  });
+
+  it("reads a NULL condition as MANUAL ONLY, never as `always`", () => {
+    // The column's NULL means "only applied by hand". A form that offered
+    // "applies to every job" for it would turn a dormant band into one that
+    // fires on every estimate the first time somebody pressed Save — which
+    // is the exact failure the nullability exists to avoid.
+    expect(conditionFormOf(null)).toEqual({ kind: "manual" });
+    expect(predicateFromForm({ kind: "manual" })).toBeNull();
+    expect(predicateFromForm({ kind: "always" })).toEqual(ALWAYS);
+  });
+
+  it("reports a nested predicate as unrepresentable rather than flattening it", () => {
+    // The editor shows these read-only. Returning a partial form here would
+    // let a Save quietly rewrite `pitch >= 8 AND stories >= 2` as one of its
+    // halves — a band that then fires on jobs it was never meant to.
+    expect(conditionFormOf({ kind: "all", of: [steepGt, twoStorey] })).toBeNull();
+    expect(conditionFormOf({ kind: "any", of: [steepGt, twoStorey] })).toBeNull();
+    expect(conditionFormOf({ kind: "not", of: twoStorey })).toBeNull();
+  });
+
+  it("reports an unreadable stored predicate as unrepresentable too", () => {
+    expect(conditionFormOf({ kind: "compare", var: "pitch_rise" })).toBeNull();
+    expect(conditionFormOf("not json at all")).toBeNull();
+  });
+
+  it("refuses an inverted band, naming both ends", () => {
+    // Somebody who types 9 and 7 the wrong way round would otherwise wonder
+    // for a month why their steep band never fires: an inverted band matches
+    // nothing, ever.
+    expect(() => predicateFromForm({ kind: "between", var: "pitch_rise", lower: 9, upper: 7 })).toThrow(ConditionError);
+    expect(() => predicateFromForm({ kind: "between", var: "pitch_rise", lower: 7, upper: 9 })).not.toThrow();
+  });
+
+  it("refuses a clause with a field left empty, naming what is missing", () => {
+    expect(() => predicateFromForm({ kind: "compare", op: "gte", value: 2 })).toThrow(/measurement/);
+    expect(() => predicateFromForm({ kind: "compare", var: "stories", value: 2 })).toThrow(/compare/);
+    expect(() => predicateFromForm({ kind: "compare", var: "stories", op: "gte" })).toThrow(/number/);
+    expect(() => predicateFromForm({ kind: "between", var: "pitch_rise", lower: 7 })).toThrow(/both ends/);
+  });
+});
+
+/**
+ * `describeCondition` says what a rule IS, with no roof in hand — the settings
+ * page's job. Deliberately distinct from `evaluateCondition`'s `reason`, which
+ * says what happened on a PARTICULAR roof.
+ */
+describe("describing a band without a measurement (T042)", () => {
+  it("puts every shape into a sentence, including the ones the form cannot author", () => {
+    expect(describeCondition(null)).toBe("applied by hand only");
+    expect(describeCondition(ALWAYS)).toBe("applies when every job");
+    expect(describeCondition(twoStorey)).toBe("applies when number of stories is at least 2");
+    expect(describeCondition(steepBand)).toBe("applies when pitch rise is between 7 and 9");
+    expect(describeCondition({ kind: "all", of: [steepGt, twoStorey] })).toBe(
+      "applies when pitch rise is at least 10 and number of stories is at least 2",
+    );
+    expect(describeCondition({ kind: "any", of: [steepGt, multiLayer] })).toBe(
+      "applies when pitch rise is at least 10 or existing layer count is more than 1",
+    );
+    expect(describeCondition({ kind: "not", of: twoStorey })).toBe(
+      "applies when it is not the case that number of stories is at least 2",
+    );
+  });
+
+  it("says a broken predicate cannot be read rather than printing JSON at a contractor", () => {
+    expect(describeCondition({ kind: "compare", var: "pitch_rise" })).toMatch(/^cannot be read \(/);
   });
 });

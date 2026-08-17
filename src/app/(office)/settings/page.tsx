@@ -19,6 +19,16 @@ const SETTINGS_SHEETS = [
     blurb: "Materials, labor, and assemblies used to build estimates.",
   },
   {
+    href: "/settings/crews",
+    title: "Crews",
+    blurb: "What an hour of work costs once burden is on it — the basis every derived labor cost divides.",
+  },
+  {
+    href: "/settings/conditions",
+    title: "Site conditions",
+    blurb: "Pitch, storey height and layer count: the named bands that make a price reflect the job.",
+  },
+  {
     href: "/settings/payments",
     title: "Payments",
     blurb: "Connect Stripe to collect signed-contract deposits.",
