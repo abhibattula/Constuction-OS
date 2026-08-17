@@ -83,8 +83,23 @@ export function LineDetail({
           {line.lineType !== "standard" && <Chip>{line.lineType.replace("_", " ")}</Chip>}
           {!line.taxable && <Chip>Not taxed</Chip>}
         </span>
-        <span className="t-data text-sm text-ink">
-          {movedCents === 0 ? money(explanation?.adjustedLineCostCents ?? line.costCents) : signed(movedCents)}
+        {/*
+          BOTH FIGURES, EACH UNDER ITS OWN NAME (review L2). This column used
+          to print a LINE COST on some rows and a CONDITION DELTA on others,
+          told apart only by a leading `+` — $1,650.00 beside +$200.00, an
+          order of magnitude between them, in a panel whose entire claim is
+          that its numbers are unambiguous. The line's cost is always the
+          first figure; what the conditions moved is a named term beside it,
+          printed only when there is something to name.
+        */}
+        <span className="flex shrink-0 flex-wrap items-baseline justify-end gap-x-2 gap-y-0.5">
+          <span className="t-data text-sm text-ink">{money(explanation?.adjustedLineCostCents ?? line.costCents)}</span>
+          {movedCents !== 0 && (
+            <>
+              <span className="t-label text-ink-soft">conditions</span>
+              <span className="t-data text-sm text-ink-soft">{signed(movedCents)}</span>
+            </>
+          )}
         </span>
       </summary>
 
