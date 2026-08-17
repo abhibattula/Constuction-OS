@@ -43,19 +43,19 @@ so the eval harness can import them under `tsx`.
 
 **⚠️ CRITICAL**: No user story work until this phase completes.
 
-- [ ] T006 Write `src/modules/estimate/totals.regression.test.ts`: seed the demo tenant, snapshot every estimate total, assert byte-identical output. This runs after every subsequent task (SC-010, FR-038b)
-- [ ] T006a Write `src/modules/proposal/residential-regression.test.ts`: drive the shipped residential flow — proposal build, approve-and-send, share view, signature, deposit — and assert unchanged behaviour, so "residential is untouched" is a test rather than a claim (FR-029c)
-- [ ] T006b [P] Test that a document already sent to a customer or general contractor is unaffected by any migration (FR-038c), and that legacy lines whose cost cannot be attributed are marked unclassified rather than guessed (FR-038d)
-- [ ] T007 Migration `0037_pricebook-cost-components.sql`: five component columns on `price_book_item`, `crew` table with RLS, waste and effective-date columns, sum CHECK added NOT VALID then VALIDATE
-- [ ] T008 Backfill in `0037`: component populated from `kind`; `waste_applies` set true only where an existing assembly formula references `waste_bps` (data-driven, never name-matched)
-- [ ] T009 Migration `0038_estimate-line-components.sql`: component columns, `base_quantity`, `waste_bps`, `labor_hours`, `line_type`, `taxable`, `price_book_item_id` on `estimate_line`; `cost_breakdown` retained for now
-- [ ] T010 Backfill in `0038`: `base_quantity = quantity`, `waste_bps = 0`, component resolved via `source` where it names a catalog item; unresolvable lines land in `other`
-- [ ] T011 [P] Extend `src/db/schema/pricebook.ts` and `src/db/schema/estimate.ts` with the new columns and CHECK constraints
-- [ ] T012 [P] Add `crew` to `src/db/schema/pricebook.ts` following `tenantTable` conventions with every FK indexed
-- [ ] T013 Update `src/modules/estimate/totals.ts` to accept optional component and pricing-context inputs, keeping the existing signatures producing identical output
-- [ ] T014 Update `src/modules/import/index.ts` so `buildPriceBookPatch` sets the component matching `kind`, or the sum CHECK rejects the insert
-- [ ] T015 Declare every new table in `src/modules/export/index.ts` (the catalog-derived export completeness invariant fails the build otherwise)
-- [ ] T016 Property test in `src/modules/pricebook/index.test.ts`: components sum to `unit_cost_cents` for every seeded row
+- [X] T006 Write `src/modules/estimate/totals.regression.test.ts`: seed the demo tenant, snapshot every estimate total, assert byte-identical output. This runs after every subsequent task (SC-010, FR-038b)
+- [X] T006a Write `src/modules/proposal/residential-regression.test.ts`: drive the shipped residential flow — proposal build, approve-and-send, share view, signature, deposit — and assert unchanged behaviour, so "residential is untouched" is a test rather than a claim (FR-029c)
+- [X] T006b [P] Test that a document already sent to a customer or general contractor is unaffected by any migration (FR-038c), and that legacy lines whose cost cannot be attributed are marked unclassified rather than guessed (FR-038d)
+- [X] T007 Migration `0037_pricebook-cost-components.sql`: five component columns on `price_book_item`, `crew` table with RLS, waste and effective-date columns, sum CHECK added NOT VALID then VALIDATE
+- [X] T008 Backfill in `0037`: component populated from `kind`; `waste_applies` set true only where an existing assembly formula references `waste_bps` (data-driven, never name-matched)
+- [X] T009 Migration `0038_estimate-line-components.sql`: component columns, `base_quantity`, `waste_bps`, `labor_hours`, `line_type`, `taxable`, `price_book_item_id` on `estimate_line`; `cost_breakdown` retained for now
+- [X] T010 Backfill in `0038`: `base_quantity = quantity`, `waste_bps = 0`, component resolved via `source` where it names a catalog item; unresolvable lines land in `other`
+- [X] T011 [P] Extend `src/db/schema/pricebook.ts` and `src/db/schema/estimate.ts` with the new columns and CHECK constraints
+- [X] T012 [P] Add `crew` to `src/db/schema/pricebook.ts` following `tenantTable` conventions with every FK indexed
+- [X] T013 Update `src/modules/estimate/totals.ts` to accept optional component and pricing-context inputs, keeping the existing signatures producing identical output
+- [X] T014 Update `src/modules/import/index.ts` so `buildPriceBookPatch` sets the component matching `kind`, or the sum CHECK rejects the insert
+- [X] T015 Declare every new table in `src/modules/export/index.ts` (the catalog-derived export completeness invariant fails the build otherwise)
+- [X] T016 Property test in `src/modules/pricebook/index.test.ts`: components sum to `unit_cost_cents` for every seeded row
 
 **Checkpoint**: regression snapshot green, `rls-coverage` and `index-coverage` green, totals unchanged.
 
