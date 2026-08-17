@@ -70,7 +70,7 @@ async function makeOptionSelectedProposal(companyId: string): Promise<{ shareTok
       const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Embedded Customer", email: "embedded-homeowner@example.test" }).returning({ id: customer.id });
       const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "1 Embedded Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
       const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
-      const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+      const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 100_000, otherCostCents: 100_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
       return { estimateId: est!.id, lineId: line!.id };
     },
     testDb.db,

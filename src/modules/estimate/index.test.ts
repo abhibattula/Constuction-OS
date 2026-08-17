@@ -10,7 +10,7 @@ import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
@@ -294,22 +294,33 @@ async function seedAiLine(
           disposition: "pending",
         })
         .returning({ id: aiEvent.id });
+      // The fixture's own defaults, MERGED FIRST, so `base_quantity` and the
+      // component split are derived from what the row will actually carry
+      // rather than from the defaults an override just replaced. Migration
+      // 0048 enforces both — a fixture that names a quantity and a cost and
+      // leaves the rest to the column defaults is no longer a row the
+      // database will accept, from any writer.
+      const values = {
+        companyId: ownerSession.companyId,
+        estimateId,
+        position: 1,
+        description: "AI tear-off",
+        quantity: 1,
+        unit: "ea",
+        unitCostCents: 100000,
+        markupBps: 0,
+        source: "ai_inference",
+        reviewState: "unreviewed" as const,
+        aiEventId: event!.id,
+        updatedBy: ownerSession.userId,
+        ...overrides,
+      };
       const [line] = await tx
         .insert(estimateLine)
         .values({
-          companyId: ownerSession.companyId,
-          estimateId,
-          position: 1,
-          description: "AI tear-off",
-          quantity: 1,
-          unit: "ea",
-          unitCostCents: 100000,
-          markupBps: 0,
-          source: "ai_inference",
-          reviewState: "unreviewed",
-          aiEventId: event!.id,
-          updatedBy: ownerSession.userId,
-          ...overrides,
+          ...values,
+          baseQuantity: values.baseQuantity ?? values.quantity,
+          ...unclassifiedLineCost(values.unitCostCents),
         })
         .returning({ id: estimateLine.id });
       return { lineId: line!.id, aiEventId: event!.id };
@@ -475,22 +486,26 @@ describe("a Save that changes nothing changes nothing", () => {
     expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
   });
 
-  it("treats a jsonb cost breakdown as unchanged when only its key ORDER differs, and a nullable confidence as unchanged when both are null", async () => {
+  /**
+   * THE TWO `jsonb` CASES THAT USED TO LIVE HERE MOVED, they were not
+   * deleted. They exercised `isChanged`'s structural comparison (key order is
+   * not a change) and its review-N9 numeric guard (`0 -> null` is a real edit
+   * that must not be coerced away) against `estimate_line.cost_breakdown` —
+   * a column migration 0049 dropped, because it was research.md D1's dead
+   * second representation of the same money.
+   *
+   * `estimate_line` now has no `jsonb` column at all, so the rule has no
+   * subject on this table. Both cases were re-pointed at
+   * `condition_modifier.condition` — a `jsonb` column with a guarded update of
+   * its own, which a form now authors — in
+   * src/modules/pricebook/index.test.ts. The predicate itself is unit-tested
+   * in src/lib/patch.test.ts either way.
+   */
+  it("treats a nullable confidence as unchanged when both sides are null", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const { lineId } = await seedAiLine(estimateId, {
-      reviewState: "accepted",
-      confidence: null,
-      costBreakdown: { materialCents: 500, laborCents: 250 },
-    });
+    const { lineId } = await seedAiLine(estimateId, { reviewState: "accepted", confidence: null });
 
-    await updateLine(
-      ownerSession,
-      {
-        estimateLineId: lineId,
-        patch: { confidence: null, costBreakdown: { laborCents: 250, materialCents: 500 } },
-      },
-      testDb.db,
-    );
+    await updateLine(ownerSession, { estimateLineId: lineId, patch: { confidence: null } }, testDb.db);
 
     const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
     expect(after.reviewState).toBe("accepted");
@@ -500,34 +515,6 @@ describe("a Save that changes nothing changes nothing", () => {
       testDb.db,
     );
     expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
-  });
-
-  /**
-   * Review N9. `cost_breakdown` is `jsonb` on the column and `z.unknown()`
-   * in the patch schema, so nothing pins its type to a number — and the
-   * predicate's numeric branch used to fire when EITHER side was a number
-   * and coerce the other with `Number()`. `Number(null)` is `0`, so this
-   * genuine edit was silently dropped: the column kept its old value and no
-   * audit row recorded the attempt. The branch only compares numbers to
-   * numbers now.
-   */
-  it("records a jsonb cost breakdown cleared from a number to null (review N9)", async () => {
-    const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const { lineId } = await seedAiLine(estimateId, { reviewState: "accepted", costBreakdown: 0 });
-
-    await updateLine(ownerSession, { estimateLineId: lineId, patch: { costBreakdown: null } }, testDb.db);
-
-    const after = (await getWithLines(ownerSession, estimateId, testDb.db))!.lines[0]!;
-    expect(after.costBreakdown).toBeNull();
-
-    const audits = await withCompany(
-      ownerSession.companyId,
-      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, lineId)),
-      testDb.db,
-    );
-    const updates = audits.filter((a) => a.action === "updated");
-    expect(updates).toHaveLength(1);
-    expect((updates[0]!.previousValue as { costBreakdown: unknown }).costBreakdown).toBe(0);
   });
 
   it("still promotes and audits when ONE field genuinely differs — the predicate has not been turned off", async () => {

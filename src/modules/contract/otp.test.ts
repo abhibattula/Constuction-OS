@@ -76,7 +76,7 @@ async function makeOptionSelectedProposal(
         .returning({ id: estimate.id });
       const [line] = await tx
         .insert(estimateLine)
-        .values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 50_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId })
+        .values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 50_000, otherCostCents: 50_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId })
         .returning({ id: estimateLine.id });
       return { estimateId: est!.id, lineId: line!.id };
     },
@@ -176,7 +176,7 @@ describe("requestOtp / verifyOtp — gating", () => {
         const [cust] = await tx.insert(customer).values({ companyId, primaryName: "No Selection Yet" }).returning({ id: customer.id });
         const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "2 Otp Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
         const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
-        const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 1000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+        const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 1000, otherCostCents: 1000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
         return { estimateId: est!.id, lineId: line!.id };
       },
       testDb.db,

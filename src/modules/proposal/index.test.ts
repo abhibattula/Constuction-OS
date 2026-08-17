@@ -13,7 +13,7 @@ import { and, eq, notInArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { proposal, proposalOption } from "@/db/schema/proposal";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
@@ -69,8 +69,13 @@ async function makeEstimate(
             position: position++,
             description: "Line",
             quantity: spec.quantity ?? 10,
+            // Migration 0048 enforces the pre-waste quantity and the
+            // component sum on every row. `unclassifiedLineCost` is exactly
+            // what `addLine` writes for a typed total.
+            baseQuantity: spec.quantity ?? 10,
             unit: "sq",
             unitCostCents: spec.unitCostCents ?? 10_000,
+            ...unclassifiedLineCost(spec.unitCostCents ?? 10_000),
             markupBps: spec.markupBps ?? 2000,
             source: spec.source ?? "manual",
             reviewState: spec.reviewState ?? "accepted",

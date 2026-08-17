@@ -66,7 +66,7 @@ let revisionEstimateId: string;
 let assemblyId: string;
 let laborItemId: string;
 let materialItemId: string;
-let lineIds: { crewPriced: string; legacyUnsplit: string; nonTaxable: string; rejected: string };
+let lineIds: { crewPriced: string; unattributed: string; nonTaxable: string; rejected: string };
 
 beforeAll(async () => {
   testDb = await createTestDb();
@@ -125,15 +125,24 @@ beforeAll(async () => {
             updatedBy: owner!.id,
           },
           {
-            // No split at all — the shape a pre-attribution writer left
-            // behind. Every path must tolerate it identically.
+            // A cost nobody took apart. It used to be spelled here as five
+            // zero components against a non-zero unit cost — the shape a
+            // pre-attribution writer left behind — and migration 0048's CHECK
+            // makes that unstorable by any writer, which is what the
+            // constraint is for. The property under test is unchanged: a line
+            // whose cost was never attributed must price identically down
+            // every call site and contribute nothing to the labour
+            // aggregates.
             companyId,
             estimateId: est!.id,
             position: 2,
-            description: "Legacy total, never taken apart",
+            description: "Total, never taken apart",
             quantity: 1,
+            baseQuantity: 1,
             unit: "ea",
             unitCostCents: 420_000,
+            otherCostCents: 420_000,
+            costUnclassified: true,
             markupBps: 0,
             source: "manual" as const,
             reviewState: "accepted" as const,
@@ -259,7 +268,7 @@ beforeAll(async () => {
         materialItemId: materialItem!.id,
         lineIds: {
           crewPriced: byPosition.get(1)!,
-          legacyUnsplit: byPosition.get(2)!,
+          unattributed: byPosition.get(2)!,
           nonTaxable: byPosition.get(3)!,
           rejected: byPosition.get(4)!,
         },
@@ -320,7 +329,15 @@ describe("every path that prices an estimate produces the same numbers", () => {
       lineLaborCostCents: 132_000,
       laborHours: 27.5,
     });
-    expect(byId.get(lineIds.legacyUnsplit)!.lineLaborCostCents).toBeUndefined();
+    // ZERO, NOT ABSENT, and the difference is the enforce migration. This
+    // used to be `undefined`, because a row whose components did not sum was
+    // passed to the money math WITHOUT them (`lineAmountsFromRow`'s tolerance
+    // branch) and the labour field was therefore never produced. Migration
+    // 0048 makes that row unstorable: an unattributed cost now sits wholly in
+    // `other`, which is a real split, so the labour share is computed and it
+    // is genuinely 0. The claim the case makes is unchanged — a line nobody
+    // attributed reports no labour rather than an invented figure.
+    expect(byId.get(lineIds.unattributed)!.lineLaborCostCents).toBe(0);
     expect(byId.get(lineIds.nonTaxable)).toMatchObject({ taxable: false, materialPriceCents: 0 });
     // A rejected line still renders (struck through in the builder) and
     // still contributes nothing.
@@ -337,7 +354,7 @@ describe("every path that prices an estimate produces the same numbers", () => {
           {
             tier: "good",
             title: "Good",
-            includedLineIds: [lineIds.crewPriced, lineIds.legacyUnsplit, lineIds.nonTaxable],
+            includedLineIds: [lineIds.crewPriced, lineIds.unattributed, lineIds.nonTaxable],
             upgradeLineIds: [],
           },
         ],
@@ -570,12 +587,11 @@ describe("every writer leaves a line whose components sum and whose flag is hone
       (tx) => tx.select().from(estimateLine),
       testDb.db,
     );
-    // EXCLUDING the hand-built fixture estimate at the top of this file,
-    // whose "Legacy total, never taken apart" line is a RAW insert that
-    // deliberately reproduces the pre-attribution shape — it is the thing
-    // the tolerance cases above exist to price correctly, and the enforce
-    // migration's own backfill (0039) is what repairs rows like it. Every
-    // line here came out of a domain writer.
+    // EXCLUDING the hand-built fixture estimate at the top of this file: its
+    // lines are RAW inserts, and this case is about what the DOMAIN WRITERS
+    // produce. The exclusion is narrower than it once was — since migration
+    // 0048 a raw insert cannot break the sum either — but it still separates
+    // "what a writer wrote" from "what a fixture arranged".
     const rows = all.filter((row) => row.estimateId !== estimateId);
     // At minimum the three this case just wrote (one `addLine`, two from the
     // assembly) — so it can never pass vacuously.

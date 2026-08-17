@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, boolean, check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, boolean, check, integer, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { aiEvent } from "./ai";
 import { lead } from "./lead";
 import { ESTIMATE_LINE_TYPES, type EstimateLineType } from "./line-type";
@@ -199,13 +199,13 @@ export const estimateLine = tenantTable(
     unitCostCents: integer("unit_cost_cents").notNull(),
     markupBps: integer("markup_bps").notNull().default(0),
     /**
-     * DEAD, AND ON ITS WAY OUT (research.md D1). No writer, no reader; two
-     * representations of the same money is how they diverge. Superseded by
-     * the five real columns below, and dropped by migration 0042 (T046) once
-     * an assertion query proves it is entirely NULL — its own migration,
-     * never a half of one authored in a later phase.
+     * `cost_breakdown` IS GONE (T046, migration 0049). It was research.md D1's
+     * dead second representation of the same money — no writer, no reader —
+     * and two representations is how they come to disagree. The five real
+     * columns below are the money now. Recorded here rather than silently
+     * removed, because a `jsonb` column with that name appears in migration
+     * 0011 and anyone reading forward from there will look for it.
      */
-    costBreakdown: jsonb("cost_breakdown"),
     // --- The five cost components (feature 002, migration 0038) ---------
     // Snapshotted AFTER conditions are applied, so a later catalog change
     // cannot alter a priced line.
@@ -223,14 +223,15 @@ export const estimateLine = tenantTable(
      */
     costUnclassified: boolean("cost_unclassified").notNull().default(false),
     /**
-     * PRE-waste quantity. Nullable for now, deliberately: migration 0038
-     * backfills every existing row to `quantity`, but the shipped line
-     * writers still only supply `quantity`, and `NOT NULL` cannot be
-     * enforced before they set this. T038 makes them set it; a later
-     * migration then enforces. Additive, then backfill, then enforce
-     * (research.md D16) — three steps, not one.
+     * PRE-waste quantity, and NOT NULL as of migration 0048 (T045a). It was
+     * nullable for exactly as long as it had to be: 0038 added the column
+     * before any writer set it, so `NOT NULL` could not be enforced without
+     * rejecting every INSERT the shipped paths made. Additive, then backfill,
+     * then enforce (research.md D16) — three steps, and this is the third. A
+     * line with no pre-waste figure is a line whose billed quantity cannot be
+     * explained.
      */
-    baseQuantity: numeric("base_quantity", { precision: 12, scale: 3, mode: "number" }),
+    baseQuantity: numeric("base_quantity", { precision: 12, scale: 3, mode: "number" }).notNull(),
     /** Zero is neutral: `quantity = base_quantity` until a company opts into waste. */
     wasteBps: integer("waste_bps").notNull().default(0),
     /** The basis for per-labor-hour overhead (FR-005). Zero until an item derives labor from a crew. */
@@ -280,17 +281,23 @@ export const estimateLine = tenantTable(
     check("estimate_line_waste_bps_check", sql`${t.wasteBps} >= 0`),
     check("estimate_line_labor_hours_check", sql`${t.laborHours} >= 0`),
     check("estimate_line_base_quantity_check", sql`${t.baseQuantity} is null or ${t.baseQuantity} >= 0`),
-    // NO `estimate_line_components_sum_check` HERE YET, AND THAT IS
-    // DELIBERATE. data-model.md requires it, and it arrives in its own
-    // ENFORCE migration once the line writers set components — which is
-    // T036/T036a/T038's work, not this one's. Adding it now would reject
-    // every INSERT the shipped `addLine`/`insertAssembly`/AI-draft path
-    // makes, i.e. it would break the product to enforce an invariant about
-    // data the product cannot yet produce. Migration 0038 backfills every
-    // existing row and then ASSERTS the sum before it finishes, and
-    // src/db/migration-002-invariants.test.ts checks that assertion against
-    // real rows across the migration boundary — so the invariant holds for
-    // every row that exists; what is missing is only the guarantee about
-    // rows written NEXT.
+    /**
+     * THE SAME INVARIANT THE CATALOG HAS CARRIED SINCE 0037, now on the line
+     * too (T045a, migration 0048). It arrived last on purpose: the columns
+     * necessarily exist before the writers that populate them, so adding this
+     * in 0038 would have rejected every INSERT the shipped
+     * `addLine`/`insertAssembly`/AI-draft paths made — breaking the product to
+     * enforce an invariant about data the product could not yet produce.
+     *
+     * What it buys is the guarantee about rows written NEXT, which is the half
+     * no backfill can give: 0038 and 0039 proved every row that EXISTED added
+     * up, and nothing stopped the next writer from being wrong. It is also the
+     * structural guard for this group's own component editor — a writer that
+     * sets four columns and forgets the fifth fails here, whoever wrote it.
+     */
+    check(
+      "estimate_line_components_sum_check",
+      sql`${t.materialCostCents} + ${t.laborCostCents} + ${t.equipmentCostCents} + ${t.subCostCents} + ${t.otherCostCents} = ${t.unitCostCents}`,
+    ),
   ],
 );

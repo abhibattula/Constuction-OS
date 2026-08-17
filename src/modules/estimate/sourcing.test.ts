@@ -17,7 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimateLine } from "@/db/schema/estimate";
+import { estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
@@ -222,8 +222,10 @@ describe("US4-AS2 (cross-tenant): a line citing a price_book id from ANOTHER com
           position: 1,
           description: "Simulated cross-tenant reference",
           quantity: 1,
+          baseQuantity: 1,
           unit: "ea",
           unitCostCents: 1000,
+          ...unclassifiedLineCost(1000),
           markupBps: 0,
           source: `price_book:${foreignItemId}`,
           reviewState: "accepted",

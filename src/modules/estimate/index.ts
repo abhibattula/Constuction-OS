@@ -410,7 +410,6 @@ const estimateLineInputSchema = z.object({
   source: z.string().trim().min(1),
   confidence: z.enum(["high", "medium", "low"]).nullable().optional(),
   reviewState: z.enum(["unreviewed", "accepted", "edited", "rejected"]).optional(),
-  costBreakdown: z.unknown().optional(),
   /**
    * The catalog row this line is priced from, when there is one (T036). It
    * is what lets a manually added line carry a real component split — and
@@ -445,7 +444,6 @@ const estimateLinePatchSchema = z.object({
   source: z.string().trim().min(1).optional(),
   confidence: z.enum(["high", "medium", "low"]).nullable().optional(),
   reviewState: z.enum(["unreviewed", "accepted", "edited", "rejected"]).optional(),
-  costBreakdown: z.unknown().optional(),
 });
 export type EstimateLinePatch = z.input<typeof estimateLinePatchSchema>;
 
@@ -542,7 +540,6 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
           laborHours: priced.laborHours,
           priceBookItemId: item?.id ?? null,
           markupBps: parsed.markupBps,
-          costBreakdown: parsed.costBreakdown ?? null,
           confidence: parsed.confidence ?? null,
           source: parsed.source,
           reviewState: parsed.reviewState ?? "accepted",
@@ -691,10 +688,11 @@ export async function updateLineInTx(
   // The predicate itself lives in @/lib/patch (review N9) — it is shared
   // with the other guarded updates and is subtle enough to be worth one
   // tested definition. It covers exactly the shapes in play here:
-  // `cost_breakdown` is `jsonb` (compared structurally, not by reference or
-  // key order, and never numerically coerced), `confidence` is nullable (an
-  // absent key and an explicit `null` stay distinguishable), and `quantity`
-  // is `numeric(12,3)` in `mode: "number"` (a JS number on both sides).
+  // `confidence` is nullable (an absent key and an explicit `null` stay
+  // distinguishable), and `quantity` is `numeric(12,3)` in `mode: "number"`
+  // (a JS number on both sides). Its `jsonb` rule no longer has a subject on
+  // this table — `cost_breakdown` was dropped by migration 0049 — and is
+  // exercised against `condition_modifier.condition` instead.
   const changes: Partial<typeof estimateLine.$inferInsert> = {};
   if (isChanged(existing.description, parsedPatch.description)) changes.description = parsedPatch.description;
   if (isChanged(existing.quantity, parsedPatch.quantity)) changes.quantity = parsedPatch.quantity;
@@ -704,7 +702,6 @@ export async function updateLineInTx(
   if (isChanged(existing.source, parsedPatch.source)) changes.source = parsedPatch.source;
   if (isChanged(existing.confidence, parsedPatch.confidence)) changes.confidence = parsedPatch.confidence;
   if (isChanged(existing.reviewState, parsedPatch.reviewState)) changes.reviewState = parsedPatch.reviewState;
-  if (isChanged(existing.costBreakdown, parsedPatch.costBreakdown)) changes.costBreakdown = parsedPatch.costBreakdown;
 
   // A moved cost must move its components with it, or the sum invariant
   // breaks the moment the enforce migration lands. A human typing over the
@@ -1462,7 +1459,6 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
               unit: line.unit,
               unitCostCents: line.unitCostCents,
               markupBps: line.markupBps,
-              costBreakdown: line.costBreakdown,
               confidence: line.confidence,
               source: line.source,
               reviewState: line.reviewState,

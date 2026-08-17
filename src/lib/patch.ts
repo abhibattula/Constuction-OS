@@ -18,9 +18,9 @@
 
 /**
  * Structural equality for a `jsonb` column's value (e.g.
- * `estimate_line.cost_breakdown`). Key ORDER is not a change; a differing
- * VALUE TYPE is (`{c: 1}` vs `{c: "1"}` compare unequal — leaf values are
- * compared with `===`, never coerced).
+ * `condition_modifier.condition`, the stored predicate a form authors). Key
+ * ORDER is not a change; a differing VALUE TYPE is (`{c: 1}` vs `{c: "1"}`
+ * compare unequal — leaf values are compared with `===`, never coerced).
  */
 function jsonEquals(a: unknown, b: unknown): boolean {
   if (a === b) return true;

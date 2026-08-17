@@ -19,7 +19,7 @@ import { z } from "zod";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -268,8 +268,12 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
             position: 1,
             description: "Line A",
             quantity: 10,
+            // Migration 0048 enforces the pre-waste quantity and the
+            // component sum on every row, from every writer.
+            baseQuantity: 10,
             unit: "sq",
             unitCostCents: 10000,
+            ...unclassifiedLineCost(10000),
             markupBps: 0,
             source: "manual",
             updatedBy: owner!.id,
@@ -283,8 +287,10 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
             position: 2,
             description: "Line B",
             quantity: 5,
+            baseQuantity: 5,
             unit: "sq",
             unitCostCents: 20000,
+            ...unclassifiedLineCost(20000),
             markupBps: 0,
             source: "manual",
             updatedBy: owner!.id,
@@ -586,6 +592,7 @@ describe("recomputeEstimateTotals with and without a component split (pglite)", 
           position: 1,
           description: "Crew-priced install",
           quantity: 20,
+          baseQuantity: 20,
           unit: "sq",
           unitCostCents: 10_000,
           markupBps: 0,
@@ -600,8 +607,18 @@ describe("recomputeEstimateTotals with and without a component split (pglite)", 
           updatedBy: owner!.id,
         });
 
-        // THE LEGACY SHAPE: only the columns the shipped writers set. Five
-        // zero components against a 42000-cent unit cost.
+        // A COST NOBODY TOOK APART — the whole 420000 in `other`, flagged.
+        //
+        // This fixture used to be the LEGACY shape: five zero components
+        // against a non-zero unit cost, i.e. only the columns the pre-002
+        // writers set. Migration 0048's CHECK makes that shape unstorable by
+        // anyone, so it cannot be reproduced here — which is the point of the
+        // constraint, not a loss of coverage. What the case is actually about
+        // survives intact: a line with NO ATTRIBUTED LABOUR must report no
+        // labour rather than invent some, and `cost_unclassified` is how the
+        // product now says that (FR-038d). The money is identical either way,
+        // because an all-`other` split contributes zero to both labour
+        // aggregates.
         const unsplitId = await makeEstimate();
         await tx.insert(estimateLine).values({
           companyId,
@@ -609,8 +626,10 @@ describe("recomputeEstimateTotals with and without a component split (pglite)", 
           position: 1,
           description: "Tear-off labour and haul away, whole roof",
           quantity: 1,
+          baseQuantity: 1,
           unit: "ea",
           unitCostCents: 420_000,
+          ...unclassifiedLineCost(420_000),
           markupBps: 0,
           source: "manual",
           updatedBy: owner!.id,
@@ -637,7 +656,7 @@ describe("recomputeEstimateTotals with and without a component split (pglite)", 
     expect(totals.totalLaborHours).toBe(25); // the line's own stored total
   });
 
-  it("prices an unsplit legacy line exactly as before, reporting no labor rather than inventing some", async () => {
+  it("prices an unattributed line exactly as before, reporting no labor rather than inventing some", async () => {
     const totals = await recomputeEstimateTotals(session, unsplitEstimateId, testDb.db);
     expect(totals.subtotalCents).toBe(420_000);
     expect(totals.totalCostCents).toBe(420_000);

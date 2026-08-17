@@ -94,7 +94,7 @@ async function makeSignedProposal(companyId: string): Promise<{ shareToken: stri
       const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
       const [line] = await tx
         .insert(estimateLine)
-        .values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId })
+        .values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 100_000, otherCostCents: 100_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId })
         .returning({ id: estimateLine.id });
       return { estimateId: est!.id, lineId: line!.id };
     },

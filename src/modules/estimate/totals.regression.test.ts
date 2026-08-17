@@ -49,7 +49,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { seedInto } from "@/db/seed";
@@ -517,9 +517,19 @@ describe("legacy estimates written the pre-002 way still total identically (FR-0
                 unit: line.unit,
                 unitCostCents: line.unitCostCents,
                 markupBps: line.markupBps,
-                // A case that names components carries them; every other
-                // case stays exactly the legacy shape it was written as,
-                // which is what makes it a record of pre-002 behaviour.
+                // A case that names components carries them; every other case
+                // is a cost nobody took apart, which since migration 0048 has
+                // to be SAID rather than left as five zeros — the CHECK
+                // refuses a row that does not add up, from any writer.
+                //
+                // THE CORPUS STILL RECORDS PRE-002 BEHAVIOUR, and that is
+                // arithmetic rather than assertion: an all-`other` split
+                // contributes 0 to `totalLaborCostCents` (the labour
+                // component is 0) and 0 to a `material_only` tax base (the
+                // material component is 0), which is exactly what an absent
+                // split contributed. Every figure these cases pin is
+                // unchanged; what moved is that the row now states what it
+                // is instead of implying a classification nobody made.
                 ...(line.components
                   ? {
                       materialCostCents: line.components.material,
@@ -529,7 +539,7 @@ describe("legacy estimates written the pre-002 way still total identically (FR-0
                       otherCostCents: line.components.other,
                       costUnclassified: false,
                     }
-                  : {}),
+                  : unclassifiedLineCost(line.unitCostCents)),
                 ...(line.laborHours === undefined ? {} : { laborHours: line.laborHours }),
                 ...(line.taxable === undefined ? {} : { taxable: line.taxable }),
                 source: "manual" as const,

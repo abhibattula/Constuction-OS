@@ -11,7 +11,7 @@ import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimateLine } from "@/db/schema/estimate";
+import { estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
@@ -179,8 +179,15 @@ async function insertLine(params: InsertLineParams): Promise<string> {
           position: 1,
           description: "Test line",
           quantity: params.quantity ?? 10,
+          // Migration 0048 enforces both the pre-waste quantity and the
+          // component sum on every row, from every writer — a fixture that
+          // names a quantity and a total and leaves the rest to the column
+          // defaults is no longer storable. `unclassifiedLineCost` is what
+          // `addLine` writes for exactly this shape.
+          baseQuantity: params.quantity ?? 10,
           unit: "bundle",
           unitCostCents: params.unitCostCents ?? 3500,
+          ...unclassifiedLineCost(params.unitCostCents ?? 3500),
           markupBps: 2000,
           confidence: params.confidence ?? null,
           source: params.source,

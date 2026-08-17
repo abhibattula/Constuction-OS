@@ -76,6 +76,8 @@ const FEATURE_002_TAGS = [
   "0045_condition-modifiers",
   "0046_waste-out-of-the-formula",
   "0047_steep-slope-condition",
+  "0048_estimate-line-enforce",
+  "0049_drop-dead-cost-breakdown",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1290,5 +1292,189 @@ describe("feature 002's migrations, applied to a database that already has data"
     expect(rerun, "0044 carries a data statement to re-run").toBeGreaterThanOrEqual(1);
     const after = await client.query(`select "id","position" from "assembly_item" order by "id"`);
     expect(after.rows).toEqual(before.rows);
+  });
+
+  // --- 0048, the enforce step -------------------------------------------
+  //
+  // T045a. The half-migrated database is the only place this can be tested
+  // honestly: on a fresh one the backfill touches nothing, and the whole
+  // question is whether the constraint can be added to a database that was
+  // WRITTEN TO between 0038 and the commit that fixed the writers. An earlier
+  // draft of this migration was the constraint alone and was proved to abort
+  // on the project's own seed, with `VALIDATE` naming no row.
+
+  it("0048 re-runs the repair BEFORE the constraint, so VALIDATE has nothing to trip over", async () => {
+    // 0045-0047 first, in journal order — none of them touch `estimate_line`,
+    // but skipping them would leave this file testing a sequence the
+    // migrator never applies.
+    await applyMigrations(client, FEATURE_002_TAGS.slice(8, 11));
+
+    // THE WINDOW, REPRODUCED AGAIN. These four rows are written in exactly
+    // the pre-fix shape — a total, no split, no `base_quantity` — on a
+    // database where 0039 has already run and repaired everything before
+    // them. Without them this case would add a constraint to a clean table
+    // and prove only that `ALTER TABLE` executes.
+    await client.exec(`
+      insert into "estimate_line"
+        ("id","company_id","estimate_id","position","description","quantity","unit","unit_cost_cents","markup_bps","source","review_state","updated_by")
+      values
+        ('e0000000-0000-4000-8000-00000000001a','${IDS.company}','${IDS.estimate}',30,'Written after 0039, manual total',3,'ea',90000,0,'manual','accepted','${IDS.owner}'),
+        ('e0000000-0000-4000-8000-00000000001b','${IDS.company}','${IDS.estimate}',31,'Written after 0039, from the catalog',12,'sq',6000,2000,'baseline:${IDS.itemTearOffLabor}','accepted','${IDS.owner}'),
+        ('e0000000-0000-4000-8000-00000000001c','${IDS.company}','${IDS.estimate}',32,'Written after 0039, free of charge',1,'ea',0,0,'manual','accepted','${IDS.owner}'),
+        ('e0000000-0000-4000-8000-00000000001d','${IDS.company}','${IDS.estimate}',33,'Written after 0039, naming a rival company id',10,'sq',7500,2000,'price_book:${IDS.otherCompanyItem}','accepted','${IDS.owner}');
+    `);
+
+    const broken = await client.query<{ n: string }>(
+      `select count(*)::text as n from "estimate_line"
+       where "base_quantity" is null
+          or "material_cost_cents" + "labor_cost_cents" + "equipment_cost_cents" + "sub_cost_cents" + "other_cost_cents"
+             <> "unit_cost_cents"`,
+    );
+    expect(Number(broken.rows[0]!.n), "four rows reproduce the pre-fix shape").toBe(4);
+
+    const beforeEnforce = await sentDocumentFingerprint();
+    await applyMigrations(client, [FEATURE_002_TAGS[11]!]);
+
+    const { rows } = await client.query<{
+      id: string;
+      base_quantity: string;
+      unit_cost_cents: number;
+      labor_cost_cents: number;
+      other_cost_cents: number;
+      cost_unclassified: boolean;
+      price_book_item_id: string | null;
+    }>(
+      `select "id","base_quantity","unit_cost_cents","labor_cost_cents","other_cost_cents",
+              "cost_unclassified","price_book_item_id"
+       from "estimate_line" where "position" between 30 and 33 order by "position"`,
+    );
+    const [manual, fromCatalog, free, crossTenant] = rows;
+
+    expect(manual).toMatchObject({ base_quantity: "3.000", other_cost_cents: 90_000, cost_unclassified: true });
+    expect(fromCatalog).toMatchObject({
+      base_quantity: "12.000",
+      labor_cost_cents: 6000,
+      cost_unclassified: false,
+      price_book_item_id: IDS.itemTearOffLabor,
+    });
+    // Step 4's subject: 0 = 0 already satisfies the sum, so nothing above
+    // touches this row, and it would go on claiming an attribution nobody
+    // made. `cost_unclassified` is what per-labour-hour overhead reads.
+    expect(free).toMatchObject({ base_quantity: "1.000", cost_unclassified: true });
+    // THE THIRD HAND-COPY OF THE TENANT CLAUSE (0038, 0039, 0048), and the
+    // first two shipped with zero coverage until a reviewer deleted one and
+    // nothing went red. This line's `source` names a real, live `labor` item
+    // belonging to ANOTHER company. Without `pbi.company_id = line.company_id`
+    // the migration resolves it, writes that company's `price_book_item_id`
+    // into this company's `estimate_line` — a stored cross-tenant reference
+    // RLS cannot retroactively undo — and books the cost as attributed labour
+    // that no human ever asserted.
+    expect(crossTenant).toMatchObject({
+      base_quantity: "10.000",
+      labor_cost_cents: 0,
+      other_cost_cents: 7500,
+      cost_unclassified: true,
+      price_book_item_id: null,
+    });
+
+    // FR-038c, across the enforce step too.
+    expect(await sentDocumentFingerprint()).toBe(beforeEnforce);
+  });
+
+  it("0048's constraint refuses a split that does not add up, from ANY writer", async () => {
+    // The half the backfill can never give: a promise about rows written
+    // NEXT. `estimate_line` is now under the same rule `price_book_item` has
+    // had since 0037.
+    await expect(
+      client.exec(
+        `insert into "estimate_line"
+           ("company_id","estimate_id","position","description","quantity","base_quantity","unit","unit_cost_cents","material_cost_cents","markup_bps","source","review_state","updated_by")
+         values ('${IDS.company}','${IDS.estimate}',40,'One cent short',1,1,'ea',1000,999,0,'manual','accepted','${IDS.owner}');`,
+      ),
+    ).rejects.toThrow(/estimate_line_components_sum_check/);
+
+    // And the direction a careless "just fix the price" UPDATE would take.
+    await expect(
+      client.exec(`update "estimate_line" set "unit_cost_cents" = 12345 where "position" = 30;`),
+    ).rejects.toThrow(/estimate_line_components_sum_check/);
+  });
+
+  it("0048 makes base_quantity NOT NULL — a billed quantity with no pre-waste figure cannot be explained", async () => {
+    await expect(
+      client.exec(
+        `insert into "estimate_line"
+           ("company_id","estimate_id","position","description","quantity","unit","unit_cost_cents","other_cost_cents","cost_unclassified","markup_bps","source","review_state","updated_by")
+         values ('${IDS.company}','${IDS.estimate}',41,'No pre-waste figure',1,'ea',1000,1000,true,0,'manual','accepted','${IDS.owner}');`,
+      ),
+    ).rejects.toThrow(/base_quantity/);
+  });
+
+  it("0048's backfill is idempotent — a second run writes nothing", async () => {
+    const fingerprint = await sentDocumentFingerprint();
+    const snapshot = await client.query(
+      `select "id","material_cost_cents","labor_cost_cents","equipment_cost_cents","sub_cost_cents",
+              "other_cost_cents","cost_unclassified","base_quantity","price_book_item_id"
+       from "estimate_line" order by "position"`,
+    );
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[11]!);
+    expect(rerun, "0048 carries data statements to re-run").toBeGreaterThanOrEqual(4);
+    const after = await client.query(
+      `select "id","material_cost_cents","labor_cost_cents","equipment_cost_cents","sub_cost_cents",
+              "other_cost_cents","cost_unclassified","base_quantity","price_book_item_id"
+       from "estimate_line" order by "position"`,
+    );
+    expect(after.rows).toEqual(snapshot.rows);
+    expect(await sentDocumentFingerprint()).toBe(fingerprint);
+  });
+
+  // --- 0049, the drop --------------------------------------------------
+
+  it("0049 refuses to drop a cost_breakdown anyone has written to", async () => {
+    // The assertion in front of the DROP is the whole point of giving it its
+    // own migration: a column drop is irreversible in the sense that matters.
+    // Exercised by ARMING it, so the guard is proved to fire rather than
+    // assumed to.
+    await client.exec(
+      `update "estimate_line" set "cost_breakdown" = '{"materialCents": 500}'::jsonb where "position" = 30;`,
+    );
+    await expect(applyMigrations(client, [FEATURE_002_TAGS[12]!])).rejects.toThrow(/cost_breakdown/);
+
+    // The column is still there — the migration stopped before the DROP.
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from information_schema.columns
+       where table_name = 'estimate_line' and column_name = 'cost_breakdown'`,
+    );
+    expect(Number(rows[0]!.n)).toBe(1);
+  });
+
+  it("0049 drops the dead column once nothing is carrying a value", async () => {
+    await client.exec(`update "estimate_line" set "cost_breakdown" = null where "position" = 30;`);
+
+    const beforeDrop = await sentDocumentFingerprint();
+    await applyMigrations(client, [FEATURE_002_TAGS[12]!]);
+
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from information_schema.columns
+       where table_name = 'estimate_line' and column_name = 'cost_breakdown'`,
+    );
+    expect(Number(rows[0]!.n), "cost_breakdown is gone").toBe(0);
+
+    // Every other component column survives — a DROP that took a neighbour
+    // with it is exactly what an assertion-free drop risks.
+    const { rows: kept } = await client.query<{ column_name: string }>(
+      `select "column_name" from information_schema.columns
+       where table_name = 'estimate_line'
+         and column_name in ('material_cost_cents','labor_cost_cents','equipment_cost_cents','sub_cost_cents','other_cost_cents')
+       order by "column_name"`,
+    );
+    expect(kept.map((r) => r.column_name)).toEqual([
+      "equipment_cost_cents",
+      "labor_cost_cents",
+      "material_cost_cents",
+      "other_cost_cents",
+      "sub_cost_cents",
+    ]);
+
+    expect(await sentDocumentFingerprint()).toBe(beforeDrop);
   });
 });

@@ -21,13 +21,16 @@ import { eq } from "drizzle-orm";
 import {
   addAssemblyItem,
   createAssembly,
+  createConditionModifier,
   createPriceBookItem,
   listAssemblies,
   listAssemblyItems,
   listAssemblyItemsWithPricing,
+  listConditionModifiers,
   listPriceBookItems,
   PriceBookDomainError,
   softDeletePriceBookItem,
+  updateConditionModifier,
   updatePriceBookItem,
 } from "./index";
 
@@ -500,5 +503,85 @@ describe("every price_book_item's components sum to unit_cost_cents (T016)", () 
         ),
       ),
     ).toBe("price_book_item_components_sum_check");
+  });
+});
+
+/**
+ * THE GUARDED UPDATE OVER A `jsonb` COLUMN, which `estimate_line` no longer
+ * has one of.
+ *
+ * Both cases below were written against `estimate_line.cost_breakdown` (in
+ * src/modules/estimate/index.test.ts) and moved here when migration 0049
+ * dropped that dead column. `condition_modifier.condition` is the product's
+ * remaining `jsonb` column behind a guarded update, and it is the one a form
+ * now authors — so the rule keeps a live subject rather than losing one.
+ */
+describe("condition_modifier's guarded update over a jsonb predicate", () => {
+  const PREDICATE = { kind: "compare", var: "stories", op: "gte", value: 2 } as const;
+
+  async function seedBand(code: string): Promise<string> {
+    const { id } = await createConditionModifier(
+      session,
+      {
+        code,
+        name: "Two storeys or more",
+        category: "story",
+        target: "labor",
+        factorBps: 1000,
+        condition: PREDICATE,
+      },
+      testDb.db,
+    );
+    return id;
+  }
+
+  it("treats a re-posted predicate whose key ORDER differs as unchanged — no write, no audit row", async () => {
+    const id = await seedBand("JSONB_ORDER");
+
+    await updateConditionModifier(
+      session,
+      {
+        conditionModifierId: id,
+        // Same predicate, keys in a different order — which is what a form
+        // re-serialising its own fields produces on every Save.
+        condition: { value: 2, op: "gte", var: "stories", kind: "compare" },
+      },
+      testDb.db,
+    );
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "updated")).toHaveLength(0);
+    const row = (await listConditionModifiers(session, testDb.db)).find((r) => r.id === id)!;
+    expect(row.condition).toEqual(PREDICATE);
+  });
+
+  /**
+   * Review N9's case, re-pointed. The predicate's numeric branch used to fire
+   * when EITHER side was a number and coerce the other with `Number()`.
+   * `Number(null)` is `0`, so clearing a `jsonb` column read as "unchanged"
+   * and the edit was silently dropped, audit row and all. Here the clear is
+   * meaningful in its own right: NULL on this column means MANUAL ONLY, which
+   * is a different band from one that fires on a predicate.
+   */
+  it("records a predicate cleared to null — a genuine edit the numeric branch used to swallow (review N9)", async () => {
+    const id = await seedBand("JSONB_CLEARED");
+
+    await updateConditionModifier(session, { conditionModifierId: id, condition: null }, testDb.db);
+
+    const row = (await listConditionModifiers(session, testDb.db)).find((r) => r.id === id)!;
+    expect(row.condition).toBeNull();
+
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    const updates = audits.filter((a) => a.action === "updated");
+    expect(updates).toHaveLength(1);
+    expect((updates[0]!.previousValue as { condition: unknown }).condition).toEqual(PREDICATE);
   });
 });

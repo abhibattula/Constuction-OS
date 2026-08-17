@@ -61,7 +61,7 @@ async function makeOptionSelectedProposal(companyId: string): Promise<{ shareTok
       const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Sign Customer", phone: "+15551230000", email: "sign-homeowner@example.test" }).returning({ id: customer.id });
       const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "1 Sign Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
       const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
-      const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+      const [line] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Line", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 100_000, otherCostCents: 100_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
       return { estimateId: est!.id, lineId: line!.id };
     },
     testDb.db,
@@ -432,8 +432,8 @@ describe("tier re-pick vs existing contract (polish audit C4)", () => {
         const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Repick Customer", phone: "+15551230001" }).returning({ id: customer.id });
         const [prop] = await tx.insert(property).values({ companyId, customerId: cust!.id, addressLine1: "2 Repick Ln", city: "Testville", state: "TX", zip: "78700" }).returning({ id: property.id });
         const [est] = await tx.insert(estimate).values({ companyId, propertyId: prop!.id, createdBy: ownerId, jobType: "replacement", revision: 1, status: "approved", taxRateBps: 0 }).returning({ id: estimate.id });
-        const [lineA] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Base", quantity: 1, unit: "ea", unitCostCents: 100_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
-        const [lineB] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 2, description: "Upgrade", quantity: 1, unit: "ea", unitCostCents: 50_000, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+        const [lineA] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 1, description: "Base", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 100_000, otherCostCents: 100_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
+        const [lineB] = await tx.insert(estimateLine).values({ companyId, estimateId: est!.id, position: 2, description: "Upgrade", quantity: 1, baseQuantity: 1, unit: "ea", unitCostCents: 50_000, otherCostCents: 50_000, costUnclassified: true, markupBps: 0, source: "manual", reviewState: "accepted", updatedBy: ownerId }).returning({ id: estimateLine.id });
         return { estimateId: est!.id, lineIds: [lineA!.id, lineB!.id] as const };
       },
       testDb.db,
