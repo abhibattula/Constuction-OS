@@ -200,7 +200,13 @@ const STEEP_MATRIX: readonly (readonly [string, string, boolean, string])[] = [
   [IDS.aiPristine, LEGACY_STEEP_FORMULA, true, "the seeded row, untouched — the one this migration exists for"],
   [IDS.aiRelabeled, LEGACY_STEEP_FORMULA, false, "baseline_labeled cleared: the contractor typed their own price over ours"],
   [IDS.aiEditedFormula, "squares * 1.05", false, "the formula itself has been edited"],
-  [IDS.aiManualOrigin, LEGACY_STEEP_FORMULA, false, "a same-named item the contractor created themselves"],
+  // `origin = 'manual'` is the ONLY thing excluding this one — it is
+  // baseline-labelled, on the seeded assembly, still on the legacy formula.
+  // Proved by mutation: with it also unlabelled, deleting the `origin`
+  // clause from 0042 turned NOTHING red, because `baseline_labeled` was
+  // already excluding it. A clause nothing tests is a clause a later edit
+  // removes.
+  [IDS.aiManualOrigin, LEGACY_STEEP_FORMULA, false, "a same-named item the contractor created themselves (origin is the only thing excluding it)"],
   [IDS.aiUnderRedescribed, LEGACY_STEEP_FORMULA, false, "the assembly has been re-described"],
 ];
 
@@ -367,7 +373,7 @@ beforeAll(async () => {
       ('${IDS.itemPristine}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true),
       ('${IDS.itemRelabeled}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',3100,2000,'baseline',false),
       ('${IDS.itemEditedFormula}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true),
-      ('${IDS.itemManualOrigin}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2800,2000,'manual',false),
+      ('${IDS.itemManualOrigin}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2800,2000,'manual',true),
       ('${IDS.itemUnderRedescribed}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true);
 
     insert into "assembly_item" ("id","company_id","assembly_id","price_book_item_id","quantity_formula") values
