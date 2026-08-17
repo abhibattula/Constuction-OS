@@ -291,14 +291,24 @@ export async function getWithLines(
       // re-selects the estimate + its lines — two redundant queries on the
       // builder's hottest read path. Same semantics: rejected lines are
       // excluded from every total (group-H binding decision 5).
-      const countedLines = lines.filter((line) => line.reviewState !== "rejected");
+      //
+      // FILTERED ON `rawLines`, NOT ON THE MERGED OBJECTS (review N3).
+      // `lineAmountsFromRow` reads a ROW; handing it `{...row, ...amounts}`
+      // works only while every overlapping key is a passthrough of the same
+      // value. `laborHours` is one of those keys and contracts/api.md §1
+      // step 10 makes it DERIVED (`round(quantity x crew_hours_per_unit,
+      // 2)`) — the moment T036a implements that, feeding the merged object
+      // back in would double it, and this read path would report twice the
+      // labour hours the mutation path does. The seam test would catch it;
+      // there is no reason to arm the trap.
+      const counted = rawLines.filter((line) => line.reviewState !== "rejected");
       const totals: RecomputeEstimateTotalsResult = {
         // The WHOLE `LineAmounts`, not a two-field copy of it: projecting
         // out `lineLaborCostCents`/`materialPriceCents`/`laborHours`/
         // `taxable` here is exactly how this path came to disagree with the
         // mutation path in the first place.
-        ...computeEstimateTotals(countedLines.map(lineAmountsFromRow), row.taxRateBps),
-        lineCount: countedLines.length,
+        ...computeEstimateTotals(counted.map(lineAmountsFromRow), row.taxRateBps),
+        lineCount: counted.length,
       };
       return { estimate: row, lines, totals };
     },

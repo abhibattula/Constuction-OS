@@ -62,6 +62,7 @@ let session: Session;
 let estimateId: string;
 let draftEstimateId: string;
 let assemblyEstimateId: string;
+let revisionEstimateId: string;
 let assemblyId: string;
 let laborItemId: string;
 let materialItemId: string;
@@ -184,18 +185,30 @@ beforeAll(async () => {
         .insert(measurementReport)
         .values({ companyId, propertyId: prop!.id, provenance: "manual", status: "complete", squares: 20, enteredBy: owner!.id })
         .returning({ id: measurementReport.id });
-      const [assemblyEst] = await tx
-        .insert(estimate)
-        .values({
-          companyId,
-          propertyId: prop!.id,
-          createdBy: owner!.id,
-          jobType: "replacement",
-          revision: 1,
-          taxRateBps: 0,
-          measurementReportId: mr!.id,
-        })
-        .returning({ id: estimate.id });
+      const makeAssemblyEstimate = async (): Promise<string> => {
+        const [est] = await tx
+          .insert(estimate)
+          .values({
+            companyId,
+            propertyId: prop!.id,
+            createdBy: owner!.id,
+            jobType: "replacement",
+            revision: 1,
+            taxRateBps: 0,
+            measurementReportId: mr!.id,
+          })
+          .returning({ id: estimate.id });
+        return est!.id;
+      };
+      const assemblyEstId = await makeAssemblyEstimate();
+      // A SECOND, IDENTICAL estimate for the revision case. It used to reuse
+      // the one above, which meant `approve()` in that test mutated a
+      // fixture the `insertAssembly` test asserts on — the tests only agreed
+      // because they happen to be declared in the order that hides it. A
+      // guard whose result depends on its neighbours is not a guard; forcing
+      // vitest's `--sequence.shuffle` made it fail, which is how this was
+      // found.
+      const revisionEstId = await makeAssemblyEstimate();
 
       const [laborItem] = await tx
         .insert(priceBookItem)
@@ -235,7 +248,8 @@ beforeAll(async () => {
         session: { userId: owner!.id, companyId, role: "owner_office" } satisfies Session,
         estimateId: est!.id,
         draftEstimateId: draftEst!.id,
-        assemblyEstimateId: assemblyEst!.id,
+        assemblyEstimateId: assemblyEstId,
+        revisionEstimateId: revisionEstId,
         assemblyId: asm!.id,
         laborItemId: laborItem!.id,
         materialItemId: materialItem!.id,
@@ -254,6 +268,7 @@ beforeAll(async () => {
   estimateId = setup.estimateId;
   draftEstimateId = setup.draftEstimateId;
   assemblyEstimateId = setup.assemblyEstimateId;
+  revisionEstimateId = setup.revisionEstimateId;
   assemblyId = setup.assemblyId;
   laborItemId = setup.laborItemId;
   materialItemId = setup.materialItemId;
@@ -455,13 +470,19 @@ describe("every writer leaves a line whose components sum and whose flag is hone
   });
 
   it("newRevision carries every attributed column across verbatim", async () => {
+    // Builds and approves its OWN estimate rather than reusing the one the
+    // `insertAssembly` case asserts on — `approve()` is a mutation, and a
+    // test that mutates another test's fixture makes both of them depend on
+    // declaration order.
+    await insertAssembly(session, { estimateId: revisionEstimateId, assemblyId }, testDb.db);
     const rowsBefore = await withCompany(
       session.companyId,
-      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, assemblyEstimateId)).orderBy(estimateLine.position),
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, revisionEstimateId)).orderBy(estimateLine.position),
       testDb.db,
     );
-    await approve(session, assemblyEstimateId, testDb.db);
-    const { id: revisionId } = await newRevision(session, assemblyEstimateId, testDb.db);
+    expect(rowsBefore.length).toBeGreaterThan(0);
+    await approve(session, revisionEstimateId, testDb.db);
+    const { id: revisionId } = await newRevision(session, revisionEstimateId, testDb.db);
 
     const rowsAfter = await withCompany(
       session.companyId,
@@ -503,7 +524,43 @@ describe("every writer leaves a line whose components sum and whose flag is hone
     }
   });
 
-  it("no line written by any writer in this file violates the sum the enforce migration will assert", async () => {
+  it("no line written by any writer violates the sum the enforce migration will assert", async () => {
+    // DRIVES THE WRITERS ITSELF rather than relying on the cases above
+    // having run first. As a summary assertion over "whatever the other
+    // tests happened to write" it silently weakened to nothing when it ran
+    // first — `--sequence.shuffle` caught exactly that. It still sweeps
+    // every line in the database, so it keeps catching what the other cases
+    // wrote; it just no longer DEPENDS on them.
+    await addLine(
+      session,
+      {
+        estimateId: draftEstimateId,
+        line: { description: "Sweep line", quantity: 2, unit: "ea", unitCostCents: 7777, markupBps: 0, source: "manual" },
+      },
+      testDb.db,
+    );
+    const sweepEstimateId = await withCompany(
+      session.companyId,
+      async (tx) => {
+        const [row] = await tx.select({ propertyId: estimate.propertyId, measurementReportId: estimate.measurementReportId }).from(estimate).where(eq(estimate.id, assemblyEstimateId)).limit(1);
+        const [est] = await tx
+          .insert(estimate)
+          .values({
+            companyId: session.companyId,
+            propertyId: row!.propertyId,
+            createdBy: session.userId,
+            jobType: "replacement",
+            revision: 1,
+            taxRateBps: 0,
+            measurementReportId: row!.measurementReportId,
+          })
+          .returning({ id: estimate.id });
+        return est!.id;
+      },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId: sweepEstimateId, assemblyId }, testDb.db);
+
     const all = await withCompany(
       session.companyId,
       (tx) => tx.select().from(estimateLine),
@@ -516,7 +573,9 @@ describe("every writer leaves a line whose components sum and whose flag is hone
     // migration's own backfill (0039) is what repairs rows like it. Every
     // line here came out of a domain writer.
     const rows = all.filter((row) => row.estimateId !== estimateId);
-    expect(rows.length).toBeGreaterThan(5);
+    // At minimum the three this case just wrote (one `addLine`, two from the
+    // assembly) — so it can never pass vacuously.
+    expect(rows.length).toBeGreaterThanOrEqual(3);
     for (const row of rows) {
       expect(componentSum(row), `${row.description}: components sum to unit_cost_cents`).toBe(row.unitCostCents);
       // And nothing claims a classification while carrying no split.
