@@ -17,7 +17,6 @@ import { itemCrewHoursPerUnit } from "@/modules/pricebook";
 import {
   appliesToKind,
   applyConditionModifiers,
-  componentsSum,
   type ApplicableModifier,
   type AppliedModifier,
 } from "./modifiers";
@@ -130,22 +129,61 @@ export function resolveWasteBps(input: WasteResolutionInput): WasteResolution {
 }
 
 /**
+ * Units a roof is bought in WHOLE, and cannot be billed in fractions of.
+ *
+ * Nobody buys half a roll of underlayment, two-thirds of a pipe boot or 5.5
+ * bundles of shingles — they are ordered, delivered and invoiced as counts.
+ * Everything else here is a MEASURE (`sq`, `sqft`, `lf`, `hr`), where 69.3
+ * squares is a perfectly ordinary number.
+ *
+ * `other` is deliberately treated as a measure: it is the unit for something
+ * nobody classified, and rounding an unknown UP invents money. Erring toward
+ * the measure is the safe direction — the worst case is a fractional line an
+ * estimator can see and fix, rather than a silent over-order.
+ *
+ * Matched case-insensitively because `estimate_line.unit` is free text, while
+ * `price_book_item.unit` is a closed enum.
+ */
+const WHOLE_UNITS: ReadonlySet<string> = new Set(["ea", "bundle", "roll"]);
+
+export function isWholeUnit(unit: string | null | undefined): boolean {
+  return typeof unit === "string" && WHOLE_UNITS.has(unit.trim().toLowerCase());
+}
+
+/**
  * contracts/api.md §1 step 3: `round(base_quantity x (1 + waste_bps/10000), 3)`
  * — three decimal places, matching `estimate_line.quantity`'s
  * `numeric(12,3)`, computed in exact BigInt thousandths so the third decimal
  * is the column's and not a float's.
  *
- * ROUNDED, NOT CEILED, and that is the contract's choice. The old seeded
- * formula wrapped the whole thing in `ceil(...)` and so billed whole bundles;
- * splitting waste out of the quantity means a waste-taking line can now read
- * 69.3 bundles. That is the honest number — the estimator orders 70 and the
- * estimate says what the roof consumes — and it is the price of being able to
- * see, defend and override the waste factor at all (research.md D7).
+ * WITH ONE DOCUMENTED DEVIATION, ON COUNTED UNITS ONLY (review I-5). The old
+ * seeded formula wrapped the whole thing in `ceil(...)`, so waste and the
+ * whole-unit rounding happened together and every material line came out
+ * orderable. Splitting waste onto the line separated the two, and the step-3
+ * rule alone produced quantities nobody can buy: a freshly provisioned
+ * company's first estimate billed **5.5 rolls** of underlayment, where the
+ * pre-002 formula billed 6. Half a roll is not a smaller quote, it is a
+ * quote that cannot be fulfilled.
+ *
+ * So a counted unit rounds UP after waste, and a measured unit follows step 3
+ * exactly. On the seeded catalog this reproduces the pre-002 quantities to
+ * the unit — 20 squares at 1000 bps gives `ceil(20x3)=60` then 66 bundles,
+ * and `ceil(20/4)=5` then 6 rolls, which is what
+ * `ceil(squares x 1.1 x 3)` and `ceil(squares x 1.1 / 4)` gave — while
+ * keeping `base_quantity` and `waste_bps` visible beside the billed figure,
+ * which is the whole point of splitting them (research.md D7).
+ *
+ * It rounds up ONLY because of waste. A base quantity that is already
+ * fractional stays fractional: the formula owns that decision (every seeded
+ * counted-unit formula already wraps itself in `ceil`), and silently
+ * inflating a number the estimator typed or a formula produced would be this
+ * function exceeding its remit.
  */
-export function applyWasteToQuantity(baseQuantity: number, wasteBps: number): number {
+export function applyWasteToQuantity(baseQuantity: number, wasteBps: number, unit?: string | null): number {
   if (wasteBps === 0) return baseQuantity;
   const milli = roundHalfUpDiv(quantityToMilliBigInt(baseQuantity) * BigInt(10_000 + wasteBps), 10_000n);
-  return Number(milli) / 1000;
+  const quantity = Number(milli) / 1000;
+  return isWholeUnit(unit) ? Math.ceil(quantity) : quantity;
 }
 
 // --- Labour hours (T036a) ----------------------------------------------------------
@@ -381,6 +419,13 @@ export interface PriceLineInput {
    * estimator who types 71 means 71 billed, not 71 before waste.
    */
   manualQuantity?: boolean;
+  /**
+   * The line's unit, for a line with no catalog row behind it — the counted
+   * -versus-measured distinction `applyWasteToQuantity` needs. Ignored when
+   * `item` is present, because the catalog's own closed enum is better
+   * evidence than free text.
+   */
+  unit?: string | null;
 }
 
 export interface PricedLine {
@@ -411,7 +456,7 @@ export function priceLine(input: PriceLineInput, context: LinePricingContext): P
         formulaAlreadyAppliedWaste: input.quantityFormula != null && formulaAppliesWaste(input.quantityFormula),
       });
 
-  const quantity = applyWasteToQuantity(input.baseQuantity, waste.wasteBps);
+  const quantity = applyWasteToQuantity(input.baseQuantity, waste.wasteBps, input.item?.unit ?? input.unit);
 
   // A COST NOBODY ATTRIBUTED TAKES NO CONDITION, and that is a rule rather
   // than an omission. `cost_unclassified` means the whole cost sits in
@@ -491,13 +536,4 @@ export async function writeLineModifiersInTx(
       baselineLabeled: modifier.baselineLabeled,
     })),
   );
-}
-
-/** The five component columns in `estimate_line`'s spelling, plus the total the CHECK will compare against. */
-export function lineCostColumns(priced: PricedLine): CostComponentCents & { unitCostCents: number; costUnclassified: boolean } {
-  return {
-    ...priced.components,
-    unitCostCents: componentsSum(priced.components),
-    costUnclassified: priced.costUnclassified,
-  };
 }

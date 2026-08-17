@@ -307,12 +307,26 @@ export async function getWithLines(
       // FILTERED ON `rawLines`, NOT ON THE MERGED OBJECTS (review N3).
       // `lineAmountsFromRow` reads a ROW; handing it `{...row, ...amounts}`
       // works only while every overlapping key is a passthrough of the same
-      // value. `laborHours` is one of those keys and contracts/api.md §1
-      // step 10 makes it DERIVED (`round(quantity x crew_hours_per_unit,
-      // 2)`) — the moment T036a implements that, feeding the merged object
-      // back in would double it, and this read path would report twice the
-      // labour hours the mutation path does. The seam test would catch it;
-      // there is no reason to arm the trap.
+      // value.
+      //
+      // THE TRAP THIS COMMENT USED TO DESCRIBE IS NOT ARMED, and saying so
+      // is the honest version (review I-1). It predicted that once T036a
+      // made `labor_hours` derived, feeding the merged object back through
+      // `lineAmountsFromRow` would DOUBLE it. T036a derives the number at
+      // WRITE time and stores it in the column; `computeLineAmounts` copies
+      // it straight through (`amounts.laborHours = parsed.laborHours`,
+      // totals.ts), so the merged object carries the same value the row does
+      // and re-reading it is idempotent. A reviewer changed this line to
+      // filter and remap the MERGED objects — the exact mutation the comment
+      // claimed a test would catch — and 171 tests stayed green.
+      //
+      // The seam is closed, but by the shape of the data rather than by a
+      // guard: `labor_hours` is a stored column, and the read path is a
+      // passthrough. Filtering on `rawLines` is still right — it is the
+      // narrower contract, and it is what keeps this true if a future field
+      // ISN'T a passthrough — but nothing here is standing guard, and a
+      // comment claiming otherwise hands the next author a guarantee that
+      // does not exist.
       const counted = rawLines.filter((line) => line.reviewState !== "rejected");
       const totals: RecomputeEstimateTotalsResult = {
         // The WHOLE `LineAmounts`, not a two-field copy of it: projecting
@@ -455,7 +469,19 @@ async function loadCatalogRow(
   priceBookItemId: string | null | undefined,
 ): Promise<{ item: typeof priceBookItem.$inferSelect | null; crewRow: typeof crew.$inferSelect | null }> {
   if (!priceBookItemId) return { item: null, crewRow: null };
-  const [item] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, priceBookItemId)).limit(1);
+  // SOFT-DELETED ROWS ARE NOT A PRICE (review I-3). `insertAssembly` has
+  // always filtered them; this path did not, so soft-deleting a catalog row
+  // and then editing a line's quantity re-derived the line from the row the
+  // contractor had just retired. Reachable today through the builder's Save.
+  // A line already priced from it keeps its snapshot — deleting a catalog
+  // row is not supposed to reach back into an estimate (dispositions.ts says
+  // the same thing about the FR-008 gate) — it simply stops being a source
+  // for a fresh derivation.
+  const [item] = await tx
+    .select()
+    .from(priceBookItem)
+    .where(and(eq(priceBookItem.id, priceBookItemId), isNull(priceBookItem.deletedAt)))
+    .limit(1);
   if (!item) return { item: null, crewRow: null };
   if (!item.crewId) return { item, crewRow: null };
   const [crewRow] = await tx.select().from(crew).where(eq(crew.id, item.crewId)).limit(1);
@@ -492,6 +518,7 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
           // typed, and `base_quantity = quantity`.
           baseQuantity: parsed.quantity,
           manualQuantity: true,
+          unit: parsed.unit,
           base: attribution,
           costUnclassified: attribution.costUnclassified,
         },
@@ -534,7 +561,26 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
         entityId: row.id,
         action: "created",
         actorUserId: session.userId,
-        newValue: { ...parsed, appliedConditions: priced.applied.map((m) => m.code) },
+        // WHAT LANDED, not what was asked for (review M-2). `parsed`
+        // carries the caller's unit cost; the row gets the post-condition
+        // one, and on a steep roof those differ by every band that fired.
+        // Constitution VII's "what" is the write, not the request — the
+        // request is recoverable from it and the conditions beside it.
+        newValue: {
+          ...parsed,
+          unitCostCents: priced.unitCostCents,
+          quantity: priced.quantity,
+          baseQuantity: priced.baseQuantity,
+          wasteBps: priced.wasteBps,
+          // Review M-1: a zero waste is explainable rather than merely
+          // absent. "This item does not take waste" and "its formula
+          // already applied it" are different facts, and neither is
+          // reconstructible from a 0 in a column.
+          wasteReason: priced.wasteReason,
+          laborHours: priced.laborHours,
+          requestedUnitCostCents: parsed.unitCostCents,
+          appliedConditions: priced.applied.map((m) => m.code),
+        },
       });
 
       const totals = await recomputeEstimateTotalsInTx(tx, params.estimateId);
@@ -551,11 +597,44 @@ export interface UpdateLineParams {
 
 export interface LineMutationResult {
   totals: RecomputeEstimateTotalsResult;
+  /**
+   * Set ONLY when an edit that did not touch the cost nevertheless moved the
+   * unit cost, because re-deriving the line from its catalog row picked up a
+   * price that had changed since the line was inserted (review I-3).
+   *
+   * Measured, and it is not small: a $75.00 line with a 10% storey band sat
+   * at $82.50; the catalog moved to $95.00; the estimator changed the
+   * quantity from 20 to 21 and the subtotal went $1,650.00 -> $2,194.50,
+   * where the quantity alone accounts for $1,732.50. A $462.00 jump, +26.7%,
+   * arriving on an act the estimator understood as "change a quantity", with
+   * `review_state` untouched and nothing on screen saying so.
+   *
+   * The re-derivation itself is necessary — see the docstring in
+   * `updateLineInTx` — so the answer is not to stop doing it but to stop
+   * doing it silently. Returned rather than merely audited, because the
+   * audit row is nowhere the estimator is looking.
+   */
+  unitCostChange?: { fromCents: number; toCents: number };
 }
 
 export interface UpdateLineInTxResult extends LineMutationResult {
   /** The line's row BEFORE this update — callers (dispositions.ts's `editLine`) need `aiEventId`/`estimateId` off of it without a second query. */
   existing: typeof estimateLine.$inferSelect;
+}
+
+/**
+ * Did this edit move the unit cost without the caller asking it to? The
+ * caller-supplied cost is excluded on purpose: an estimator who typed a new
+ * price does not need telling that the price changed.
+ */
+function unitCostMovement(
+  existing: typeof estimateLine.$inferSelect,
+  changes: Partial<typeof estimateLine.$inferInsert>,
+  callerSuppliedCost: boolean,
+): { fromCents: number; toCents: number } | undefined {
+  if (callerSuppliedCost) return undefined;
+  if (changes.unitCostCents === undefined || changes.unitCostCents === existing.unitCostCents) return undefined;
+  return { fromCents: existing.unitCostCents, toCents: changes.unitCostCents };
 }
 
 /**
@@ -665,13 +744,23 @@ export async function updateLineInTx(
   // sum to the line beside them — the exact dishonesty the closure invariant
   // exists to rule out.
   //
-  // RE-READING THE CATALOG IS THE RIGHT ANSWER HERE, even though a priced
-  // line is otherwise a snapshot (FR-009). What snapshotting protects is an
-  // APPROVED estimate — one a customer has been shown — and `assertEditable`
-  // above has already refused this call on any of those. A draft line whose
-  // quantity an estimator is actively retyping is being re-priced by a human,
-  // deliberately, right now; re-deriving it from its declared source is what
-  // `insertAssembly` does and what the line editor will do.
+  // RE-READING THE CATALOG IS THE ONLY AVAILABLE ANSWER, and that is a
+  // stronger claim than "the right one". THE PRE-CONDITION BASE IS NOT
+  // RECOVERABLE FROM THE STORED SNAPSHOT: `estimate_line_modifier` records
+  // the AGGREGATE `delta_cents` per row, not the per-component breakdown, so
+  // for a `target: all` modifier there is no way to invert the stored rows
+  // back to the component costs each one started from. Without a base there
+  // is nothing to re-apply the conditions to, and without re-applying them
+  // the line deltas cannot be recomputed. So the catalog row is re-read.
+  //
+  // Snapshotting still protects what it is for (FR-009): an APPROVED
+  // estimate, one a customer has been shown, which `assertEditable` above has
+  // already refused this call on. But `assertEditable` bounds the blast
+  // radius, NOT the surprise — a draft is exactly where an estimator is doing
+  // arithmetic they expect to hold. So when this picks up a catalog price
+  // that has moved since the line was inserted, the movement is RETURNED
+  // (`LineMutationResult.unitCostChange`) for the caller to show, rather than
+  // left in an audit row nobody is reading.
   const repricedForQuantity = changes.quantity !== undefined && changes.unitCostCents === undefined;
   const repricedForCost = changes.unitCostCents !== undefined;
   let priced: PricedLine | null = null;
@@ -776,7 +865,7 @@ export async function updateLineInTx(
   }
 
   const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
-  return { existing, totals };
+  return { existing, totals, unitCostChange: unitCostMovement(existing, changes, repricedForCost) };
 }
 
 /**
@@ -798,8 +887,8 @@ export async function updateLine(
   return withCompany(
     session.companyId,
     async (tx) => {
-      const { totals } = await updateLineInTx(tx, session, params);
-      return { totals };
+      const { totals, unitCostChange } = await updateLineInTx(tx, session, params);
+      return { totals, ...(unitCostChange ? { unitCostChange } : {}) };
     },
     db,
   );
@@ -904,13 +993,28 @@ export interface SkippedAssemblyItem {
 export interface InsertAssemblyResult {
   insertedLineIds: string[];
   /**
-   * T036: items whose `assembly_item.condition` did not hold on this roof.
-   * Returned rather than silently dropped, and recorded on the audit row —
-   * "the steep-slope adder is not here because this roof is 6/12" is a
-   * different thing to tell an estimator than a line at quantity zero, and a
-   * far better one than nothing at all.
+   * T036: items whose `assembly_item.condition` did not hold on this roof,
+   * and which are therefore NOT on the estimate. Returned rather than
+   * silently dropped, and recorded on the audit row — "the steep-slope adder
+   * is not here because this roof is 6/12" is a different thing to tell an
+   * estimator than a line at quantity zero, and a far better one than
+   * nothing at all.
+   *
+   * EVERY ENTRY HERE IS A LINE THAT IS MISSING (review M-6). An item whose
+   * stored predicate could not be READ is a different case — it is included,
+   * and it goes in `conditionWarnings` below. A UI grouping by this field
+   * would otherwise tell an estimator a line is absent while it sits on the
+   * estimate in front of them.
    */
   skipped: SkippedAssemblyItem[];
+  /**
+   * Items that WERE inserted but whose condition could not be evaluated
+   * because the stored predicate is malformed. Included deliberately:
+   * removing money from an estimate on the strength of bad JSON is the worse
+   * failure. Surfaced so the catalog gets fixed rather than the estimate
+   * quietly carrying a line nobody decided on.
+   */
+  conditionWarnings: SkippedAssemblyItem[];
   totals: RecomputeEstimateTotalsResult;
 }
 
@@ -1025,6 +1129,9 @@ export async function insertAssembly(
 
       const insertedLineIds: string[] = [];
       const skipped: SkippedAssemblyItem[] = [];
+      const conditionWarnings: SkippedAssemblyItem[] = [];
+      /** Review M-1: why each inserted line's waste landed where it did, for the audit row. */
+      const wasteReasons: { name: string; wasteBps: number; reason: string }[] = [];
       for (const row of items) {
         // T036 — `assembly_item.condition`, which has been in the schema
         // since migration 0041 with nothing reading it (known-limitation
@@ -1056,10 +1163,12 @@ export async function insertAssembly(
             // A malformed stored predicate must not silently DROP an item —
             // that would remove money from an estimate on the strength of
             // bad JSON. Include it, and say the condition could not be read.
-            skipped.push({
+            // NOT in `skipped` (review M-6): that field means "not on the
+            // estimate", and this item is.
+            conditionWarnings.push({
               priceBookItemId: row.priced.id,
               name: row.priced.name,
-              reason: `its condition could not be read (${parsed.error}); the item was included anyway`,
+              reason: `its condition could not be read (${parsed.error}), so the item was included`,
               missingVars: [],
             });
           }
@@ -1135,6 +1244,7 @@ export async function insertAssembly(
           throw new Error("insertAssembly: insert returned no row");
         }
         await writeLineModifiersInTx(tx, session.companyId, inserted.id, priced.applied);
+        wasteReasons.push({ name: row.priced.name, wasteBps: priced.wasteBps, reason: priced.wasteReason });
         insertedLineIds.push(inserted.id);
       }
 
@@ -1150,11 +1260,15 @@ export async function insertAssembly(
           // Recorded, not merely returned: "why is there no steep-slope
           // line on this estimate" has to be answerable after the fact.
           skipped: skipped.map((item) => ({ name: item.name, reason: item.reason, missingVars: item.missingVars })),
+          conditionWarnings: conditionWarnings.map((item) => ({ name: item.name, reason: item.reason })),
+          // Review M-1: why each line's waste landed where it did. A zero is
+          // then explainable rather than merely absent.
+          waste: wasteReasons,
         },
       });
 
       const totals = await recomputeEstimateTotalsInTx(tx, params.estimateId);
-      return { insertedLineIds, skipped, totals };
+      return { insertedLineIds, skipped, conditionWarnings, totals };
     },
     db,
   );

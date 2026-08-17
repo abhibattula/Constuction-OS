@@ -330,6 +330,13 @@
       "when": 1786960678427,
       "tag": "0046_waste-out-of-the-formula",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1786960679427,
+      "tag": "0047_steep-slope-condition",
+      "breakpoints": true
     }
   ]
 }

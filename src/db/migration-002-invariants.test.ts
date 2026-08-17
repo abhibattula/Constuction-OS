@@ -75,6 +75,7 @@ const FEATURE_002_TAGS = [
   "0044_assembly-item-position-unique",
   "0045_condition-modifiers",
   "0046_waste-out-of-the-formula",
+  "0047_steep-slope-condition",
 ];
 
 function migrationStatements(tag: string): string[] {

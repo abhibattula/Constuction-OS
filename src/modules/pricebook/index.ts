@@ -1152,6 +1152,19 @@ export interface AddAssemblyItemParams {
   priceBookItemId: string;
   quantityFormula: string;
   note?: string | null;
+  /**
+   * The predicate deciding whether this item belongs on a given roof
+   * (review I-4). Omitted means "always".
+   *
+   * Accepted here because T036 shipped the READER and no writer at all —
+   * the seed could not set it, this function could not set it, and no
+   * migration backfilled it, so the mechanism was unreachable for every
+   * tenant. Validated before it is written, for the reason
+   * `addAssemblyVariable` validates its expression: a predicate that cannot
+   * be parsed is one that can never decide anything, and a row that is
+   * silently useless is worse than a loud rejection.
+   */
+  condition?: unknown;
 }
 
 export async function addAssemblyItem(
@@ -1159,6 +1172,16 @@ export async function addAssemblyItem(
   params: AddAssemblyItemParams,
   db?: Database,
 ): Promise<PriceBookItemResult> {
+  if (params.condition !== undefined && params.condition !== null) {
+    const parsed = parseConditionPredicate(params.condition);
+    if (!parsed.valid) {
+      throw new PriceBookDomainError(
+        `addAssemblyItem: the condition cannot be read — ${parsed.error}`,
+        "invalid_condition",
+      );
+    }
+  }
+
   return withCompany(
     session.companyId,
     async (tx) => {
@@ -1183,6 +1206,7 @@ export async function addAssemblyItem(
           priceBookItemId: params.priceBookItemId,
           quantityFormula: params.quantityFormula,
           position: (last?.position ?? 0) + 1,
+          condition: params.condition ?? null,
           note: params.note ?? null,
         })
         .returning({ id: assemblyItem.id });

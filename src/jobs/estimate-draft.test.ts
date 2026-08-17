@@ -21,12 +21,13 @@ import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
-import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions";
+import { costComponentsForKind, assembly, assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import { AiUnavailableError } from "@/modules/ai/client";
-import { createEstimate } from "@/modules/estimate";
+import { createEstimate, insertAssembly } from "@/modules/estimate";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { inngest } from "./client";
@@ -534,5 +535,259 @@ describe("runEstimateDraft — failure paths (estimate stays manually editable)"
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
     expect(result.status).toBe("failed");
     expect(draftEstimateLinesMock).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * REVIEW I-6 — the AI draft path is the FOURTH `estimate_line` writer, and
+ * until this round it followed none of contracts/api.md §1 steps 2, 3, 5, 6
+ * or 10. Two prices for one roof, decided by which button the estimator
+ * pressed: "Insert assembly" carried banded labour and real labour hours,
+ * "Draft with AI" carried neither.
+ *
+ * The fixture is deliberately its own company, so the shared one above keeps
+ * proving what it already proved (a model output can never carry a price)
+ * without a condition or a waste factor in the way.
+ */
+describe("runEstimateDraft — the pricing contract applies here too (review I-6)", () => {
+  let bandedCompanyId: string;
+  let bandedSession: Session;
+  let bandedPropertyId: string;
+  let bandedReportId: string;
+  let laborItemId: string;
+  let shingleItemId: string;
+
+  beforeAll(async () => {
+    bandedCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "Banded AI Co", slug: "banded-ai-co", defaultMarkupBps: 2000 })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const setup = await withCompany(
+      bandedCompanyId,
+      async (tx) => {
+        const [owner] = await tx
+          .insert(appUser)
+          .values({ companyId: bandedCompanyId, email: "owner@banded-ai.co", name: "Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        const [cust] = await tx
+          .insert(customer)
+          .values({ companyId: bandedCompanyId, primaryName: "Banded Customer" })
+          .returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({ companyId: bandedCompanyId, customerId: cust!.id, addressLine1: "1 Banded Way", city: "Austin", state: "TX", zip: "78745" })
+          .returning({ id: property.id });
+        // 10/12, two storeys — the storey band fires against the report the
+        // server reads, not against anything the model said.
+        const [mr] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: bandedCompanyId,
+            propertyId: prop!.id,
+            provenance: "manual",
+            status: "complete",
+            squares: 20,
+            predominantPitch: "10/12",
+            pitchRise: 10,
+            stories: 2,
+            layerCount: 1,
+            eaveFt: 100,
+            rakeFt: 80,
+            wasteSuggestedBps: 1000,
+            enteredBy: owner!.id,
+          })
+          .returning({ id: measurementReport.id });
+
+        const [crewRow] = await tx
+          .insert(crew)
+          .values({ companyId: bandedCompanyId, name: "AI Crew", size: 4, baseHourlyCents: 3200, burdenBps: 4200, hoursPerDay: 8, origin: "manual" })
+          .returning({ id: crew.id });
+
+        const [labor] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: bandedCompanyId,
+            kind: "labor",
+            name: "Install Labor (AI)",
+            unit: "sq",
+            unitCostCents: 7500,
+            ...costComponentsForKind("labor", 7500),
+            origin: "manual",
+            crewId: crewRow!.id,
+            laborBasis: "crew_hours",
+            crewHoursPerUnit: 1.5,
+            laborCostSource: "derived",
+          })
+          .returning({ id: priceBookItem.id });
+
+        const [shingle] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: bandedCompanyId,
+            kind: "material",
+            name: "Shingles (AI)",
+            unit: "bundle",
+            unitCostCents: 3500,
+            ...costComponentsForKind("material", 3500),
+            origin: "manual",
+            wasteApplies: true,
+          })
+          .returning({ id: priceBookItem.id });
+
+        await tx.insert(conditionModifier).values({
+          companyId: bandedCompanyId,
+          code: "HIGH_2STORY",
+          name: "Two storeys or more",
+          category: "story",
+          target: "labor",
+          factorBps: 1000,
+          applyOrder: 20,
+          condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+          appliesToKinds: ["labor"],
+          origin: "manual",
+        });
+
+        return { ownerId: owner!.id, propertyId: prop!.id, reportId: mr!.id, laborItemId: labor!.id, shingleItemId: shingle!.id };
+      },
+      testDb.db,
+    );
+
+    bandedSession = { userId: setup.ownerId, companyId: bandedCompanyId, role: "owner_office" };
+    bandedPropertyId = setup.propertyId;
+    bandedReportId = setup.reportId;
+    laborItemId = setup.laborItemId;
+    shingleItemId = setup.shingleItemId;
+  });
+
+  async function draftBanded(lines: { price_book_item_id: string; quantity: number }[]) {
+    const { id: estimateId } = await createEstimate(
+      bandedSession,
+      { propertyId: bandedPropertyId, jobType: "replacement", measurementReportId: bandedReportId },
+      testDb.db,
+    );
+    const payload = lines.map((l) => ({ ...l, rationale: "r", confidence: "medium" as const }));
+    const aiEventId = await withCompany(
+      bandedCompanyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(aiEvent)
+          .values({ companyId: bandedCompanyId, kind: "estimate_draft", model: "claude-opus-5", inputHash: "banded", output: { lines: payload }, disposition: "pending" })
+          .returning({ id: aiEvent.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+    draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId, lines: payload });
+
+    const result = await runEstimateDraft(
+      { companyId: bandedCompanyId, estimateId, requestedBy: { userId: bandedSession.userId, role: "owner_office" } },
+      testDb.db,
+    );
+    expect(result.status).toBe("ready");
+
+    const rows = await withCompany(
+      bandedCompanyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId)).orderBy(estimateLine.position),
+      testDb.db,
+    );
+    return { estimateId, rows };
+  }
+
+  it("applies the conditions the measurement earns, and snapshots them", async () => {
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    const line = rows[0]!;
+
+    // 7500 +1000bps = +750 -> 8250. The band is the server's own reading of
+    // the report; the model said nothing about storeys.
+    expect(line.laborCostCents).toBe(8250);
+    expect(line.unitCostCents).toBe(8250);
+
+    const modifiers = await withCompany(
+      bandedCompanyId,
+      (tx) => tx.select().from(estimateLineModifier).where(eq(estimateLineModifier.estimateLineId, line.id)),
+      testDb.db,
+    );
+    expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
+    expect(modifiers[0]!.deltaCents).toBe(750);
+    // Closure on the stored rows: 20 x 7500 = 150000 -> 20 x 8250 = 165000.
+    expect(modifiers[0]!.lineDeltaCents).toBe(15_000);
+    expect(7500 + modifiers[0]!.deltaCents).toBe(line.laborCostCents);
+  });
+
+  it("records the labour hours per-labour-hour overhead divides by", async () => {
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    // 20 x 1.5 crew-hours = 30. Zero here is what FR-005/FR-017 would have
+    // divided by on the highest-volume path into an estimate.
+    expect(rows[0]!.laborHours).toBe(30);
+    expect(rows[0]!.laborHours).not.toBe(0);
+  });
+
+  it("treats the model's quantity as PRE-waste and applies waste once", async () => {
+    const { rows } = await draftBanded([{ price_book_item_id: shingleItemId, quantity: 60 }]);
+    const line = rows[0]!;
+    // contracts/api.md §5: the model returns `base_quantity`, "PRE-waste".
+    // 60 x 1.10 = 66, and the pre-waste figure stays visible beside it.
+    expect(line.baseQuantity).toBe(60);
+    expect(line.wasteBps).toBe(1000);
+    expect(line.quantity).toBe(66);
+  });
+
+  it("leaves a non-waste-taking item's quantity exactly as proposed", async () => {
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    expect(rows[0]!.baseQuantity).toBe(20);
+    expect(rows[0]!.wasteBps).toBe(0);
+    expect(rows[0]!.quantity).toBe(20);
+  });
+
+  it("prices an AI-drafted roof the same as the same roof built by hand", async () => {
+    // The property the whole finding is about: two prices for one roof,
+    // decided by which button was pressed. They must agree.
+    const { rows: aiRows } = await draftBanded([
+      { price_book_item_id: laborItemId, quantity: 20 },
+      { price_book_item_id: shingleItemId, quantity: 60 },
+    ]);
+
+    const { id: manualEstimateId } = await createEstimate(
+      bandedSession,
+      { propertyId: bandedPropertyId, jobType: "replacement", measurementReportId: bandedReportId },
+      testDb.db,
+    );
+    const asmId = await withCompany(
+      bandedCompanyId,
+      async (tx) => {
+        const [asm] = await tx
+          .insert(assembly)
+          .values({ companyId: bandedCompanyId, name: "Banded By Hand", jobType: "replacement" })
+          .returning({ id: assembly.id });
+        await tx
+          .insert(assemblyItem)
+          .values({ companyId: bandedCompanyId, assemblyId: asm!.id, priceBookItemId: laborItemId, quantityFormula: "squares", position: 1 });
+        await tx
+          .insert(assemblyItem)
+          .values({ companyId: bandedCompanyId, assemblyId: asm!.id, priceBookItemId: shingleItemId, quantityFormula: "ceil(squares * 3)", position: 2 });
+        return asm!.id;
+      },
+      testDb.db,
+    );
+    await insertAssembly(bandedSession, { estimateId: manualEstimateId, assemblyId: asmId }, testDb.db);
+    const manualRows = await withCompany(
+      bandedCompanyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, manualEstimateId)).orderBy(estimateLine.position),
+      testDb.db,
+    );
+
+    const shape = (rows: typeof manualRows) =>
+      rows.map((r) => ({
+        unitCostCents: r.unitCostCents,
+        quantity: r.quantity,
+        baseQuantity: r.baseQuantity,
+        wasteBps: r.wasteBps,
+        laborHours: r.laborHours,
+      }));
+    expect(shape(aiRows)).toEqual(shape(manualRows));
   });
 });

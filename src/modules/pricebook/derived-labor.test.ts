@@ -20,19 +20,25 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
-import { crew, priceBookItem } from "@/db/schema/pricebook";
+import { conditionModifier } from "@/db/schema/conditions";
+import { assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import {
+  addAssemblyItem,
+  createAssembly,
+  createConditionModifier,
   createCrew,
   createPriceBookItem,
+  listConditionModifiers,
   itemCrewHoursPerUnit,
   listCrews,
   listStaleDerivedLaborItems,
   PriceBookDomainError,
   recomputeDerivedLabor,
   setDerivedLabor,
+  updateConditionModifier,
   updateCrew,
   updatePriceBookItem,
 } from "./index";
@@ -348,5 +354,156 @@ describe("staleness (FR-003) and the explicit recompute (FR-004)", () => {
     const touched = [...result.recomputed.map((r) => r.priceBookItemId), ...result.unchangedItemIds];
     expect(touched).toContain(stale.id);
     expect(touched).not.toContain(fresh.id);
+  });
+});
+
+/**
+ * The condition-band catalog surface T042's settings page is about to be
+ * built on (review M-9). `createConditionModifier` and
+ * `listConditionModifiers` shipped with no test and no caller — the seed
+ * writes its bands with a raw insert — so the `invalid_condition` refusal,
+ * the rule that a band whose predicate cannot be parsed can never fire and
+ * must be rejected loudly, was unexercised on BOTH create and update.
+ */
+describe("condition bands in the catalog", () => {
+  it("creates a band and lists it in application order", async () => {
+    await createConditionModifier(
+      session,
+      {
+        code: "LATE_SHIFT",
+        name: "Night work",
+        category: "shift",
+        target: "labor",
+        factorBps: 3000,
+        applyOrder: 40,
+        condition: { kind: "always" },
+        appliesToKinds: ["labor"],
+      },
+      testDb.db,
+    );
+    await createConditionModifier(
+      session,
+      { code: "EARLY", name: "Early start", category: "shift", target: "labor", factorBps: 500, applyOrder: 5 },
+      testDb.db,
+    );
+
+    const bands = await listConditionModifiers(session, testDb.db);
+    const codes = bands.map((b) => b.code);
+    expect(codes.indexOf("EARLY")).toBeLessThan(codes.indexOf("LATE_SHIFT"));
+    const late = bands.find((b) => b.code === "LATE_SHIFT")!;
+    expect(late).toMatchObject({ factorBps: 3000, applyOrder: 40, target: "labor", active: true, origin: "manual" });
+    expect(late.appliesToKinds).toEqual(["labor"]);
+    // A band with no predicate is MANUAL ONLY, deliberately distinct from
+    // "always" — a factor that silently applied to every job because its
+    // author left the form blank is what that nullability prevents.
+    expect(bands.find((b) => b.code === "EARLY")!.condition).toBeNull();
+  });
+
+  it("refuses a predicate it cannot read, on create", async () => {
+    await expect(
+      createConditionModifier(
+        session,
+        { code: "BROKEN", name: "Broken", category: "other", target: "labor", factorBps: 100, condition: { kind: "compare", var: "pitch_rise" } },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "invalid_condition" });
+
+    // An inverted band matches nothing, ever — refused rather than left to
+    // puzzle over for a month.
+    await expect(
+      createConditionModifier(
+        session,
+        {
+          code: "INVERTED",
+          name: "Inverted band",
+          category: "pitch",
+          target: "labor",
+          factorBps: 100,
+          condition: { kind: "between", var: "pitch_rise", lower: 9, upper: 7 },
+        },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "invalid_condition" });
+
+    expect((await listConditionModifiers(session, testDb.db)).map((b) => b.code)).not.toContain("BROKEN");
+  });
+
+  it("refuses a predicate it cannot read, on update", async () => {
+    const { id } = await createConditionModifier(
+      session,
+      {
+        code: "EDITABLE",
+        name: "Editable",
+        category: "other",
+        target: "labor",
+        factorBps: 100,
+        condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+      },
+      testDb.db,
+    );
+
+    await expect(
+      updateConditionModifier(session, { conditionModifierId: id, condition: { kind: "nonsense" } }, testDb.db),
+    ).rejects.toMatchObject({ code: "invalid_condition" });
+
+    const [row] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(conditionModifier).where(eq(conditionModifier.id, id)).limit(1),
+      testDb.db,
+    );
+    expect(row!.condition).toEqual({ kind: "compare", var: "stories", op: "gte", value: 2 });
+  });
+
+  it("writes nothing at all for an edit that changes nothing", async () => {
+    const { id } = await createConditionModifier(
+      session,
+      { code: "IDLE_BAND", name: "Idle", category: "other", target: "labor", factorBps: 100, applyOrder: 100 },
+      testDb.db,
+    );
+    const before = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    await updateConditionModifier(session, { conditionModifierId: id, name: "Idle", factorBps: 100, applyOrder: 100 }, testDb.db);
+    const after = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(after).toHaveLength(before.length);
+  });
+
+  it("refuses an assembly item whose condition cannot be read", async () => {
+    // Review I-4 gave `addAssemblyItem` the ability to author a condition at
+    // last; this is the refusal that stops it writing one nothing can
+    // evaluate. A row that is silently useless is worse than a loud one.
+    const { id: assemblyId } = await createAssembly(session, { name: "Condition Refusal", jobType: "replacement" }, testDb.db);
+    const itemId = await makeItem("Conditioned Item", "labor", 1000);
+
+    await expect(
+      addAssemblyItem(
+        session,
+        { assemblyId, priceBookItemId: itemId, quantityFormula: "squares", condition: { kind: "between", var: "pitch_rise", lower: 12, upper: 4 } },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "invalid_condition" });
+
+    const { id } = await addAssemblyItem(
+      session,
+      {
+        assemblyId,
+        priceBookItemId: itemId,
+        quantityFormula: "squares",
+        condition: { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+      },
+      testDb.db,
+    );
+    const [row] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(assemblyItem).where(eq(assemblyItem.id, id)).limit(1),
+      testDb.db,
+    );
+    expect(row!.condition).toEqual({ kind: "compare", var: "pitch_rise", op: "gte", value: 8 });
   });
 });

@@ -26,7 +26,7 @@ import {
   type LineCostAttribution,
 } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Role, Session } from "@/lib/auth";
 import { captureError } from "@/lib/observability";
@@ -36,6 +36,7 @@ import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/
 import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
 import { assertAccessible, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
+import { loadLinePricingContext, priceLine, writeLineModifiersInTx } from "@/modules/estimate/line-pricing";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
 import { buildFormulaValues, evaluateFormula, FormulaError, type MeasurementFormulaInput } from "@/modules/pricebook/formula";
@@ -534,8 +535,65 @@ async function applyPricedLines(
         });
       }
 
+      // THE PRICING CONTRACT, ON THIS PATH TOO (review I-6). This is the
+      // FOURTH `estimate_line` writer, and until now it followed none of
+      // contracts/api.md §1 steps 2, 3, 5, 6 or 10: no waste, no conditions,
+      // and `labor_hours` left at the column default of zero.
+      //
+      // Before feature 002 all four writers agreed, because all four did
+      // nothing. Teaching three of them and not this one produced two prices
+      // for one roof decided by which button the estimator pressed — the
+      // same 10/12 two-storey two-layer job carried $1,728 of banded labour
+      // through "Insert assembly" and none through "Draft with AI", and
+      // per-labour-hour overhead (FR-005/FR-017) divided by zero hours on
+      // exactly the highest-volume path into an estimate.
+      //
+      // THE MODEL'S QUANTITY IS THE PRE-WASTE ONE (contracts/api.md §5:
+      // `base_quantity`, "PRE-waste"), so it enters as `baseQuantity` and
+      // waste is applied on top. `quantityFormula` is deliberately NOT
+      // passed: the double-application guard exists because a FORMULA
+      // produced the number with waste already folded in, and this number
+      // came from the model instead.
+      //
+      // CONDITIONS ARE STILL THE SERVER'S (contracts/api.md §5.2). Every
+      // predicate is evaluated here against the measurement report's own
+      // values; nothing the model said is consulted. `modifier_codes_
+      // suggested` and `conditions_observed` remain unread — T101/T102 —
+      // and that is exactly right: the authority for anything that moves
+      // money is a human-entered or verified measurement.
+      const [estimateRow] = await tx
+        .select({ measurementReportId: estimate.measurementReportId })
+        .from(estimate)
+        .where(eq(estimate.id, estimateId))
+        .limit(1);
+      const pricingContext = await loadLinePricingContext(tx, estimateRow?.measurementReportId ?? null);
+
+      const itemIds = [...new Set(priced.map((line) => line.priceBookItemId))];
+      const itemById = new Map<string, typeof priceBookItem.$inferSelect>();
+      if (itemIds.length > 0) {
+        const rows = await tx.select().from(priceBookItem).where(inArray(priceBookItem.id, itemIds));
+        for (const row of rows) itemById.set(row.id, row);
+      }
+      const crewById = new Map<string, typeof crew.$inferSelect>();
+      for (const crewId of new Set([...itemById.values()].map((item) => item.crewId).filter((id): id is string => id !== null))) {
+        const [crewRow] = await tx.select().from(crew).where(eq(crew.id, crewId)).limit(1);
+        if (crewRow) crewById.set(crewId, crewRow);
+      }
+
       const insertedLineIds: string[] = [];
       for (const line of priced) {
+        const item = itemById.get(line.priceBookItemId) ?? null;
+        const pricedLine = priceLine(
+          {
+            item,
+            crewRow: item?.crewId ? (crewById.get(item.crewId) ?? null) : null,
+            baseQuantity: line.quantity,
+            base: line.attribution,
+            costUnclassified: line.attribution.costUnclassified,
+          },
+          pricingContext,
+        );
+
         const position = await nextPosition(tx, estimateId);
         const [inserted] = await tx
           .insert(estimateLine)
@@ -544,11 +602,14 @@ async function applyPricedLines(
             estimateId,
             position,
             description: line.description,
-            quantity: line.quantity,
-            baseQuantity: line.quantity,
+            quantity: pricedLine.quantity,
+            baseQuantity: pricedLine.baseQuantity,
+            wasteBps: pricedLine.wasteBps,
             unit: line.unit,
-            unitCostCents: line.unitCostCents,
-            ...line.attribution,
+            unitCostCents: pricedLine.unitCostCents,
+            ...pricedLine.components,
+            costUnclassified: pricedLine.costUnclassified,
+            laborHours: pricedLine.laborHours,
             markupBps: line.markupBps,
             confidence: line.confidence,
             source: `price_book:${line.priceBookItemId}`,
@@ -561,6 +622,7 @@ async function applyPricedLines(
         if (!inserted) {
           throw new Error("applyPricedLines: insert returned no row");
         }
+        await writeLineModifiersInTx(tx, session.companyId, inserted.id, pricedLine.applied);
         insertedLineIds.push(inserted.id);
       }
 

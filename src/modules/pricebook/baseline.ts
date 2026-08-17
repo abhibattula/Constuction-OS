@@ -53,6 +53,7 @@ import type { Database } from "../../db";
 import { conditionModifier } from "../../db/schema/conditions";
 import { assembly, assemblyItem, costComponentsForKind, crew, priceBookItem } from "../../db/schema/pricebook";
 import type { AssemblyJobType, PriceBookItemKind, PriceBookItemUnit } from "../../db/schema/pricebook";
+import type { ConditionPredicate } from "./conditions";
 import { referencedVariables } from "./formula";
 
 /** The one starter assembly. `replacement` because FR-007 scopes AI drafting to replacement jobs. */
@@ -116,6 +117,41 @@ export const STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA = "squares";
 
 export const STEEP_SLOPE_LABOR_ADDER_FORMULA = `if(pitch_rise >= ${STEEP_SLOPE_PITCH_THRESHOLD}, squares, 0)`;
 
+/**
+ * THE ITEM'S OWN CONDITION (review I-4), authored at last.
+ *
+ * T036 taught `insertAssembly` to read `assembly_item.condition` and NOTHING
+ * COULD WRITE IT — not this seed, not `addAssemblyItem`, not a migration — so
+ * `known-limitations.md` 1.13 was marked Resolved on a mechanism no tenant
+ * could reach, and a 6/12 roof went on getting a steep-slope line at quantity
+ * zero. This is the writer.
+ *
+ * BOTH HALVES, and they answer different questions. The FORMULA decides how
+ * much (`squares` above the threshold, zero below); the CONDITION decides
+ * whether the line belongs on this roof at all. They agree at 8/12 by
+ * construction — both read `pitch_rise` against
+ * `STEEP_SLOPE_PITCH_THRESHOLD` — and keeping both is deliberate rather than
+ * redundant: the condition is what removes the line, and the formula is what
+ * makes the item safe for an assembly editor to reuse without one.
+ *
+ * ONE BEHAVIOUR CHANGES FOR A ROOF WITH NO PITCH RECORDED, and it improves
+ * (`known-limitations.md` 1.14). The formula alone made `insertAssembly`
+ * refuse the WHOLE assembly with `invalid_formula`, naming `pitch_rise`.
+ * With the condition read first, the predicate is UNKNOWN rather than false,
+ * so the steep item is skipped and recorded — "this report records no pitch
+ * rise" with `missingVars: ["pitch_rise"]`, returned to the caller and
+ * written into the `assembly_inserted` audit row — and the other fourteen
+ * lines are priced. An estimate plus an explicit unanswered question beats a
+ * refusal, and it is still nothing like defaulting the rise to zero and
+ * silently pricing an unmeasured roof as flat.
+ */
+export const STEEP_SLOPE_LABOR_ADDER_CONDITION: ConditionPredicate = {
+  kind: "compare",
+  var: "pitch_rise",
+  op: "gte",
+  value: STEEP_SLOPE_PITCH_THRESHOLD,
+};
+
 export interface BaselineCatalogItem {
   kind: PriceBookItemKind;
   name: string;
@@ -134,6 +170,17 @@ export interface BaselineCatalogItem {
    * applies it twice. `applyBaselineCatalog` refuses to seed one that does.
    */
   quantityFormula: string;
+  /**
+   * The typed JSON predicate deciding whether this item belongs on THIS roof
+   * (`assembly_item.condition`, evaluated by ./conditions.ts). Absent means
+   * "always", which is what fourteen of the fifteen seeded items want.
+   *
+   * Distinct from a conditional `quantity_formula`, and both are legitimate:
+   * a formula that evaluates to zero still produces a line at zero quantity,
+   * which is right for a charge that scales to nothing and wrong for an item
+   * that simply does not belong on the job.
+   */
+  condition?: ConditionPredicate;
   /**
    * DECLARED, not inferred from the formula (T038).
    *
@@ -278,6 +325,8 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     // T029. See STEEP_SLOPE_LABOR_ADDER_FORMULA above — this was `squares`,
     // and it billed a steep-slope charge on every roof at every pitch.
     quantityFormula: STEEP_SLOPE_LABOR_ADDER_FORMULA,
+    // Review I-4: the ONLY seeded item that does not belong on every roof.
+    condition: STEEP_SLOPE_LABOR_ADDER_CONDITION,
     wasteApplies: false,
   },
   {
@@ -447,11 +496,35 @@ export interface BaselineConditionModifier {
  * labelled and visible — ready to switch on the moment someone decides
  * multipliers suit them better than the adder — and inert until then.
  *
- * HEIGHT AND LAYERS SHIP ACTIVE, because nothing else in the seed expresses
- * them at all: there is no storey adder and no layer adder, so there is
- * nothing to double. They are also inert on every report written before this
- * feature, since `stories` and `layer_count` are new and NULL, and an
- * unreadable predicate never matches (src/modules/pricebook/conditions.ts).
+ * ============================================================
+ * THE TWO LAYER BANDS SHIP SWITCHED OFF TOO, FOR A DIFFERENT REASON
+ * ============================================================
+ *
+ * They are not a double charge. They multiply the WRONG WORK (review I-7).
+ * `applies_to_kinds` scopes by `price_book_item.kind`, and `kind` is the
+ * wrong axis for "which work does this condition drive": scoped to `labor`,
+ * `ARMV_2` lands on tear-off (right), on INSTALL (wrong — putting new
+ * shingles down takes the same time whatever was under them), and on the
+ * steep adder (wrong), while missing `Tear-Off Disposal` entirely because
+ * that row is `kind = 'disposal'`. Measured on the seed at 20 squares and two
+ * layers: $880 of a $1,408 band — 7.1% of a $12,436 estimate — is a surcharge
+ * for a fact about the OLD roof charged against work on the NEW one, and the
+ * one other line the layer count genuinely drives is excluded. Xactimate's
+ * `ARMV`, the precedent this band is named for, is a REMOVAL line modifier.
+ *
+ * The schema cannot express item-level scoping today, so the honest thing is
+ * to seed the band, label it, and leave it off until it can be aimed. Turning
+ * it on as it stands would be the same error D2 declines for pitch, on a
+ * band that would have shipped ON.
+ *
+ * HEIGHT SHIPS ACTIVE, and it is the only one that does. Storey height
+ * genuinely drives ALL labour — staging, ladder time and material handling
+ * cost more on a two-storey roof whether the crew is tearing off, installing
+ * or working a steep pitch — so `labor` is the right scope for it and there
+ * is nothing else in the seed expressing it. It is also inert on every report
+ * written before this feature, since `stories` is a new column and NULL, and
+ * an unreadable predicate never matches
+ * (src/modules/pricebook/conditions.ts).
  */
 export const BASELINE_CONDITION_MODIFIERS: readonly BaselineConditionModifier[] = [
   {
@@ -509,7 +582,7 @@ export const BASELINE_CONDITION_MODIFIERS: readonly BaselineConditionModifier[] 
     applyOrder: 30,
     condition: { kind: "compare", var: "layer_count", op: "eq", value: 2 },
     appliesToKinds: ["labor"],
-    active: true,
+    active: false,
   },
   {
     code: "ARMV_GT2",
@@ -520,7 +593,7 @@ export const BASELINE_CONDITION_MODIFIERS: readonly BaselineConditionModifier[] 
     applyOrder: 30,
     condition: { kind: "compare", var: "layer_count", op: "gte", value: 3 },
     appliesToKinds: ["labor"],
-    active: true,
+    active: false,
   },
 ];
 
@@ -655,6 +728,9 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         assemblyId: assemblyRow.id,
         priceBookItemId,
         quantityFormula: item.quantityFormula,
+        // Review I-4: T036 shipped the reader; this is the writer. NULL
+        // means "always", which is what every other seeded item is.
+        condition: item.condition ?? null,
         // Feature 002 (review finding 7). Migration 0041 backfilled every
         // EXISTING assembly to a dense 1..n and then ASSERTS that shape,
         // raising an exception otherwise — while this writer went on

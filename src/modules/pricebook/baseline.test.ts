@@ -872,6 +872,13 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
       testDb.db,
     );
 
+    /**
+     * What steepness costs on this report, in cents. ZERO when the adder is
+     * not on the estimate at all — which is what a shallow roof now produces
+     * (review I-4: the seeded item carries a `condition`, so it is not
+     * inserted rather than inserted at quantity zero). Both shapes mean the
+     * same thing to a homeowner and this helper says so.
+     */
     async function steepLineCents(): Promise<number> {
       const { id: estimateId } = await createEstimate(
         fx.session,
@@ -880,7 +887,7 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
       );
       await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
       const { lines } = (await getWithLines(fx.session, estimateId, testDb.db))!;
-      return lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME)!.costCents;
+      return lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME)?.costCents ?? 0;
     }
 
     expect(await steepLineCents(), "10/12 is genuinely steep").toBe(MEASUREMENT.squares * 2500);
@@ -917,7 +924,9 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
       testDb.db,
     );
 
-    async function steepLineOn(pitch: string): Promise<{ quantity: number; costCents: number }> {
+    async function steepLineOn(
+      pitch: string,
+    ): Promise<{ line: { quantity: number; costCents: number } | null; skipped: readonly { name: string; reason: string; missingVars: readonly string[] }[] }> {
       const [report] = await withCompany(
         fx.companyId,
         (tx) =>
@@ -940,22 +949,79 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
         { propertyId: fx.propertyId, jobType: "replacement", measurementReportId: report!.id },
         testDb.db,
       );
-      await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
+      const result = await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
       const withLines = (await getWithLines(fx.session, estimateId, testDb.db))!;
-      const line = withLines.lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME)!;
-      expect(line, `a steep-slope line exists at ${pitch}`).toBeDefined();
-      return { quantity: Number(line.quantity), costCents: line.costCents };
+      const found = withLines.lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME);
+      return {
+        line: found ? { quantity: Number(found.quantity), costCents: found.costCents } : null,
+        skipped: result.skipped,
+      };
     }
 
+    // REVIEW I-4. Before the seed could author `assembly_item.condition`,
+    // this read `expect(line).toBeDefined()` then `expect(quantity).toBe(0)`
+    // — the test asserting the very limitation `known-limitations.md` 1.13
+    // claimed was closed. T036 shipped the reader and nothing could write
+    // the column, so no real tenant could reach the mechanism.
     const shallow = await steepLineOn("6/12");
-    // THE BUG, IN ONE ASSERTION. Before T029 this was 20 squares at
-    // $25.00 = $500 of steep-slope labor on a roof nobody has to rope off.
-    expect(shallow.quantity).toBe(0);
-    expect(shallow.costCents).toBe(0);
+    expect(shallow.line, "no steep-slope line at all on a 6/12 roof").toBeNull();
+    // And it is not silently absent: the reason travels back to the caller
+    // and into the audit row.
+    expect(shallow.skipped.map((s) => s.name)).toEqual([STEEP_SLOPE_LABOR_ADDER_NAME]);
+    expect(shallow.skipped[0]!.reason).toContain("pitch rise is 6");
+    expect(shallow.skipped[0]!.missingVars).toEqual([]);
 
     const steep = await steepLineOn("10/12");
-    expect(steep.quantity).toBe(MEASUREMENT.squares);
-    expect(steep.costCents).toBe(MEASUREMENT.squares * 2500);
+    // THE T029 BUG, STILL PINNED. Before it, this was 20 squares at $25.00
+    // whatever the pitch; the shallow case above is the half that moved.
+    expect(steep.skipped).toEqual([]);
+    expect(steep.line!.quantity).toBe(MEASUREMENT.squares);
+    expect(steep.line!.costCents).toBe(MEASUREMENT.squares * 2500);
+  });
+
+  it("prices the rest of the roof when the report records no pitch at all", async () => {
+    // `known-limitations.md` 1.14: the conditional FORMULA alone made
+    // `insertAssembly` refuse the whole assembly with `invalid_formula`,
+    // because `pitch_rise` had no value. With a CONDITION to read first the
+    // predicate is UNKNOWN rather than false, so the steep item is skipped
+    // and says why, and the other fourteen lines are priced.
+    const fx = await provisionCompany("steep-slope-no-pitch", { withBaseline: true });
+    const [assemblyRow] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select({ id: assembly.id }).from(assembly).limit(1),
+      testDb.db,
+    );
+    const [report] = await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx
+          .insert(measurementReport)
+          .values({
+            companyId: fx.companyId,
+            propertyId: fx.propertyId,
+            provenance: "manual",
+            status: "complete",
+            enteredBy: fx.session.userId,
+            ...MEASUREMENT,
+            predominantPitch: null,
+          })
+          .returning({ id: measurementReport.id }),
+      testDb.db,
+    );
+    const { id: estimateId } = await createEstimate(
+      fx.session,
+      { propertyId: fx.propertyId, jobType: "replacement", measurementReportId: report!.id },
+      testDb.db,
+    );
+
+    const result = await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
+    expect(result.insertedLineIds).toHaveLength(BASELINE_PRICE_BOOK_ITEMS.length - 1);
+    expect(result.skipped.map((s) => s.name)).toEqual([STEEP_SLOPE_LABOR_ADDER_NAME]);
+    // COULD NOT BE CHECKED, not "does not apply" — the distinction
+    // data-model.md §7 requires to survive, and the one that tells an
+    // estimator there is a field to go and fill in.
+    expect(result.skipped[0]!.missingVars).toEqual(["pitch_rise"]);
+    expect(result.skipped[0]!.reason).toContain("this report records no pitch rise");
   });
 });
 
@@ -1006,25 +1072,33 @@ describe("T039: the starter crew and the industry bands", () => {
     }
   });
 
-  it("ships the pitch bands SWITCHED OFF, because the seed already charges for pitch", async () => {
+  it("ships every band that would charge the wrong thing SWITCHED OFF", async () => {
     const fx = await provisionCompany("band-active", { withBaseline: true });
     const bands = await withCompany(fx.companyId, (tx) => tx.select().from(conditionModifier), testDb.db);
     const activeByCode = new Map(bands.map((b) => [b.code, b.active]));
 
-    // `Steep-Slope Labor Adder` already bills $25.00 a square above 8/12
-    // (T029). An ACTIVE pitch multiplier beside it charges the same physical
-    // fact twice — on a 10/12 roof, (60 + 75 + 25) x 1.5 = $240 a square
-    // against $135 flat, a 1.78x spread where the published figure for
-    // steepness alone is nearer 1.3-1.5x.
+    // PITCH: `Steep-Slope Labor Adder` already bills $25.00 a square above
+    // 8/12 (T029). An ACTIVE pitch multiplier beside it charges the same
+    // physical fact twice — on a 10/12 roof, (60 + 75 + 25) x 1.5 = $240 a
+    // square against $135 flat, a 1.78x spread where the published figure
+    // for steepness alone is nearer 1.3-1.5x.
     expect(activeByCode.get("STEEP")).toBe(false);
     expect(activeByCode.get("STEEP_GT")).toBe(false);
     expect(activeByCode.get("STEEP_GT2")).toBe(false);
 
-    // Height and layers have no counterpart anywhere in the seed, so there
-    // is nothing to double and they ship ready to work.
+    // LAYERS: not a double charge — the wrong work. Scoped to `labor` these
+    // land on INSTALL (putting new shingles down takes the same time
+    // whatever was under them) and on the steep adder, while missing
+    // `Tear-Off Disposal`, which is `kind = 'disposal'`. $880 of a $1,408
+    // band on work the layer count does not drive. The schema cannot aim
+    // them at an item, so they ship labelled and off.
+    expect(activeByCode.get("ARMV_2")).toBe(false);
+    expect(activeByCode.get("ARMV_GT2")).toBe(false);
+
+    // HEIGHT is the one that ships on: storey height genuinely drives ALL
+    // labour — staging, ladder time, material handling — so `labor` is the
+    // right scope, and nothing else in the seed expresses it.
     expect(activeByCode.get("HIGH_2STORY")).toBe(true);
-    expect(activeByCode.get("ARMV_2")).toBe(true);
-    expect(activeByCode.get("ARMV_GT2")).toBe(true);
   });
 
   it("gives the three pitch bands non-overlapping ranges, so at most one can fire", async () => {

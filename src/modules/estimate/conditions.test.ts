@@ -16,7 +16,7 @@ import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, costComponentsForKind, crew, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
@@ -25,7 +25,7 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { updateConditionModifier } from "@/modules/pricebook";
 import { getProposalReadiness } from "./dispositions";
-import { addLine, approve, createEstimate, insertAssembly, newRevision, updateLine } from "./index";
+import { addLine, approve, createEstimate, getWithLines, insertAssembly, newRevision, updateLine } from "./index";
 
 let testDb: TestDb;
 let session: Session;
@@ -307,6 +307,78 @@ describe("conditions applied at pricing time (T036)", () => {
     expect(rows[2]!.reason).toContain("existing layer count is 2");
   });
 
+  it("an INACTIVE band writes no snapshot row and moves no money", async () => {
+    // The ruling on report concern 1: `active: false` is the mechanism the
+    // whole pitch-band decision rests on, and nothing proved it did anything
+    // — `baseline.test.ts` asserted the flag's VALUE in the database and
+    // stopped there. `loadLinePricingContext` is the only reader that feeds
+    // pricing, and it filters on `active`; this is what says so.
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx.insert(conditionModifier).values({
+          companyId,
+          code: "DORMANT",
+          name: "A band nobody switched on",
+          category: "complexity",
+          target: "labor",
+          // Large enough that its absence cannot be a rounding accident.
+          factorBps: 9000,
+          applyOrder: 1,
+          condition: { kind: "always" },
+          appliesToKinds: ["labor"],
+          origin: "manual",
+          active: false,
+        }),
+      testDb.db,
+    );
+
+    const { assemblyId } = await makeAssembly("Dormant Band", [
+      { name: "Install Labor (dormant)", kind: "labor", unit: "sq", unitCostCents: LABOR_BASE_CENTS, quantityFormula: "squares" },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const [line] = await linesOf(estimateId);
+    // +9000 bps would have taken 7500 to 14250. It did not.
+    expect(line!.laborCostCents).toBe(LABOR_BASE_CENTS);
+    expect(line!.unitCostCents).toBe(LABOR_BASE_CENTS);
+    const rows = await modifiersOf(line!.id);
+    expect(rows.map((r) => r.code)).not.toContain("DORMANT");
+
+    // Switched on, the same band on the same roof moves the same line — so
+    // the case above is about `active`, not about a predicate that never
+    // matched or a scope that never covered it.
+    await withCompany(
+      companyId,
+      (tx) => tx.update(conditionModifier).set({ active: true }).where(eq(conditionModifier.code, "DORMANT")),
+      testDb.db,
+    );
+    const { id: liveEstimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId: liveEstimateId, assemblyId }, testDb.db);
+    const [liveLine] = await linesOf(liveEstimateId);
+    expect(liveLine!.laborCostCents).toBe(14_250);
+    expect((await modifiersOf(liveLine!.id)).map((r) => r.code)).toContain("DORMANT");
+
+    // Switched back off rather than deleted: the live line above now holds
+    // a snapshot row referencing this band, and `estimate_line_modifier`
+    // deliberately does NOT cascade from the catalog — deleting a band must
+    // not erase the record of what it charged.
+    await withCompany(
+      companyId,
+      (tx) => tx.update(conditionModifier).set({ active: false }).where(eq(conditionModifier.code, "DORMANT")),
+      testDb.db,
+    );
+  });
+
   it("snapshots the factor, so a later catalog change cannot move a priced line (SC-009)", async () => {
     const { assemblyId } = await makeAssembly("Snapshot Labor", [
       { name: "Install Labor (snapshot)", kind: "labor", unit: "sq", unitCostCents: LABOR_BASE_CENTS, quantityFormula: "squares" },
@@ -474,6 +546,37 @@ describe("an item that does not belong on this roof (T036, known-limitation 1.13
     expect(result.skipped).toEqual([]);
   });
 
+  it("includes an item whose condition cannot be READ, and reports it apart from the skipped ones", async () => {
+    // Removing money from an estimate on the strength of bad JSON is the
+    // worse failure, so the item is priced. But it must not appear in
+    // `skipped` (review M-6): that field means "not on the estimate", and a
+    // panel grouping by it would tell an estimator a line is missing while
+    // it sits in front of them.
+    const { assemblyId } = await makeAssembly("Unreadable Condition", [
+      { name: "Tear-Off (unreadable)", kind: "labor", unit: "sq", unitCostCents: 6000, quantityFormula: "squares" },
+      {
+        name: "Adder (unreadable condition)",
+        kind: "labor",
+        unit: "sq",
+        unitCostCents: 1000,
+        quantityFormula: "squares",
+        condition: { kind: "compare", var: "pitch_rise" },
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    const result = await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    expect(result.insertedLineIds).toHaveLength(2);
+    expect(result.skipped).toEqual([]);
+    expect(result.conditionWarnings.map((w) => w.name)).toEqual(["Adder (unreadable condition)"]);
+    expect(result.conditionWarnings[0]!.reason).toContain("could not be read");
+    expect((await linesOf(estimateId)).map((l) => l.description)).toContain("Adder (unreadable condition)");
+  });
+
   it("records that a condition could not be CHECKED, distinctly from not applying", async () => {
     // A report with no `access_rating`: data-model.md §7 requires the
     // difference between "does not apply" and "could not be evaluated" to
@@ -534,6 +637,63 @@ describe("waste on the line (T038)", () => {
     expect(dripEdge!.baseQuantity).toBe(180);
     expect(dripEdge!.wasteBps).toBe(0);
     expect(dripEdge!.quantity).toBe(180);
+  });
+
+  it("rounds a counted unit UP after waste, and leaves a measured unit fractional (review I-5)", async () => {
+    // THE ONE BEHAVIOUR T038 DELIBERATELY CHANGED, and it went untested:
+    // splitting waste out of the formula separated it from the `ceil(...)`
+    // that used to wrap both, and a freshly provisioned company's first
+    // estimate billed 5.5 ROLLS of underlayment. Half a roll is not a
+    // smaller quote, it is a quote nobody can fulfil.
+    const { assemblyId } = await makeAssembly("Fractional Waste", [
+      // ceil(20/4) = 5 rolls pre-waste; 5 x 1.10 = 5.5, which must bill 6.
+      { name: "Underlayment (fractional)", kind: "material", unit: "roll", unitCostCents: 8500, quantityFormula: "ceil(squares / 4)", wasteApplies: true },
+      // A MEASURE at the same waste: 100 x 1.10 = 110 exactly, so pick one
+      // that does not land whole — 105 lf x 1.10 = 115.5 squares of nothing
+      // wrong. 69.3 squares is an ordinary number and must survive.
+      { name: "Ridge Cap (measured waste)", kind: "material", unit: "lf", unitCostCents: 250, quantityFormula: "ridge_ft + valley_ft + 11", wasteApplies: true },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const [rolls, measured] = await linesOf(estimateId);
+    // Counted: 5 -> 5.5 -> 6. The pre-002 formula `ceil(squares*1.1/4)` gave
+    // 6 too, so the split is invisible in the billed number and visible in
+    // the two columns beside it.
+    expect(rolls!.baseQuantity).toBe(5);
+    expect(rolls!.wasteBps).toBe(1000);
+    expect(rolls!.quantity).toBe(6);
+    expect(rolls!.quantity).not.toBe(5.5);
+
+    // Measured: 40 + 12 + 11 = 63 lf, x 1.10 = 69.3. Rounded, NOT ceiled —
+    // 70 here would be inventing 0.7 lf of ridge cap on every estimate.
+    expect(measured!.baseQuantity).toBe(63);
+    expect(measured!.quantity).toBe(69.3);
+    expect(measured!.quantity).not.toBe(70);
+  });
+
+  it("does not round a counted unit up when there is no waste to round", async () => {
+    // The ceiling is a consequence of WASTE, not a licence to inflate a
+    // quantity a formula or an estimator produced. A fractional base on a
+    // counted unit stays exactly as it was.
+    const { assemblyId } = await makeAssembly("Counted No Waste", [
+      { name: "Boots (fractional base)", kind: "material", unit: "ea", unitCostCents: 1800, quantityFormula: "squares / 8" },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const [line] = await linesOf(estimateId);
+    expect(line!.wasteBps).toBe(0);
+    expect(line!.baseQuantity).toBe(2.5);
+    expect(line!.quantity).toBe(2.5);
   });
 
   it("refuses to apply waste twice when the formula already applied it", async () => {
@@ -730,12 +890,15 @@ describe("labour hours on the line (T036a, T036b)", () => {
     expect(after!.quantity).toBe(24);
   });
 
-  it("keeps the mutation path and the read path agreeing about labour hours", async () => {
-    // Group B proved these two diverge 27.5 versus 55 unless the remap is
-    // right: `getWithLines` merges the row with its computed amounts, and
-    // feeding the merged object back through `lineAmountsFromRow` would
-    // double a derived `laborHours`. Re-run here now that the column IS
-    // derived.
+  it("reports the same labour hours on the read path as on the write path", async () => {
+    // Group B's 27.5-versus-55 divergence, re-checked now that
+    // `labor_hours` is derived. IT CANNOT DOUBLE — `computeLineAmounts`
+    // copies the column straight through, so `getWithLines` merging the row
+    // with its amounts is idempotent, and the `not.toBe(55)` assertion this
+    // case used to carry was incapable of failing (review I-1). What is
+    // pinned here is the value itself: 20 x 1.375 = 27.5 exactly, written by
+    // `insertAssembly`, summed by the totals recompute, and read back by the
+    // builder's own query — three paths, one number.
     const { assemblyId } = await makeAssembly("Seam Check", [
       { name: "Install Labor (seam)", kind: "labor", unit: "sq", unitCostCents: 18_176, quantityFormula: "squares", crewId, crewHoursPerUnit: 1.375 },
     ]);
@@ -746,25 +909,13 @@ describe("labour hours on the line (T036a, T036b)", () => {
     );
     const inserted = await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
 
-    // 20 x 1.375 = 27.5 exactly — the very figure that diverged.
     const [line] = await linesOf(estimateId);
     expect(line!.laborHours).toBe(27.5);
     expect(inserted.totals.totalLaborHours).toBe(27.5);
 
-    const read = await withCompany(
-      companyId,
-      async (tx) => {
-        const [est] = await tx.select().from(estimate).where(eq(estimate.id, estimateId)).limit(1);
-        return est;
-      },
-      testDb.db,
-    );
-    expect(read).toBeDefined();
-    const { getWithLines } = await import("./index");
-    const view = await getWithLines(session, estimateId, testDb.db);
-    expect(view!.totals.totalLaborHours).toBe(27.5);
-    expect(view!.totals.totalLaborHours).not.toBe(55);
-    expect(view!.lines[0]!.laborHours).toBe(27.5);
+    const view = (await getWithLines(session, estimateId, testDb.db))!;
+    expect(view.totals.totalLaborHours).toBe(27.5);
+    expect(view.lines[0]!.laborHours).toBe(27.5);
   });
 });
 
@@ -834,6 +985,124 @@ describe("a revision keeps its conditions (T037)", () => {
     expect(rows.reduce((sum, r) => sum + r.lineDeltaCents, 0)).toBe(
       SQUARES * line!.laborCostCents - SQUARES * LABOR_BASE_CENTS,
     );
+  });
+});
+
+// --- I-2 / I-3: what a quantity edit does to the snapshot and to the price ---
+
+describe("editing a quantity (review I-2, I-3)", () => {
+  async function bandedLine(label: string, unitCostCents = LABOR_BASE_CENTS) {
+    const { assemblyId, itemIds } = await makeAssembly(`Quantity Edit ${label}`, [
+      { name: `Install Labor (${label})`, kind: "labor", unit: "sq", unitCostCents, quantityFormula: "squares" },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: steepReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+    const [line] = await linesOf(estimateId);
+    return { estimateId, itemId: itemIds[0]!, line: line! };
+  }
+
+  it("keeps the closure invariant on the STORED rows after the quantity moves", async () => {
+    // THE ONE PLACE THE INVARIANT CAN ACTUALLY BREAK. `line_delta_cents` is
+    // the change a condition made to the LINE's cost, so it is a function of
+    // the quantity: leave the snapshot rows alone after an edit and Group E's
+    // panel shows three contributions summing to the movement of a
+    // twenty-square line beside a line that is now twenty-four squares.
+    // Proved in the engine over 2000 cases and, until this, unproved on the
+    // only mutation path that reaches it.
+    const { estimateId, line } = await bandedLine("closure");
+    expect((await modifiersOf(line.id)).map((r) => r.lineDeltaCents)).toEqual(LABOR_LINE_DELTAS);
+
+    await updateLine(session, { estimateLineId: line.id, patch: { quantity: 24 } }, testDb.db);
+
+    const [after] = await linesOf(estimateId);
+    const rows = await modifiersOf(after!.id);
+    expect(after!.quantity).toBe(24);
+    // Per-unit closure is quantity-independent and must still hold.
+    expect(LABOR_BASE_CENTS + rows.reduce((sum, r) => sum + r.deltaCents, 0)).toBe(after!.laborCostCents);
+    // LINE closure, against the NEW quantity — computed here from the
+    // quantity and the two per-unit costs, never read back from the rows
+    // being checked.
+    const pre = 24 * LABOR_BASE_CENTS;
+    const post = 24 * after!.laborCostCents;
+    expect(rows.reduce((sum, r) => sum + r.lineDeltaCents, 0)).toBe(post - pre);
+    // And they genuinely moved: the twenty-square figures would still sum to
+    // the twenty-square movement, so an unchanged list is the failure this
+    // case exists to catch.
+    expect(rows.map((r) => r.lineDeltaCents)).not.toEqual(LABOR_LINE_DELTAS);
+  });
+
+  it("reports the unit-cost movement when the catalog has changed underneath the line", async () => {
+    // Measured in review: $1,650.00 -> $2,194.50 on a quantity edit, where
+    // the quantity alone accounts for $1,732.50. A $462.00 jump, +26.7%,
+    // on an act the estimator understood as "change a quantity".
+    const { estimateId, itemId, line } = await bandedLine("moved-catalog");
+    expect(line.unitCostCents).toBe(LABOR_STACKED_CENTS);
+
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(priceBookItem)
+          .set({ unitCostCents: 9500, laborCostCents: 9500 })
+          .where(eq(priceBookItem.id, itemId)),
+      testDb.db,
+    );
+
+    // FR-009 first: the catalog moving does NOT move a priced line.
+    const [untouched] = await linesOf(estimateId);
+    expect(untouched!.unitCostCents).toBe(LABOR_STACKED_CENTS);
+
+    const result = await updateLine(session, { estimateLineId: line.id, patch: { quantity: 21 } }, testDb.db);
+
+    // 9500 through the same three bands: +2375 -> 11875, +1188 -> 13063,
+    // +1959 -> 15022.
+    const [after] = await linesOf(estimateId);
+    expect(after!.unitCostCents).toBe(15_022);
+    // The movement is handed back rather than left in an audit row nobody
+    // reads. Group E renders it; this is what says it is available.
+    expect(result.unitCostChange).toEqual({ fromCents: LABOR_STACKED_CENTS, toCents: 15_022 });
+  });
+
+  it("says nothing about a unit cost that did not move", async () => {
+    const { line } = await bandedLine("steady-catalog");
+    const result = await updateLine(session, { estimateLineId: line.id, patch: { quantity: 21 } }, testDb.db);
+    expect(result.unitCostChange).toBeUndefined();
+  });
+
+  it("says nothing when the estimator typed the new cost themselves", async () => {
+    // An estimator who typed a price does not need telling the price changed.
+    const { line } = await bandedLine("typed-cost");
+    const result = await updateLine(session, { estimateLineId: line.id, patch: { unitCostCents: 20_000 } }, testDb.db);
+    expect(result.unitCostChange).toBeUndefined();
+  });
+
+  it("does not re-derive a line from a catalog row the contractor retired", async () => {
+    // `insertAssembly` has always filtered soft-deleted rows; this path did
+    // not, and it is reachable through the builder's Save.
+    const { estimateId, itemId, line } = await bandedLine("soft-deleted");
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(priceBookItem)
+          .set({ unitCostCents: 9500, laborCostCents: 9500, deletedAt: new Date() })
+          .where(eq(priceBookItem.id, itemId)),
+      testDb.db,
+    );
+
+    const result = await updateLine(session, { estimateLineId: line.id, patch: { quantity: 21 } }, testDb.db);
+
+    const [after] = await linesOf(estimateId);
+    expect(after!.quantity).toBe(21);
+    // The line keeps the price it was snapshotted at. A deleted row is not a
+    // source for a fresh derivation, and it is emphatically not a NEW price.
+    expect(after!.unitCostCents).toBe(LABOR_STACKED_CENTS);
+    expect(after!.unitCostCents).not.toBe(15_022);
+    expect(result.unitCostChange).toBeUndefined();
   });
 });
 
