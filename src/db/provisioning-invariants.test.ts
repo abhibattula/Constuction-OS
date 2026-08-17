@@ -60,7 +60,7 @@ import { company } from "@/db/schema/company";
 import { assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
-import { applyBaselineCatalog, BASELINE_PRICE_BOOK_ITEMS } from "@/modules/pricebook/baseline";
+import { applyBaselineCatalog, BASELINE_PRICE_BOOK_ITEMS, wasteAppliesToFormula } from "@/modules/pricebook/baseline";
 import { referencedVariables, requiredVariables } from "@/modules/pricebook/formula";
 import { addAssemblyItem, createAssembly, createPriceBookItem } from "@/modules/pricebook";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -302,6 +302,44 @@ describe("a freshly provisioned company satisfies what migration 0037 backfilled
   function expectedWasteApplies(formula: string): boolean {
     return WASTE_BPS_IDENTIFIER.test(formula);
   }
+
+  /**
+   * THE RULE, ON ITS OWN TERMS.
+   *
+   * Every formula in the seed today is unconditional, so the capability
+   * query and the necessity query agree on all fifteen — pointing
+   * `wasteAppliesToFormula` at the wrong one left every case below green.
+   * Proved by mutation, and fixed by testing the rule rather than only its
+   * effect on this week's seed. T039's banded seeds bring the
+   * distinguishing case into the catalog for real.
+   */
+  it("wasteAppliesToFormula is a CAPABILITY question — it sees waste on a branch", () => {
+    // The case that separates the two queries. This formula applies waste on
+    // the branch that fires; a necessity query drops `waste_bps` because the
+    // other branch does not read it, and the item would be seeded `false`.
+    expect(wasteAppliesToFormula("if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000)), squares)")).toBe(true);
+    expect(wasteAppliesToFormula("and(squares > 0, waste_bps > 0)")).toBe(true);
+    expect(wasteAppliesToFormula("or(waste_bps > 0, squares > 0)")).toBe(true);
+
+    // And the unconditional cases the seed actually contains.
+    expect(wasteAppliesToFormula("ceil(squares * (1 + waste_bps/10000) * 3)")).toBe(true);
+    expect(wasteAppliesToFormula("ridge_ft + hip_ft")).toBe(false);
+    expect(wasteAppliesToFormula("squares")).toBe(false);
+  });
+
+  it("agrees with the independent regex on every one of those", () => {
+    // Two implementations of one rule, checked against each other on the
+    // cases that matter rather than only on the seed.
+    for (const formula of [
+      "if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000)), squares)",
+      "and(squares > 0, waste_bps > 0)",
+      "ceil(squares * (1 + waste_bps/10000) * 3)",
+      "ridge_ft + hip_ft",
+      "squares",
+    ]) {
+      expect(wasteAppliesToFormula(formula), formula).toBe(WASTE_BPS_IDENTIFIER.test(formula));
+    }
+  });
 
   it("the independent rule really is independent — it disagrees with the NECESSITY query", () => {
     // Guards the guard. If `expectedWasteApplies` were `requiredVariables`

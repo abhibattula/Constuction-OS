@@ -291,9 +291,17 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
  * only because SQL has no parser to hand. The two must agree, and
  * src/db/provisioning-invariants.test.ts checks that with an INDEPENDENT
  * regex rather than by calling this function back.
+ *
+ * EXPORTED so the rule can be tested directly, and that is not tidiness.
+ * Every formula in the seed today is unconditional, so union and necessity
+ * agree on all fifteen — pointing this at the wrong query left the
+ * provisioning test green, proved by mutation. The distinguishing case is a
+ * CONDITIONAL formula, which T039's banded seeds will introduce; the rule
+ * has to be pinned on its own terms rather than through whatever the seed
+ * happens to contain this week.
  */
-function wasteAppliesTo(item: BaselineCatalogItem): boolean {
-  return referencedVariables(item.quantityFormula).includes("waste_bps");
+export function wasteAppliesToFormula(quantityFormula: string): boolean {
+  return referencedVariables(quantityFormula).includes("waste_bps");
 }
 
 export interface BaselineCatalogResult {
@@ -356,7 +364,7 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         // the same rule migration 0037's backfill applied to the rows it
         // found. Without it every freshly provisioned company carries
         // `false` on the one item that most obviously takes waste.
-        wasteApplies: wasteAppliesTo(item),
+        wasteApplies: wasteAppliesToFormula(item.quantityFormula),
         // Constitution VI / FR-008 — see this module's docstring.
         origin: "baseline" as const,
         baselineLabeled: true,
