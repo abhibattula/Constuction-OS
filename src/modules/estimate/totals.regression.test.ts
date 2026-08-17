@@ -110,6 +110,22 @@ async function snapshotEstimates(session: Session): Promise<string> {
             unitCostCents: estimateLine.unitCostCents,
             markupBps: estimateLine.markupBps,
             reviewState: estimateLine.reviewState,
+            // Every column feature 002 added that can move money. The
+            // docstring above claims "every field that feeds the money
+            // math appears"; that claim stopped being true the moment
+            // `taxable` began filtering the tax base, so the claim is now
+            // enforced rather than asserted.
+            materialCostCents: estimateLine.materialCostCents,
+            laborCostCents: estimateLine.laborCostCents,
+            equipmentCostCents: estimateLine.equipmentCostCents,
+            subCostCents: estimateLine.subCostCents,
+            otherCostCents: estimateLine.otherCostCents,
+            costUnclassified: estimateLine.costUnclassified,
+            baseQuantity: estimateLine.baseQuantity,
+            wasteBps: estimateLine.wasteBps,
+            laborHours: estimateLine.laborHours,
+            lineType: estimateLine.lineType,
+            taxable: estimateLine.taxable,
           })
           .from(estimateLine)
           .where(eq(estimateLine.estimateId, row.id))
@@ -122,11 +138,17 @@ async function snapshotEstimates(session: Session): Promise<string> {
       `estimate job_type=${row.jobType} status=${row.status} revision=${row.revision} tax_rate_bps=${row.taxRateBps}`,
       ...lines.map(
         (line) =>
-          `  line[${line.position}] "${line.description}" qty=${line.quantity} unit=${line.unit} ` +
-          `unit_cost_cents=${line.unitCostCents} markup_bps=${line.markupBps} review=${line.reviewState}`,
+          `  line[${line.position}] "${line.description}" qty=${line.quantity} base_qty=${line.baseQuantity} ` +
+          `waste_bps=${line.wasteBps} unit=${line.unit} unit_cost_cents=${line.unitCostCents} ` +
+          `markup_bps=${line.markupBps} review=${line.reviewState} ` +
+          `components=${line.materialCostCents}/${line.laborCostCents}/${line.equipmentCostCents}/` +
+          `${line.subCostCents}/${line.otherCostCents} unclassified=${line.costUnclassified} ` +
+          `labor_hours=${line.laborHours} line_type=${line.lineType} taxable=${line.taxable}`,
       ),
-      `  totals line_count=${totals.lineCount} subtotal_cents=${totals.subtotalCents} tax_cents=${totals.taxCents} ` +
+      `  totals line_count=${totals.lineCount} subtotal_cents=${totals.subtotalCents} ` +
+        `tax_base_cents=${totals.taxBaseCents} tax_cents=${totals.taxCents} ` +
         `total_cents=${totals.totalCents} total_cost_cents=${totals.totalCostCents} ` +
+        `total_labor_cost_cents=${totals.totalLaborCostCents} total_labor_hours=${totals.totalLaborHours} ` +
         `gross_profit_cents=${totals.grossProfitCents} margin_bps=${totals.marginBps}`,
     ].join("\n");
     blocks.push(rendered);
@@ -161,11 +183,22 @@ async function snapshotEstimates(session: Session): Promise<string> {
  */
 const DEMO_TENANT_SNAPSHOT = [
   "estimate job_type=replacement status=approved revision=1 tax_rate_bps=825",
-  '  line[1] "Architectural Shingles (bundle)" qty=70 unit=bundle unit_cost_cents=3500 markup_bps=3500 review=accepted',
-  '  line[2] "Tear-Off Labor" qty=22 unit=sq unit_cost_cents=6000 markup_bps=2000 review=accepted',
-  '  line[3] "Install Labor" qty=22 unit=sq unit_cost_cents=7500 markup_bps=2000 review=accepted',
-  '  line[4] "Ridge Cap Shingles" qty=57 unit=lf unit_cost_cents=250 markup_bps=3000 review=accepted',
-  "  totals line_count=4 subtotal_cents=705675 tax_cents=58218 total_cents=763893 total_cost_cents=556250 " +
+  '  line[1] "Architectural Shingles (bundle)" qty=70 base_qty=70 waste_bps=0 unit=bundle unit_cost_cents=3500 ' +
+    "markup_bps=3500 review=accepted components=0/0/0/0/3500 unclassified=true labor_hours=0 line_type=standard taxable=true",
+  '  line[2] "Tear-Off Labor" qty=22 base_qty=22 waste_bps=0 unit=sq unit_cost_cents=6000 ' +
+    "markup_bps=2000 review=accepted components=0/0/0/0/6000 unclassified=true labor_hours=0 line_type=standard taxable=true",
+  '  line[3] "Install Labor" qty=22 base_qty=22 waste_bps=0 unit=sq unit_cost_cents=7500 ' +
+    "markup_bps=2000 review=accepted components=0/0/0/0/7500 unclassified=true labor_hours=0 line_type=standard taxable=true",
+  '  line[4] "Ridge Cap Shingles" qty=57 base_qty=57 waste_bps=0 unit=lf unit_cost_cents=250 ' +
+    "markup_bps=3000 review=accepted components=0/0/0/0/250 unclassified=true labor_hours=0 line_type=standard taxable=true",
+  // THE MONEY IS UNCHANGED. subtotal/tax/total/cost/profit/margin are the
+  // same six figures this file recorded before a column moved; what is new
+  // is the neutral state of everything feature 002 added — every component
+  // in `other`, every line unclassified (these are `source: "manual"` lines
+  // and nobody attributed them), zero waste, zero labour hours, zero labour
+  // cost, and a tax base equal to the whole subtotal.
+  "  totals line_count=4 subtotal_cents=705675 tax_base_cents=705675 tax_cents=58218 total_cents=763893 " +
+    "total_cost_cents=556250 total_labor_cost_cents=0 total_labor_hours=0 " +
     "gross_profit_cents=149425 margin_bps=2117",
 ].join("\n");
 
@@ -199,6 +232,15 @@ interface LegacyLine {
   unitCostCents: number;
   markupBps: number;
   reviewState?: "unreviewed" | "accepted" | "edited" | "rejected";
+  /**
+   * A line that DOES carry a component split (F5). Without at least one of
+   * these the corpus proves only that a component-free line still prices
+   * identically — which is not the interesting case, because it is not the
+   * case US1 changes.
+   */
+  components?: { material: number; labor: number; equipment: number; sub: number; other: number };
+  laborHours?: number;
+  taxable?: boolean;
 }
 
 interface LegacyCase {
@@ -210,9 +252,12 @@ interface LegacyCase {
   expected: {
     lineCount: number;
     subtotalCents: number;
+    taxBaseCents: number;
     taxCents: number;
     totalCents: number;
     totalCostCents: number;
+    totalLaborCostCents: number;
+    totalLaborHours: number;
     grossProfitCents: number;
     marginBps: number;
   };
@@ -229,9 +274,12 @@ const LEGACY_CASES: LegacyCase[] = [
     expected: {
       lineCount: 1,
       subtotalCents: 37_035,
+      taxBaseCents: 37_035,
       taxCents: 0,
       totalCents: 37_035,
       totalCostCents: 37_035,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 0,
       marginBps: 0,
     },
@@ -248,9 +296,12 @@ const LEGACY_CASES: LegacyCase[] = [
     expected: {
       lineCount: 1,
       subtotalCents: 1,
+      taxBaseCents: 1,
       taxCents: 0,
       totalCents: 1,
       totalCostCents: 1,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 0,
       marginBps: 0,
     },
@@ -282,9 +333,12 @@ const LEGACY_CASES: LegacyCase[] = [
     expected: {
       lineCount: 1,
       subtotalCents: 539_995,
+      taxBaseCents: 539_995,
       taxCents: 44_550,
       totalCents: 584_545,
       totalCostCents: 399_996,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 139_999,
       marginBps: 2593,
     },
@@ -311,9 +365,12 @@ const LEGACY_CASES: LegacyCase[] = [
     expected: {
       lineCount: 3,
       subtotalCents: 71_051,
+      taxBaseCents: 71_051,
       taxCents: 7105,
       totalCents: 78_156,
       totalCostCents: 63_688,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 7363,
       marginBps: 1036,
     },
@@ -332,9 +389,74 @@ const LEGACY_CASES: LegacyCase[] = [
     expected: {
       lineCount: 1,
       subtotalCents: 200_000,
+      taxBaseCents: 200_000,
       taxCents: 12_500,
       totalCents: 200_000 + 12_500,
       totalCostCents: 200_000,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
+      grossProfitCents: 0,
+      marginBps: 0,
+    },
+  },
+  {
+    // F5 — A LINE THAT ACTUALLY CARRIES A SPLIT. Every other case in this
+    // corpus is component-free, which proves only that a component-free line
+    // prices identically. This one is the shape US1 starts writing, and it
+    // has to price identically too: components change what the estimate can
+    // REPORT (labour cost, labour hours, a narrower tax base), never what it
+    // CHARGES.
+    //   22 x 10000 = 220000 cost; x1.20 = 264000 price
+    //   labour     22 x 6000 = 132000            [step 9]
+    //   material share of the price: round(264000 x 4000/10000) = 105600
+    //   tax        round_half_up(264000 x 825/10000) = round(21780) = 21780
+    //   profit     264000 - 220000 = 44000
+    //   margin     round_half_up(44000 x 10000 / 264000) = round(1666.6) = 1667
+    name: "approved estimate whose line carries a real component split",
+    status: "approved",
+    taxRateBps: 825,
+    lines: [
+      {
+        description: "Crew-priced install",
+        quantity: 22,
+        unit: "sq",
+        unitCostCents: 10_000,
+        markupBps: 2000,
+        components: { material: 4000, labor: 6000, equipment: 0, sub: 0, other: 0 },
+        laborHours: 27.5,
+      },
+    ],
+    expected: {
+      lineCount: 1,
+      subtotalCents: 264_000,
+      taxBaseCents: 264_000,
+      taxCents: 21_780,
+      totalCents: 285_780,
+      totalCostCents: 220_000,
+      totalLaborCostCents: 132_000,
+      totalLaborHours: 27.5,
+      grossProfitCents: 44_000,
+      marginBps: 1667,
+    },
+  },
+  {
+    // F5 — AN ESTIMATE WITH NO LINES AT ALL, through the database path.
+    // `marginBps`'s zero-subtotal branch and `lineCount = 0` were reachable
+    // only from the pure-function test; a draft an estimator has opened and
+    // not yet filled in is the commonest estimate in any real database.
+    name: "draft estimate with no lines at all",
+    status: "draft",
+    taxRateBps: 825,
+    lines: [],
+    expected: {
+      lineCount: 0,
+      subtotalCents: 0,
+      taxBaseCents: 0,
+      taxCents: 0,
+      totalCents: 0,
+      totalCostCents: 0,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 0,
       marginBps: 0,
     },
@@ -383,21 +505,39 @@ describe("legacy estimates written the pre-002 way still total identically (FR-0
               taxRateBps: legacyCase.taxRateBps,
             })
             .returning({ id: estimate.id });
-          await tx.insert(estimateLine).values(
-            legacyCase.lines.map((line, index) => ({
-              companyId,
-              estimateId: est!.id,
-              position: index + 1,
-              description: line.description,
-              quantity: line.quantity,
-              unit: line.unit,
-              unitCostCents: line.unitCostCents,
-              markupBps: line.markupBps,
-              source: "manual" as const,
-              reviewState: line.reviewState ?? ("accepted" as const),
-              updatedBy: owner!.id,
-            })),
-          );
+          if (legacyCase.lines.length > 0) {
+            await tx.insert(estimateLine).values(
+              legacyCase.lines.map((line, index) => ({
+                companyId,
+                estimateId: est!.id,
+                position: index + 1,
+                description: line.description,
+                quantity: line.quantity,
+                baseQuantity: line.quantity,
+                unit: line.unit,
+                unitCostCents: line.unitCostCents,
+                markupBps: line.markupBps,
+                // A case that names components carries them; every other
+                // case stays exactly the legacy shape it was written as,
+                // which is what makes it a record of pre-002 behaviour.
+                ...(line.components
+                  ? {
+                      materialCostCents: line.components.material,
+                      laborCostCents: line.components.labor,
+                      equipmentCostCents: line.components.equipment,
+                      subCostCents: line.components.sub,
+                      otherCostCents: line.components.other,
+                      costUnclassified: false,
+                    }
+                  : {}),
+                ...(line.laborHours === undefined ? {} : { laborHours: line.laborHours }),
+                ...(line.taxable === undefined ? {} : { taxable: line.taxable }),
+                source: "manual" as const,
+                reviewState: line.reviewState ?? ("accepted" as const),
+                updatedBy: owner!.id,
+              })),
+            );
+          }
           estimateIdByName.set(legacyCase.name, est!.id);
         }
 
@@ -415,9 +555,12 @@ describe("legacy estimates written the pre-002 way still total identically (FR-0
       expect({
         lineCount: totals.lineCount,
         subtotalCents: totals.subtotalCents,
+        taxBaseCents: totals.taxBaseCents,
         taxCents: totals.taxCents,
         totalCents: totals.totalCents,
         totalCostCents: totals.totalCostCents,
+        totalLaborCostCents: totals.totalLaborCostCents,
+        totalLaborHours: totals.totalLaborHours,
         grossProfitCents: totals.grossProfitCents,
         marginBps: totals.marginBps,
       }).toEqual(legacyCase.expected);
@@ -433,5 +576,10 @@ describe("legacy estimates written the pre-002 way still total identically (FR-0
     expect(LEGACY_CASES.some((c) => c.taxRateBps > 0)).toBe(true);
     expect(LEGACY_CASES.some((c) => c.lines.some((l) => !Number.isInteger(l.quantity)))).toBe(true);
     expect(LEGACY_CASES.some((c) => c.lines.some((l) => l.reviewState === "rejected"))).toBe(true);
+    // F5's two additions, pinned so they cannot quietly leave again: at
+    // least one line with a real component split, and at least one estimate
+    // with no lines at all.
+    expect(LEGACY_CASES.some((c) => c.lines.some((l) => l.components !== undefined))).toBe(true);
+    expect(LEGACY_CASES.some((c) => c.lines.length === 0)).toBe(true);
   });
 });
