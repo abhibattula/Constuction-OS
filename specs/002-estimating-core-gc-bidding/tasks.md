@@ -86,7 +86,7 @@ so the eval harness can import them under `tsx`.
 - [X] T028 [US1] Implement assembly variables in `src/modules/pricebook/index.ts`, evaluated in order before item formulas
 - [X] T029 [US1] **Fix the live pricing bug**: change the seeded Steep-Slope Labor Adder formula in `src/modules/pricebook/baseline.ts` from `squares` to a pitch-conditional expression; migrate only rows still holding the original formula on a baseline-labelled item, reporting any the contractor edited
 - [X] T030 [US1] Create `src/modules/pricebook/conditions.ts`: the typed predicate evaluator returning `{matched, reason, missingVars}` — **pulled forward into Group C**, because T018 is its test and a committed-but-red test file would have left the gate red for every group downstream. Group D inherits it written, not to write
-- [ ] T031 [US1] Migration `0043_condition-modifiers.sql`: `condition_modifier` and `estimate_line_modifier` with RLS, indexes and CHECKs
+- [ ] T031 [US1] Migration `0044_condition-modifiers.sql`: `condition_modifier` and `estimate_line_modifier` with RLS, indexes and CHECKs
 - [ ] T032 [P] [US1] Create `src/db/schema/conditions.ts` for both tables
 - [ ] T033 [US1] Create `src/modules/estimate/modifiers.ts`: the application engine — ordered by `(apply_order, code)`, multiplicative, per-step rounding against the running basis, writing a snapshot row per applied modifier
 - [ ] T034 [US1] Create `src/modules/pricebook/labor.ts`: `loaded_daily_cost` and the two derivation bases, pure and importable under `tsx`
@@ -103,8 +103,8 @@ so the eval harness can import them under `tsx`.
 - [ ] T043 [US1] Rebuild the estimate line editor in `src/app/(office)/estimates/[id]/page.tsx`: component inputs, waste, and the line type selector
 - [ ] T044 [US1] Build the **"why is this number what it is" panel** in `src/app/(office)/estimates/[id]/page.tsx`: every applied condition with its name, reason and contribution, plus the unapplied ones with why they did not match (SC-003)
 - [ ] T045 [US1] Extend the price book UI in `src/app/(office)/settings/price-book/page.tsx` with components, labor basis, crew selection, the staleness indicator, the per-item non-taxable flag (FR-022) and the waste-applies flag. **`updatePriceBookItem` currently re-splits components from `kind` on every reprice** — correct while nothing can author a split, but it will clobber a hand-entered one the moment this editor exists. Change it in the same commit as the editor, not after
-- [ ] T045a [US1] Migration `0044_estimate-line-enforce.sql`: **re-run the backfill first, then** add the `estimate_line` component sum CHECK (`NOT VALID` then `VALIDATE`) and make `base_quantity` NOT NULL. **Must land after T036/T036a/T038.** The backfill is not optional and the constraint alone provably fails: `VALIDATE` aborts with "violated by some row", naming nothing, on any database written to between 0038 and the migration that fixed the writers. Repeat 0039's four statements verbatim (`base_quantity = quantity` where NULL; resolve components via `source`, joined on `company_id`, comparing `id::text` and never casting the substring to uuid; residual to `other` with `cost_unclassified = true`; and the flag repair for zero-cost rows) — idempotent by construction, so on a healthy database they write nothing. **Correct the flag, not only the sums**: `cost_unclassified = false` is an assertion that the split was attributed, which per-labour-hour overhead reads, so a row carrying no split must not keep claiming one. This will be the THIRD hand-copy of the `pbi.company_id = line.company_id` tenant clause (0038, 0039, here); both earlier copies shipped with zero coverage until a reviewer deleted them and nothing went red, so **add a cross-tenant fixture for this copy too** — extend `src/db/migration-002-invariants.test.ts`'s existing pair rather than trusting the clause because the previous migration had it. Dropping it does not merely mis-classify: it writes another tenant's `price_book_item_id` into `estimate_line`, which RLS cannot retroactively undo
-- [ ] T046 [US1] Migration `0045_drop-dead-cost-breakdown.sql`: drop `estimate_line.cost_breakdown` after an assertion query proves it is entirely NULL. Its own migration — never a half of one authored in a later phase
+- [ ] T045a [US1] Migration `0045_estimate-line-enforce.sql`: **re-run the backfill first, then** add the `estimate_line` component sum CHECK (`NOT VALID` then `VALIDATE`) and make `base_quantity` NOT NULL. **Must land after T036/T036a/T038.** The backfill is not optional and the constraint alone provably fails: `VALIDATE` aborts with "violated by some row", naming nothing, on any database written to between 0038 and the migration that fixed the writers. Repeat 0039's four statements verbatim (`base_quantity = quantity` where NULL; resolve components via `source`, joined on `company_id`, comparing `id::text` and never casting the substring to uuid; residual to `other` with `cost_unclassified = true`; and the flag repair for zero-cost rows) — idempotent by construction, so on a healthy database they write nothing. **Correct the flag, not only the sums**: `cost_unclassified = false` is an assertion that the split was attributed, which per-labour-hour overhead reads, so a row carrying no split must not keep claiming one. This will be the THIRD hand-copy of the `pbi.company_id = line.company_id` tenant clause (0038, 0039, here); both earlier copies shipped with zero coverage until a reviewer deleted them and nothing went red, so **add a cross-tenant fixture for this copy too** — extend `src/db/migration-002-invariants.test.ts`'s existing pair rather than trusting the clause because the previous migration had it. Dropping it does not merely mis-classify: it writes another tenant's `price_book_item_id` into `estimate_line`, which RLS cannot retroactively undo
+- [ ] T046 [US1] Migration `0046_drop-dead-cost-breakdown.sql`: drop `estimate_line.cost_breakdown` after an assertion query proves it is entirely NULL. Its own migration — never a half of one authored in a later phase
 - [ ] T047 [P] [US1] Integration test in `src/modules/estimate/index.test.ts`: a 6/12 roof carries no steep-slope charge; a 10/12 two-storey two-layer roof carries exactly `{STEEP_GT, HIGH_2STORY, ARMV_2}` (SC-001)
 - [ ] T048 [P] [US1] Test that approving an estimate then altering a condition's catalog definition leaves its totals unchanged (SC-009)
 - [ ] T049 [P] [US1] Test that a missing measurement field records why a condition could not be evaluated rather than silently omitting it
@@ -132,11 +132,11 @@ so the eval harness can import them under `tsx`.
 ### Implementation for User Story 2
 
 - [ ] T057 [US2] Implement line types in `src/modules/estimate/index.ts` and their totals treatment in `src/modules/estimate/totals.ts`
-- [ ] T058 [US2] Migration `0046_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
+- [ ] T058 [US2] Migration `0047_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
 - [ ] T059 [US2] Implement overhead, profit, contingency and tax basis in `src/modules/estimate/totals.ts` per the computation order in contracts/api.md
 - [ ] T060 [US2] Implement largest-remainder allocation in `src/modules/estimate/totals.ts` so allocated prices reconcile exactly
 - [ ] T061 [US2] Enforce the mode invariant in `src/modules/estimate/index.ts`: `cost_plus` requires every line markup at zero
-- [ ] T062 [US2] Migration `0047_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
+- [ ] T062 [US2] Migration `0048_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
 - [ ] T063 [P] [US2] Create `src/db/schema/bidding.ts` for the four tables
 - [ ] T064 [US2] Create `src/modules/bidding/index.ts`: package lifecycle with guarded transitions and rowcount checks, following the discipline established in the proposal and payment modules
 - [ ] T065 [US2] Implement scope statements in `src/modules/bidding/index.ts` — inclusions, exclusions, clarifications, assumptions as ordered rows
@@ -176,7 +176,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 3
 
-- [ ] T083 [US3] Migration `0048_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns (FR-033d)
+- [ ] T083 [US3] Migration `0049_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns (FR-033d)
 - [ ] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
 - [ ] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
 - [ ] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
@@ -203,7 +203,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0049_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T093 [US4] Migration `0050_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
 - [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
 - [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
 - [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
@@ -232,6 +232,8 @@ so the eval harness can import them under `tsx`.
 - [ ] T112 [P] Decide whether `quantityToMilliBigInt` moves from `src/modules/estimate/totals.ts` into `src/lib/money.ts` — component pricing (T013) needs the same conversion, and restating it is the same mistake as T111 one layer down
 - [X] T113 [P] Use `Object.hasOwn` for the function-arity lookup in `src/modules/pricebook/formula.ts` (~:138, :267) — `FUNCTION_ARITY[name]` currently reaches `Object.prototype`, so `toString(squares)` produces an error message containing native code. Pre-existing and byte-identical to the old implementation, but Group C is editing this file anyway
 - [ ] T114 [P] Wire `validateFormula` into `addAssemblyItem` in `src/modules/pricebook/index.ts` — it currently writes `quantity_formula` to the database with no validation at all, and T004 built the validator precisely so it need not be evaluated against a fabricated measurement to be checked
+- [ ] T116 [P] **`applyBaselineCatalog` never sets `waste_applies`** — migration 0037 backfilled it for existing companies, but the provisioning path was never updated, so every company created *after* 0037 gets `false` on the shingle whose formula references `waste_bps`. The migration fixed the data and left the door open behind it. Fix in `src/modules/pricebook/baseline.ts` and add a test that a freshly provisioned company has waste applying to exactly the items whose formulas use it. **Blocks T038** (waste on the line), which would otherwise inherit silently wrong seed data
+- [ ] T117 [P] Make the missing-measurement refusal match `contracts/api.md` §2 — `insertAssembly` currently surfaces `No value supplied for identifier "pitch_rise"` where the contract specifies `missing_measurement:<var>`. Group A built `referencedVariables` (T004) precisely so a caller can name the missing variable before evaluating
 - [ ] T115 [P] Replace the vacuous assertion at `src/lib/money.test.ts:117` — a `.not.toBe` on a fact about IEEE doubles cannot fail. Feature 001 shipped four such assertions; this one was caught by mutation testing before it could join them
 
 ---
@@ -318,9 +320,9 @@ for attempting this rebuild incrementally rather than as a rewrite.
 - **Migration numbers above are indicative, not binding.** The real number is assigned at authoring
   time, in journal order, from whatever the last applied migration is — Group B's `0039_estimate-line-cost-attribution`
   (the repair the review's F1 required) shifted every later number by one, and two tasks had already
-  collided on `0043` before it did. Group C shifted them again by one, giving T029's steep-slope
-  data fix its own file (`0042_steep-slope-conditional`) rather than burying the feature's
-  highest-value statement inside `0041`'s DDL. Check `src/db/migrations/meta/_journal.json`, never
-  this list.
+  collided on `0043` before it did. Group C shifted them by TWO: `0042_steep-slope-conditional`
+  gave T029's data fix its own file rather than burying the feature's highest-value statement inside
+  `0041`'s DDL, and `0043_steep-slope-relabeled` is the review's correction to it — never an edit to
+  an applied migration. Check `src/db/migrations/meta/_journal.json`, never this list.
 - No external HTTP inside a database transaction — the rule the 001 polish pass established, and the
   one T074 and T087 must respect.
