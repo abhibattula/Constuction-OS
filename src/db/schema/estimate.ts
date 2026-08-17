@@ -280,6 +280,18 @@ export const estimateLine = tenantTable(
     check("estimate_line_line_type_check", sql`${t.lineType} in ('standard', 'unit_price', 'allowance', 'alternate', 'optional', 'note')`),
     check("estimate_line_waste_bps_check", sql`${t.wasteBps} >= 0`),
     check("estimate_line_labor_hours_check", sql`${t.laborHours} >= 0`),
+    /**
+     * THE `is null or` DISJUNCT IS DEAD, AND IT STAYS (review L4). Migration
+     * 0048 made `base_quantity` NOT NULL, so the left arm can never be true on
+     * a stored row. What it cannot be is REMOVED: this expression is the
+     * Drizzle-side mirror of a CHECK that migration 0038 already applied under
+     * this exact name, and `drizzle-kit` diffs the two — changing the text
+     * here without a migration that changes the constraint is how a phantom
+     * DROP/ADD lands in the next generated file, on a constraint whose
+     * `VALIDATE` scans the whole table. Left verbatim, and labelled, so the
+     * next reader knows it is a record of what was applied rather than a
+     * statement about what is possible.
+     */
     check("estimate_line_base_quantity_check", sql`${t.baseQuantity} is null or ${t.baseQuantity} >= 0`),
     /**
      * THE SAME INVARIANT THE CATALOG HAS CARRIED SINCE 0037, now on the line

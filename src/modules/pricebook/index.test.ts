@@ -896,14 +896,26 @@ describe("condition_modifier's guarded update over a jsonb predicate", () => {
   });
 
   /**
-   * Review N9's case, re-pointed. The predicate's numeric branch used to fire
-   * when EITHER side was a number and coerce the other with `Number()`.
-   * `Number(null)` is `0`, so clearing a `jsonb` column read as "unchanged"
-   * and the edit was silently dropped, audit row and all. Here the clear is
-   * meaningful in its own right: NULL on this column means MANUAL ONLY, which
-   * is a different band from one that fires on a predicate.
+   * WHAT THIS CASE ACTUALLY PINS — corrected (review L1). It was labelled as
+   * review N9's numeric-coercion case, moved here from
+   * `estimate_line.cost_breakdown` when migration 0049 dropped that column. It
+   * is not that case and never was: N9's fixture was `0 -> null`, a NUMBER
+   * against null, which is what fired the buggy `typeof existing === "number"
+   * || typeof next === "number"` guard and coerced the other side with
+   * `Number()`. This fixture is `{predicate} -> null`, and `typeof null` is
+   * `"object"`, so it takes `isChanged`'s STRUCTURAL branch under the fixed
+   * and the buggy guard alike — restoring the bug and running this file leaves
+   * it green. The numeric rule is covered, by name and in isolation, in
+   * `src/lib/patch.test.ts`.
+   *
+   * What is left is worth keeping on its own terms: clearing a `jsonb`
+   * predicate is a REAL edit and has to be written and audited, and on this
+   * column it is a meaningful one — NULL means MANUAL ONLY, which is a
+   * different band from one that fires on a predicate. Deliberately not
+   * relabelled as a numeric case: there is no numeric value this column can
+   * hold, so inventing one would be a fixture written to match a sentence.
    */
-  it("records a predicate cleared to null — a genuine edit the numeric branch used to swallow (review N9)", async () => {
+  it("records a predicate cleared to null — a genuine edit, written and audited", async () => {
     const id = await seedBand("JSONB_CLEARED");
 
     await updateConditionModifier(session, { conditionModifierId: id, condition: null }, testDb.db);

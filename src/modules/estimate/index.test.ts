@@ -320,9 +320,15 @@ async function seedAiLine(
       const [line] = await tx
         .insert(estimateLine)
         .values({
+          // THE UNATTRIBUTED SPLIT IS A DEFAULT, NOT AN OVERRIDE, and the
+          // order says so. Spread AFTER `values` it silently discarded any
+          // split a caller supplied through `overrides` — no current caller
+          // does, which is exactly the sort of fixture that later makes a case
+          // prove something other than what it says. Migration 0048's sum
+          // CHECK is what stops a supplied split being wrong.
+          ...unclassifiedLineCost(values.unitCostCents),
           ...values,
           baseQuantity: values.baseQuantity ?? values.quantity,
-          ...unclassifiedLineCost(values.unitCostCents),
         })
         .returning({ id: estimateLine.id });
       return { lineId: line!.id, aiEventId: event!.id };

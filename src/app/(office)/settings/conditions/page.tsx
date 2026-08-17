@@ -379,7 +379,21 @@ function ConditionRow({ condition }: { condition: Condition }) {
  */
 function PredicateFields({ idPrefix, form }: { idPrefix: string; form: ConditionForm }) {
   return (
-    <fieldset className="flex flex-col gap-3 border border-rule p-3">
+    // THE HINT IS ASSOCIATED, not merely adjacent (review L3). `idPrefix`
+    // built an id here that nothing pointed at, so the paragraph below was
+    // text a screen-reader user met in reading order and never as the
+    // description of the controls it constrains.
+    //
+    // On the FIELDSET rather than on each control, and deliberately unlike the
+    // per-field `hintId`/`hint` pattern the create form's own blanks use: this
+    // paragraph is about the whole group — what "by hand only" means against
+    // "every job", and that a band includes both its ends — so hanging it off
+    // four separate inputs would read the same three sentences out four
+    // times. A `<fieldset>` exposes `role="group"`, which takes a description.
+    <fieldset
+      className="flex flex-col gap-3 border border-rule p-3"
+      aria-describedby={`${idPrefix}-predicate-hint`}
+    >
       <legend className="t-label px-1 text-ink-soft">When does it apply?</legend>
       <div className="flex flex-wrap items-end gap-3">
         <Field label="Applies" className="w-52">
@@ -473,7 +487,13 @@ function PredicateFields({ idPrefix, form }: { idPrefix: string; form: Condition
 function KindScope({ idPrefix, appliesToKinds }: { idPrefix: string; appliesToKinds: string[] | null }) {
   const chosen = new Set(appliesToKinds ?? PRICE_BOOK_ITEM_KINDS);
   return (
-    <fieldset className="flex flex-wrap items-center gap-4 border border-rule p-3">
+    // Same association, same reasoning as `PredicateFields` above (review L3):
+    // the paragraph describes the checkbox SET, not any one box, so it hangs
+    // off the group rather than off five identical controls.
+    <fieldset
+      className="flex flex-wrap items-center gap-4 border border-rule p-3"
+      aria-describedby={`${idPrefix}-kinds-hint`}
+    >
       <legend className="t-label px-1 text-ink-soft">Which items does it reach?</legend>
       {PRICE_BOOK_ITEM_KINDS.map((kind) => (
         <label key={kind} className="flex items-center gap-2 text-sm text-ink">
