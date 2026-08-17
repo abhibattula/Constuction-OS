@@ -50,8 +50,15 @@ pnpm db:migrate
 | 0039 | Measurement detail (`pitch_rise`, `stories`, `layer_count`, steep/low-slope areas, `measurement_facet`) |
 | 0040 | Assembly structure (`position`, optional items, per-item waste, `assembly_variable`) |
 | 0041 | `condition_modifier`, `estimate_line_modifier` |
-| 0042 | Estimate/company overhead, profit, contingency, tax basis; drops the dead `cost_breakdown` |
-| 0043 | Bidding, compliance and opportunity tables; the `estimator` role |
+| 0042 | Drops the dead `cost_breakdown` column |
+| 0043 | Estimate/company overhead, profit, contingency, tax basis |
+| 0044 | Bidding tables; the `estimator` role |
+| 0045 | Opportunity tables; company service area and trade classification |
+| 0046 | `compliance_document`; the required-document designation |
+
+Ten migrations, each its own file. None is ever edited after it is authored — an environment that ran
+an earlier version of an edited migration silently lacks whatever was added to it, which is a mistake
+this project has already made once.
 
 **Every default is neutral.** After migrating and before changing any setting, existing estimates
 must produce byte-identical totals — that is SC-010, and `totals.regression.test.ts` asserts it.

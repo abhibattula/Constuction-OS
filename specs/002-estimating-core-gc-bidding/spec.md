@@ -110,18 +110,18 @@ General contractors require proof of insurance, licensing, safety record and bon
 **Cost model**
 
 - **FR-001**: System MUST represent each priced item's cost as separate material, labor, equipment, subcontracted and other components, and MUST ensure the components always sum to the item's total unit cost.
-- **FR-002**: System MUST support deriving a labor cost from a crew's size, burdened hourly cost, hours per day and daily production rate, and MUST allow an estimator to override the derived value.
+- **FR-002**: System MUST support deriving a labor cost from a crew's size, burdened hourly cost, hours per day and daily production rate, and MUST allow an estimator to override the derived value. "Burdened" means the base wage plus payroll taxes, workers' compensation, unemployment insurance and any employer-paid benefits, expressed as a single percentage uplift a contractor supplies — the product does not compute it from its parts, but the definition MUST be stated where it is entered, because workers' compensation alone varies by an order of magnitude between trades.
 - **FR-003**: System MUST record which crew and production rate a derived labor cost came from, and MUST flag derived costs as out of date when their inputs change.
 - **FR-004**: System MUST NOT reprice existing estimates when a crew or catalog cost changes; repricing MUST be an explicit action that is recorded with the previous value.
 - **FR-005**: System MUST record the labor hours represented by each line, so that overhead can be applied per labor hour.
 
 **Conditions**
 
-- **FR-006**: System MUST allow conditions that adjust cost (at minimum: pitch band, storey height, tear-off layer count, access difficulty and shift timing) to be defined as data, including which cost components they affect and in what order they apply.
-- **FR-007**: System MUST evaluate condition applicability from recorded measurement values only, and MUST record on each line every condition that applied, the reason it applied, and the amount it contributed.
+- **FR-006**: System MUST allow conditions that adjust cost (at minimum: pitch band, storey height, tear-off layer count, access difficulty and shift timing) to be defined as data, including which cost components they affect and in what order they apply. Where two conditions share an application order, the tie MUST be broken deterministically by their identifiers, so the same inputs always produce the same money.
+- **FR-007**: System MUST evaluate condition applicability from measurement values a human entered or verified — the identical standard as FR-041, and no other. A measurement value from any other origin MUST NOT cause a condition to apply. System MUST record on each line every condition that applied, the reason it applied, and the amount it contributed.
 - **FR-008**: The amounts recorded for the conditions on a line MUST sum exactly to the difference between the line's unadjusted and adjusted cost.
 - **FR-009**: System MUST record conditions onto the estimate line at pricing time, such that later changes to a condition's definition do not alter an existing estimate.
-- **FR-010**: System MUST identify conditions supplied as industry baseline defaults and MUST block sending a proposal that relies on them, in the same way baseline prices are already blocked.
+- **FR-010**: System MUST identify conditions supplied as industry baseline defaults and MUST block **both** sending a proposal **and** submitting a bid that relies on them, in the same way baseline prices are already blocked. A bid binds the subcontractor once a general contractor relies on it, so the bid path MUST NOT be the weaker gate.
 - **FR-011**: System MUST support conditional quantity rules, so that a charge such as a steep-slope adder applies only when the condition it names is met.
 
 **Quantities and waste**
@@ -135,11 +135,12 @@ General contractors require proof of insurance, licensing, safety record and bon
 - **FR-015**: System MUST support line types for standard work, unit-price work, allowances, alternates, optional items and notes, and MUST include each type in totals according to its type.
 - **FR-016**: System MUST exclude unit-price and alternate lines from the base total while still pricing them for presentation.
 - **FR-017**: System MUST support overhead recovery separately from profit, calculated either per labor hour or as a percentage of cost.
-- **FR-018**: System MUST support profit expressed either as a markup on cost or as a target margin on price, and MUST make clear which is in use.
+- **FR-018**: System MUST support profit expressed either as a markup on cost or as a target margin on price, and MUST make clear which is in use. A target margin MUST be less than 100%, since a margin of 100% describes a price with no cost and cannot be computed; the product MUST refuse the value rather than produce an error at pricing time.
 - **FR-019**: System MUST support a contingency amount and MUST identify it separately from overhead and profit.
 - **FR-020**: When pricing is calculated at the estimate level, System MUST allocate the result back across lines such that the allocated amounts sum exactly to the estimate total.
 - **FR-021**: System MUST prevent estimate-level overhead and profit from being combined with per-line markup, to avoid double-counting margin.
-- **FR-022**: System MUST support a tax basis of the full subtotal, materials only, or none, and MUST allow individual items to be marked non-taxable.
+- **FR-021a**: When a company switches to estimate-level pricing while estimates already carry per-line markup, System MUST refuse the switch and name the estimates that block it, rather than silently zeroing a margin someone entered deliberately. Existing estimates MUST retain the pricing mode they were created under.
+- **FR-022**: System MUST support a tax basis of the full subtotal, materials only, or none, and MUST allow individual items to be marked non-taxable from the price book, so the setting is authored where the item is defined rather than repeated per estimate.
 
 **Bidding to a general contractor**
 
@@ -148,7 +149,8 @@ General contractors require proof of insurance, licensing, safety record and bon
 - **FR-025**: System MUST record addenda against a bid package by number and MUST require every recorded addendum to be acknowledged before the package can be marked submitted.
 - **FR-026**: System MUST flag a bid package as requiring re-pricing when an addendum is recorded after the estimate was priced.
 - **FR-027**: System MUST track a bid package through its lifecycle, at minimum: invited, bid/no-bid decided, priced, submitted, and outcome recorded.
-- **FR-028**: System MUST record the bid due date and time, and MUST distinguish a missed deadline from a declined opportunity.
+- **FR-028**: System MUST record the bid due date and time, and MUST distinguish a missed deadline from a declined opportunity. A package still unsubmitted once its due time passes MUST be marked missed automatically, without waiting for a person to notice.
+- **FR-028a**: An addendum recorded **after** a bid has been submitted MUST NOT retroactively invalidate the submission. System MUST record it, mark the package as having a post-submission addendum, and prompt the subcontractor to decide whether to submit a revised bid — because a general contractor issuing a late addendum is the normal case, not an error.
 - **FR-029**: System MUST retain submitted bid packages as a permanent record, including what was submitted and when.
 - **FR-029a**: A bid package MUST be a distinct document from a homeowner proposal: it MUST NOT carry a public share link, MUST NOT request an electronic signature, and MUST NOT collect a deposit. It draws its priced content from an approved estimate, which both document types share.
 - **FR-029b**: When a bid is awarded, System MUST allow the resulting subcontract received from the general contractor to be recorded against the bid package, including its value and execution date. System MUST NOT generate the subcontract.
@@ -166,19 +168,28 @@ General contractors require proof of insurance, licensing, safety record and bon
 
 - **FR-030**: System MUST store compliance documents with their type, issue and expiry dates, at minimum: insurance certificates, tax identification, licences, safety rating, and bonding capacity.
 - **FR-031**: System MUST record, for an insurance certificate, whether an additional-insured endorsement is attached, separately from the certificate itself.
-- **FR-032**: System MUST warn of expiring compliance documents at 60, 30 and 7 days before expiry, and MUST identify expired documents when a bid package is assembled.
+- **FR-032**: System MUST warn of expiring compliance documents at 60, 30 and 7 days before expiry, evaluated against the company's configured timezone, and MUST identify expired documents when a bid package is assembled.
+- **FR-032a**: System MUST let a company designate which document kinds are **required to submit a bid**, defaulting to insurance certificate, additional-insured endorsement, tax identification and licence. Only designated kinds block a submission; the designation is a company setting, because what a general contractor demands varies by contractor and by market.
 
 **Public bid opportunities**
 
 - **FR-033**: System MUST retrieve public bid opportunities from official public sources on demand when the contractor opens the opportunities view, filtered to the contractor's trade classification and service area. System MUST NOT retrieve opportunities on a background schedule.
 - **FR-033a**: System MUST retain retrieved opportunities and every decision recorded against them indefinitely, so that a contractor's bidding history remains reviewable after a solicitation closes.
 - **FR-033b**: System MUST show, on the opportunities view, when the list was last retrieved, so a contractor is never misled about how current it is.
+- **FR-033d**: System MUST let a company configure its **service area** as a set of states and/or counties, and its trade classification. Both are required before opportunities can be matched; an unconfigured company MUST be told what to configure rather than shown an empty list with no explanation.
 - **FR-033c**: Because retrieval is on demand, System MUST NOT claim to alert a contractor to new opportunities or approaching deadlines on opportunities they have not accepted. Once an opportunity is accepted and becomes a bid package, its due date is tracked under FR-028.
 - **FR-034**: System MUST retain, for every opportunity, a link to the official public source it came from.
 - **FR-035**: System MUST allow a bid/no-bid decision with a reason to be recorded against an opportunity, and MUST retain that decision after the opportunity closes.
 - **FR-036**: System MUST mark opportunities that are absent from their source on a subsequent retrieval as withdrawn rather than deleting them, and MUST show when that was observed.
 - **FR-037**: System MUST ingest only from an explicit, recorded list of approved sources, where each entry states the basis on which access is permitted; ingesting from a source absent from that list MUST be impossible without adding it. System MUST NOT access any third-party service using a contractor's credentials on their behalf.
 - **FR-038**: System MUST describe the origin of opportunities accurately in the interface, and MUST NOT imply coverage of private bid networks that are not ingested.
+
+**Migration safety (this feature rewrites pricing underneath live data)**
+
+- **FR-038a**: Each schema change MUST be independently reversible, and a failure partway through MUST leave the system in a state that still prices existing estimates correctly. A partially applied change that produces wrong money is worse than one that fails outright.
+- **FR-038b**: Estimates that exist when a change is applied — in any state, including drafted but not approved — MUST continue to produce the totals they produced before it. New behaviour MUST be inert until a company opts into it.
+- **FR-038c**: Documents already sent to a customer or a general contractor MUST NOT change as a result of any migration. What a recipient has seen is a fact, not a derived value.
+- **FR-038d**: Where a legacy line's cost cannot be attributed to a specific component, System MUST attribute it to the unclassified component and MUST identify it as unclassified, rather than guessing a category. A guessed labor cost silently distorts per-labor-hour overhead.
 
 **AI governance (extends constitution principle II)**
 
@@ -191,7 +202,7 @@ General contractors require proof of insurance, licensing, safety record and bon
 
 - **Cost component**: the material, labor, equipment, subcontracted and other portions of an item's cost; always sums to the item total.
 - **Crew**: a named crew with a size, burdened hourly cost, hours per day and production rate; the basis for derived labor costs.
-- **Condition**: a named, categorised adjustment (pitch, height, layers, access, shift) with the components it affects, its magnitude, its application order, and the rule that decides when it applies.
+- **Condition**: a named, categorised adjustment (pitch, height, layers, access, shift) with the components it affects, its magnitude, its application order, and the rule that decides when it applies. **"Condition" is the term used with contractors and throughout this specification; the stored form is named `condition_modifier` in the data model. They are the same thing, and no third name may be introduced.**
 - **Applied condition**: the record on a priced line of a condition that applied — its name, reason, and the amount it contributed — captured at pricing time and immutable thereafter.
 - **Line type**: whether a line is standard work, a unit price, an allowance, an alternate, an optional item, or a note; determines totals treatment and presentation.
 - **Scope statement**: the inclusions, exclusions, clarifications and assumptions accompanying a bid.
@@ -209,7 +220,7 @@ General contractors require proof of insurance, licensing, safety record and bon
 - **SC-002**: For every priced line, the recorded condition amounts sum exactly to the difference between its unadjusted and adjusted cost, with no rounding discrepancy, across at least 1,000 generated estimates.
 - **SC-003**: An estimator can state, for any line on any estimate, why its price is what it is — naming each condition, its reason, and its contribution — without leaving the estimate.
 - **SC-004**: Allocated line prices sum exactly to the estimate total in every pricing mode, verified across at least 1,000 generated estimates.
-- **SC-005**: A complete bid package containing base bid, alternates, unit prices, allowances, scope statement and addenda acknowledgment can be produced for a sample invitation in under 15 minutes from an approved estimate.
+- **SC-005**: From an approved estimate, producing a complete bid package — base bid, alternates, unit prices, allowances, scope statement and addenda acknowledgment — requires no data to be re-entered that the system already holds, and no step outside the product. Measured by walking the documented path and counting re-keyed values; the target is zero.
 - **SC-006**: No bid package can be marked submitted while an unacknowledged addendum is recorded against it.
 - **SC-007**: 100% of presented opportunities carry a working link to their official public source.
 - **SC-008**: No monetary value in any estimate originates from the AI — verified by inspection of the recorded AI outputs across the golden evaluation set.

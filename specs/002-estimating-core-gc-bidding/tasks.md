@@ -1,0 +1,313 @@
+# Tasks: Real Estimating Core, Commercial Bidding, and Public Bid Search
+
+**Input**: Design documents from `/specs/002-estimating-core-gc-bidding/`
+**Prerequisites**: plan.md, spec.md, research.md, data-model.md, contracts/api.md, contracts/events.md, quickstart.md
+
+**Tests**: REQUIRED, not optional. The constitution mandates TDD on all money math, and this feature
+rewrites the money model underneath live data. The closure invariant, the allocation invariant and
+the regression snapshot are the gates that make the rebuild safe to attempt incrementally.
+
+**Organization**: Grouped by user story (spec.md priorities) so each is an independently shippable
+increment.
+
+## Format: `[ID] [P?] [Story] Description`
+
+- **[P]**: parallelizable (different files, no dependency on an incomplete task)
+- **[Story]**: US1 (conditions reflect the job), US2 (a bid a GC will accept), US3 (finding work), US4 (staying eligible)
+
+## Path Conventions
+
+Single Next.js application, unchanged from feature 001: `src/db/schema/`, `src/modules/<domain>/`,
+`src/jobs/`, `src/app/(office)/`, `src/lib/`. Pure computation modules carry no `server-only` import
+so the eval harness can import them under `tsx`.
+
+---
+
+## Phase 1: Setup (Shared Infrastructure)
+
+**Purpose**: Establish the seams the rebuild needs. No schema change, no behaviour change.
+
+- [ ] T001 Lift the half-up rounding primitive out of `src/modules/estimate/totals.ts` into a new `src/lib/money.ts`, re-exporting so existing callers are untouched
+- [ ] T002 [P] Unit tests for the money primitive in `src/lib/money.test.ts` covering half-up at .5 boundaries, negative values, and BigInt overflow beyond Number.MAX_SAFE_INTEGER
+- [ ] T003 Split `src/modules/pricebook/formula.ts` into parse-to-AST and evaluate, keeping the existing `evaluateFormula` signature intact as a wrapper
+- [ ] T004 Add `validateFormula` and `referencedVariables` to `src/modules/pricebook/formula.ts` so a formula can be checked without inventing a measurement
+- [ ] T005 Relabel the eval harness's deterministic mode as "coherence only, not accuracy" in `evals/runner.ts`, since golden expectations are formula-derived
+
+**Checkpoint**: `pnpm test` fully green with **zero test-file edits**. This is the acceptance gate for Phase 1.
+
+---
+
+## Phase 2: Foundational (Blocking Prerequisites)
+
+**Purpose**: The safety net and the shared cost columns every user story writes to.
+
+**⚠️ CRITICAL**: No user story work until this phase completes.
+
+- [ ] T006 Write `src/modules/estimate/totals.regression.test.ts`: seed the demo tenant, snapshot every estimate total, assert byte-identical output. This runs after every subsequent task (SC-010, FR-038b)
+- [ ] T006a Write `src/modules/proposal/residential-regression.test.ts`: drive the shipped residential flow — proposal build, approve-and-send, share view, signature, deposit — and assert unchanged behaviour, so "residential is untouched" is a test rather than a claim (FR-029c)
+- [ ] T006b [P] Test that a document already sent to a customer or general contractor is unaffected by any migration (FR-038c), and that legacy lines whose cost cannot be attributed are marked unclassified rather than guessed (FR-038d)
+- [ ] T007 Migration `0037_pricebook-cost-components.sql`: five component columns on `price_book_item`, `crew` table with RLS, waste and effective-date columns, sum CHECK added NOT VALID then VALIDATE
+- [ ] T008 Backfill in `0037`: component populated from `kind`; `waste_applies` set true only where an existing assembly formula references `waste_bps` (data-driven, never name-matched)
+- [ ] T009 Migration `0038_estimate-line-components.sql`: component columns, `base_quantity`, `waste_bps`, `labor_hours`, `line_type`, `taxable`, `price_book_item_id` on `estimate_line`; `cost_breakdown` retained for now
+- [ ] T010 Backfill in `0038`: `base_quantity = quantity`, `waste_bps = 0`, component resolved via `source` where it names a catalog item; unresolvable lines land in `other`
+- [ ] T011 [P] Extend `src/db/schema/pricebook.ts` and `src/db/schema/estimate.ts` with the new columns and CHECK constraints
+- [ ] T012 [P] Add `crew` to `src/db/schema/pricebook.ts` following `tenantTable` conventions with every FK indexed
+- [ ] T013 Update `src/modules/estimate/totals.ts` to accept optional component and pricing-context inputs, keeping the existing signatures producing identical output
+- [ ] T014 Update `src/modules/import/index.ts` so `buildPriceBookPatch` sets the component matching `kind`, or the sum CHECK rejects the insert
+- [ ] T015 Declare every new table in `src/modules/export/index.ts` (the catalog-derived export completeness invariant fails the build otherwise)
+- [ ] T016 Property test in `src/modules/pricebook/index.test.ts`: components sum to `unit_cost_cents` for every seeded row
+
+**Checkpoint**: regression snapshot green, `rls-coverage` and `index-coverage` green, totals unchanged.
+
+---
+
+## Phase 3: User Story 1 — The price reflects the conditions of the job (Priority: P1) 🎯 MVP
+
+**Goal**: An estimator prices a steep, two-storey, two-layer roof and the number reflects it — with each condition's contribution visible and reconciling exactly.
+
+**Independent test**: Price the same roof at 6/12 single-layer and at 10/12 two-storey two-layer; labor differs, the difference is attributable to named conditions, and the stated amounts sum to the difference.
+
+### Tests for User Story 1
+
+- [ ] T017 [P] [US1] `src/modules/pricebook/formula.conditions.test.ts`: lazy `if`, comparisons, `min`/`floor`/`abs`, unary minus, `validateFormula`, `referencedVariables`, and `pitch_multiplier` against the four published values (4/12→1.054, 6/12→1.118, 8/12→1.202, 12/12→1.414)
+- [ ] T018 [P] [US1] `src/modules/pricebook/conditions.test.ts`: predicate evaluation, the human-readable reason string, and `missingVars` when a measurement field is absent
+- [ ] T019 [P] [US1] `src/modules/pricebook/labor.test.ts`: burdened crew math, and a case pinning the published 54.2 vs 156.5 labor-minutes-per-square spread reproducing a 2.89× labor cost ratio
+- [ ] T020 [US1] `src/modules/estimate/modifiers.test.ts`: **the closure invariant** — `final == base + Σ delta_cents` exactly, and `Σ line_delta_cents == (post − pre)` line component cost, over ≥1000 generated cases (SC-002)
+- [ ] T021 [P] [US1] Assert all 33 existing cases in `src/modules/pricebook/formula.test.ts` still pass **unmodified** — the backward-compatibility proof
+
+### Implementation for User Story 1
+
+- [ ] T022 [US1] Extend the grammar in `src/modules/pricebook/formula.ts`: `min`, `floor`, `abs`, unary minus, comparison operators yielding 1/0, lazily-evaluated `if`/`and`/`or`/`not`
+- [ ] T023 [US1] Add measurement variables to `src/modules/pricebook/formula.ts`: `pitch_rise`, `pitch_multiplier`, `stories`, `layer_count`, `field_squares`, `steep_sqft`, `low_slope_sqft`, `decking_sqft`, `flashing_ft`, `step_flashing_ft`, `gutter_ft`, `downspout_ft`, `skylight_count`, `chimney_count`, `access_rating`
+- [ ] T024 [US1] Migration `0039_measurement-detail.sql`: new nullable measurement columns plus `measurement_facet`; backfill `pitch_rise` from `predominant_pitch` where it parses
+- [ ] T025 [P] [US1] Extend `src/db/schema/measurement.ts` and the domain module `src/modules/measurement/index.ts` with the new quantities
+- [ ] T026 [P] [US1] Extend the measurement entry UI in `src/app/(office)/properties/[id]/measurement/page.tsx` with the new fields, grouped so the form does not become a wall of inputs
+- [ ] T027 [US1] Migration `0040_assembly-structure.sql`: `position`, `optional`, `condition`, `waste_bps`, `line_type` on `assembly_item`; `assembly_variable` table; backfill `position` deterministically
+- [ ] T028 [US1] Implement assembly variables in `src/modules/pricebook/index.ts`, evaluated in order before item formulas
+- [ ] T029 [US1] **Fix the live pricing bug**: change the seeded Steep-Slope Labor Adder formula in `src/modules/pricebook/baseline.ts` from `squares` to a pitch-conditional expression; migrate only rows still holding the original formula on a baseline-labelled item, reporting any the contractor edited
+- [ ] T030 [US1] Create `src/modules/pricebook/conditions.ts`: the typed predicate evaluator returning `{matched, reason, missingVars}`
+- [ ] T031 [US1] Migration `0041_condition-modifiers.sql`: `condition_modifier` and `estimate_line_modifier` with RLS, indexes and CHECKs
+- [ ] T032 [P] [US1] Create `src/db/schema/conditions.ts` for both tables
+- [ ] T033 [US1] Create `src/modules/estimate/modifiers.ts`: the application engine — ordered by `(apply_order, code)`, multiplicative, per-step rounding against the running basis, writing a snapshot row per applied modifier
+- [ ] T034 [US1] Create `src/modules/pricebook/labor.ts`: `loaded_daily_cost` and the two derivation bases, pure and importable under `tsx`
+- [ ] T035 [US1] Add derived-labor fields and staleness detection to `src/modules/pricebook/index.ts`, with an explicit audited recompute action carrying a true pre-image (never implicit)
+- [ ] T036 [US1] Wire condition application into line pricing in `src/modules/estimate/index.ts` for `addLine`, `updateLine` and `insertAssembly`
+- [ ] T036a [US1] **Compute and persist `labor_hours` per line** (`quantity × crew_hours_per_unit`) in `src/modules/estimate/index.ts` — without this, per-labor-hour overhead has no basis and silently computes zero (FR-005, blocks FR-017)
+- [ ] T036b [P] [US1] Test in `src/modules/estimate/index.test.ts` that a line priced from a crew-based item carries non-zero `labor_hours`, and that a materials-only estimate carries zero — the boundary FR-017 has to survive
+- [ ] T037 [US1] **Clone `estimate_line_modifier` children in `newRevision`** in `src/modules/estimate/index.ts` — a revision that silently loses its multipliers is a wrong price
+- [ ] T038 [US1] Implement waste on the line in `src/modules/estimate/index.ts`: resolution order, `waste_applies` gate, and the manual-quantity rule that sets `base_quantity = quantity, waste_bps = 0`
+- [ ] T039 [US1] Extend the baseline seed in `src/modules/pricebook/baseline.ts` with a starter crew and the industry-standard condition bands (steep 7–9/12, 10–12/12, >12/12; two-storey height; tear-off by layer), all baseline-labelled
+- [ ] T040 [US1] Extend the FR-008 baseline blocker in `src/modules/estimate/dispositions.ts` with a `baseline_modifier` reason, cleared by the same factor-edit rule that clears a baseline price
+- [ ] T041 [P] [US1] Crews settings page at `src/app/(office)/settings/crews/page.tsx`
+- [ ] T042 [P] [US1] Conditions settings page at `src/app/(office)/settings/conditions/page.tsx`, including the predicate editor as a form rather than a text field
+- [ ] T043 [US1] Rebuild the estimate line editor in `src/app/(office)/estimates/[id]/page.tsx`: component inputs, waste, and the line type selector
+- [ ] T044 [US1] Build the **"why is this number what it is" panel** in `src/app/(office)/estimates/[id]/page.tsx`: every applied condition with its name, reason and contribution, plus the unapplied ones with why they did not match (SC-003)
+- [ ] T045 [US1] Extend the price book UI in `src/app/(office)/settings/price-book/page.tsx` with components, labor basis, crew selection, the staleness indicator, the per-item non-taxable flag (FR-022) and the waste-applies flag
+- [ ] T046 [US1] Migration `0042_drop-dead-cost-breakdown.sql`: drop `estimate_line.cost_breakdown` after an assertion query proves it is entirely NULL. Its own migration — never a half of one authored in a later phase
+- [ ] T047 [P] [US1] Integration test in `src/modules/estimate/index.test.ts`: a 6/12 roof carries no steep-slope charge; a 10/12 two-storey two-layer roof carries exactly `{STEEP_GT, HIGH_2STORY, ARMV_2}` (SC-001)
+- [ ] T048 [P] [US1] Test that approving an estimate then altering a condition's catalog definition leaves its totals unchanged (SC-009)
+- [ ] T049 [P] [US1] Test that a missing measurement field records why a condition could not be evaluated rather than silently omitting it
+- [ ] T050 [US1] Update `evals/golden/` cases with an `expected_conditions` block asserting the set of condition codes that must fire; leave cost bands empty and non-blocking until a domain expert supplies them
+
+**Checkpoint**: US1 is independently shippable — a residential contractor benefits with none of US2–US4.
+
+---
+
+## Phase 4: User Story 2 — A bid a general contractor will accept (Priority: P1)
+
+**Goal**: Produce a bid package a GC can level: base bid, priced alternates, unit prices, allowances, scope, addenda.
+
+**Independent test**: Produce a complete bid package for a sample invitation containing all six elements.
+
+### Tests for User Story 2
+
+- [ ] T051 [P] [US2] `src/modules/estimate/totals.overhead.test.ts`: per-labor-hour overhead, markup-vs-margin profit, and a property test over ≥1000 estimates asserting allocated line prices sum **exactly** to the subtotal (SC-004)
+- [ ] T052 [P] [US2] Test line-type totals treatment: a `unit_price` line changes no total; an `allowance` changes it by exactly its amount; an `alternate` is priced but out of the base
+- [ ] T053 [P] [US2] Test that `cost_plus` is refused while any line carries a non-zero markup, naming the offending lines (FR-021)
+- [ ] T054 [P] [US2] Test the submission guard: a package with an unacknowledged addendum cannot be submitted, and the refusal names it (SC-006)
+- [ ] T055 [P] [US2] Test role enforcement: an estimator can price and assemble but cannot submit, and the refusal names owner/office (SC-011)
+- [ ] T056 [P] [US2] Test that no bid package surface carries a share token, signature request or payment affordance (SC-012)
+
+### Implementation for User Story 2
+
+- [ ] T057 [US2] Implement line types in `src/modules/estimate/index.ts` and their totals treatment in `src/modules/estimate/totals.ts`
+- [ ] T058 [US2] Migration `0043_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
+- [ ] T059 [US2] Implement overhead, profit, contingency and tax basis in `src/modules/estimate/totals.ts` per the computation order in contracts/api.md
+- [ ] T060 [US2] Implement largest-remainder allocation in `src/modules/estimate/totals.ts` so allocated prices reconcile exactly
+- [ ] T061 [US2] Enforce the mode invariant in `src/modules/estimate/index.ts`: `cost_plus` requires every line markup at zero
+- [ ] T062 [US2] Migration `0044_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
+- [ ] T063 [P] [US2] Create `src/db/schema/bidding.ts` for the four tables
+- [ ] T064 [US2] Create `src/modules/bidding/index.ts`: package lifecycle with guarded transitions and rowcount checks, following the discipline established in the proposal and payment modules
+- [ ] T065 [US2] Implement scope statements in `src/modules/bidding/index.ts` — inclusions, exclusions, clarifications, assumptions as ordered rows
+- [ ] T066 [US2] Implement addenda in `src/modules/bidding/index.ts`: unique number per package, `requires_reprice` when recorded after pricing, acknowledgment gating submission, and the post-submission case that records rather than invalidates (FR-028a)
+- [ ] T067 [US2] Implement the submit action in `src/modules/bidding/index.ts`: owner/office only, refusing on unacknowledged addenda, on an expired **designated-required** compliance document, and on any **baseline-labelled condition or price** on the attached estimate — a bid binds the sub once a GC relies on it, so it must not be the weaker gate (FR-010, FR-032a)
+- [ ] T067a [P] [US2] Test that a bid carrying a baseline-labelled condition is refused at submission, naming it (FR-010)
+- [ ] T067b [US2] Implement subcontract recording in `src/modules/bidding/index.ts` and the bid detail page: value and execution date against an awarded package, recorded and never generated (FR-029b)
+- [ ] T067c [US2] Enforce FR-021a in `src/modules/estimate/index.ts`: switching a company to estimate-level pricing is refused while estimates carry per-line markup, naming them; existing estimates keep the mode they were created under
+- [ ] T068 [US2] Add the `estimator` role to `src/db/schema/user.ts` and `src/lib/auth.ts`, asserting it does not widen what `sales` can see (FR-029h)
+- [ ] T069 [US2] Build the bid package document renderer in `src/modules/bidding/render.ts` per the ordered contract in contracts/api.md §3
+- [ ] T070 [P] [US2] Bid packages list at `src/app/(office)/bids/page.tsx`
+- [ ] T071 [US2] Bid package detail at `src/app/(office)/bids/[id]/page.tsx`: estimate attachment, scope editor, addenda, delivery history, status
+- [ ] T072 [P] [US2] Print-ready bid document view at `src/app/(office)/bids/[id]/print/page.tsx`
+- [ ] T073 [US2] Download delivery in `src/app/api/bids/[id]/document/route.ts`, recording a `bid_delivery` row
+- [ ] T074 [US2] Email delivery job `bid/package.deliver` in `src/jobs/bidding.ts`: three-phase split with the provider call outside the transaction, failure surfaced not swallowed
+- [ ] T075 [US2] Deadline sweep job `bid/package.deadline-passed` in `src/jobs/bidding.ts`, guarded, marking `missed` distinctly from `no_bid`
+- [ ] T076 [P] [US2] Register both jobs in `src/app/api/inngest/route.ts`
+- [ ] T077 [US2] Add the estimate-level pricing controls to `src/app/(office)/estimates/[id]/page.tsx`: mode, overhead method, profit method, contingency, tax basis
+- [ ] T078 [P] [US2] Integration test in `src/modules/bidding/index.test.ts` driving the full lifecycle: invited → bidding → priced → submitted → awarded, with an addendum arriving mid-flight
+
+**Checkpoint**: a subcontractor can price a job and submit a bid a GC will accept.
+
+---
+
+## Phase 5: User Story 3 — Knowing what to bid on (Priority: P2)
+
+**Goal**: Public opportunities matched to trade and geography, with a recorded bid/no-bid decision.
+
+**Independent test**: With sources configured, roofing solicitations for the service area appear, each linking to its official source, and a decision can be recorded and reviewed.
+
+### Tests for User Story 3
+
+- [ ] T079 [P] [US3] Test that a source absent from the registry is unreachable — there is no ad-hoc fetch path (FR-037)
+- [ ] T080 [P] [US3] Test that every presented opportunity carries a non-empty official source link (SC-007)
+- [ ] T081 [P] [US3] Test that an opportunity absent on a subsequent retrieval is marked withdrawn, not deleted, and its recorded decision survives (FR-036)
+- [ ] T082 [P] [US3] Test that one source failing does not blank the list, and the failure is reported per source
+
+### Implementation for User Story 3
+
+- [ ] T083 [US3] Migration `0045_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns (FR-033d)
+- [ ] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
+- [ ] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
+- [ ] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
+- [ ] T087 [US3] Create `src/modules/opportunity/index.ts`: on-demand retrieval, upsert on `(source_key, external_id)`, withdrawal marking, `retrieved_at` recording — no external call inside a transaction
+- [ ] T088 [US3] Implement matching by trade classification and service area in `src/modules/opportunity/index.ts`
+- [ ] T089 [US3] Opportunities view at `src/app/(office)/opportunities/page.tsx`, showing `retrieved_at` prominently and claiming no alerting the product cannot deliver (FR-033b, FR-033c)
+- [ ] T089a [US3] Service-area and trade-classification settings in `src/app/(office)/settings/company/page.tsx`; an unconfigured company is told what to configure rather than shown an empty list (FR-033d)
+- [ ] T090 [US3] Implement bid/no-bid decisions in `src/modules/opportunity/index.ts`, where pursue creates a bid package carrying the source reference and due date
+
+**Checkpoint**: a subcontractor can find public work and decide on it.
+
+---
+
+## Phase 6: User Story 4 — Staying eligible to bid (Priority: P3)
+
+**Goal**: Compliance documents in one place with expiry warning before anything lapses.
+
+**Independent test**: Store documents with expiry dates; warnings appear at the thresholds and an expired document is clearly distinguished.
+
+### Tests for User Story 4
+
+- [ ] T091 [P] [US4] Test the 60/30/7-day thresholds and that a re-run does not re-notify for the same threshold
+- [ ] T092 [P] [US4] Test that assembling a bid package with an expired required document warns, naming it
+
+### Implementation for User Story 4
+
+- [ ] T093 [US4] Migration `0046_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
+- [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
+- [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
+- [ ] T097 [P] [US4] Compliance settings page at `src/app/(office)/settings/compliance/page.tsx`, including which document kinds are designated required to submit a bid (FR-032a)
+- [ ] T098 [US4] Wire the expired-document warning into bid package assembly in `src/modules/bidding/index.ts`
+
+**Checkpoint**: a subcontractor stays on bidder lists.
+
+---
+
+## Phase 7: Polish & Cross-Cutting Concerns
+
+- [ ] T099 Update the AI output schema in `src/modules/ai/prompts/estimate.ts`: `base_quantity`, `line_type`, `measurement_refs`, `exclusions`, `unknowns`, `modifier_codes_suggested`, `conditions_observed`
+- [ ] T100 **Remove catalog unit costs from the model's context** in `src/modules/ai/prompts/estimate.ts` — the one input that makes "never return a price" hard to hold
+- [ ] T101 Implement server-side modifier authority in `src/jobs/estimate-draft.ts`: independently evaluate every predicate, record rejected suggestions on the `ai_event`, apply matching conditions the model did not suggest
+- [ ] T102 Implement the measurement-suggestion path in `src/jobs/estimate-draft.ts`: a model-supplied measurement never triggers a condition, becomes a suggestion requiring confirmation, and holds affected lines at low confidence
+- [ ] T103 Run quantity caps and the formula clamp against `base_quantity` in `src/jobs/estimate-draft.ts`, so waste cannot eat the clamp headroom
+- [ ] T104 [P] Red-first test in `src/jobs/estimate-draft.test.ts`: a suggested code failing its predicate is recorded and not applied; a model-supplied `layer_count` never produces an applied modifier (SC-008)
+- [ ] T105 [P] Extend `src/modules/audit/wiring.test.ts` with every new audit action from contracts/events.md
+- [ ] T106 [P] Add the new tables to the export bundle test fixture in `src/modules/export/index.test.ts`, seeding every column so the assertion cannot pass vacuously
+- [ ] T107 [P] Accessibility pass on the new surfaces: the condition panel, bid document, opportunities list and compliance pages — WCAG AA in both modes, keyboard operable, 360px
+- [ ] T108 Update `docs/manual/estimating.md` and add `docs/manual/bidding.md` describing conditions, line types and the bid package in contractor language
+- [ ] T109 [P] Update `docs/architecture.md` with the pricing computation order and the condition snapshot model
+- [ ] T110 Update `docs/known-limitations.md`: legacy uncategorised lines, the on-demand retrieval trade-off, and constitution VI still deferred with its binding condition
+
+---
+
+## Dependencies & Execution Order
+
+### Phase Dependencies
+
+- **Phase 1 (Setup)** → no dependencies. Must be green with zero test edits before Phase 2.
+- **Phase 2 (Foundational)** → depends on Phase 1. **Blocks every user story.**
+- **Phase 3 (US1)** → depends on Phase 2.
+- **Phase 4 (US2)** → depends on US1 for line pricing; T057 (line types) is the specific hinge.
+- **Phase 5 (US3)** → depends on Phase 2 only. Can run in parallel with US2 after T062.
+- **Phase 6 (US4)** → depends on Phase 2 only. Fully independent; T098 is its only tie to US2.
+- **Phase 7 (Polish)** → depends on US1 and US2.
+
+### User Story Dependencies
+
+- **US1** is independent and is the MVP.
+- **US2** needs US1's line types and component pricing.
+- **US3** and **US4** are independent of US1 and US2 except at their single wiring points (T090, T098).
+
+### Within Each User Story
+
+Tests → schema → migration → pure modules → domain modules → jobs → UI. The pure modules
+(`formula.ts`, `conditions.ts`, `labor.ts`, `money.ts`) come first because everything else composes them.
+
+### Parallel Opportunities
+
+- T017, T018, T019, T021 — all four US1 test files, different files, no shared state
+- T041, T042 — the two settings pages
+- T051–T056 — all six US2 test files
+- US3 and US4 can be built by a second track once Phase 2 lands
+
+---
+
+## Parallel Example: User Story 1
+
+```bash
+# The pure-module tests, written first and independently:
+T017 formula.conditions.test.ts
+T018 conditions.test.ts
+T019 labor.test.ts
+T021 formula.test.ts (unmodified — the compatibility proof)
+
+# Then the schema work, in parallel:
+T025 measurement schema + domain
+T032 conditions schema
+```
+
+---
+
+## Implementation Strategy
+
+### MVP First (User Story 1 only)
+
+Phases 1 → 2 → 3 delivers a working, honest cost model: conditions that condition, labor derived from
+crews, waste where it belongs, and a panel that explains every number. **This alone fixes the live
+pricing bug** (T029) and is shippable to a residential contractor with none of the commercial
+features.
+
+### Incremental Delivery
+
+1. Phase 1+2 — the safety net. Nothing user-visible; totals provably unchanged.
+2. Phase 3 (US1) — the pricing rebuild. Ship it.
+3. Phase 4 (US2) — the commercial documents. Ship it.
+4. Phases 5 and 6 (US3, US4) — in either order, or in parallel.
+5. Phase 7 — AI contract, docs, accessibility.
+
+### Never-Broken Rule
+
+`totals.regression.test.ts` (T006) runs after every task. If the demo tenant's totals move without an
+explicit, intended reason, stop and find out why before continuing. That test is the whole argument
+for attempting this rebuild incrementally rather than as a rewrite.
+
+---
+
+## Notes
+
+- Every new test must be proved to fail against the old code — revert, run, watch it go red, restore.
+  Where a test pins negative space and cannot fail by construction, prove it by mutating the source.
+  Feature 001 shipped four assertions that were incapable of failing; that is the standard now.
+- Every migration is additive → backfill → enforce → remove, never add-and-drop in one file.
+- No external HTTP inside a database transaction — the rule the 001 polish pass established, and the
+  one T074 and T087 must respect.
