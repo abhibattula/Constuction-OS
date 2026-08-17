@@ -18,6 +18,7 @@ import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { assertOwnedStorageKey } from "@/lib/storage-keys";
 import { writeAudit } from "@/modules/audit";
+import { parsePitchRise } from "@/modules/pricebook/formula";
 
 /**
  * The quantity fields data-model.md groups under "Quantities" — a partial
@@ -96,6 +97,61 @@ const QUANTITY_KEYS = [
   "chimneyCount",
 ] as const satisfies readonly (keyof MeasurementQuantities)[];
 
+/**
+ * Thrown when a patch asserts two contradictory facts about the same roof.
+ * Typed, so a caller can tell it apart from a not-found or a bug.
+ */
+export class MeasurementDomainError extends Error {
+  constructor(
+    message: string,
+    readonly code: "pitch_conflict",
+  ) {
+    super(message);
+    this.name = "MeasurementDomainError";
+  }
+}
+
+/**
+ * THE PITCH IS ONE FACT, AND TWO COLUMNS HOLD IT (review finding 5).
+ *
+ * `predominant_pitch` is the free-text field feature 001 has always
+ * collected ("6/12"); `pitch_rise` is the integer migration 0040 added,
+ * and it is the one `buildFormulaValues` prefers and the steep-slope charge
+ * keys off. Left unreconciled they drift, and the drift is worth money: a
+ * report backfilled to `pitch_rise = 10` whose string is later corrected to
+ * "4/12" bills $500 of steep-slope labor on a walk-on roof, while every
+ * surface a human reads — the report page, the AI prompt — says 4/12.
+ *
+ * Enforced HERE rather than in the form, because the form is not the only
+ * writer and "the UI does it right" is not an invariant:
+ *
+ *   - a patch that moves `predominant_pitch` and says nothing about the
+ *     rise DERIVES the rise from it, clearing it when the new string cannot
+ *     be read (a pitch we can no longer parse is a rise we no longer know,
+ *     and keeping the old one is exactly the drift);
+ *   - a patch that supplies BOTH, with a readable string that disagrees
+ *     with the rise, is REFUSED. A provider that reports a pitch this
+ *     product cannot parse ("6/10") may still supply its own rise, because
+ *     there is nothing to contradict.
+ */
+function reconcilePitch(quantities: MeasurementQuantities, columns: Record<string, unknown>): void {
+  if (!("predominantPitch" in quantities)) return;
+  const derived = parsePitchRise(quantities.predominantPitch ?? null);
+
+  if (!("pitchRise" in quantities)) {
+    columns.pitchRise = derived;
+    return;
+  }
+
+  const supplied = quantities.pitchRise ?? null;
+  if (derived !== null && supplied !== null && derived !== supplied) {
+    throw new MeasurementDomainError(
+      `updateMeasurementQuantities: predominant pitch "${quantities.predominantPitch}" is a rise of ${derived}, but a pitch rise of ${supplied} was supplied with it — one roof, one pitch.`,
+      "pitch_conflict",
+    );
+  }
+}
+
 function quantityColumns(quantities: MeasurementQuantities | undefined): Partial<typeof measurementReport.$inferInsert> {
   if (!quantities) return {};
   const columns: Record<string, unknown> = {};
@@ -111,6 +167,7 @@ function quantityColumns(quantities: MeasurementQuantities | undefined): Partial
   // `waste_suggested_bps` is NOT NULL with a default, so it is the one
   // quantity that cannot be cleared — only set.
   if (quantities.wasteSuggestedBps !== undefined) columns.wasteSuggestedBps = quantities.wasteSuggestedBps;
+  reconcilePitch(quantities, columns);
   return columns as Partial<typeof measurementReport.$inferInsert>;
 }
 

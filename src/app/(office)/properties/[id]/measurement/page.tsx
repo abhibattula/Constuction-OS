@@ -21,9 +21,31 @@ interface MeasurementPageProps {
   searchParams: Promise<{ error?: string }>;
 }
 
-const PITCH_OPTIONS = ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"];
-
-const PITCH_RISE_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18];
+/**
+ * THE ONLY PITCH CONTROL ON THIS PAGE (review finding 5). `pitch_rise` is
+ * derived from whichever of these is chosen — see `quantities-form.ts` for
+ * why a second numeric control was removed rather than reconciled.
+ *
+ * Extended past 12/12 by the same fix: the removed control offered rises up
+ * to 18, and a genuinely steep roof must stay enterable.
+ */
+const PITCH_OPTIONS = [
+  "1/12",
+  "2/12",
+  "3/12",
+  "4/12",
+  "5/12",
+  "6/12",
+  "7/12",
+  "8/12",
+  "9/12",
+  "10/12",
+  "11/12",
+  "12/12",
+  "14/12",
+  "16/12",
+  "18/12",
+];
 
 const ACCESS_RATING_OPTIONS: readonly (readonly [number, string])[] = [
   [1, "1 — open, drive right up"],
@@ -100,22 +122,20 @@ function QuantityFields({ defaults }: { defaults?: MeasurementReportWithNames | 
       <Group legend="Roof and pitch">
         <Quantity name="totalAreaSqft" label="Total area (sqft)" value={defaults?.totalAreaSqft} step="0.01" />
         <Quantity name="squares" label="Squares" value={defaults?.squares} step="0.01" />
+        {/*
+          ONE control for the pitch, not two (review finding 5). The steep-slope
+          charge keys off `pitch_rise`, which is derived from this selection on
+          save — so correcting the pitch here is guaranteed to correct the number
+          the money is computed from. A second, independently-posted rise select
+          made those two able to disagree, and the disagreement was worth $500 on
+          a walk-on roof.
+        */}
         <Field label="Predominant pitch">
           <select name="predominantPitch" defaultValue={defaults?.predominantPitch ?? ""} className="t-field">
             <option value="">Unknown</option>
             {PITCH_OPTIONS.map((pitch) => (
               <option key={pitch} value={pitch}>
                 {pitch}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Pitch rise (per 12)">
-          <select name="pitchRise" defaultValue={defaults?.pitchRise ?? ""} className="t-field">
-            <option value="">Unknown</option>
-            {PITCH_RISE_OPTIONS.map((rise) => (
-              <option key={rise} value={rise}>
-                {rise}/12
               </option>
             ))}
           </select>

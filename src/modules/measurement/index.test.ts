@@ -350,6 +350,104 @@ describe("verified-values rule", () => {
     }
   });
 
+  /**
+   * ONE ROOF, ONE PITCH (review finding 5).
+   *
+   * `predominant_pitch` and `pitch_rise` hold the same physical fact, and
+   * `buildFormulaValues` prefers the numeric one — so a report whose string
+   * says 4/12 while its rise still says 10 bills steep-slope labor on a
+   * walk-on roof, with every surface a human reads showing 4/12.
+   *
+   * Enforced in the DOMAIN and not only in the form, because the form is
+   * not the only writer.
+   */
+  describe("pitch reconciliation", () => {
+    it("derives the rise when a patch moves the pitch string and says nothing about the rise", async () => {
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20, predominantPitch: "10/12" } },
+        testDb.db,
+      );
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(10);
+
+      // Exactly the patch the entry form produces: a pitch, no rise.
+      await updateMeasurementQuantities(
+        session,
+        { measurementReportId: id, quantities: { squares: 20, predominantPitch: "4/12" } },
+        testDb.db,
+      );
+      const after = await getMeasurementReport(session, id, testDb.db);
+      expect(after?.predominantPitch).toBe("4/12");
+      expect(after?.pitchRise, "the rise follows the pitch a human corrected").toBe(4);
+    });
+
+    it("CLEARS the rise when the new pitch string cannot be read", async () => {
+      // A pitch we can no longer parse is a rise we no longer know. Keeping
+      // the old one is the drift this rule exists to stop.
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20, predominantPitch: "10/12" } },
+        testDb.db,
+      );
+      await updateMeasurementQuantities(
+        session,
+        { measurementReportId: id, quantities: { predominantPitch: null } },
+        testDb.db,
+      );
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBeNull();
+    });
+
+    it("REFUSES a patch whose two pitch fields contradict each other", async () => {
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20, predominantPitch: "10/12" } },
+        testDb.db,
+      );
+      await expect(
+        updateMeasurementQuantities(
+          session,
+          { measurementReportId: id, quantities: { predominantPitch: "4/12", pitchRise: 10 } },
+          testDb.db,
+        ),
+      ).rejects.toMatchObject({ code: "pitch_conflict" });
+
+      // And nothing was written — the refusal is not half-applied.
+      const after = await getMeasurementReport(session, id, testDb.db);
+      expect(after?.predominantPitch).toBe("10/12");
+      expect(after?.pitchRise).toBe(10);
+    });
+
+    it("accepts both when they agree, and accepts a rise beside a pitch string it cannot parse", async () => {
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { predominantPitch: "8/12", pitchRise: 8 } },
+        testDb.db,
+      );
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(8);
+
+      // A provider reporting a denominator this product never writes may
+      // still supply its own rise: there is nothing to contradict.
+      await updateMeasurementQuantities(
+        session,
+        { measurementReportId: id, quantities: { predominantPitch: "6/10", pitchRise: 7 } },
+        testDb.db,
+      );
+      const after = await getMeasurementReport(session, id, testDb.db);
+      expect(after?.predominantPitch).toBe("6/10");
+      expect(after?.pitchRise).toBe(7);
+    });
+
+    it("leaves the rise alone when the patch does not mention the pitch string at all", async () => {
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { predominantPitch: "10/12" } },
+        testDb.db,
+      );
+      await updateMeasurementQuantities(session, { measurementReportId: id, quantities: { squares: 22 } }, testDb.db);
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(10);
+    });
+  });
+
   it("changing an UNVERIFIED report's quantities audits as quantities_updated", async () => {
     const quantities = { totalAreaSqft: 2400, squares: 24, ridgeFt: 40 };
     const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);

@@ -47,6 +47,7 @@ import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { runEstimateDraft } from "@/jobs/estimate-draft";
 import { approve, createEstimate, getWithLines, insertAssembly } from "@/modules/estimate";
+import { createMeasurementReport, updateMeasurementQuantities } from "@/modules/measurement";
 import { acceptAllHighConfidence, acceptLine, getProposalReadiness } from "@/modules/estimate/dispositions";
 import { buildFormulaValues, evaluateFormula } from "@/modules/pricebook/formula";
 import { createProposal } from "@/modules/proposal";
@@ -790,6 +791,73 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
     // string it matches on. A one-character drift makes it decline to fix
     // every row it exists for, silently and with nothing else red.
     expect(sql).toContain(BASELINE_ASSEMBLY_DESCRIPTION.replace(/'/g, "''"));
+  });
+
+  /**
+   * Review finding 5, closed at the money.
+   *
+   * The measurement form briefly carried a second, independently-posted
+   * pitch control. An estimator correcting the pitch from 10/12 to 4/12
+   * re-posted a backfilled rise of 10 alongside it and was billed $500 of
+   * steep-slope labor on a walk-on roof — this group's own bug, back
+   * through a door this group opened. The form now posts one pitch and the
+   * domain derives the rise, and this is that fact stated in dollars.
+   */
+  it("REGRESSION: correcting the pitch through the real write path takes the steep charge off the roof", async () => {
+    const fx = await provisionCompany("pitch-correction", { withBaseline: true });
+    const [assemblyRow] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select({ id: assembly.id }).from(assembly).limit(1),
+      testDb.db,
+    );
+
+    // A steep report, written the way the form writes one: a pitch, no rise.
+    const { id: reportId } = await createMeasurementReport(
+      fx.session,
+      {
+        propertyId: fx.propertyId,
+        provenance: "manual",
+        status: "complete",
+        quantities: { ...MEASUREMENT, predominantPitch: "10/12" },
+      },
+      testDb.db,
+    );
+
+    async function steepLineCents(): Promise<number> {
+      const { id: estimateId } = await createEstimate(
+        fx.session,
+        { propertyId: fx.propertyId, jobType: "replacement", measurementReportId: reportId },
+        testDb.db,
+      );
+      await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
+      const { lines } = (await getWithLines(fx.session, estimateId, testDb.db))!;
+      return lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME)!.costCents;
+    }
+
+    expect(await steepLineCents(), "10/12 is genuinely steep").toBe(MEASUREMENT.squares * 2500);
+
+    // The site visit says it is really 4/12. This is the ONLY field the
+    // form posts about pitch, and the whole patch is what the form sends.
+    await updateMeasurementQuantities(
+      fx.session,
+      {
+        measurementReportId: reportId,
+        quantities: { ...MEASUREMENT, predominantPitch: "4/12" },
+      },
+      testDb.db,
+    );
+
+    const corrected = await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx
+          .select({ pitchRise: measurementReport.pitchRise, predominantPitch: measurementReport.predominantPitch })
+          .from(measurementReport)
+          .where(eq(measurementReport.id, reportId)),
+      testDb.db,
+    );
+    expect(corrected[0]).toEqual({ pitchRise: 4, predominantPitch: "4/12" });
+    expect(await steepLineCents(), "and the money follows the correction").toBe(0);
   });
 
   it("END TO END: a freshly provisioned company charges nothing for steepness on a 6/12 roof, and the real amount on a 10/12", async () => {
