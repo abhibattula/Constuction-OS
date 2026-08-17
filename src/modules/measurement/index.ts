@@ -129,16 +129,37 @@ export class MeasurementDomainError extends Error {
  *     rise DERIVES the rise from it, clearing it when the new string cannot
  *     be read (a pitch we can no longer parse is a rise we no longer know,
  *     and keeping the old one is exactly the drift);
- *   - a patch that supplies BOTH, with a readable string that disagrees
- *     with the rise, is REFUSED. A provider that reports a pitch this
- *     product cannot parse ("6/10") may still supply its own rise, because
- *     there is nothing to contradict.
+ *   - a patch that supplies a rise is REFUSED when it contradicts the pitch
+ *     string this write leaves on the row — whether that string came from
+ *     the patch itself or was already stored. A provider that reports a
+ *     pitch this product cannot parse ("6/10") may still supply its own
+ *     rise, because there is nothing to contradict.
+ *
+ * THE STORED STRING COUNTS (review N1). The first cut returned early unless
+ * the patch NAMED the pitch string, so a rise-only patch was never compared
+ * against anything: a report at `{4/12, rise 4}` plus `{ pitchRise: 10 }`
+ * landed at `{4/12, rise 10}` and billed $500 on a walk-on roof, with
+ * nothing downstream healing it. No shipped caller can construct that patch
+ * today — the form has no rise field and the manual provider passes the
+ * form's own shape — but it is precisely the case this function exists for,
+ * and `existing` was already loaded one frame up.
  */
-function reconcilePitch(quantities: MeasurementQuantities, columns: Record<string, unknown>): void {
-  if (!("predominantPitch" in quantities)) return;
-  const derived = parsePitchRise(quantities.predominantPitch ?? null);
+function reconcilePitch(
+  quantities: MeasurementQuantities,
+  columns: Record<string, unknown>,
+  storedPredominantPitch?: string | null,
+): void {
+  const patchMovesPitch = "predominantPitch" in quantities;
+  const patchSuppliesRise = "pitchRise" in quantities;
+  if (!patchMovesPitch && !patchSuppliesRise) return;
 
-  if (!("pitchRise" in quantities)) {
+  // The pitch string the row will be carrying once this write lands — the
+  // patch's if it moved it, otherwise whatever is already there.
+  const effectivePitch = patchMovesPitch ? (quantities.predominantPitch ?? null) : (storedPredominantPitch ?? null);
+  const derived = parsePitchRise(effectivePitch);
+
+  if (!patchSuppliesRise) {
+    // Only reached when the patch moved the string: the rise follows it.
     columns.pitchRise = derived;
     return;
   }
@@ -146,13 +167,17 @@ function reconcilePitch(quantities: MeasurementQuantities, columns: Record<strin
   const supplied = quantities.pitchRise ?? null;
   if (derived !== null && supplied !== null && derived !== supplied) {
     throw new MeasurementDomainError(
-      `updateMeasurementQuantities: predominant pitch "${quantities.predominantPitch}" is a rise of ${derived}, but a pitch rise of ${supplied} was supplied with it — one roof, one pitch.`,
+      `Predominant pitch "${effectivePitch}" is a rise of ${derived}, but a pitch rise of ${supplied} was supplied against it — one roof, one pitch.`,
       "pitch_conflict",
     );
   }
 }
 
-function quantityColumns(quantities: MeasurementQuantities | undefined): Partial<typeof measurementReport.$inferInsert> {
+function quantityColumns(
+  quantities: MeasurementQuantities | undefined,
+  /** The pitch string already on the row, when there is one. Absent on create — there is nothing stored to contradict. */
+  storedPredominantPitch?: string | null,
+): Partial<typeof measurementReport.$inferInsert> {
   if (!quantities) return {};
   const columns: Record<string, unknown> = {};
   for (const key of QUANTITY_KEYS) {
@@ -167,7 +192,7 @@ function quantityColumns(quantities: MeasurementQuantities | undefined): Partial
   // `waste_suggested_bps` is NOT NULL with a default, so it is the one
   // quantity that cannot be cleared — only set.
   if (quantities.wasteSuggestedBps !== undefined) columns.wasteSuggestedBps = quantities.wasteSuggestedBps;
-  reconcilePitch(quantities, columns);
+  reconcilePitch(quantities, columns, storedPredominantPitch);
   return columns as Partial<typeof measurementReport.$inferInsert>;
 }
 
@@ -372,7 +397,7 @@ export async function updateMeasurementQuantities(
       // exactly the columns this write would set, so comparing its entries
       // is the same test the twenty-four hand-written lines performed — with
       // no way for the twenty-fifth field to be left out of it.
-      const patched = quantityColumns(params.quantities);
+      const patched = quantityColumns(params.quantities, existing.predominantPitch);
       const changes: Partial<typeof measurementReport.$inferInsert> = {};
       for (const [column, value] of Object.entries(patched)) {
         if (isChanged((existing as Record<string, unknown>)[column], value)) {

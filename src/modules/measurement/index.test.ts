@@ -437,7 +437,7 @@ describe("verified-values rule", () => {
       expect(after?.pitchRise).toBe(7);
     });
 
-    it("leaves the rise alone when the patch does not mention the pitch string at all", async () => {
+    it("leaves the rise alone when the patch mentions neither pitch field", async () => {
       const { id } = await createMeasurementReport(
         session,
         { propertyId, provenance: "manual", quantities: { predominantPitch: "10/12" } },
@@ -445,6 +445,63 @@ describe("verified-values rule", () => {
       );
       await updateMeasurementQuantities(session, { measurementReportId: id, quantities: { squares: 22 } }, testDb.db);
       expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(10);
+    });
+
+    /**
+     * Review N1. The first cut returned early unless the patch NAMED the
+     * pitch string, so a rise-only patch was compared against nothing: a
+     * report at {4/12, rise 4} plus `{ pitchRise: 10 }` landed at
+     * {4/12, rise 10} and billed $500 on a walk-on roof.
+     *
+     * No shipped caller can construct that patch — the form has no rise
+     * field — but it is exactly the case this function exists for, and the
+     * stored string was already in hand.
+     */
+    it("REFUSES a rise-only patch that contradicts the pitch string ALREADY on the row", async () => {
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20, predominantPitch: "4/12" } },
+        testDb.db,
+      );
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(4);
+
+      await expect(
+        updateMeasurementQuantities(session, { measurementReportId: id, quantities: { pitchRise: 10 } }, testDb.db),
+      ).rejects.toMatchObject({ code: "pitch_conflict" });
+
+      const after = await getMeasurementReport(session, id, testDb.db);
+      expect(after?.predominantPitch).toBe("4/12");
+      expect(after?.pitchRise, "the walk-on roof stays a walk-on roof").toBe(4);
+    });
+
+    it("accepts a rise-only patch that AGREES with the stored string, or that has nothing to contradict", async () => {
+      // Agreement is not a conflict.
+      const { id } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20, predominantPitch: "10/12" } },
+        testDb.db,
+      );
+      await updateMeasurementQuantities(session, { measurementReportId: id, quantities: { pitchRise: 10 } }, testDb.db);
+      expect((await getMeasurementReport(session, id, testDb.db))?.pitchRise).toBe(10);
+
+      // And a stored string this product cannot parse leaves the rise the
+      // caller's to assert — a provider reporting "6/10" knows its own rise.
+      const { id: odd } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "provider", quantities: { squares: 20, predominantPitch: "6/10" } },
+        testDb.db,
+      );
+      await updateMeasurementQuantities(session, { measurementReportId: odd, quantities: { pitchRise: 7 } }, testDb.db);
+      expect((await getMeasurementReport(session, odd, testDb.db))?.pitchRise).toBe(7);
+
+      // As does a report with no pitch string at all.
+      const { id: bare } = await createMeasurementReport(
+        session,
+        { propertyId, provenance: "manual", quantities: { squares: 20 } },
+        testDb.db,
+      );
+      await updateMeasurementQuantities(session, { measurementReportId: bare, quantities: { pitchRise: 9 } }, testDb.db);
+      expect((await getMeasurementReport(session, bare, testDb.db))?.pitchRise).toBe(9);
     });
   });
 
