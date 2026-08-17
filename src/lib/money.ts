@@ -1,0 +1,64 @@
+/**
+ * The one money-rounding primitive (T001). Lifted out of
+ * src/modules/estimate/totals.ts, where it began life as a private helper
+ * with one caller; feature 002 gives it many — per-modifier deltas against a
+ * running basis, per-labour-hour overhead, markup-vs-margin profit, the
+ * largest-remainder allocation, and the tax base (contracts/api.md §1 is the
+ * normative order). Every one of those is a `round(x * bps / 10000)` and each
+ * would otherwise restate the rule, which is how two representations of the
+ * same money diverge (research.md D1).
+ *
+ * The rule, stated once: money is integer cents held in BigInt, every rate is
+ * basis points, and rounding is HALF-UP with ties going toward +Infinity —
+ * the direction `Math.round` uses for both signs, so `2.5 -> 3` and
+ * `-2.5 -> -2`. Nothing here ever converts to `Number`: the whole point is
+ * that a value past `Number.MAX_SAFE_INTEGER` (or a numerator that only
+ * exceeds it transiently, mid-multiply) survives the arithmetic exactly. A
+ * caller that needs a `number` at the boundary converts at the boundary, once,
+ * after the rounding has already happened.
+ *
+ * Pure module — no env, no DB, and deliberately NO `import "server-only"` —
+ * so evals/runner.ts, which runs standalone under `tsx` (outside Next's
+ * `react-server` condition, where the real `server-only` package throws
+ * unconditionally), can import anything that composes it. Same constraint
+ * src/modules/pricebook/formula.ts already carries; see its docstring.
+ */
+
+/**
+ * Floor division for BigInt: rounds the quotient toward -Infinity, unlike
+ * native `/`, which truncates toward zero (`-7n / 2n` is `-3n`, but the floor
+ * is `-4n`). That distinction is the whole reason `roundHalfUpDiv` below is
+ * correct for a negative numerator rather than accidentally rounding it the
+ * wrong way at the .5 boundary.
+ *
+ * `divisor` must be positive — with a negative one the floor flips direction
+ * and every caller's reasoning inverts silently, so it throws rather than
+ * quietly returning a differently-rounded number.
+ */
+export function floorDivBigInt(dividend: bigint, divisor: bigint): bigint {
+  if (divisor <= 0n) {
+    throw new Error("floorDivBigInt: divisor must be positive");
+  }
+  const quotient = dividend / divisor;
+  const remainder = dividend % divisor;
+  return remainder < 0n ? quotient - 1n : quotient;
+}
+
+/**
+ * Round `numerator / denominator` half-up (ties toward +Infinity), entirely
+ * in BigInt so arbitrarily large money values never pass through a lossy
+ * float multiply. `denominator` must be positive; `numerator` may be negative
+ * — needed for `grossProfitCents`, which is negative on a loss-making
+ * estimate, and for any modifier delta that reduces a cost.
+ *
+ * The identity it implements: `floor((n + d/2) / d)`, computed as
+ * `floor((2n + d) / 2d)` so the halving never leaves integer arithmetic.
+ */
+export function roundHalfUpDiv(numerator: bigint, denominator: bigint): bigint {
+  if (denominator <= 0n) {
+    throw new Error("roundHalfUpDiv: denominator must be positive");
+  }
+  const doubledNumerator = numerator * 2n + denominator;
+  const doubledDenominator = denominator * 2n;
+  return floorDivBigInt(doubledNumerator, doubledDenominator);
+}

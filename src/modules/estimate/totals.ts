@@ -9,8 +9,8 @@
  * dependency — so the money math itself is trivially unit-testable and
  * float-drift-free: every multiply/divide by a basis-points rate runs on
  * BigInt, never `Number` arithmetic, and rounds via a single half-up
- * integer-division primitive (`roundHalfUpDiv`) rather than
- * `Math.round(aFloat)`.
+ * integer-division primitive (`roundHalfUpDiv`, which now lives in
+ * src/lib/money.ts) rather than `Math.round(aFloat)`.
  */
 import "server-only";
 
@@ -20,31 +20,21 @@ import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import type { Session } from "@/lib/auth";
+import { roundHalfUpDiv } from "@/lib/money";
 
 // --- Half-up BigInt rounding --------------------------------------------------
 
 /**
- * Round `numerator / denominator` half-up (ties go toward +Infinity — the
- * same direction `Math.round` uses for both signs), entirely in BigInt so
- * arbitrarily large money values never pass through a lossy float multiply.
- * `denominator` must be positive; `numerator` may be negative (needed for
- * `grossProfitCents`, which can be negative on a loss-making estimate).
+ * The half-up rounding rule now lives in src/lib/money.ts (T001) — this
+ * module is no longer its only caller, and one rule stated twice is how two
+ * representations of the same money diverge. Re-exported here so nothing that
+ * knew it by this location has to move.
+ *
+ * New callers should import from `@/lib/money` directly: this file carries
+ * `import "server-only"`, so reaching the primitive through it is unusable
+ * from the eval harness and from any other pure module.
  */
-function roundHalfUpDiv(numerator: bigint, denominator: bigint): bigint {
-  if (denominator <= 0n) {
-    throw new Error("roundHalfUpDiv: denominator must be positive");
-  }
-  const doubledNumerator = numerator * 2n + denominator;
-  const doubledDenominator = denominator * 2n;
-  return floorDivBigInt(doubledNumerator, doubledDenominator);
-}
-
-/** Floor division for BigInt (native `/` truncates toward zero, not floor). `b` must be positive. */
-function floorDivBigInt(a: bigint, b: bigint): bigint {
-  const q = a / b;
-  const r = a % b;
-  return r !== 0n && r < 0n ? q - 1n : q;
-}
+export { roundHalfUpDiv };
 
 /**
  * Convert a quantity (up to 3 decimal places — matches `estimate_line`'s
