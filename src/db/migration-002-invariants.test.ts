@@ -71,6 +71,7 @@ const FEATURE_002_TAGS = [
   "0040_measurement-detail",
   "0041_assembly-structure",
   "0042_steep-slope-conditional",
+  "0043_steep-slope-relabeled",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1086,5 +1087,128 @@ describe("feature 002's migrations, applied to a database that already has data"
         [IDS.otherSteepCompany, 1],
       ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
     );
+  });
+
+  // --- 0043, the two corrections the review asked for -------------------
+
+  it("0043 finding 2: reaches the contractor who followed onboarding and repriced", async () => {
+    // `baseline_labeled` means "this PRICE came from us" and
+    // `updatePriceBookItem` clears it on any reprice — which onboarding
+    // instructs. 0042's guard therefore excluded exactly the active users,
+    // who are still on the unconditional formula because repricing does not
+    // touch it. `aiRelabeled` is that contractor.
+    const before = await client.query<{ quantity_formula: string }>(
+      `select "quantity_formula" from "assembly_item" where "id" = '${IDS.aiRelabeled}'`,
+    );
+    expect(before.rows[0]!.quantity_formula, "0042 left it alone").toBe(LEGACY_STEEP_FORMULA);
+
+    const before0043 = await sentDocumentFingerprint();
+    await applyMigrations(client, [FEATURE_002_TAGS[6]!]);
+
+    const { rows } = await client.query<{ id: string; quantity_formula: string }>(
+      `select "id","quantity_formula" from "assembly_item" where "company_id" = '${IDS.steepCompany}' order by "id"`,
+    );
+    const formulaById = new Map(rows.map((r) => [r.id, r.quantity_formula]));
+    expect(formulaById.get(IDS.aiRelabeled), "0043 fixes it").toBe(FIXED_STEEP_FORMULA);
+
+    // AND NOTHING ELSE MOVED. Every other exclusion 0042 made is still made
+    // here — only the `baseline_labeled` clause was dropped.
+    for (const [id, originalFormula, fixedBy0042] of STEEP_MATRIX) {
+      if (id === IDS.aiRelabeled) continue;
+      expect(formulaById.get(id), `${id} is unchanged by 0043`).toBe(
+        fixedBy0042 ? FIXED_STEEP_FORMULA : originalFormula,
+      );
+    }
+
+    expect(await sentDocumentFingerprint()).toBe(before0043);
+  });
+
+  it("0043 finding 3: the skipped rows are recorded as audit rows, renames included", async () => {
+    // 0042 reported them with RAISE NOTICE and src/db/migrate.ts discarded
+    // every one. A durable, per-company, RLS-scoped row is the contract now.
+    const { rows } = await client.query<{
+      entity_id: string;
+      company_id: string;
+      actor: string;
+      new_value: { itemName?: string; assemblyName?: string; quantityFormula?: string; why?: string };
+    }>(
+      `select "entity_id","company_id","actor","new_value" from "audit_log"
+       where "action" = 'steep_slope_formula_review_required' order by "entity_id"`,
+    );
+
+    // Exactly the rows still billing every square that 0043 declined to
+    // rewrite, and no others.
+    expect(rows.map((r) => r.entity_id).sort()).toEqual(
+      [
+        IDS.aiManualOrigin, // the contractor's own same-named item
+        IDS.aiUnderRedescribed, // assembly re-described
+        IDS.aiUnderRenamed, // assembly renamed
+        IDS.aiCrossTenantAssembly, // its assembly belongs to another tenant
+      ].sort(),
+    );
+
+    for (const row of rows) {
+      expect(row.actor).toBe("system");
+      expect(row.company_id).toBe(IDS.steepCompany);
+      expect(row.new_value.quantityFormula).toBe(LEGACY_STEEP_FORMULA);
+      expect(row.new_value.why).toContain("every roof");
+    }
+
+    // `Tear-Off Labor` is baseline, is on `squares`, and is NOT reported —
+    // it legitimately bills per square, and a report that cried wolf about
+    // it would be ignored.
+    expect(rows.map((r) => r.entity_id)).not.toContain(IDS.aiTearOffOnPristine);
+  });
+
+  it("0043 catches a RENAMED adder, which 0042's own report could not see", async () => {
+    // `updatePriceBookItem` permits a rename without clearing anything, so
+    // an adder called something else is neither fixed nor — under 0042 —
+    // counted. The report keys on "a baseline item still on `squares` that
+    // is not one of the three seeded per-square items" precisely to see it.
+    const renamedItem = "b0000000-0000-4000-8000-0000000000eb";
+    const renamedAi = "b0000000-0000-4000-8000-0000000000fb";
+    await client.exec(`
+      insert into "price_book_item" ("id","company_id","kind","name","unit","unit_cost_cents","default_markup_bps","origin","baseline_labeled","labor_cost_cents")
+        values ('${renamedItem}','${IDS.steepCompany}','labor','Steep Charge (ours)','sq',2500,2000,'baseline',true,2500);
+      insert into "assembly_item" ("id","company_id","assembly_id","price_book_item_id","quantity_formula","position")
+        values ('${renamedAi}','${IDS.steepCompany}','${IDS.steepAssembly}','${renamedItem}','${LEGACY_STEEP_FORMULA}',7);
+    `);
+
+    await reapplyDataStatements(client, FEATURE_002_TAGS[6]!);
+
+    const { rows } = await client.query<{ new_value: { itemName?: string } }>(
+      `select "new_value" from "audit_log" where "action" = 'steep_slope_formula_review_required' and "entity_id" = '${renamedAi}'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.new_value.itemName).toBe("Steep Charge (ours)");
+
+    // Reported, NOT rewritten: a renamed row is one the contractor has made
+    // their own, and guessing which of our items it used to be is not this
+    // migration's business.
+    const { rows: formula } = await client.query<{ quantity_formula: string }>(
+      `select "quantity_formula" from "assembly_item" where "id" = '${renamedAi}'`,
+    );
+    expect(formula[0]!.quantity_formula).toBe(LEGACY_STEEP_FORMULA);
+  });
+
+  it("0043 is idempotent — no second fix, and no duplicate review row", async () => {
+    const beforeFormulas = await client.query(
+      `select "id","quantity_formula" from "assembly_item" order by "id"`,
+    );
+    const beforeAudits = await client.query<{ n: string }>(
+      `select count(*)::text as n from "audit_log" where "action" in ('steep_slope_formula_corrected','steep_slope_formula_review_required')`,
+    );
+
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[6]!);
+    expect(rerun, "0043 is entirely a data statement").toBeGreaterThanOrEqual(1);
+
+    const afterFormulas = await client.query(
+      `select "id","quantity_formula" from "assembly_item" order by "id"`,
+    );
+    const afterAudits = await client.query<{ n: string }>(
+      `select count(*)::text as n from "audit_log" where "action" in ('steep_slope_formula_corrected','steep_slope_formula_review_required')`,
+    );
+    expect(afterFormulas.rows).toEqual(beforeFormulas.rows);
+    expect(Number(afterAudits.rows[0]!.n)).toBe(Number(beforeAudits.rows[0]!.n));
   });
 });

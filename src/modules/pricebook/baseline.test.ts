@@ -774,23 +774,51 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
     expect(evaluateFormula(steepItem().quantityFormula, valuesFor("10/12"))).toBe(MEASUREMENT.squares);
   });
 
-  it("migration 0042 carries the same two strings this module does", () => {
-    // The migration cannot import them, so this is the drift guard: if the
-    // seeded formula changes and the migration does not, a freshly
-    // provisioned company and a migrated one price steep roofs differently
-    // and nothing else would notice.
+  // BOTH steep-slope migrations, not just the first. A migration cannot
+  // import these constants, so this is the only thing standing between the
+  // seed and a migration that quietly stops matching it — and 0043 restates
+  // every one of them.
+  it.each(["0042_steep-slope-conditional", "0043_steep-slope-relabeled"])(
+    "migration %s carries the same strings this module does",
+    (tag) => {
+      const sql = readFileSync(fileURLToPath(new URL(`../../db/migrations/${tag}.sql`, import.meta.url)), "utf8");
+      expect(sql).toContain(`fixed_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_FORMULA}'`);
+      expect(sql).toContain(`legacy_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA}'`);
+      expect(sql).toContain(`'${STEEP_SLOPE_LABOR_ADDER_NAME}'`);
+      expect(sql).toContain(`'${BASELINE_ASSEMBLY_NAME}'`);
+      // The description is the longest string either migration matches on.
+      // A one-character drift makes it decline to fix every row it exists
+      // for, silently and with nothing else red.
+      expect(sql).toContain(BASELINE_ASSEMBLY_DESCRIPTION.replace(/'/g, "''"));
+    },
+  );
+
+  it("0043's exempt list names items that really are seeded, and really do bill per square", () => {
+    // 0043's review step exempts the seeded items that legitimately price
+    // per square, so a rename of one of THEM is not mistaken for a renamed
+    // steep adder. That list is three hand-copied names; if one is renamed
+    // in the seed and not there, the report starts crying wolf about it.
     const sql = readFileSync(
-      fileURLToPath(new URL("../../db/migrations/0042_steep-slope-conditional.sql", import.meta.url)),
+      fileURLToPath(new URL("../../db/migrations/0043_steep-slope-relabeled.sql", import.meta.url)),
       "utf8",
     );
-    expect(sql).toContain(`fixed_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_FORMULA}'`);
-    expect(sql).toContain(`legacy_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA}'`);
-    expect(sql).toContain(`'${STEEP_SLOPE_LABOR_ADDER_NAME}'`);
-    expect(sql).toContain(`'${BASELINE_ASSEMBLY_NAME}'`);
-    // The description is the migration's third condition and the longest
-    // string it matches on. A one-character drift makes it decline to fix
-    // every row it exists for, silently and with nothing else red.
-    expect(sql).toContain(BASELINE_ASSEMBLY_DESCRIPTION.replace(/'/g, "''"));
+    const exempt = ["Tear-Off Labor", "Install Labor", "Tear-Off Disposal"];
+    for (const name of exempt) {
+      const seeded = BASELINE_PRICE_BOOK_ITEMS.find((item) => item.name === name);
+      expect(seeded, `${name} is a seeded item`).toBeDefined();
+      expect(seeded!.quantityFormula, `${name} bills per square unconditionally`).toBe(
+        STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA,
+      );
+      expect(sql, `0043 exempts ${name}`).toContain(`'${name}'`);
+    }
+
+    // And the exemption is exhaustive: any OTHER seeded item still on the
+    // bare `squares` formula would be reported for review on every
+    // provisioned company, forever.
+    const unconditionalPerSquare = BASELINE_PRICE_BOOK_ITEMS.filter(
+      (item) => item.quantityFormula === STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA,
+    ).map((item) => item.name);
+    expect(unconditionalPerSquare.sort()).toEqual([...exempt].sort());
   });
 
   /**
