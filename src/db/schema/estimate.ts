@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { index, boolean, check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { aiEvent } from "./ai";
 import { lead } from "./lead";
+import { ESTIMATE_LINE_TYPES, type EstimateLineType } from "./line-type";
 import { measurementReport } from "./measurement";
 import { priceBookItem, type CostComponentCents } from "./pricebook";
 import { property } from "./property";
@@ -150,16 +151,14 @@ export function lineCostFromCatalogItem(
 }
 
 /**
- * `estimate_line.line_type` — the scope a general contractor actually reads
- * (research.md D8, data-model.md §1). `standard` is the neutral default
- * every migrated line carries, and the only one that exists today.
- *
- * The distinction that matters: unknown-until-demolition scope — decking
- * replacement is the canonical case — is handled in every estimating market
- * as a `unit_price` or an `allowance`, never as a base-bid guess.
+ * `estimate_line.line_type`. Defined in ./line-type.ts and re-exported
+ * here, unchanged, so every existing import site keeps working —
+ * `assembly_item` carries the same enum (migration 0041) and this module
+ * already imports from ./pricebook.ts, so owning it here would make the two
+ * schema modules mutually recursive. See that file for the full reasoning.
  */
-export const ESTIMATE_LINE_TYPES = ["standard", "unit_price", "allowance", "alternate", "optional", "note"] as const;
-export type EstimateLineType = (typeof ESTIMATE_LINE_TYPES)[number];
+export { ESTIMATE_LINE_TYPES };
+export type { EstimateLineType };
 
 /** `estimate_line.review_state` — human disposition of an (often AI-drafted) line. */
 export const ESTIMATE_LINE_REVIEW_STATES = ["unreviewed", "accepted", "edited", "rejected"] as const;

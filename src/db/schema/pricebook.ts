@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
-import { index, boolean, check, date, integer, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, boolean, check, date, integer, jsonb, numeric, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { ESTIMATE_LINE_TYPES } from "./line-type";
 import { tenantTable } from "./tenant";
 
 /**
@@ -324,10 +325,88 @@ export const assemblyItem = tenantTable(
       .references(() => priceBookItem.id),
     quantityFormula: text("quantity_formula").notNull(),
     note: text("note"),
+    // --- Assembly structure (feature 002, migration 0041) --------------
+    /**
+     * Dense, 1-based, and the order items are EVALUATED and inserted in.
+     * Before this the insert iterated an unordered query, so the same
+     * assembly could produce its lines in a different order on two runs.
+     * Backfilled by `created_at, id`, which is stable and is the closest
+     * thing to the order they were authored in.
+     */
+    position: integer("position").notNull().default(1),
+    /** Not inserted unless the estimator asks for it. Neutral default: every migrated row is included exactly as before. */
+    optional: boolean("optional").notNull().default(false),
+    /**
+     * A typed JSON predicate (research.md D6, evaluated by
+     * src/modules/pricebook/conditions.ts) deciding whether this item
+     * belongs on THIS roof. NULL means "always", which is what every
+     * migrated row gets.
+     *
+     * Distinct from a conditional `quantity_formula`, and both are
+     * legitimate: a formula that evaluates to zero still produces a line at
+     * zero quantity, which is right for a charge that scales to nothing and
+     * wrong for an item that simply does not belong on the job.
+     */
+    condition: jsonb("condition"),
+    /** Per-assembly waste override — the FIRST resolution step in contracts/api.md §1 step 2. NULL falls through to the catalog item's default. */
+    wasteBps: integer("waste_bps"),
+    lineType: text("line_type", { enum: ESTIMATE_LINE_TYPES }).notNull().default("standard"),
   },
   (t) => [
     index("assembly_item_company_id_idx").on(t.companyId),
     index("assembly_item_assembly_id_idx").on(t.assemblyId),
     index("assembly_item_price_book_item_id_idx").on(t.priceBookItemId),
+    check("assembly_item_position_check", sql`${t.position} > 0`),
+    check("assembly_item_waste_bps_check", sql`${t.wasteBps} is null or ${t.wasteBps} >= 0`),
+    check(
+      "assembly_item_line_type_check",
+      sql`${t.lineType} in ('standard', 'unit_price', 'allowance', 'alternate', 'optional', 'note')`,
+    ),
+  ],
+);
+
+/**
+ * data-model.md / research.md D5: NAMED ASSEMBLY VARIABLES — the sanctioned
+ * alternative to cross-line references, which were rejected outright.
+ *
+ * Each row is a name and an expression over the measurement whitelist plus
+ * every variable BEFORE it in `position` order. The assembly evaluates them
+ * in that order and each one joins the scope its item formulas are
+ * evaluated against, so `steep_squares` can be computed once and read by
+ * four items instead of being restated (and mistyped) in four formulas.
+ *
+ * WHY NOT LET ONE LINE REFERENCE ANOTHER, which is what an estimator would
+ * ask for first: that puts ordering and cycle detection into a module that
+ * is currently pure, database-free and total. A strictly-ordered list of
+ * named values covers every motivating case with neither.
+ */
+export const assemblyVariable = tenantTable(
+  "assembly_variable",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    assemblyId: uuid("assembly_id")
+      .notNull()
+      .references(() => assembly.id),
+    /** A formula identifier: it has to be spellable in a `quantity_formula`. */
+    name: text("name").notNull(),
+    /** The expression, in the same grammar as a `quantity_formula`. */
+    expression: text("expression").notNull(),
+    /** Evaluation order. Dense, 1-based; a variable may only read the ones before it. */
+    position: integer("position").notNull(),
+    note: text("note"),
+  },
+  (t) => [
+    index("assembly_variable_company_id_idx").on(t.companyId),
+    index("assembly_variable_assembly_id_idx").on(t.assemblyId),
+    uniqueIndex("assembly_variable_assembly_name_unique").on(t.assemblyId, t.name),
+    check("assembly_variable_position_check", sql`${t.position} > 0`),
+    /**
+     * The name must be a legal formula identifier, enforced HERE and not
+     * only in the domain layer: `quantity_formula` is an unvalidated text
+     * column, and a variable called `2x` or `steep squares` is one nothing
+     * could ever reference — a row that is silently useless rather than
+     * loudly rejected.
+     */
+    check("assembly_variable_name_check", sql`${t.name} ~ '^[a-zA-Z_][a-zA-Z0-9_]*$'`),
   ],
 );

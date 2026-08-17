@@ -6,9 +6,11 @@ import "server-only";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
+import type { EstimateLineType } from "@/db/schema/line-type";
 import {
   assembly,
   assemblyItem,
+  assemblyVariable,
   costComponentsForKind,
   priceBookItem,
   type AssemblyJobType,
@@ -19,6 +21,14 @@ import {
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
+import {
+  evaluateAst,
+  FormulaError,
+  MEASUREMENT_FORMULA_KEYS,
+  parseFormula,
+  validateFormula,
+  type FormulaValues,
+} from "@/modules/pricebook/formula";
 
 /**
  * Thrown for pricebook mutations that are rejected by a domain rule (as
@@ -29,7 +39,7 @@ import { writeAudit } from "@/modules/audit";
 export class PriceBookDomainError extends Error {
   constructor(
     message: string,
-    readonly code: "not_found" | "soft_deleted",
+    readonly code: "not_found" | "soft_deleted" | "invalid_variable" | "invalid_formula",
   ) {
     super(message);
     this.name = "PriceBookDomainError";
@@ -423,15 +433,242 @@ export async function listAssemblyItems(
   );
 }
 
+// --- assembly_variable (T028) ---------------------------------------------------
+
+/**
+ * One named value an assembly computes before any of its item formulas run
+ * (research.md D5). The `position` order is the evaluation order, and a
+ * variable may read only the ones before it.
+ */
+export interface AssemblyVariableDefinition {
+  name: string;
+  expression: string;
+  position: number;
+}
+
+export interface AssemblyScope {
+  /** The measurement values, plus one entry per variable. Ready to hand to `evaluateFormula`. */
+  values: FormulaValues;
+  /** The variable names, in evaluation order — pass as `{ scope }` so an item formula may reference them. */
+  names: string[];
+}
+
+/**
+ * Evaluate an assembly's variables in `position` order, each one joining the
+ * scope the next is evaluated against, and return the combined value bag.
+ *
+ * PURE — no database, no session. The DB-reading wrapper is
+ * `listAssemblyVariables` below; keeping the arithmetic separate is what
+ * lets `insertAssembly` and a future price-book preview share one
+ * implementation rather than two that drift.
+ *
+ * `evaluateAst`, NOT `evaluateFormula`: a variable is an intermediate value,
+ * so it is legitimately negative or zero. `squares - steep_squares` may go
+ * negative on a badly-entered measurement and the right place to refuse that
+ * is the line quantity it eventually feeds, not here — the same separation
+ * `evaluateAst` has always had from `evaluateFormula`.
+ *
+ * Two refusals, both about a variable being able to LIE about a measurement:
+ *
+ *   - A name that shadows a measurement identifier is rejected. Allowing
+ *     `squares` as a variable name would silently redefine `squares` for
+ *     every item formula in the assembly, and nothing downstream could tell.
+ *   - A duplicate name is rejected. `assembly_variable_assembly_name_unique`
+ *     already prevents storing one; this covers the caller who assembled a
+ *     list some other way, and costs one Set.
+ */
+export function resolveAssemblyScope(
+  variables: readonly AssemblyVariableDefinition[],
+  baseValues: FormulaValues,
+): AssemblyScope {
+  const ordered = [...variables].sort((a, b) => a.position - b.position || a.name.localeCompare(b.name));
+  const values: FormulaValues = { ...baseValues };
+  const names: string[] = [];
+
+  for (const variable of ordered) {
+    if (MEASUREMENT_FORMULA_KEYS.includes(variable.name as (typeof MEASUREMENT_FORMULA_KEYS)[number])) {
+      throw new FormulaError(
+        `Assembly variable "${variable.name}" shadows a measurement field of the same name`,
+        variable.expression,
+      );
+    }
+    if (names.includes(variable.name)) {
+      throw new FormulaError(`Assembly variable "${variable.name}" is defined twice`, variable.expression);
+    }
+    let value: number;
+    try {
+      value = evaluateAst(
+        parseFormula(variable.expression, { scope: names }),
+        values,
+        variable.expression,
+      );
+    } catch (error) {
+      if (error instanceof FormulaError) {
+        // Name the variable. Without this the caller gets "No value supplied
+        // for identifier x" with no clue which of an assembly's variables
+        // asked for it.
+        throw new FormulaError(`Assembly variable "${variable.name}": ${error.message}`, variable.expression);
+      }
+      throw error;
+    }
+    values[variable.name] = value;
+    names.push(variable.name);
+  }
+
+  return { values, names };
+}
+
+export interface AddAssemblyVariableParams {
+  assemblyId: string;
+  name: string;
+  expression: string;
+  /** Omitted appends after the assembly's existing variables. */
+  position?: number;
+  note?: string | null;
+}
+
+const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
+
+/**
+ * Define a named variable on an assembly.
+ *
+ * VALIDATED BEFORE IT IS WRITTEN, unlike `addAssemblyItem`'s
+ * `quantity_formula` (which T114 closes): a variable whose expression does
+ * not parse breaks EVERY item formula in its assembly, not just its own
+ * line, so an unparseable one must not reach the table. The check runs with
+ * the scope of the variables that will precede it, which is exactly the
+ * scope it will be evaluated in.
+ */
+export async function addAssemblyVariable(
+  session: Session,
+  params: AddAssemblyVariableParams,
+  db?: Database,
+): Promise<PriceBookItemResult> {
+  if (!IDENTIFIER_PATTERN.test(params.name)) {
+    throw new PriceBookDomainError(
+      `addAssemblyVariable: "${params.name}" is not a usable name — a variable must be spellable in a formula (letters, digits and underscores, not starting with a digit).`,
+      "invalid_variable",
+    );
+  }
+  if (MEASUREMENT_FORMULA_KEYS.includes(params.name as (typeof MEASUREMENT_FORMULA_KEYS)[number])) {
+    throw new PriceBookDomainError(
+      `addAssemblyVariable: "${params.name}" is the name of a measurement field — pick another, or every formula in this assembly would silently read your value instead of the roof's.`,
+      "invalid_variable",
+    );
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const existing = await tx
+        .select({ name: assemblyVariable.name, position: assemblyVariable.position })
+        .from(assemblyVariable)
+        .where(eq(assemblyVariable.assemblyId, params.assemblyId))
+        .orderBy(assemblyVariable.position, assemblyVariable.name);
+
+      const position = params.position ?? existing.length + 1;
+      // The scope this expression will ACTUALLY be evaluated in: the
+      // variables that come before it, and no others. Validating against all
+      // of them would accept a forward reference the evaluator then refuses.
+      const scope = existing.filter((row) => row.position < position).map((row) => row.name);
+      const validation = validateFormula(params.expression, { scope });
+      if (!validation.valid) {
+        throw new PriceBookDomainError(
+          `addAssemblyVariable: "${params.name}" has an invalid expression — ${validation.error}`,
+          "invalid_formula",
+        );
+      }
+
+      const [row] = await tx
+        .insert(assemblyVariable)
+        .values({
+          companyId: session.companyId,
+          assemblyId: params.assemblyId,
+          name: params.name,
+          expression: params.expression,
+          position,
+          note: params.note ?? null,
+        })
+        .returning({ id: assemblyVariable.id });
+      if (!row) {
+        throw new Error("addAssemblyVariable: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "assembly_variable",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: { ...params, position },
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+/** An assembly's variables in evaluation order, ready for `resolveAssemblyScope`. */
+export async function listAssemblyVariables(
+  session: Session,
+  assemblyId: string,
+  db?: Database,
+): Promise<AssemblyVariableDefinition[]> {
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const rows = await tx
+        .select({ name: assemblyVariable.name, expression: assemblyVariable.expression, position: assemblyVariable.position })
+        .from(assemblyVariable)
+        .where(eq(assemblyVariable.assemblyId, assemblyId))
+        .orderBy(assemblyVariable.position, assemblyVariable.name);
+      return rows;
+    },
+    db,
+  );
+}
+
 export interface AssemblyItemWithPricing {
   assemblyItemId: string;
   priceBookItemId: string;
   quantityFormula: string;
   note: string | null;
+  /** Feature 002 (T027): evaluation/insert order, and the per-item overrides that ride with it. */
+  position: number;
+  optional: boolean;
+  condition: unknown;
+  wasteBps: number | null;
+  lineType: EstimateLineType;
   priceBookItem: typeof priceBookItem.$inferSelect;
 }
 
-/** Assembly items joined with their (non-deleted) price book item, for building estimate lines from an assembly. */
+/** ONE projection, so the single and batched readers below cannot disagree about what an assembly item is. */
+function toAssemblyItemWithPricing(row: {
+  item: typeof assemblyItem.$inferSelect;
+  priced: typeof priceBookItem.$inferSelect;
+}): AssemblyItemWithPricing {
+  return {
+    assemblyItemId: row.item.id,
+    priceBookItemId: row.item.priceBookItemId,
+    quantityFormula: row.item.quantityFormula,
+    note: row.item.note,
+    position: row.item.position,
+    optional: row.item.optional,
+    condition: row.item.condition,
+    wasteBps: row.item.wasteBps,
+    lineType: row.item.lineType,
+    priceBookItem: row.priced,
+  };
+}
+
+/**
+ * Assembly items joined with their (non-deleted) price book item, for
+ * building estimate lines from an assembly. ORDERED by `position` (T027) —
+ * before that column existed this returned whatever order the planner
+ * chose, so the same assembly could produce its lines in a different order
+ * on two runs.
+ */
 export async function listAssemblyItemsWithPricing(
   session: Session,
   assemblyId: string,
@@ -444,14 +681,9 @@ export async function listAssemblyItemsWithPricing(
         .select({ item: assemblyItem, priced: priceBookItem })
         .from(assemblyItem)
         .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
-        .where(and(eq(assemblyItem.assemblyId, assemblyId), isNull(priceBookItem.deletedAt)));
-      return rows.map((row) => ({
-        assemblyItemId: row.item.id,
-        priceBookItemId: row.item.priceBookItemId,
-        quantityFormula: row.item.quantityFormula,
-        note: row.item.note,
-        priceBookItem: row.priced,
-      }));
+        .where(and(eq(assemblyItem.assemblyId, assemblyId), isNull(priceBookItem.deletedAt)))
+        .orderBy(assemblyItem.position, assemblyItem.id);
+      return rows.map(toAssemblyItemWithPricing);
     },
     db,
   );
@@ -482,15 +714,10 @@ export async function listAssemblyItemsWithPricingForAssemblies(
         .select({ item: assemblyItem, priced: priceBookItem })
         .from(assemblyItem)
         .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
-        .where(and(inArray(assemblyItem.assemblyId, assemblyIds), isNull(priceBookItem.deletedAt)));
+        .where(and(inArray(assemblyItem.assemblyId, assemblyIds), isNull(priceBookItem.deletedAt)))
+        .orderBy(assemblyItem.position, assemblyItem.id);
       for (const row of rows) {
-        grouped.get(row.item.assemblyId)?.push({
-          assemblyItemId: row.item.id,
-          priceBookItemId: row.item.priceBookItemId,
-          quantityFormula: row.item.quantityFormula,
-          note: row.item.note,
-          priceBookItem: row.priced,
-        });
+        grouped.get(row.item.assemblyId)?.push(toAssemblyItemWithPricing(row));
       }
       return grouped;
     },

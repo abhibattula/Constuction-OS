@@ -19,13 +19,14 @@ import {
   type EstimateLineReviewState,
 } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, assemblyVariable, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { writeAudit } from "@/modules/audit";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
+import { resolveAssemblyScope, type AssemblyScope } from "@/modules/pricebook";
 import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
 import {
   computeEstimateTotals,
@@ -801,7 +802,11 @@ export async function insertAssembly(
         .select({ item: assemblyItem, priced: priceBookItem })
         .from(assemblyItem)
         .innerJoin(priceBookItem, eq(priceBookItem.id, assemblyItem.priceBookItemId))
-        .where(and(eq(assemblyItem.assemblyId, params.assemblyId), isNull(priceBookItem.deletedAt)));
+        .where(and(eq(assemblyItem.assemblyId, params.assemblyId), isNull(priceBookItem.deletedAt)))
+        // T027: `position`, not the planner's whim. Before this column the
+        // same assembly could insert its lines in a different order on two
+        // runs against the same database.
+        .orderBy(assemblyItem.position, assemblyItem.id);
 
       if (items.length === 0) {
         throw new EstimateDomainError(
@@ -842,11 +847,42 @@ export async function insertAssembly(
         access_rating: measurementRow.accessRating,
       });
 
+      // T028 — the assembly's own named variables, evaluated in `position`
+      // order BEFORE any item formula, each joining the scope the rest are
+      // evaluated in. This is research.md D5's sanctioned alternative to
+      // cross-line references: `steep_squares` is computed once here instead
+      // of being restated (and mistyped) in four item formulas.
+      const variableRows = await tx
+        .select({
+          name: assemblyVariable.name,
+          expression: assemblyVariable.expression,
+          position: assemblyVariable.position,
+        })
+        .from(assemblyVariable)
+        .where(eq(assemblyVariable.assemblyId, params.assemblyId))
+        .orderBy(assemblyVariable.position, assemblyVariable.name);
+
+      let scope: AssemblyScope;
+      try {
+        scope = resolveAssemblyScope(variableRows, formulaValues);
+      } catch (error) {
+        if (error instanceof FormulaError) {
+          // A broken variable breaks EVERY item in the assembly, so it is
+          // reported as one failure naming the variable rather than as N
+          // identical item failures.
+          throw new EstimateDomainError(
+            `Could not evaluate the variables on assembly "${assemblyRow.name}": ${error.message}`,
+            "invalid_formula",
+          );
+        }
+        throw error;
+      }
+
       const insertedLineIds: string[] = [];
       for (const row of items) {
         let quantity: number;
         try {
-          quantity = evaluateFormula(row.item.quantityFormula, formulaValues);
+          quantity = evaluateFormula(row.item.quantityFormula, scope.values, { scope: scope.names });
         } catch (error) {
           if (error instanceof FormulaError) {
             throw new EstimateDomainError(

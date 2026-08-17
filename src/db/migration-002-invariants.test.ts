@@ -62,6 +62,7 @@ const FEATURE_002_TAGS = [
   "0038_estimate-line-components",
   "0039_estimate-line-cost-attribution",
   "0040_measurement-detail",
+  "0041_assembly-structure",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -759,5 +760,93 @@ describe("feature 002's migrations, applied to a database that already has data"
        where cls.relname = 'measurement_facet' and ns.nspname = 'public'`,
     );
     expect(rows).toEqual([{ relrowsecurity: true, has_policy: true }]);
+  });
+
+  // --- 0041, the assembly structure -------------------------------------
+
+  it("0041 T027: assembly item positions become a dense 1..n, and every other new column stays neutral", async () => {
+    const before0041 = await sentDocumentFingerprint();
+
+    await applyMigrations(client, [FEATURE_002_TAGS[4]!]);
+
+    const { rows } = await client.query<{
+      position: number;
+      optional: boolean;
+      condition: unknown;
+      waste_bps: number | null;
+      line_type: string;
+    }>(
+      `select "position","optional","condition","waste_bps","line_type"
+       from "assembly_item" where "assembly_id" = '${IDS.assembly}' order by "position"`,
+    );
+    // The fixture assembly's five items were written by ONE multi-row
+    // INSERT, so they share a `created_at` and the backfill has to break the
+    // tie on `id`. Dense 1..5 either way — which is the property that
+    // matters, since there was no order at all before this migration.
+    expect(rows.map((r) => r.position)).toEqual([1, 2, 3, 4, 5]);
+
+    for (const row of rows) {
+      expect(row.optional, "an existing item is not suddenly optional").toBe(false);
+      expect(row.condition, "an existing item is unconditional").toBeNull();
+      expect(row.waste_bps, "an existing item asserts no waste of its own").toBeNull();
+      expect(row.line_type, "an existing item still produces a standard line").toBe("standard");
+    }
+
+    expect(await sentDocumentFingerprint()).toBe(before0041);
+  });
+
+  it("0041 is idempotent, and will not renumber an order a human has arranged", async () => {
+    // Reverse the fixture assembly's order by hand, the way a contractor
+    // dragging items in an editor would.
+    await client.exec(
+      `update "assembly_item" set "position" = 6 - "position" where "assembly_id" = '${IDS.assembly}';`,
+    );
+    const arranged = await client.query<{ id: string; position: number }>(
+      `select "id","position" from "assembly_item" where "assembly_id" = '${IDS.assembly}' order by "id"`,
+    );
+
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[4]!);
+    expect(rerun, "0041 carries data statements to re-run").toBeGreaterThanOrEqual(2);
+
+    const after = await client.query<{ id: string; position: number }>(
+      `select "id","position" from "assembly_item" where "assembly_id" = '${IDS.assembly}' order by "id"`,
+    );
+    // The backfill is guarded on the UN-BACKFILLED shape (every item at 1),
+    // not merely on "this row is at 1" — the narrower guard would have
+    // renumbered whichever row now sits at position 1 back into someone
+    // else's slot and tripped the migration's own density assertion.
+    expect(after.rows).toEqual(arranged.rows);
+  });
+
+  it("0041 creates assembly_variable as a real tenant table, and refuses a name no formula could spell", async () => {
+    const { rows } = await client.query<{ relrowsecurity: boolean; has_policy: boolean }>(
+      `select cls.relrowsecurity,
+              exists (select 1 from pg_policy p where p.polrelid = cls.oid and p.polname = 'assembly_variable_tenant_isolation') as has_policy
+       from pg_class cls join pg_namespace ns on ns.oid = cls.relnamespace
+       where cls.relname = 'assembly_variable' and ns.nspname = 'public'`,
+    );
+    expect(rows).toEqual([{ relrowsecurity: true, has_policy: true }]);
+
+    // `quantity_formula` is an unvalidated text column, so the name rule is
+    // in the DATABASE and not only in the domain layer: a variable called
+    // "2 squares" is a row nothing could ever reference.
+    await expect(
+      client.exec(
+        `insert into "assembly_variable" ("company_id","assembly_id","name","expression","position")
+         values ('${IDS.company}','${IDS.assembly}','2 squares','squares * 2',1);`,
+      ),
+    ).rejects.toThrow();
+
+    await client.exec(
+      `insert into "assembly_variable" ("company_id","assembly_id","name","expression","position")
+       values ('${IDS.company}','${IDS.assembly}','steep_squares','squares * 2',1);`,
+    );
+    // And one name per assembly.
+    await expect(
+      client.exec(
+        `insert into "assembly_variable" ("company_id","assembly_id","name","expression","position")
+         values ('${IDS.company}','${IDS.assembly}','steep_squares','squares * 3',2);`,
+      ),
+    ).rejects.toThrow();
   });
 });

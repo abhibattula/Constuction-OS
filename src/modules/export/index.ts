@@ -10,7 +10,7 @@ import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
-import { assembly, assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@/db/schema/pricebook";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { contract, signatureRecord } from "@/db/schema/contract";
@@ -450,6 +450,10 @@ function exportEntities(): ExportEntitySpec[] {
     simple("price_book_items", priceBookItem),
     simple("assemblies", assembly),
     simple("assembly_items", assemblyItem),
+    // Feature 002 (T028). An assembly's named variables are half of what its
+    // item formulas mean — export the items without them and the formulas
+    // that reference them are unreadable.
+    simple("assembly_variables", assemblyVariable),
     {
       ...simple("measurement_reports", measurementReport),
       collectMedia: (row, media) => {
