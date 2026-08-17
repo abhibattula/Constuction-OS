@@ -722,24 +722,68 @@ export function evaluateFormula(formula: string, values: FormulaValues, options?
 
 // --- Inspection without a measurement (T004) ---------------------------------------
 
-function collectVariables(node: FormulaNode, into: Set<string>): void {
+function union(sets: Set<string>[]): Set<string> {
+  const all = new Set<string>();
+  for (const set of sets) for (const name of set) all.add(name);
+  return all;
+}
+
+function intersect(a: Set<string>, b: Set<string>): Set<string> {
+  const both = new Set<string>();
+  for (const name of a) if (b.has(name)) both.add(name);
+  return both;
+}
+
+/**
+ * The variables an evaluation is GUARANTEED to need — the ones referenced
+ * on every path through the formula, not every identifier that appears in
+ * its text.
+ *
+ * BRANCH-AWARE BECAUSE THE EVALUATOR IS (review finding 4). A static walk
+ * reports `flashing_ft` for `if(chimney_count > 0, flashing_ft, 0)`, which
+ * evaluates perfectly well on a roof with no chimneys and no flashing
+ * measured. Latent while nothing consumed the answer; the moment something
+ * refuses an assembly for a "missing" variable (T117's
+ * `missing_measurement:<var>`), the over-report becomes a refusal to price
+ * an assembly that prices fine.
+ *
+ * So a lazy node contributes only what it will definitely read:
+ *
+ *   - `if(c, t, e)` -> vars(c), plus what BOTH branches need. A variable
+ *     only one branch reads is genuinely optional: the other branch is a
+ *     complete evaluation without it.
+ *   - `and(a, b)` / `or(a, b)` -> vars(a). `b` is reached only when `a`
+ *     did not already decide the answer.
+ *   - `not(a)` -> vars(a), which is always evaluated.
+ *
+ * For a formula containing none of those — every formula that existed
+ * before T022 — this is the plain union it always was, so no existing
+ * answer moves.
+ */
+function collectVariables(node: FormulaNode): Set<string> {
   switch (node.kind) {
     case "number":
-      return;
+      return new Set();
     case "variable":
-      into.add(node.name);
-      return;
+      return new Set([node.name]);
     case "binary":
     case "compare":
-      collectVariables(node.left, into);
-      collectVariables(node.right, into);
-      return;
+      return union([collectVariables(node.left), collectVariables(node.right)]);
     case "unary":
-      collectVariables(node.operand, into);
-      return;
+      return collectVariables(node.operand);
     case "call":
-      for (const arg of node.args) collectVariables(arg, into);
-      return;
+      switch (node.name) {
+        case "if":
+          return union([
+            collectVariables(node.args[0]!),
+            intersect(collectVariables(node.args[1]!), collectVariables(node.args[2]!)),
+          ]);
+        case "and":
+        case "or":
+          return collectVariables(node.args[0]!);
+        default:
+          return union(node.args.map(collectVariables));
+      }
   }
 }
 
@@ -763,8 +807,7 @@ function collectVariables(node: FormulaNode, into: Set<string>): void {
  * nothing".
  */
 export function referencedVariables(formula: string, options?: FormulaScopeOptions): MeasurementFormulaKey[] {
-  const found = new Set<string>();
-  collectVariables(parseFormula(formula, options), found);
+  const found = collectVariables(parseFormula(formula, options));
   return MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key));
 }
 
@@ -793,8 +836,7 @@ export type FormulaValidation =
  */
 export function validateFormula(formula: string, options?: FormulaScopeOptions): FormulaValidation {
   try {
-    const found = new Set<string>();
-    collectVariables(parseFormula(formula, options), found);
+    const found = collectVariables(parseFormula(formula, options));
     return { valid: true, variables: MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key)) };
   } catch (error) {
     if (error instanceof FormulaError) {

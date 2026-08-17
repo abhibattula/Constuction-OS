@@ -12,7 +12,7 @@
  * Pure module, no env, no DB.
  */
 import { describe, expect, it } from "vitest";
-import { buildFormulaValues } from "./formula";
+import { buildFormulaValues, type FormulaValues } from "./formula";
 import {
   ALWAYS,
   ConditionError,
@@ -186,23 +186,62 @@ describe("missingVars: a field nobody measured is UNKNOWN, never false and never
     expect(result.missingVars).toEqual(["stories", "layer_count"]);
   });
 
-  it("`all` prefers a definite NO over an unknown when reporting why", () => {
-    // A clause that is definitely false is the honest explanation; the
-    // unknown one is noise next to it. The missing field is still listed.
+  it("`all` prefers a definite NO over an unknown when reporting why, and reports NO missing vars", () => {
+    // A clause that is definitely false is the honest explanation, and the
+    // answer is settled: no value for `stories` could change it. Reporting
+    // it as missing would put a "could not check" badge next to a sentence
+    // saying exactly why it did not apply (review finding 8).
     const both: ConditionPredicate = { kind: "all", of: [steepGt, twoStorey] };
     const result = evaluateCondition(both, buildFormulaValues({ pitch_rise: 4 }));
     expect(result.reason).toBe("pitch rise is 4, which is not at least 10");
-    expect(result.missingVars).toEqual(["stories"]);
+    expect(result.missingVars).toEqual([]);
   });
 
-  it("`any` still matches on a clause it COULD read, even beside one it could not", () => {
+  it("`any` still matches on a clause it COULD read, and reports no missing vars either", () => {
     const either: ConditionPredicate = { kind: "any", of: [steepGt, twoStorey] };
     const result = evaluateCondition(either, buildFormulaValues({ pitch_rise: 10 }));
     expect(result.matched).toBe(true);
     expect(result.reason).toBe("pitch rise is 10, which is at least 10");
-    // Reported anyway: the caller decides whether an unreadable clause is
-    // worth surfacing on a condition that matched for another reason.
-    expect(result.missingVars).toEqual(["stories"]);
+    expect(result.missingVars).toEqual([]);
+  });
+
+  it("THE CONTRACT, as a biconditional: missingVars is non-empty exactly when the verdict was unknown", () => {
+    // Group D builds `condition_modifier` on this module and will key its
+    // "could not be checked" state on `missingVars.length`. If that can be
+    // non-empty beside a definite verdict, the badge and the sentence
+    // beside it disagree.
+    const cases: [ConditionPredicate, FormulaValues][] = [
+      [ALWAYS, {}],
+      [steepGt, steepTwoStorey],
+      [steepGt, shallow],
+      [steepBand, buildFormulaValues({ pitch_rise: 8 })],
+      [{ kind: "all", of: [steepGt, twoStorey] }, steepTwoStorey],
+      [{ kind: "all", of: [steepGt, twoStorey] }, buildFormulaValues({ pitch_rise: 4 })],
+      [{ kind: "all", of: [steepGt, twoStorey] }, buildFormulaValues({ pitch_rise: 10 })],
+      [{ kind: "all", of: [twoStorey, multiLayer] }, {}],
+      [{ kind: "any", of: [steepGt, twoStorey] }, buildFormulaValues({ pitch_rise: 10 })],
+      [{ kind: "any", of: [steepGt, twoStorey] }, buildFormulaValues({ pitch_rise: 4 })],
+      [{ kind: "not", of: twoStorey }, {}],
+      [{ kind: "not", of: twoStorey }, buildFormulaValues({ stories: 1 })],
+    ];
+    let sawUnknown = 0;
+    let sawDefinite = 0;
+    for (const [predicate, values] of cases) {
+      const result = evaluateCondition(predicate, values);
+      // `unknown` is not observable directly — it is precisely the state
+      // where a clause could not be read, so reconstruct it from the one
+      // signal that is meant to carry it and check the pair is coherent.
+      const unknown = result.missingVars.length > 0;
+      if (unknown) {
+        sawUnknown += 1;
+        expect(result.matched, JSON.stringify(predicate)).toBe(false);
+      } else {
+        sawDefinite += 1;
+      }
+    }
+    // Both sides exercised, or the loop proves nothing.
+    expect(sawUnknown).toBeGreaterThan(0);
+    expect(sawDefinite).toBeGreaterThan(0);
   });
 
   it("`any` does NOT claim 'none of these held' when one of them was never checked", () => {

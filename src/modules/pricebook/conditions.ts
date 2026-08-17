@@ -199,10 +199,23 @@ export interface ConditionEvaluation {
   /** One sentence, written for a contractor, saying why. Always non-empty. */
   readonly reason: string;
   /**
-   * Every variable the predicate read and could not find a value for,
-   * deduplicated and in order of first appearance. Non-empty means the
-   * answer is "could not be evaluated" rather than "does not apply" — which
-   * is a different thing to show a human, and the reason this field exists.
+   * Every variable the predicate could not read, deduplicated and in order
+   * of first appearance — and EMPTY whenever the verdict was definite.
+   *
+   * Non-empty means "could not be evaluated"; empty means the answer is
+   * settled. That biconditional is the contract, and it was briefly a lie
+   * (review finding 8): `all` evaluates every clause, so a predicate with
+   * one definite false and one unreadable clause returned a definite "does
+   * not apply" carrying a non-empty `missingVars`, and a caller keying on
+   * `missingVars.length` would have shown a "could not check" badge beside
+   * a sentence saying exactly why it did not apply.
+   *
+   * Dropping them on a definite verdict loses nothing that matters: when
+   * one clause of an `all` is definitely false, no value for the others
+   * could change the answer, so there is no field the estimator could fill
+   * in to move it. `all` still evaluates every clause — so when the verdict
+   * IS unknown the list is complete rather than truncated by a short
+   * circuit, which is the property that made the eager walk worth having.
    */
   readonly missingVars: readonly string[];
 }
@@ -327,5 +340,13 @@ function evaluate(predicate: ConditionPredicate, values: FormulaValues, missing:
 export function evaluateCondition(predicate: ConditionPredicate, values: FormulaValues): ConditionEvaluation {
   const missing: string[] = [];
   const outcome = evaluate(predicate, values, missing);
-  return { matched: outcome.verdict === "true", reason: outcome.reason, missingVars: missing };
+  return {
+    matched: outcome.verdict === "true",
+    reason: outcome.reason,
+    // Reported ONLY when the verdict is genuinely unknown — see the field's
+    // docstring. A definite yes or no is an answer no missing field could
+    // have changed, and saying otherwise contradicts `reason` in the same
+    // object.
+    missingVars: outcome.verdict === "unknown" ? missing : [],
+  };
 }

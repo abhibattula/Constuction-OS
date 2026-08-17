@@ -73,6 +73,7 @@ import {
   type EstimateDraftCatalogItem,
 } from "../src/modules/ai/prompts/estimate";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "../src/modules/pricebook/formula";
+import { STEEP_SLOPE_LABOR_ADDER_FORMULA, STEEP_SLOPE_LABOR_ADDER_NAME } from "../src/modules/pricebook/baseline";
 
 const GOLDEN_DIR = fileURLToPath(new URL("./golden", import.meta.url));
 
@@ -220,9 +221,61 @@ export function scoreActualLines(goldenCase: GoldenCase, actualLines: ActualLine
   return { id: goldenCase.id, passed, details };
 }
 
+/**
+ * THE SEEDED FORMULA, SCORED AGAINST THE GOLDEN SET (review finding 10).
+ *
+ * Every golden case is self-contained: it carries its own copy of each
+ * `quantity_formula`, so reverting the formula that `applyBaselineCatalog`
+ * actually seeds left the whole set 10/10 green. The suite that exists to
+ * catch a formula regression could not see the one formula change this
+ * feature is for.
+ *
+ * So the seeded string is imported and evaluated against each case's own
+ * measurement, and checked against what that case's hand-reviewed
+ * composition says: a case whose `expected_estimate` lists the steep-slope
+ * adder must get `squares` out of it, and the eight that omit it must get
+ * zero.
+ *
+ * THE EXPECTATION COMES FROM THE GOLDENS, NOT FROM THE THRESHOLD CONSTANT.
+ * Importing `STEEP_SLOPE_PITCH_THRESHOLD` and comparing against it would
+ * move the expectation with any change to it, so a threshold that drifted
+ * would stay green. Deriving it from each case's own composition means both
+ * a reverted formula AND a moved threshold turn this red. (The threshold
+ * value itself is pinned in src/modules/pricebook/baseline.test.ts, which
+ * walks the whole band 1..12.)
+ */
+function scoreSeededSteepSlope(goldenCase: GoldenCase): string[] {
+  const values = buildFormulaValues(goldenCase.measurement);
+  const squares = values.squares;
+  if (squares === undefined) {
+    return ["seeded steep-slope check: this case records no squares"];
+  }
+  if (values.pitch_rise === undefined) {
+    return ["seeded steep-slope check: this case records no readable predominant_pitch"];
+  }
+
+  const steepItem = goldenCase.price_book.find((item) => item.name === STEEP_SLOPE_LABOR_ADDER_NAME);
+  const goldenExpectsSteep = steepItem
+    ? goldenCase.expected_estimate.lines.some((line) => line.price_book_item_ref === steepItem.id)
+    : false;
+  const expected = goldenExpectsSteep ? squares : 0;
+
+  const actual = evaluateFormula(STEEP_SLOPE_LABOR_ADDER_FORMULA, values);
+  if (actual !== expected) {
+    return [
+      `the SEEDED steep-slope formula (${STEEP_SLOPE_LABOR_ADDER_FORMULA}) gave ${actual} at ` +
+        `${values.pitch_rise}/12, but this case's composition expects ${expected}`,
+    ];
+  }
+  return [];
+}
+
 function scoreCase(goldenCase: GoldenCase): EvalCaseResult {
   try {
-    return scoreActualLines(goldenCase, buildActualLines(goldenCase));
+    const scored = scoreActualLines(goldenCase, buildActualLines(goldenCase));
+    const seeded = scoreSeededSteepSlope(goldenCase);
+    if (seeded.length === 0) return scored;
+    return { ...scored, passed: false, details: [...scored.details, ...seeded] };
   } catch (error) {
     const message = error instanceof FormulaError || error instanceof Error ? error.message : String(error);
     return { id: goldenCase.id, passed: false, details: [`error: ${message}`] };

@@ -396,6 +396,57 @@ describe("buildFormulaValues: field_squares", () => {
 // T028's scope option — assembly variables share one value bag
 // ---------------------------------------------------------------------------
 
+describe("referencedVariables reports what EVERY path needs, not every name in the text", () => {
+  // Review finding 4. A static walk over the AST reports a variable that a
+  // lazy branch may never read, and the moment something refuses an
+  // assembly for a "missing" measurement field (T117's
+  // `missing_measurement:<var>`) that over-report becomes a refusal to
+  // price an assembly that prices fine.
+  it("drops a variable only ONE branch of an if() reads", () => {
+    const formula = "if(chimney_count > 0, flashing_ft, 0)";
+    expect(referencedVariables(formula)).toEqual(["chimney_count"]);
+    // And the claim is true: it evaluates with `flashing_ft` absent.
+    expect(evaluateFormula(formula, { chimney_count: 0 })).toBe(0);
+  });
+
+  it("keeps a variable BOTH branches read, because every path needs it", () => {
+    expect(referencedVariables("if(pitch_rise >= 8, squares * 2, squares)")).toEqual(["squares", "pitch_rise"]);
+  });
+
+  it("keeps the condition's own variables — those are always read", () => {
+    expect(referencedVariables("if(stories > 1, 1, 0)")).toEqual(["stories"]);
+  });
+
+  it("drops the right-hand side of and()/or(), which is reached only sometimes", () => {
+    expect(referencedVariables("and(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
+    expect(referencedVariables("or(squares > 0, hip_ft > 0)")).toEqual(["squares"]);
+    // `not` is strict, so its operand is always needed.
+    expect(referencedVariables("not(hip_ft > 0)")).toEqual(["hip_ft"]);
+  });
+
+  it("is the plain union for every formula that contains no lazy node", () => {
+    // Which is every formula that existed before T022 — so no answer moved.
+    expect(referencedVariables("ceil((squares + hip_ft) / max(3, valley_ft))")).toEqual([
+      "squares",
+      "hip_ft",
+      "valley_ft",
+    ]);
+    expect(referencedVariables("min(eave_ft, rake_ft) + abs(ridge_ft - hip_ft)")).toEqual([
+      "ridge_ft",
+      "hip_ft",
+      "eave_ft",
+      "rake_ft",
+    ]);
+  });
+
+  it("validateFormula answers the same question", () => {
+    expect(validateFormula("if(chimney_count > 0, flashing_ft, 0)")).toEqual({
+      valid: true,
+      variables: ["chimney_count"],
+    });
+  });
+});
+
 describe("scoped identifiers (assembly variables)", () => {
   it("are rejected by default and accepted when the scope names them", () => {
     expect(() => parseFormula("steep_squares * 2")).toThrow(FormulaError);
