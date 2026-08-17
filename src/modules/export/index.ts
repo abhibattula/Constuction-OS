@@ -10,6 +10,7 @@ import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
+import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions";
 import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@/db/schema/pricebook";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
@@ -454,6 +455,11 @@ function exportEntities(): ExportEntitySpec[] {
     // item formulas mean — export the items without them and the formulas
     // that reference them are unreadable.
     simple("assembly_variables", assemblyVariable),
+    // Feature 002 (T031). A company's condition bands are its own judgement
+    // about what a steep, two-storey, three-layer roof costs it — the part
+    // of the catalog that is hardest to reconstruct and most specific to the
+    // contractor. They leave with the price book.
+    simple("condition_modifiers", conditionModifier),
     {
       ...simple("measurement_reports", measurementReport),
       collectMedia: (row, media) => {
@@ -469,6 +475,11 @@ function exportEntities(): ExportEntitySpec[] {
     simple("measurement_facets", measurementFacet),
     simple("estimates", estimate),
     simple("estimate_lines", estimateLine),
+    // Feature 002 (T031). Without these, an exported estimate line carries a
+    // cost with no account of how it got there — the snapshot rows ARE the
+    // answer to "why is this number what it is", and a bundle that dropped
+    // them would export the price and lose the reasoning behind it.
+    simple("estimate_line_modifiers", estimateLineModifier),
     simple("proposals", proposal),
     simple("proposal_options", proposalOption),
     simple("proposal_events", proposalEvent),

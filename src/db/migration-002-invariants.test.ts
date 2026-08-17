@@ -73,6 +73,7 @@ const FEATURE_002_TAGS = [
   "0042_steep-slope-conditional",
   "0043_steep-slope-relabeled",
   "0044_assembly-item-position-unique",
+  "0045_condition-modifiers",
 ];
 
 function migrationStatements(tag: string): string[] {
