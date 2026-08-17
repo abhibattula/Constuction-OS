@@ -21,7 +21,7 @@ import {
 } from "@/db/schema/estimate";
 import { estimateLineModifier } from "@/db/schema/conditions";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem, type CostComponentCents } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
@@ -763,6 +763,13 @@ export async function updateLineInTx(
   // inherits `isChanged`'s verdict verbatim: a re-posted identical cost,
   // split or quantity still writes nothing at all.
   const suppliedComponents = parsedPatch.components;
+  // DID THE SPLIT ACTUALLY MOVE, or was it merely posted? The drawer posts all
+  // five components on every Save, exactly as it posts the waste factor, the
+  // line type and the tax flag, so key PRESENCE says nothing about whether a
+  // human touched a cost. Keying off presence is what made a line-type edit
+  // delete the line's whole condition snapshot (review C1); this is the shape
+  // `updatePriceBookItem` already uses one file over, for the same reason.
+  let componentsMoved = false;
   if (suppliedComponents !== undefined) {
     const sum =
       suppliedComponents.materialCostCents +
@@ -777,12 +784,20 @@ export async function updateLineInTx(
       );
     }
     if (isChanged(existing.unitCostCents, sum)) changes.unitCostCents = sum;
-    if (isChanged(existing.materialCostCents, suppliedComponents.materialCostCents)) changes.materialCostCents = suppliedComponents.materialCostCents;
-    if (isChanged(existing.laborCostCents, suppliedComponents.laborCostCents)) changes.laborCostCents = suppliedComponents.laborCostCents;
-    if (isChanged(existing.equipmentCostCents, suppliedComponents.equipmentCostCents)) changes.equipmentCostCents = suppliedComponents.equipmentCostCents;
-    if (isChanged(existing.subCostCents, suppliedComponents.subCostCents)) changes.subCostCents = suppliedComponents.subCostCents;
-    if (isChanged(existing.otherCostCents, suppliedComponents.otherCostCents)) changes.otherCostCents = suppliedComponents.otherCostCents;
-    if (isChanged(existing.costUnclassified, false)) changes.costUnclassified = false;
+    for (const [column, value] of Object.entries(suppliedComponents) as [keyof CostComponentCents, number][]) {
+      if (isChanged(existing[column], value)) {
+        changes[column] = value;
+        componentsMoved = true;
+      }
+    }
+    // L5 — `cost_unclassified = false` is an ASSERTION that a human attributed
+    // this cost, and per-labour-hour overhead (FR-038d) reads it. The drawer
+    // pre-fills an unattributed line's whole cost into "Other", so without
+    // this guard a Save that only changed the line type wrote the assertion on
+    // a line nobody had taken apart. Attribution is the act of MOVING the
+    // components ("Saving them makes this cost yours"), not of the form
+    // echoing them back.
+    if (componentsMoved && isChanged(existing.costUnclassified, false)) changes.costUnclassified = false;
   } else if (changes.unitCostCents !== undefined) {
     const attribution = unclassifiedLineCost(changes.unitCostCents);
     if (isChanged(existing.materialCostCents, attribution.materialCostCents)) changes.materialCostCents = attribution.materialCostCents;
@@ -851,7 +866,15 @@ export async function updateLineInTx(
   // line, and re-applying a steep-slope band to them would move a figure they
   // had just typed. The recorded modifiers go for the same reason a typed
   // total's do — they described a catalog price this line no longer carries.
-  const authoredCost = changes.unitCostCents !== undefined || suppliedComponents !== undefined;
+  //
+  // A SPLIT THAT DID NOT MOVE IS NOT AN AUTHORED COST (review C1). Keyed on
+  // `componentsMoved` rather than on `suppliedComponents !== undefined`, so
+  // this stays true to the comment above the block: every branch here reads
+  // off `changes` and inherits `isChanged`'s verdict verbatim. A waste-factor
+  // or line-type Save now falls through to `repricedForQuantity` — or, when it
+  // moved no quantity either, leaves the snapshot exactly where it was, which
+  // is what the panel prints and what the FR-010 gate reads.
+  const authoredCost = changes.unitCostCents !== undefined || componentsMoved;
   const repricedForQuantity = changes.quantity !== undefined && !authoredCost;
   let priced: PricedLine | null = null;
   let clearsModifiers = false;

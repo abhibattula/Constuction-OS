@@ -25,7 +25,17 @@ import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { createConditionModifier, deleteConditionModifier, updateConditionModifier } from "@/modules/pricebook";
 import { editLine, getProposalReadiness } from "./dispositions";
-import { addLine, approve, createEstimate, getWithLines, insertAssembly, newRevision, updateLine } from "./index";
+import { getConditionExplanations } from "./explain";
+import {
+  addLine,
+  approve,
+  createEstimate,
+  getWithLines,
+  insertAssembly,
+  newRevision,
+  updateLine,
+  type EstimateLinePatch,
+} from "./index";
 
 let testDb: TestDb;
 let session: Session;
@@ -1598,6 +1608,240 @@ describe("editing a line's detail (T043)", () => {
     const result = await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
     return { estimateId, lineId: result.insertedLineIds[0]! };
   }
+
+  /**
+   * THE PAYLOAD THE SHIPPED FORM ACTUALLY SENDS (review C1).
+   *
+   * `updateLineDetailAction` posts all five components on EVERY submit,
+   * exactly as it posts the pre-waste quantity, the waste factor, the line
+   * type and the tax flag — there is no "leave the cost alone" submission. A
+   * case that omits `components` is therefore driving a patch no browser has
+   * ever produced, and that is precisely how the suite stayed green while the
+   * drawer deleted a line's whole condition snapshot on any Save.
+   *
+   * Every case below builds the patch FROM THE ROW and changes one field, so
+   * what it drives is what pressing Save looks like.
+   */
+  async function detailPatchFor(lineId: string, change: EstimateLinePatch): Promise<EstimateLinePatch> {
+    const row = await lineById(lineId);
+    return {
+      baseQuantity: row.baseQuantity,
+      wasteBps: row.wasteBps,
+      lineType: row.lineType,
+      taxable: row.taxable,
+      components: {
+        materialCostCents: row.materialCostCents,
+        laborCostCents: row.laborCostCents,
+        equipmentCostCents: row.equipmentCostCents,
+        subCostCents: row.subCostCents,
+        otherCostCents: row.otherCostCents,
+      },
+      ...change,
+    };
+  }
+
+  /** The three shared fixture bands, in `(apply_order, code)` order — what a steep line prices with. */
+  const FIXTURE_BANDS = ["STEEP_GT", "HIGH_2STORY", "ARMV_2"];
+
+  /**
+   * A baseline-labelled band of this describe's own, live for one case and
+   * retired at the end of it. Labelling one of the three shared bands instead
+   * would change what every later case in this file blocks on.
+   */
+  async function ownBaselineBand(code: string): Promise<string> {
+    const { id } = await createConditionModifier(
+      session,
+      {
+        code,
+        name: `Detail band ${code}`,
+        category: "story",
+        target: "labor",
+        factorBps: 500,
+        applyOrder: 40,
+        condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+        appliesToKinds: ["labor"],
+        baselineLabeled: true,
+      },
+      testDb.db,
+    );
+    return id;
+  }
+
+  it("keeps the line's conditions — and the FR-010 block — when a Save changes only the line type", async () => {
+    // THE CRITICAL (review C1). `authoredCost` keyed on the components key
+    // being PRESENT rather than on a component having moved, so changing a
+    // line type deleted every `estimate_line_modifier` row on the line. Three
+    // things followed from the one expression: the panel then said "no site
+    // condition applied … unadjusted" about a line still carrying a 58%
+    // steep-slope uplift, the FR-010 baseline-modifier blocker vanished while
+    // our industry factor stayed in the price a homeowner is shown, and the
+    // provenance was gone with no audit row naming the deletion.
+    const bandId = await ownBaselineBand("DETAIL_LINETYPE");
+    try {
+      const { estimateId, lineId } = await editableLine("save-line-type");
+      const before = await lineById(lineId);
+      expect((await modifiersOf(lineId)).map((m) => m.code)).toEqual([...FIXTURE_BANDS, "DETAIL_LINETYPE"]);
+      expect((await getProposalReadiness(session, estimateId, testDb.db)).blockers.map((b) => b.reason)).toEqual([
+        "baseline_modifier",
+      ]);
+
+      await updateLine(
+        session,
+        { estimateLineId: lineId, patch: await detailPatchFor(lineId, { lineType: "alternate" }) },
+        testDb.db,
+      );
+
+      const after = await lineById(lineId);
+      expect(after.lineType, "the edit itself landed").toBe("alternate");
+      expect(after.unitCostCents, "and moved no money at all").toBe(before.unitCostCents);
+      expect(after.laborCostCents).toBe(before.laborCostCents);
+      expect((await modifiersOf(lineId)).map((m) => m.code), "the snapshot survives an edit that is not a cost").toEqual(
+        [...FIXTURE_BANDS, "DETAIL_LINETYPE"],
+      );
+
+      const readiness = await getProposalReadiness(session, estimateId, testDb.db);
+      expect(readiness.ready, "and changing a line type is not a one-click FR-010 bypass").toBe(false);
+      expect(readiness.blockers.map((b) => b.reason)).toEqual(["baseline_modifier"]);
+    } finally {
+      await deleteConditionModifier(session, bandId, testDb.db);
+    }
+  });
+
+  it("keeps the line's conditions when a Save changes only the tax flag", async () => {
+    const { lineId } = await editableLine("save-taxable");
+    const before = await lineById(lineId);
+    expect(before.taxable).toBe(true);
+    expect((await modifiersOf(lineId)).map((m) => m.code)).toEqual(FIXTURE_BANDS);
+
+    await updateLine(session, { estimateLineId: lineId, patch: await detailPatchFor(lineId, { taxable: false }) }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.taxable, "the edit itself landed").toBe(false);
+    expect(after.unitCostCents).toBe(before.unitCostCents);
+    expect((await modifiersOf(lineId)).map((m) => m.code)).toEqual(FIXTURE_BANDS);
+  });
+
+  it("re-prices the snapshot, rather than deleting it, when a Save changes only the waste factor", async () => {
+    // A waste edit moves the BILLED quantity, so `line_delta_cents` — the
+    // change each condition made to the LINE — has to be recomputed. Keyed on
+    // presence, this took the authored-cost branch instead and cleared the
+    // rows; keyed on movement it falls through to the quantity re-price, which
+    // is the behaviour the ledger row's own quantity field already had.
+    const { estimateId, lineId } = await editableLine("save-waste");
+    const before = await lineById(lineId);
+    expect(before.quantity).toBe(SQUARES);
+    expect(before.laborCostCents).toBe(LABOR_STACKED_CENTS);
+
+    await updateLine(session, { estimateLineId: lineId, patch: await detailPatchFor(lineId, { wasteBps: 1000 }) }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.wasteBps, "the edit itself landed").toBe(1000);
+    expect(after.quantity, "20 squares x 1.10, and `sq` is a measured unit so it stays fractional").toBe(22);
+    expect(after.unitCostCents, "the catalog did not move, so neither did the per-unit cost").toBe(LABOR_STACKED_CENTS);
+
+    // THE PANEL, through the read the page actually performs. With the rows
+    // deleted `applied` was empty and `WhyPanel` printed "No site condition
+    // applied to this line. Its cost is the price book's, unadjusted." beside
+    // a line charging $118.60 a square against a price book that says $75.00.
+    const explanation = (await getConditionExplanations(session, estimateId, testDb.db)).get(lineId)!;
+    expect(explanation.applied.map((c) => c.code)).toEqual(FIXTURE_BANDS);
+    // Hand-derived at the new quantity: 22 x 11860 adjusted, 22 x 7500 before
+    // any band. The panel recovers the base BY SUBTRACTION, so this also says
+    // the re-priced deltas sum to exactly the movement.
+    expect(explanation.adjustedLineCostCents).toBe(22 * LABOR_STACKED_CENTS);
+    expect(explanation.baseLineCostCents).toBe(22 * LABOR_BASE_CENTS);
+    expect(explanation.applied.map((c) => c.lineDeltaCents)).toEqual(LABOR_DELTAS.map((d) => 22 * d));
+  });
+
+  it("still clears the conditions when the same full payload genuinely moves the split", async () => {
+    // THE OTHER HALF OF C1's FIX, and the reason it is not "make
+    // `authoredCost` never fire": a split rearranged at a constant total
+    // invalidates every recorded condition, because they describe a
+    // per-COMPONENT basis. Driven here with the whole form rather than with a
+    // bare `components` patch, so the payload is the shipped one.
+    const { lineId } = await editableLine("real-move");
+    const before = await lineById(lineId);
+    expect((await modifiersOf(lineId)).map((m) => m.code)).toEqual(FIXTURE_BANDS);
+
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: await detailPatchFor(lineId, {
+          components: {
+            materialCostCents: 5000,
+            laborCostCents: before.unitCostCents - 5000,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        }),
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    expect(after.materialCostCents).toBe(5000);
+    expect(after.laborCostCents).toBe(before.unitCostCents - 5000);
+    expect(after.unitCostCents, "the total did not move at all").toBe(before.unitCostCents);
+    expect(await modifiersOf(lineId), "and the conditions on record are gone").toEqual([]);
+  });
+
+  it("does not claim somebody attributed a cost when the Save changed only the line type (L5)", async () => {
+    // `cost_unclassified = false` is an ASSERTION that a human took this cost
+    // apart, and per-labour-hour overhead (FR-038d) reads it. The drawer
+    // pre-fills an unattributed line's whole cost into "Other", so the form
+    // posts `otherCostCents = unitCostCents` on every Save — which used to
+    // trip `isChanged(existing.costUnclassified, false)` and write the
+    // assertion as a side effect of editing the line type.
+    const { lineId } = await editableLine("unattributed-line-type");
+    await updateLine(session, { estimateLineId: lineId, patch: { unitCostCents: 13_500 } }, testDb.db);
+    const before = await lineById(lineId);
+    expect(before.costUnclassified, "a typed total is not an attribution").toBe(true);
+    expect(before.otherCostCents).toBe(13_500);
+
+    await updateLine(
+      session,
+      { estimateLineId: lineId, patch: await detailPatchFor(lineId, { lineType: "alternate" }) },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    expect(after.lineType, "the edit itself landed").toBe("alternate");
+    expect(after.costUnclassified, "nobody has said what part of this is labour").toBe(true);
+    expect(after.otherCostCents).toBe(13_500);
+  });
+
+  it("does record the attribution when the same Save genuinely splits the cost (L5)", async () => {
+    const { lineId } = await editableLine("unattributed-split");
+    await updateLine(session, { estimateLineId: lineId, patch: { unitCostCents: 13_500 } }, testDb.db);
+    expect((await lineById(lineId)).costUnclassified).toBe(true);
+
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: await detailPatchFor(lineId, {
+          components: {
+            materialCostCents: 6000,
+            laborCostCents: 7500,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        }),
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    // Saving components a human MOVED is the attribution — "Saving them makes
+    // this cost yours", which is what the drawer says on screen.
+    expect(after.costUnclassified).toBe(false);
+    expect(after.laborCostCents).toBe(7500);
+    expect(after.materialCostCents).toBe(6000);
+    expect(after.otherCostCents).toBe(0);
+  });
 
   it("writes a supplied split verbatim, makes the unit cost its sum, and stops calling the cost unclassified", async () => {
     const { lineId } = await editableLine("split");
