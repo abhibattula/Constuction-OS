@@ -1,0 +1,295 @@
+/**
+ * T018 — the condition predicate evaluator: whether it matched, the human
+ * sentence saying why, and which measurement fields it could not read.
+ *
+ * The third is the one worth the most. research.md D6: "The `missingVars`
+ * return is what turns a silently absent modifier into an explainable one:
+ * 'steep-slope did not apply because this report records no storey count.'"
+ * A charge that is not on an estimate looks identical whether it did not
+ * apply or could not be checked, and those are different things to tell an
+ * estimator.
+ *
+ * Pure module, no env, no DB.
+ */
+import { describe, expect, it } from "vitest";
+import { buildFormulaValues } from "./formula";
+import {
+  ALWAYS,
+  ConditionError,
+  evaluateCondition,
+  parseConditionPredicate,
+  requireConditionPredicate,
+  variableLabel,
+  type ConditionPredicate,
+} from "./conditions";
+
+/** A 10/12, two-storey, two-layer roof — the job US1's independent test prices. */
+const steepTwoStorey = buildFormulaValues({
+  squares: 20,
+  total_area_sqft: 2000,
+  pitch_rise: 10,
+  stories: 2,
+  layer_count: 2,
+  access_rating: 3,
+});
+
+/** The same roof at 6/12, single storey, single layer. */
+const shallow = buildFormulaValues({
+  squares: 20,
+  total_area_sqft: 2000,
+  pitch_rise: 6,
+  stories: 1,
+  layer_count: 1,
+  access_rating: 1,
+});
+
+const steepBand: ConditionPredicate = { kind: "between", var: "pitch_rise", lower: 7, upper: 9 };
+const steepGt: ConditionPredicate = { kind: "compare", var: "pitch_rise", op: "gte", value: 10 };
+const twoStorey: ConditionPredicate = { kind: "compare", var: "stories", op: "gte", value: 2 };
+const multiLayer: ConditionPredicate = { kind: "compare", var: "layer_count", op: "gt", value: 1 };
+
+describe("compare", () => {
+  it("evaluates each operator", () => {
+    const cases: [ConditionPredicate, boolean][] = [
+      [{ kind: "compare", var: "pitch_rise", op: "gte", value: 10 }, true],
+      [{ kind: "compare", var: "pitch_rise", op: "gte", value: 11 }, false],
+      [{ kind: "compare", var: "pitch_rise", op: "gt", value: 10 }, false],
+      [{ kind: "compare", var: "pitch_rise", op: "lt", value: 12 }, true],
+      [{ kind: "compare", var: "pitch_rise", op: "lte", value: 10 }, true],
+      [{ kind: "compare", var: "pitch_rise", op: "eq", value: 10 }, true],
+      [{ kind: "compare", var: "pitch_rise", op: "neq", value: 10 }, false],
+    ];
+    for (const [predicate, expected] of cases) {
+      expect(evaluateCondition(predicate, steepTwoStorey).matched, JSON.stringify(predicate)).toBe(expected);
+    }
+  });
+
+  it("names the field, its value and the threshold, on a match and on a miss", () => {
+    expect(evaluateCondition(steepGt, steepTwoStorey).reason).toBe("pitch rise is 10, which is at least 10");
+    expect(evaluateCondition(steepGt, shallow).reason).toBe("pitch rise is 6, which is not at least 10");
+  });
+
+  it("reports no missing variables when it could read everything", () => {
+    expect(evaluateCondition(steepGt, steepTwoStorey).missingVars).toEqual([]);
+    expect(evaluateCondition(steepGt, shallow).missingVars).toEqual([]);
+  });
+});
+
+describe("between is inclusive at both ends", () => {
+  it("holds at the lower bound, the upper bound and in between", () => {
+    for (const rise of [7, 8, 9]) {
+      expect(evaluateCondition(steepBand, buildFormulaValues({ pitch_rise: rise })).matched, `${rise}/12`).toBe(true);
+    }
+    // Xactimate's RFG STEEP band is 7/12 through 9/12 and a 9/12 roof is in
+    // it — an exclusive upper bound would drop a whole pitch out of the band.
+    for (const rise of [6, 10]) {
+      expect(evaluateCondition(steepBand, buildFormulaValues({ pitch_rise: rise })).matched, `${rise}/12`).toBe(false);
+    }
+  });
+
+  it("says which band it was", () => {
+    expect(evaluateCondition(steepBand, buildFormulaValues({ pitch_rise: 8 })).reason).toBe(
+      "pitch rise is 8, which is between 7 and 9",
+    );
+    expect(evaluateCondition(steepBand, buildFormulaValues({ pitch_rise: 4 })).reason).toBe(
+      "pitch rise is 4, which is not between 7 and 9",
+    );
+  });
+});
+
+describe("all / any / not / always", () => {
+  it("always applies, and says so", () => {
+    const result = evaluateCondition(ALWAYS, {});
+    expect(result).toEqual({ matched: true, reason: "it applies to every job", missingVars: [] });
+  });
+
+  it("all holds only when every clause does, and names the decisive one when it does not", () => {
+    const both: ConditionPredicate = { kind: "all", of: [steepGt, twoStorey] };
+    expect(evaluateCondition(both, steepTwoStorey)).toMatchObject({
+      matched: true,
+      reason: "pitch rise is 10, which is at least 10 and number of stories is 2, which is at least 2",
+    });
+    // On a single-storey steep roof it is the STOREY clause that decided it,
+    // and that is the sentence a contractor needs — not "the condition did
+    // not match".
+    const singleStorey = buildFormulaValues({ pitch_rise: 10, stories: 1 });
+    expect(evaluateCondition(both, singleStorey)).toMatchObject({
+      matched: false,
+      reason: "number of stories is 1, which is not at least 2",
+    });
+  });
+
+  it("any holds when one clause does, and names the one that did", () => {
+    const either: ConditionPredicate = { kind: "any", of: [steepBand, steepGt] };
+    expect(evaluateCondition(either, steepTwoStorey)).toMatchObject({
+      matched: true,
+      reason: "pitch rise is 10, which is at least 10",
+    });
+    expect(evaluateCondition(either, shallow)).toMatchObject({ matched: false });
+    expect(evaluateCondition(either, shallow).reason).toContain("none of these held");
+  });
+
+  it("not inverts a definite answer", () => {
+    const notSteep: ConditionPredicate = { kind: "not", of: steepGt };
+    expect(evaluateCondition(notSteep, shallow).matched).toBe(true);
+    expect(evaluateCondition(notSteep, steepTwoStorey).matched).toBe(false);
+    expect(evaluateCondition(notSteep, shallow).reason).toBe(
+      "it is not the case that pitch rise is 6, which is not at least 10",
+    );
+  });
+
+  it("nests to the shape a real condition band needs", () => {
+    const steepMultiLayerTwoStorey: ConditionPredicate = {
+      kind: "all",
+      of: [{ kind: "any", of: [steepBand, steepGt] }, twoStorey, multiLayer],
+    };
+    expect(evaluateCondition(steepMultiLayerTwoStorey, steepTwoStorey).matched).toBe(true);
+    expect(evaluateCondition(steepMultiLayerTwoStorey, shallow).matched).toBe(false);
+  });
+});
+
+describe("missingVars: a field nobody measured is UNKNOWN, never false and never true", () => {
+  it("does not match, and names the field, when the predicate's variable is absent", () => {
+    const noStories = buildFormulaValues({ pitch_rise: 10 });
+    const result = evaluateCondition(twoStorey, noStories);
+    expect(result.matched).toBe(false);
+    expect(result.missingVars).toEqual(["stories"]);
+    // The sentence research.md D6 asks for, more or less verbatim.
+    expect(result.reason).toBe("this report records no number of stories");
+  });
+
+  it("distinguishes 'does not apply' from 'could not be checked' — both are matched:false", () => {
+    // The whole reason `missingVars` exists: these two look identical to a
+    // caller reading `matched` alone, and they are different things to tell
+    // an estimator about a charge that is not on their estimate.
+    const doesNotApply = evaluateCondition(twoStorey, buildFormulaValues({ stories: 1 }));
+    const couldNotCheck = evaluateCondition(twoStorey, buildFormulaValues({ squares: 20 }));
+    expect(doesNotApply.matched).toBe(couldNotCheck.matched);
+    expect(doesNotApply.missingVars).toEqual([]);
+    expect(couldNotCheck.missingVars).toEqual(["stories"]);
+  });
+
+  it("NOT of unknown is unknown — a blank field can never CONFER a charge", () => {
+    // If `not` treated unknown as false it would return true here, and a
+    // roof nobody measured would acquire a labor multiplier by omission.
+    // That is precisely the failure FR-041 exists to prevent.
+    const notTwoStorey: ConditionPredicate = { kind: "not", of: twoStorey };
+    const result = evaluateCondition(notTwoStorey, buildFormulaValues({ squares: 20 }));
+    expect(result.matched).toBe(false);
+    expect(result.missingVars).toEqual(["stories"]);
+  });
+
+  it("`all` reports EVERY unreadable field, not just the first — the estimator needs the whole list", () => {
+    const both: ConditionPredicate = { kind: "all", of: [twoStorey, multiLayer] };
+    const result = evaluateCondition(both, buildFormulaValues({ pitch_rise: 10 }));
+    expect(result.matched).toBe(false);
+    expect(result.missingVars).toEqual(["stories", "layer_count"]);
+  });
+
+  it("`all` prefers a definite NO over an unknown when reporting why", () => {
+    // A clause that is definitely false is the honest explanation; the
+    // unknown one is noise next to it. The missing field is still listed.
+    const both: ConditionPredicate = { kind: "all", of: [steepGt, twoStorey] };
+    const result = evaluateCondition(both, buildFormulaValues({ pitch_rise: 4 }));
+    expect(result.reason).toBe("pitch rise is 4, which is not at least 10");
+    expect(result.missingVars).toEqual(["stories"]);
+  });
+
+  it("`any` still matches on a clause it COULD read, even beside one it could not", () => {
+    const either: ConditionPredicate = { kind: "any", of: [steepGt, twoStorey] };
+    const result = evaluateCondition(either, buildFormulaValues({ pitch_rise: 10 }));
+    expect(result.matched).toBe(true);
+    expect(result.reason).toBe("pitch rise is 10, which is at least 10");
+    // Reported anyway: the caller decides whether an unreadable clause is
+    // worth surfacing on a condition that matched for another reason.
+    expect(result.missingVars).toEqual(["stories"]);
+  });
+
+  it("deduplicates a field the predicate reads more than once", () => {
+    const twice: ConditionPredicate = {
+      kind: "all",
+      of: [
+        { kind: "compare", var: "stories", op: "gte", value: 2 },
+        { kind: "compare", var: "stories", op: "lte", value: 3 },
+      ],
+    };
+    expect(evaluateCondition(twice, {}).missingVars).toEqual(["stories"]);
+  });
+
+  it("treats a non-finite supplied value as unreadable rather than comparing against it", () => {
+    const result = evaluateCondition(twoStorey, { stories: Number.NaN });
+    expect(result.matched).toBe(false);
+    expect(result.missingVars).toEqual(["stories"]);
+  });
+});
+
+describe("parseConditionPredicate", () => {
+  it("accepts every shape data-model.md §2 lists", () => {
+    const shapes: unknown[] = [
+      { kind: "always" },
+      { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+      { kind: "between", var: "pitch_rise", lower: 7, upper: 9 },
+      { kind: "not", of: { kind: "always" } },
+      { kind: "all", of: [{ kind: "always" }] },
+      { kind: "any", of: [{ kind: "always" }, { kind: "compare", var: "stories", op: "gt", value: 1 }] },
+    ];
+    for (const shape of shapes) {
+      expect(parseConditionPredicate(shape).valid, JSON.stringify(shape)).toBe(true);
+    }
+  });
+
+  it("refuses an EMPTY all/any rather than letting it change meaning silently", () => {
+    // `all: []` is vacuously TRUE in formal logic — a modifier whose last
+    // clause was deleted in a form would start firing on every job.
+    expect(parseConditionPredicate({ kind: "all", of: [] }).valid).toBe(false);
+    expect(parseConditionPredicate({ kind: "any", of: [] }).valid).toBe(false);
+  });
+
+  it("refuses an inverted band, which would match nothing forever", () => {
+    expect(parseConditionPredicate({ kind: "between", var: "pitch_rise", lower: 9, upper: 7 }).valid).toBe(false);
+    expect(parseConditionPredicate({ kind: "between", var: "pitch_rise", lower: 8, upper: 8 }).valid).toBe(true);
+  });
+
+  it("refuses malformed JSON of every other kind, with a message rather than a throw", () => {
+    for (const bad of [
+      null,
+      undefined,
+      42,
+      "always",
+      {},
+      { kind: "sometimes" },
+      { kind: "compare", var: "pitch_rise", op: "approximately", value: 8 },
+      { kind: "compare", var: "", op: "gte", value: 8 },
+      { kind: "compare", var: "pitch_rise", op: "gte" },
+      { kind: "compare", var: "pitch_rise", op: "gte", value: "8" },
+      { kind: "not" },
+    ]) {
+      const result = parseConditionPredicate(bad);
+      expect(result.valid, JSON.stringify(bad)).toBe(false);
+      if (result.valid) throw new Error("unreachable");
+      expect(result.error.length, JSON.stringify(bad)).toBeGreaterThan(0);
+    }
+  });
+
+  it("requireConditionPredicate throws a typed error for a caller that treats it as a bug", () => {
+    expect(() => requireConditionPredicate({ kind: "sometimes" })).toThrow(ConditionError);
+    expect(requireConditionPredicate({ kind: "always" })).toEqual(ALWAYS);
+  });
+});
+
+describe("variableLabel", () => {
+  it("names every measurement identifier in words", () => {
+    expect(variableLabel("pitch_rise")).toBe("pitch rise");
+    expect(variableLabel("layer_count")).toBe("existing layer count");
+    expect(variableLabel("stories")).toBe("number of stories");
+  });
+
+  it("falls back readably for a name it has never heard of", () => {
+    // An assembly variable, say — a reason must never render a bare
+    // snake_case token at a contractor.
+    expect(variableLabel("steep_squares")).toBe("steep squares");
+    expect(evaluateCondition({ kind: "compare", var: "steep_squares", op: "gt", value: 0 }, {}).reason).toBe(
+      "no value was supplied for steep squares",
+    );
+  });
+});
