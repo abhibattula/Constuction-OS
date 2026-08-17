@@ -915,7 +915,31 @@ export const PRICE_BOOK_IMPORT_FIELDS: ImportTargetField[] = [
   { key: "unitCost", label: "Unit cost ($)", required: true, aliases: ["cost", "price", "unit price", "rate", "unit cost"] },
   { key: "markup", label: "Markup (%)", required: false, aliases: ["markup percent", "margin"] },
   { key: "sku", label: "SKU", required: false, aliases: ["item code", "part number", "code"] },
+  /**
+   * Feature 002, review finding 6. Optional: a catalog export from another
+   * system may carry it, and most will not. Absent or blank means `false` —
+   * research.md D7's important default, because waste applies to field
+   * shingles and not to starter course, ridge cap, drip edge or flashing.
+   */
+  {
+    key: "wasteApplies",
+    label: "Waste applies",
+    required: false,
+    aliases: ["waste", "takes waste", "apply waste", "waste factor applies"],
+  },
 ];
+
+/**
+ * The spellings a spreadsheet actually uses for yes. Anything else — blank
+ * included — is `false`, which is the safe direction: a waste factor
+ * applied to an item that does not take one silently inflates a quantity,
+ * while a missing one is visible in the number.
+ */
+const TRUTHY_CELLS: ReadonlySet<string> = new Set(["true", "t", "yes", "y", "1", "x"]);
+
+function parseBooleanCell(value: string | undefined): boolean {
+  return TRUTHY_CELLS.has((value ?? "").trim().toLowerCase());
+}
 
 const PRICE_BOOK_KIND_ALIASES: Record<string, PriceBookItemKind> = {
   materials: "material",
@@ -1096,6 +1120,8 @@ export async function applyPriceBookImportRow(
   const unit = normalizePriceBookUnit(row.unit ?? "");
   if (!unit) return { ok: false, reason: row.unit ? `unrecognized unit "${row.unit}"` : "missing unit" };
 
+  const wasteApplies = parseBooleanCell(row.wasteApplies);
+
   const unitCostCents = parseDollarsToCents(row.unitCost ?? "");
   if (unitCostCents === null) {
     return { ok: false, reason: row.unitCost ? `invalid unit cost "${row.unitCost}"` : "missing unit cost" };
@@ -1158,6 +1184,7 @@ export async function applyPriceBookImportRow(
       ...costComponentsForKind(kind, unitCostCents),
       defaultMarkupBps,
       sku,
+      wasteApplies,
       ...(clearsBaselineLabel ? { baselineLabeled: false } : {}),
     };
     await tx.update(priceBookItem).set(patch).where(eq(priceBookItem.id, existingId));
@@ -1185,6 +1212,9 @@ export async function applyPriceBookImportRow(
       ...costComponentsForKind(kind, unitCostCents),
       defaultMarkupBps,
       sku,
+      // Feature 002 (review finding 6): the only writer of this column
+      // outside the seed. Absent or unrecognised means false.
+      wasteApplies,
       origin: "imported",
       baselineLabeled: false,
     })

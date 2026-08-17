@@ -52,6 +52,7 @@ import { eq } from "drizzle-orm";
 import type { Database } from "../../db";
 import { assembly, assemblyItem, costComponentsForKind, priceBookItem } from "../../db/schema/pricebook";
 import type { AssemblyJobType, PriceBookItemKind, PriceBookItemUnit } from "../../db/schema/pricebook";
+import { referencedVariables } from "./formula";
 
 /** The one starter assembly. `replacement` because FR-007 scopes AI drafting to replacement jobs. */
 export const BASELINE_ASSEMBLY_NAME = "Standard Asphalt Replacement";
@@ -260,6 +261,29 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
   },
 ] as const;
 
+/**
+ * Does this item take a waste factor? READ FROM ITS OWN FORMULA, exactly as
+ * migration 0037's backfill read it from the assembly formulas it found —
+ * so a company provisioned today is split the same way a company migrated
+ * in 0037 was.
+ *
+ * WHY THIS EXISTS AT ALL (review finding 6). 0037 backfilled `waste_applies`
+ * once, from the formulas, and then NO writer set it: not this module, not
+ * `createPriceBookItem`, not the CSV importer. Every catalog row created
+ * after 0037 by any route carried `false`, including
+ * `Architectural Shingles (bundle)` whose formula multiplies by
+ * `(1 + waste_bps/10000)`. A backfilled column with no writer is a column
+ * that is right once and wrong from then on, and T038's waste resolution
+ * would have inherited it silently.
+ *
+ * `referencedVariables` rather than a regex: the parser already knows what
+ * an identifier is, and 0037's SQL needed a whole-identifier regex only
+ * because SQL has no parser to hand.
+ */
+function wasteAppliesTo(item: BaselineCatalogItem): boolean {
+  return referencedVariables(item.quantityFormula).includes("waste_bps");
+}
+
 export interface BaselineCatalogResult {
   /** False when the company already had a price book or an assembly — nothing was written. */
   applied: boolean;
@@ -316,6 +340,11 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         // is split exactly as migration 0037 split an existing one's.
         ...costComponentsForKind(item.kind, item.unitCostCents),
         defaultMarkupBps: item.defaultMarkupBps,
+        // Feature 002 (review finding 6): read from this item's own formula,
+        // the same rule migration 0037's backfill applied to the rows it
+        // found. Without it every freshly provisioned company carries
+        // `false` on the one item that most obviously takes waste.
+        wasteApplies: wasteAppliesTo(item),
         // Constitution VI / FR-008 — see this module's docstring.
         origin: "baseline" as const,
         baselineLabeled: true,
@@ -344,7 +373,7 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
   // entirely. Every name above is unique, so this is a safe 1:1 join.
   const priceBookRowIdByName = new Map(priceBookRows.map((row) => [row.name, row.id]));
   await db.insert(assemblyItem).values(
-    BASELINE_PRICE_BOOK_ITEMS.map((item) => {
+    BASELINE_PRICE_BOOK_ITEMS.map((item, index) => {
       const priceBookItemId = priceBookRowIdByName.get(item.name);
       if (!priceBookItemId) {
         throw new Error(`applyBaselineCatalog: no inserted price_book_item row found for baseline item "${item.name}"`);
@@ -354,6 +383,15 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         assemblyId: assemblyRow.id,
         priceBookItemId,
         quantityFormula: item.quantityFormula,
+        // Feature 002 (review finding 7). Migration 0041 backfilled every
+        // EXISTING assembly to a dense 1..n and then ASSERTS that shape,
+        // raising an exception otherwise — while this writer went on
+        // inserting fifteen rows all at the column default of 1, so every
+        // company provisioned after 0041 violated the invariant 0041 itself
+        // enforces and got its baseline estimate in random-UUID order. The
+        // order here is the catalog order above, which is the order a
+        // roofer works: materials, then labor, then disposal, then permits.
+        position: index + 1,
         note: null,
       };
     }),

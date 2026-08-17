@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import type { EstimateLineType } from "@/db/schema/line-type";
@@ -57,6 +57,17 @@ export interface CreatePriceBookItemParams {
   sku?: string | null;
   origin: PriceBookItemOrigin;
   baselineLabeled?: boolean;
+  /**
+   * Does this item take a waste factor (research.md D7)? FALSE IS THE
+   * IMPORTANT DEFAULT: waste applies to field shingles, while starter
+   * course, ridge cap, drip edge and flashing are separate quantities.
+   *
+   * Settable here as of the Group C review (finding 6). Migration 0037
+   * backfilled the column once and then nothing could ever write it again —
+   * every row this function created was `false` with no way to say
+   * otherwise, so T045's price-book editor had nothing to save into.
+   */
+  wasteApplies?: boolean;
 }
 
 export interface PriceBookItemResult {
@@ -89,6 +100,7 @@ export async function createPriceBookItem(
           sku: params.sku ?? null,
           origin: params.origin,
           baselineLabeled: params.baselineLabeled ?? false,
+          wasteApplies: params.wasteApplies ?? false,
         })
         .returning({ id: priceBookItem.id });
       if (!row) {
@@ -392,6 +404,19 @@ export async function addAssemblyItem(
   return withCompany(
     session.companyId,
     async (tx) => {
+      // APPENDED AT THE END, not dropped on the column default (review
+      // finding 7). Migration 0041 backfilled every existing assembly to a
+      // dense 1..n and then ASSERTS that shape, raising otherwise — and
+      // this writer went on inserting at the default of 1, so a second item
+      // immediately violated the invariant the migration enforces and the
+      // insert order fell through to a random-UUID tiebreak.
+      const [last] = await tx
+        .select({ position: assemblyItem.position })
+        .from(assemblyItem)
+        .where(eq(assemblyItem.assemblyId, params.assemblyId))
+        .orderBy(desc(assemblyItem.position))
+        .limit(1);
+
       const [row] = await tx
         .insert(assemblyItem)
         .values({
@@ -399,6 +424,7 @@ export async function addAssemblyItem(
           assemblyId: params.assemblyId,
           priceBookItemId: params.priceBookItemId,
           quantityFormula: params.quantityFormula,
+          position: (last?.position ?? 0) + 1,
           note: params.note ?? null,
         })
         .returning({ id: assemblyItem.id });

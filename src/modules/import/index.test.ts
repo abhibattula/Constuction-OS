@@ -433,6 +433,52 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
     expect(item?.unit).toBe("sqft");
   });
 
+  /**
+   * The THIRD `price_book_item` writer (Group C review finding 6).
+   * Migration 0037 backfilled `waste_applies` once and then nothing set it
+   * — a column that is right once and wrong from then on. Absent or
+   * unrecognised stays `false`, which is research.md D7's important default
+   * and the safe direction: waste applied to an item that does not take it
+   * silently inflates a quantity.
+   */
+  describe("waste_applies (feature 002)", () => {
+    async function importOne(csv: string, wasteHeader: string | null): Promise<boolean | undefined> {
+      const { runMapping } = await import("./index");
+      const { batchId } = await createImportBatch(
+        session,
+        { type: "price_book", fileUrl: `${session.companyId}/import/file.csv`, contentType: "text/csv" },
+        testDb.db,
+      );
+      const fetchText = async () => csv;
+      await runMapping({ session, batchId, targetFields: PRICE_BOOK_IMPORT_FIELDS, fetchText, db: testDb.db });
+      const mapping: Record<string, string | null> = { name: "Name", unit: "Unit", unitCost: "Cost" };
+      if (wasteHeader) mapping.wasteApplies = wasteHeader;
+      await confirmPriceBookMapping(session, batchId, mapping, testDb.db);
+      const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
+      expect(result.appliedCount).toBe(1);
+
+      const name = csv.split("\n")[1]!.split(",")[0]!;
+      const [item] = await withCompany(
+        session.companyId,
+        (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, name)),
+        testDb.db,
+      );
+      return item?.wasteApplies;
+    }
+
+    it("reads a mapped column, in the spellings a spreadsheet actually uses", async () => {
+      expect(await importOne("Name,Unit,Cost,Waste\nWaste Yes Item,sq,10,yes\n", "Waste")).toBe(true);
+      expect(await importOne("Name,Unit,Cost,Waste\nWaste True Item,sq,10,TRUE\n", "Waste")).toBe(true);
+      expect(await importOne("Name,Unit,Cost,Waste\nWaste One Item,sq,10,1\n", "Waste")).toBe(true);
+    });
+
+    it("stays FALSE for a blank cell, an unrecognised word, and a file with no such column at all", async () => {
+      expect(await importOne("Name,Unit,Cost,Waste\nWaste Blank Item,sq,10,\n", "Waste")).toBe(false);
+      expect(await importOne("Name,Unit,Cost,Waste\nWaste Maybe Item,sq,10,maybe\n", "Waste")).toBe(false);
+      expect(await importOne("Name,Unit,Cost\nWaste Absent Item,sq,10\n", null)).toBe(false);
+    });
+  });
+
   it("rejects a non-blank, unrecognized kind rather than silently defaulting it", async () => {
     const { batchId, fetchText } = await makeReviewBatch("Name,Kind,Unit,Cost\nBad Kind Item,spaceship,ea,5\n", true);
     const result = await applyPriceBookImportBatch(session, batchId, { duplicateStrategy: "skip" }, testDb.db, fetchText);
