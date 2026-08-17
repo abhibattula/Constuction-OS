@@ -703,6 +703,49 @@ describe("a non-taxable catalog item (FR-022, T045)", () => {
     expect(totals.subtotalCents).toBe(100_000 + 15_000);
     expect(totals.taxBaseCents).toBe(100_000);
   });
+
+  it("propagates the flag through addLine too, not only through an assembly", async () => {
+    // `addLine` is the OTHER writer that knows which catalog row a line is
+    // priced from. A flag honoured on one path and not the other is the seam
+    // shape every Critical on this project has taken.
+    const { itemIds } = await makeAssembly("Permit Direct", [
+      {
+        name: "Permit (direct)",
+        kind: "other",
+        unit: "ea",
+        unitCostCents: 15_000,
+        quantityFormula: "1",
+        taxable: false,
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+
+    await addLine(
+      session,
+      {
+        estimateId,
+        line: {
+          description: "Permit (direct)",
+          quantity: 1,
+          unit: "ea",
+          unitCostCents: 15_000,
+          markupBps: 0,
+          source: `price_book:${itemIds[0]}`,
+          reviewState: "accepted",
+          priceBookItemId: itemIds[0],
+        },
+      },
+      testDb.db,
+    );
+
+    const [line] = await linesOf(estimateId);
+    expect(line!.taxable).toBe(false);
+    expect((await getWithLines(session, estimateId, testDb.db))!.totals.taxBaseCents).toBe(0);
+  });
 });
 
 // --- T038: waste on the line ------------------------------------------------------
