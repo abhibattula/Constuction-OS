@@ -78,6 +78,7 @@ const FEATURE_002_TAGS = [
   "0047_steep-slope-condition",
   "0048_estimate-line-enforce",
   "0049_drop-dead-cost-breakdown",
+  "0050_estimate-overhead-profit",
 ];
 
 function migrationStatements(tag: string): string[] {

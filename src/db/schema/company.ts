@@ -1,5 +1,11 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import {
+  ESTIMATE_OVERHEAD_METHODS,
+  ESTIMATE_PRICING_MODES,
+  ESTIMATE_PROFIT_METHODS,
+  ESTIMATE_TAX_BASES,
+} from "./pricing";
 import { appUserRole } from "./roles";
 
 /** `company.deposit_type` — flat cents amount or a percentage of contract price. */
@@ -183,6 +189,27 @@ export const company = pgTable(
      */
     applicationFeeBps: integer("application_fee_bps").notNull().default(0),
 
+    // --- Estimate-level pricing defaults (feature 002, migration 0050) ------
+    //
+    // THESE SEED A NEW ESTIMATE AND NOTHING ELSE. Every one of them is
+    // copied onto `estimate` at creation and read from there afterwards, the
+    // pattern `tax_rate_bps` already uses — FR-021a's "existing estimates
+    // MUST retain the pricing mode they were created under" is that
+    // snapshot, not a rule anyone has to remember. A company that changes
+    // its overhead rate today does not reprice a bid it submitted last week.
+    //
+    // Neutral-defaulted for FR-038b: a company that never visits the pricing
+    // settings creates estimates that price exactly as they did before this
+    // feature.
+    pricingMode: text("pricing_mode", { enum: ESTIMATE_PRICING_MODES }).notNull().default("line_markup"),
+    overheadMethod: text("overhead_method", { enum: ESTIMATE_OVERHEAD_METHODS }).notNull().default("none"),
+    overheadRateCentsPerHour: integer("overhead_rate_cents_per_hour").notNull().default(0),
+    overheadBps: integer("overhead_bps").notNull().default(0),
+    profitMethod: text("profit_method", { enum: ESTIMATE_PROFIT_METHODS }).notNull().default("markup"),
+    profitBps: integer("profit_bps").notNull().default(0),
+    contingencyBps: integer("contingency_bps").notNull().default(0),
+    taxBasis: text("tax_basis", { enum: ESTIMATE_TAX_BASES }).notNull().default("full_subtotal"),
+
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()
@@ -212,5 +239,21 @@ export const company = pgTable(
       "company_sign_verification_mode_check",
       sql`${t.signVerificationMode} in ('stub', 'otp_sms', 'otp_email')`,
     ),
+    // --- Estimate-level pricing defaults (migration 0050) -------------------
+    // The same constraints `estimate` carries, on the row those columns are
+    // copied FROM. A default that cannot be stored on an estimate must not be
+    // storable as the thing that seeds one.
+    check("company_pricing_mode_check", sql`${t.pricingMode} in ('line_markup', 'cost_plus')`),
+    check(
+      "company_overhead_method_check",
+      sql`${t.overheadMethod} in ('none', 'per_labor_hour', 'percent_of_cost')`,
+    ),
+    check("company_profit_method_check", sql`${t.profitMethod} in ('markup', 'margin')`),
+    check("company_tax_basis_check", sql`${t.taxBasis} in ('full_subtotal', 'material_only', 'none')`),
+    check(
+      "company_pricing_rates_check",
+      sql`${t.overheadRateCentsPerHour} >= 0 and ${t.overheadBps} >= 0 and ${t.profitBps} >= 0 and ${t.contingencyBps} >= 0`,
+    ),
+    check("company_margin_bound_check", sql`${t.profitMethod} <> 'margin' or ${t.profitBps} < 10000`),
   ],
 ).enableRLS();

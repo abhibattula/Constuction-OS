@@ -5,6 +5,16 @@ import { lead } from "./lead";
 import { ESTIMATE_LINE_TYPES, type EstimateLineType } from "./line-type";
 import { measurementReport } from "./measurement";
 import { priceBookItem, type CostComponentCents } from "./pricebook";
+import {
+  ESTIMATE_OVERHEAD_METHODS,
+  ESTIMATE_PRICING_MODES,
+  ESTIMATE_PROFIT_METHODS,
+  ESTIMATE_TAX_BASES,
+  type EstimateOverheadMethod,
+  type EstimatePricingMode,
+  type EstimateProfitMethod,
+  type EstimateTaxBasis,
+} from "./pricing";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -58,6 +68,30 @@ export const estimate = tenantTable(
     draftStatus: text("draft_status", { enum: ESTIMATE_DRAFT_STATUSES }).notNull().default("none"),
     /** Human-readable failure reason, set alongside `draft_status = 'failed'`; cleared on the next successful draft/queue. */
     draftError: text("draft_error"),
+    // --- Estimate-level pricing (feature 002, migration 0050) -------------
+    //
+    // EVERY ONE OF THESE IS NEUTRAL-DEFAULTED, and that is the whole of
+    // FR-038b: `line_markup` + `none` + zeros reproduces the shipped
+    // computation exactly, so every estimate that already exists — in any
+    // state, including drafted but never sent — keeps the totals it had.
+    // src/modules/estimate/totals.regression.test.ts is what says so.
+    //
+    // SNAPSHOTTED FROM `company` AT CREATION, the pattern `tax_rate_bps`
+    // already uses (FR-021a: "existing estimates MUST retain the pricing
+    // mode they were created under"). Read at compute time from `company`
+    // instead, a settings change would silently reprice approved work —
+    // the exact movement `audit_log` exists to prevent.
+    pricingMode: text("pricing_mode", { enum: ESTIMATE_PRICING_MODES }).notNull().default("line_markup"),
+    overheadMethod: text("overhead_method", { enum: ESTIMATE_OVERHEAD_METHODS }).notNull().default("none"),
+    /** `per_labor_hour`'s rate: cents of overhead recovered per crew hour (FR-005/FR-017). */
+    overheadRateCentsPerHour: integer("overhead_rate_cents_per_hour").notNull().default(0),
+    /** `percent_of_cost`'s rate, in basis points of (direct cost + contingency). */
+    overheadBps: integer("overhead_bps").notNull().default(0),
+    profitMethod: text("profit_method", { enum: ESTIMATE_PROFIT_METHODS }).notNull().default("markup"),
+    profitBps: integer("profit_bps").notNull().default(0),
+    /** Basis points of direct cost, added BEFORE overhead (contracts/api.md §1 step 14). */
+    contingencyBps: integer("contingency_bps").notNull().default(0),
+    taxBasis: text("tax_basis", { enum: ESTIMATE_TAX_BASES }).notNull().default("full_subtotal"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
@@ -75,6 +109,28 @@ export const estimate = tenantTable(
       "estimate_draft_status_check",
       sql`${t.draftStatus} in ('none', 'queued', 'drafting', 'ready', 'failed')`,
     ),
+    // --- Estimate-level pricing (migration 0050) ---------------------------
+    check("estimate_pricing_mode_check", sql`${t.pricingMode} in ('line_markup', 'cost_plus')`),
+    check(
+      "estimate_overhead_method_check",
+      sql`${t.overheadMethod} in ('none', 'per_labor_hour', 'percent_of_cost')`,
+    ),
+    check("estimate_profit_method_check", sql`${t.profitMethod} in ('markup', 'margin')`),
+    check("estimate_tax_basis_check", sql`${t.taxBasis} in ('full_subtotal', 'material_only', 'none')`),
+    check(
+      "estimate_pricing_rates_check",
+      sql`${t.overheadRateCentsPerHour} >= 0 and ${t.overheadBps} >= 0 and ${t.profitBps} >= 0 and ${t.contingencyBps} >= 0`,
+    ),
+    /**
+     * A 100% MARGIN IS A DIVISION BY ZERO, not a very good job. Step 17's
+     * margin formula is `burdened x profit_bps / (10000 - profit_bps)`, so
+     * `profit_bps = 10000` has no answer and anything above it produces a
+     * negative price. The markup arm has no such bound — a 150% markup is an
+     * ordinary thing to type — which is why this is a compound CHECK on the
+     * pair rather than a range on the column. The domain layer refuses it
+     * with a sentence; this is the floor under that.
+     */
+    check("estimate_margin_bound_check", sql`${t.profitMethod} <> 'margin' or ${t.profitBps} < 10000`),
   ],
 );
 
@@ -159,6 +215,20 @@ export function lineCostFromCatalogItem(
  */
 export { ESTIMATE_LINE_TYPES };
 export type { EstimateLineType };
+
+/**
+ * The estimate-level pricing vocabulary. Defined in ./pricing.ts and
+ * re-exported here for the same reason `line_type` is: `company` carries the
+ * identical columns (they are the defaults a new estimate is created under),
+ * and `company.ts` is foundational — it must not import this module.
+ */
+export {
+  ESTIMATE_OVERHEAD_METHODS,
+  ESTIMATE_PRICING_MODES,
+  ESTIMATE_PROFIT_METHODS,
+  ESTIMATE_TAX_BASES,
+};
+export type { EstimateOverheadMethod, EstimatePricingMode, EstimateProfitMethod, EstimateTaxBasis };
 
 /** `estimate_line.review_state` — human disposition of an (often AI-drafted) line. */
 export const ESTIMATE_LINE_REVIEW_STATES = ["unreviewed", "accepted", "edited", "rejected"] as const;
