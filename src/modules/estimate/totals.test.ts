@@ -88,11 +88,20 @@ describe("computeLineAmounts", () => {
 describe("computeEstimateTotals", () => {
   it("returns all zeros for zero lines", () => {
     const totals = computeEstimateTotals([], 825);
+    // T013 added three aggregates to this shape: the tax BASE (which the
+    // tax basis can now narrow), the labor component cost, and the labor
+    // hours per-labor-hour overhead will divide by. All three are zero here
+    // for the same reason the rest are, and all three are zero for every
+    // estimate migrated by feature 002 — which is what makes the addition
+    // neutral rather than a behaviour change.
     expect(totals).toEqual({
       subtotalCents: 0,
+      taxBaseCents: 0,
       taxCents: 0,
       totalCents: 0,
       totalCostCents: 0,
+      totalLaborCostCents: 0,
+      totalLaborHours: 0,
       grossProfitCents: 0,
       marginBps: 0,
     });
@@ -409,4 +418,230 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
       expect(finalLineB?.quantity).toBe(8);
     },
   );
+});
+
+/**
+ * T013 — the component and pricing-context seam. Everything here is
+ * OPTIONAL, and the first test is the one that matters most: omitting it all
+ * has to leave the shipped behaviour not merely equal but identical.
+ */
+describe("optional cost components and pricing context (T013)", () => {
+  const COMPONENTS = { materialCents: 6000, laborCents: 3500, equipmentCents: 500, subCents: 0, otherCents: 0 };
+
+  it("a call with no components returns exactly the two keys it always returned", () => {
+    const result = computeLineAmounts({ quantity: 3, unitCostCents: 10_000, markupBps: 2000 });
+    expect(Object.keys(result).sort()).toEqual(["costCents", "customerPriceCents"]);
+  });
+
+  it("rejects components that do not sum to unitCostCents — including one cent short", () => {
+    expect(() =>
+      computeLineAmounts({
+        quantity: 1,
+        unitCostCents: 10_000,
+        markupBps: 0,
+        components: { ...COMPONENTS, materialCents: 5999 },
+      }),
+    ).toThrow(z.ZodError);
+  });
+
+  it("computes the labor share and the material price share when components are supplied", () => {
+    const result = computeLineAmounts({
+      quantity: 3,
+      unitCostCents: 10_000,
+      markupBps: 2000,
+      components: COMPONENTS,
+      laborHours: 4.5,
+      taxable: true,
+    });
+    // Unchanged: cost 3 * 10000 = 30000; price 30000 * 1.2 = 36000.
+    expect(result.costCents).toBe(30_000);
+    expect(result.customerPriceCents).toBe(36_000);
+    // Step 9: round_half_up(3 * 3500) = 10500.
+    expect(result.laborCostCents).toBe(10_500);
+    // Step 19's material share: round_half_up(36000 * 6000 / 10000) = 21600.
+    expect(result.materialPriceCents).toBe(21_600);
+    expect(result.laborHours).toBe(4.5);
+  });
+
+  it("a zero-cost line has no material share to tax rather than dividing by zero", () => {
+    const result = computeLineAmounts({
+      quantity: 5,
+      unitCostCents: 0,
+      markupBps: 3000,
+      components: { materialCents: 0, laborCents: 0, equipmentCents: 0, subCents: 0, otherCents: 0 },
+    });
+    expect(result.materialPriceCents).toBe(0);
+    expect(result.costCents).toBe(0);
+  });
+
+  it("the default tax basis taxes the whole subtotal — byte-identical to the shipped behaviour", () => {
+    const lines: LineAmounts[] = [
+      { costCents: 1000, customerPriceCents: 1300 },
+      { costCents: 2000, customerPriceCents: 2800 },
+    ];
+    const withoutContext = computeEstimateTotals(lines, 825);
+    const withExplicitDefault = computeEstimateTotals(lines, 825, { taxBasis: "full_subtotal" });
+    expect(withExplicitDefault).toEqual(withoutContext);
+    expect(withoutContext.taxBaseCents).toBe(4100);
+    expect(withoutContext.taxCents).toBe(Math.round((4100 * 825) / 10000));
+  });
+
+  it("`material_only` taxes the material share; `none` taxes nothing; the subtotal is untouched by either", () => {
+    const lines: LineAmounts[] = [
+      { costCents: 30_000, customerPriceCents: 36_000, materialPriceCents: 21_600 },
+      { costCents: 10_000, customerPriceCents: 12_000, materialPriceCents: 0 },
+    ];
+    const full = computeEstimateTotals(lines, 1000);
+    const material = computeEstimateTotals(lines, 1000, { taxBasis: "material_only" });
+    const none = computeEstimateTotals(lines, 1000, { taxBasis: "none" });
+
+    expect(full.taxBaseCents).toBe(48_000);
+    expect(material.taxBaseCents).toBe(21_600);
+    expect(none.taxBaseCents).toBe(0);
+    expect(material.taxCents).toBe(2160);
+    expect(none.taxCents).toBe(0);
+    // The tax basis narrows what is TAXED. It never moves what is CHARGED.
+    for (const totals of [full, material, none]) {
+      expect(totals.subtotalCents).toBe(48_000);
+      expect(totals.totalCostCents).toBe(40_000);
+    }
+  });
+
+  it("a non-taxable line leaves the tax base but stays in the subtotal (FR-022)", () => {
+    const lines: LineAmounts[] = [
+      { costCents: 10_000, customerPriceCents: 13_000 },
+      { costCents: 20_000, customerPriceCents: 28_000, taxable: false },
+    ];
+    const totals = computeEstimateTotals(lines, 1000);
+    expect(totals.subtotalCents).toBe(41_000);
+    expect(totals.taxBaseCents).toBe(13_000);
+    expect(totals.taxCents).toBe(1300);
+  });
+
+  it("sums labor cost and labor hours across lines, treating an unsplit line as contributing neither", () => {
+    const lines: LineAmounts[] = [
+      { costCents: 30_000, customerPriceCents: 36_000, laborCostCents: 10_500, laborHours: 4.5 },
+      { costCents: 10_000, customerPriceCents: 12_000, laborCostCents: 0, laborHours: 0 },
+      // A line migrated by 0038 with an unattributable cost: no split, so no
+      // labor. Silently inventing labor here is the failure FR-038d names.
+      { costCents: 420_000, customerPriceCents: 420_000 },
+    ];
+    const totals = computeEstimateTotals(lines, 0);
+    expect(totals.totalLaborCostCents).toBe(10_500);
+    expect(totals.totalLaborHours).toBe(4.5);
+  });
+});
+
+/**
+ * The branch in `recomputeEstimateTotalsInTx` that decides whether a stored
+ * row HAS a component split. It exists because migration 0038 adds the
+ * columns before the line writers set them, so a line inserted by today's
+ * `addLine` carries five zeros against a real unit cost — a shape
+ * `computeLineAmounts` would (correctly) reject. Getting this wrong does not
+ * produce a slightly wrong total; it produces an estimate that cannot be
+ * opened at all.
+ */
+describe("recomputeEstimateTotals with and without a component split (pglite)", () => {
+  let testDb: TestDb;
+  let session: Session;
+  let splitEstimateId: string;
+  let unsplitEstimateId: string;
+
+  beforeAll(async () => {
+    testDb = await createTestDb();
+
+    const companyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "Component Split Co", slug: "component-split-co" })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const setup = await withCompany(
+      companyId,
+      async (tx) => {
+        const [owner] = await tx
+          .insert(appUser)
+          .values({ companyId, email: "owner@component-split.test", name: "Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        const [cust] = await tx.insert(customer).values({ companyId, primaryName: "Split" }).returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({ companyId, customerId: cust!.id, addressLine1: "1 Split Way", city: "Testville", state: "TX", zip: "78700" })
+          .returning({ id: property.id });
+
+        const makeEstimate = async (): Promise<string> => {
+          const [est] = await tx
+            .insert(estimate)
+            .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement", taxRateBps: 0 })
+            .returning({ id: estimate.id });
+          return est!.id;
+        };
+
+        const splitId = await makeEstimate();
+        await tx.insert(estimateLine).values({
+          companyId,
+          estimateId: splitId,
+          position: 1,
+          description: "Crew-priced install",
+          quantity: 20,
+          unit: "sq",
+          unitCostCents: 10_000,
+          markupBps: 0,
+          materialCostCents: 6000,
+          laborCostCents: 3500,
+          equipmentCostCents: 500,
+          // A LINE TOTAL, not a per-unit rate: contracts/api.md §1 step 10
+          // is `labor_hours = round(quantity x crew_hours_per_unit, 2)`, so
+          // 20 sq at 1.25 crew-hours per square is stored as 25.
+          laborHours: 25,
+          source: "manual",
+          updatedBy: owner!.id,
+        });
+
+        // THE LEGACY SHAPE: only the columns the shipped writers set. Five
+        // zero components against a 42000-cent unit cost.
+        const unsplitId = await makeEstimate();
+        await tx.insert(estimateLine).values({
+          companyId,
+          estimateId: unsplitId,
+          position: 1,
+          description: "Tear-off labour and haul away, whole roof",
+          quantity: 1,
+          unit: "ea",
+          unitCostCents: 420_000,
+          markupBps: 0,
+          source: "manual",
+          updatedBy: owner!.id,
+        });
+
+        return { userId: owner!.id, companyId, splitId, unsplitId };
+      },
+      testDb.db,
+    );
+
+    session = { userId: setup.userId, companyId: setup.companyId, role: "owner_office" };
+    splitEstimateId = setup.splitId;
+    unsplitEstimateId = setup.unsplitId;
+  });
+
+  afterAll(async () => {
+    await testDb.close();
+  });
+
+  it("carries a real split through to the estimate's labor aggregates", async () => {
+    const totals = await recomputeEstimateTotals(session, splitEstimateId, testDb.db);
+    expect(totals.totalCostCents).toBe(200_000); // 20 * 10000
+    expect(totals.totalLaborCostCents).toBe(70_000); // 20 * 3500
+    expect(totals.totalLaborHours).toBe(25); // the line's own stored total
+  });
+
+  it("prices an unsplit legacy line exactly as before, reporting no labor rather than inventing some", async () => {
+    const totals = await recomputeEstimateTotals(session, unsplitEstimateId, testDb.db);
+    expect(totals.subtotalCents).toBe(420_000);
+    expect(totals.totalCostCents).toBe(420_000);
+    expect(totals.totalLaborCostCents).toBe(0);
+    expect(totals.totalLaborHours).toBe(0);
+  });
 });

@@ -50,14 +50,66 @@ function quantityToMilliBigInt(quantity: number): bigint {
 
 // --- Line-level math -----------------------------------------------------------
 
-export const lineMoneyInputSchema = z.object({
-  /** Up to 3 decimal places (numeric(12,3)); must be finite and non-negative. */
-  quantity: z.number().finite().min(0),
-  /** Integer cents; non-negative. */
-  unitCostCents: z.number().int().min(0),
-  /** Integer basis points; non-negative. */
-  markupBps: z.number().int().min(0),
+/**
+ * The five per-unit cost components (feature 002, research.md D1), in the
+ * same order and meaning as the `estimate_line` columns. OPTIONAL on the
+ * input below: a line written before the components existed carries none,
+ * and must keep pricing exactly as it did.
+ */
+export interface LineCostComponents {
+  materialCents: number;
+  laborCents: number;
+  equipmentCents: number;
+  subCents: number;
+  otherCents: number;
+}
+
+export const lineCostComponentsSchema = z.object({
+  materialCents: z.number().int().min(0),
+  laborCents: z.number().int().min(0),
+  equipmentCents: z.number().int().min(0),
+  subCents: z.number().int().min(0),
+  otherCents: z.number().int().min(0),
 });
+
+export const lineMoneyInputSchema = z
+  .object({
+    /** Up to 3 decimal places (numeric(12,3)); must be finite and non-negative. */
+    quantity: z.number().finite().min(0),
+    /** Integer cents; non-negative. */
+    unitCostCents: z.number().int().min(0),
+    /** Integer basis points; non-negative. */
+    markupBps: z.number().int().min(0),
+    /**
+     * OPTIONAL (T013). When supplied they MUST sum to `unitCostCents` —
+     * the same invariant `price_book_item_components_sum_check` enforces in
+     * the database, restated here because `estimate_line`'s CHECK does not
+     * arrive until the line writers set components (see
+     * src/db/schema/estimate.ts). Handing this function a split that does
+     * not add up is a programming error, not a pricing scenario, so it
+     * throws rather than silently preferring one number over the other.
+     */
+    components: lineCostComponentsSchema.optional(),
+    /** OPTIONAL: crew-hours this line consumes — the basis per-labor-hour overhead needs (FR-005). */
+    laborHours: z.number().finite().min(0).optional(),
+    /**
+     * OPTIONAL, defaulting to TAXABLE — which is what every line written
+     * before FR-022 effectively was, so omitting it reproduces today's
+     * behaviour exactly.
+     */
+    taxable: z.boolean().optional(),
+  })
+  .refine(
+    (input) =>
+      input.components === undefined ||
+      input.components.materialCents +
+        input.components.laborCents +
+        input.components.equipmentCents +
+        input.components.subCents +
+        input.components.otherCents ===
+        input.unitCostCents,
+    { message: "cost components must sum to unitCostCents", path: ["components"] },
+  );
 export type LineMoneyInput = z.infer<typeof lineMoneyInputSchema>;
 
 export interface LineAmounts {
@@ -65,6 +117,21 @@ export interface LineAmounts {
   costCents: number;
   /** round_half_up(quantity * unitCostCents * (1 + markupBps/10000)) */
   customerPriceCents: number;
+  /**
+   * EVERY FIELD BELOW IS ABSENT unless the corresponding input was supplied.
+   * That is deliberate and load-bearing: `computeLineAmounts({quantity,
+   * unitCostCents, markupBps})` returns an object with exactly two keys
+   * today and must keep returning an object with exactly two keys, or
+   * "identical output" is only true of the numbers and not of the value.
+   */
+  /** contracts/api.md §1 step 9: round_half_up(quantity * labor component). */
+  laborCostCents?: number;
+  /** The taxable share under a `material_only` tax basis: round_half_up(price * material/unitCost). */
+  materialPriceCents?: number;
+  /** contracts/api.md §1 step 10's result, carried through to the estimate's Σ. */
+  laborHours?: number;
+  /** Absent means taxable — see `lineMoneyInputSchema`. */
+  taxable?: boolean;
 }
 
 /**
@@ -95,22 +162,88 @@ export function computeLineAmounts(input: LineMoneyInput): LineAmounts {
     10_000_000n,
   );
 
-  return { costCents: Number(costCents), customerPriceCents: Number(customerPriceCents) };
+  const amounts: LineAmounts = { costCents: Number(costCents), customerPriceCents: Number(customerPriceCents) };
+
+  if (parsed.components) {
+    // Step 9. Rounded against the quantity in its own right, exactly as the
+    // computation order specifies — NOT apportioned out of `costCents`, so
+    // the five per-component line amounts need not sum to `costCents` to the
+    // cent. That is the contract's choice and it is the right one: a labor
+    // figure that is a residual of four other roundings is not a labor
+    // figure anyone can defend.
+    amounts.laborCostCents = Number(roundHalfUpDiv(quantityMilli * BigInt(parsed.components.laborCents), 1000n));
+    // The `material_only` tax base, per contracts/api.md §1 step 19:
+    // `round(price x m'/unit_cost)`. A zero unit cost has no material share
+    // to take (and the division would be undefined), so it contributes zero.
+    amounts.materialPriceCents =
+      parsed.unitCostCents === 0
+        ? 0
+        : Number(
+            roundHalfUpDiv(
+              BigInt(amounts.customerPriceCents) * BigInt(parsed.components.materialCents),
+              unitCostCentsBig,
+            ),
+          );
+  }
+  if (parsed.laborHours !== undefined) {
+    amounts.laborHours = parsed.laborHours;
+  }
+  if (parsed.taxable !== undefined) {
+    amounts.taxable = parsed.taxable;
+  }
+
+  return amounts;
 }
 
 // --- Estimate-level totals -------------------------------------------------------
 
 export const estimateTaxRateBpsSchema = z.number().int().min(0);
 
+/**
+ * `estimate.tax_basis` (data-model.md §3, contracts/api.md §1 step 19).
+ * `full_subtotal` is what the shipped product does and is the default here,
+ * so an estimate that opts into nothing is taxed exactly as before.
+ *
+ * `material_only` exists because several US states tax materials but not
+ * installation labor on a real-property improvement — a contractor there is
+ * currently over-charging every customer or absorbing the difference.
+ */
+export const ESTIMATE_TAX_BASES = ["full_subtotal", "material_only", "none"] as const;
+export type EstimateTaxBasis = (typeof ESTIMATE_TAX_BASES)[number];
+
+/**
+ * Estimate-level pricing inputs (T013). Every field is optional and every
+ * default reproduces the shipped behaviour, so
+ * `computeEstimateTotals(lines, taxRateBps)` — no context at all — is the
+ * neutral case and stays byte-identical (SC-010).
+ *
+ * Overhead, contingency, profit method and the cost-plus allocation are
+ * NOT here yet: they need `estimate` columns that migration 0043 (T058)
+ * adds, and they are implemented in T059/T060 against the same seam.
+ */
+export interface EstimatePricingContext {
+  taxBasis?: EstimateTaxBasis;
+}
+
+export const estimatePricingContextSchema = z.object({
+  taxBasis: z.enum(ESTIMATE_TAX_BASES).optional(),
+});
+
 export interface EstimateTotals {
   /** Sum of every line's customerPriceCents. */
   subtotalCents: number;
-  /** round_half_up(subtotalCents * taxRateBps / 10000) */
+  /** The amount tax is charged ON, per the tax basis. Equals the taxable lines' price under `full_subtotal`. */
+  taxBaseCents: number;
+  /** round_half_up(taxBaseCents * taxRateBps / 10000) */
   taxCents: number;
   /** subtotalCents + taxCents */
   totalCents: number;
   /** Sum of every line's costCents. */
   totalCostCents: number;
+  /** Sum of every line's labor component cost. Zero for an estimate whose lines carry no component split. */
+  totalLaborCostCents: number;
+  /** Sum of every line's labor hours — the basis per-labor-hour overhead will divide by (FR-005). */
+  totalLaborHours: number;
   /** subtotalCents - totalCostCents (can be negative on a loss-making estimate). */
   grossProfitCents: number;
   /** round_half_up(grossProfitCents * 10000 / subtotalCents); 0 when subtotalCents is 0. */
@@ -124,19 +257,57 @@ export interface EstimateTotals {
  * introduces a further half-up rounding step, since it is not itself a
  * per-line quantity). Throws `z.ZodError` for an invalid `taxRateBps`.
  */
-export function computeEstimateTotals(lines: LineAmounts[], taxRateBps: number): EstimateTotals {
+export function computeEstimateTotals(
+  lines: LineAmounts[],
+  taxRateBps: number,
+  context: EstimatePricingContext = {},
+): EstimateTotals {
   const parsedTaxRateBps = estimateTaxRateBpsSchema.parse(taxRateBps);
+  const taxBasis = estimatePricingContextSchema.parse(context).taxBasis ?? "full_subtotal";
 
   const subtotalCents = lines.reduce((sum, line) => sum + line.customerPriceCents, 0);
   const totalCostCents = lines.reduce((sum, line) => sum + line.costCents, 0);
+  const totalLaborCostCents = lines.reduce((sum, line) => sum + (line.laborCostCents ?? 0), 0);
+  const totalLaborHours = lines.reduce((sum, line) => sum + (line.laborHours ?? 0), 0);
 
-  const taxCents = Number(roundHalfUpDiv(BigInt(subtotalCents) * BigInt(parsedTaxRateBps), 10_000n));
+  // `taxable` ABSENT means taxable (see `lineMoneyInputSchema`), so under
+  // the default basis this sum is the same subtotal it has always been —
+  // the per-item non-taxable flag can only ever REMOVE money from the base,
+  // and only once a human sets it.
+  const taxableLines = lines.filter((line) => line.taxable !== false);
+  let taxBaseCents: number;
+  switch (taxBasis) {
+    case "none":
+      taxBaseCents = 0;
+      break;
+    case "material_only":
+      // A line with no component split has no material share to tax. That is
+      // the honest reading of an unclassified cost, not a rounding-down
+      // convenience: nobody has said what part of it was material.
+      taxBaseCents = taxableLines.reduce((sum, line) => sum + (line.materialPriceCents ?? 0), 0);
+      break;
+    case "full_subtotal":
+      taxBaseCents = taxableLines.reduce((sum, line) => sum + line.customerPriceCents, 0);
+      break;
+  }
+
+  const taxCents = Number(roundHalfUpDiv(BigInt(taxBaseCents) * BigInt(parsedTaxRateBps), 10_000n));
   const totalCents = subtotalCents + taxCents;
   const grossProfitCents = subtotalCents - totalCostCents;
   const marginBps =
     subtotalCents === 0 ? 0 : Number(roundHalfUpDiv(BigInt(grossProfitCents) * 10_000n, BigInt(subtotalCents)));
 
-  return { subtotalCents, taxCents, totalCents, totalCostCents, grossProfitCents, marginBps };
+  return {
+    subtotalCents,
+    taxBaseCents,
+    taxCents,
+    totalCents,
+    totalCostCents,
+    totalLaborCostCents,
+    totalLaborHours,
+    grossProfitCents,
+    marginBps,
+  };
 }
 
 // --- Persistence: transactional recompute ---------------------------------------
@@ -202,17 +373,50 @@ export async function recomputeEstimateTotalsInTx(
       quantity: estimateLine.quantity,
       unitCostCents: estimateLine.unitCostCents,
       markupBps: estimateLine.markupBps,
+      materialCostCents: estimateLine.materialCostCents,
+      laborCostCents: estimateLine.laborCostCents,
+      equipmentCostCents: estimateLine.equipmentCostCents,
+      subCostCents: estimateLine.subCostCents,
+      otherCostCents: estimateLine.otherCostCents,
+      laborHours: estimateLine.laborHours,
+      taxable: estimateLine.taxable,
     })
     .from(estimateLine)
     .where(and(eq(estimateLine.estimateId, estimateId), ne(estimateLine.reviewState, "rejected")));
 
-  const lineAmounts = lineRows.map((row) =>
-    computeLineAmounts({
+  const lineAmounts = lineRows.map((row) => {
+    const components: LineCostComponents = {
+      materialCents: row.materialCostCents,
+      laborCents: row.laborCostCents,
+      equipmentCents: row.equipmentCostCents,
+      subCents: row.subCostCents,
+      otherCents: row.otherCostCents,
+    };
+    // A LINE MAY LEGITIMATELY HAVE NO SPLIT YET, and this is the one place
+    // that has to know it. `estimate_line`'s sum CHECK does not arrive until
+    // the line writers set components (see src/db/schema/estimate.ts), so a
+    // row written by the shipped `addLine`/`insertAssembly`/AI-draft path
+    // after migration 0038 carries five zeros against a non-zero unit cost.
+    // Passing that to `computeLineAmounts` would (correctly) throw on its
+    // sum invariant, and a totals call that throws is an estimate nobody can
+    // open. So: pass the split only when it IS a split. The line then prices
+    // exactly as it did before feature 002 — which is the required answer.
+    const componentsSum =
+      components.materialCents +
+      components.laborCents +
+      components.equipmentCents +
+      components.subCents +
+      components.otherCents;
+
+    return computeLineAmounts({
       quantity: row.quantity,
       unitCostCents: row.unitCostCents,
       markupBps: row.markupBps,
-    }),
-  );
+      ...(componentsSum === row.unitCostCents ? { components } : {}),
+      laborHours: row.laborHours,
+      taxable: row.taxable,
+    });
+  });
   const totals = computeEstimateTotals(lineAmounts, estimateRow.taxRateBps);
 
   return { ...totals, lineCount: lineRows.length };
