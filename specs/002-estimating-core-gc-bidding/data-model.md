@@ -63,6 +63,14 @@ Derived: `loaded_daily_cost = size × hours_per_day × base_hourly_cents × (1 +
 **Invariants**: `quantity = round(base_quantity × (1 + waste_bps/10000), 3)`; a manually entered
 quantity sets `base_quantity = quantity` and `waste_bps = 0`; components sum to `unit_cost_cents`.
 
+**Enforcement is deliberately two-stage.** The `estimate_line` sum CHECK and `base_quantity NOT NULL`
+are *not* added with the columns. The columns necessarily exist before the writers that populate
+them, so a constraint added in the same migration would reject every insert the shipped `addLine`,
+`insertAssembly` and AI-draft paths make. The column migration asserts the invariant holds across
+every existing row before it completes; a later migration (`0043_estimate-line-enforce.sql`, after
+the writers are updated) adds the constraint `NOT VALID` then `VALIDATE`s it. `price_book_item` has
+its CHECK immediately, because its writers were updated in the same group.
+
 ---
 
 ## 2. Conditions

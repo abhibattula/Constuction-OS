@@ -102,7 +102,8 @@ so the eval harness can import them under `tsx`.
 - [ ] T042 [P] [US1] Conditions settings page at `src/app/(office)/settings/conditions/page.tsx`, including the predicate editor as a form rather than a text field
 - [ ] T043 [US1] Rebuild the estimate line editor in `src/app/(office)/estimates/[id]/page.tsx`: component inputs, waste, and the line type selector
 - [ ] T044 [US1] Build the **"why is this number what it is" panel** in `src/app/(office)/estimates/[id]/page.tsx`: every applied condition with its name, reason and contribution, plus the unapplied ones with why they did not match (SC-003)
-- [ ] T045 [US1] Extend the price book UI in `src/app/(office)/settings/price-book/page.tsx` with components, labor basis, crew selection, the staleness indicator, the per-item non-taxable flag (FR-022) and the waste-applies flag
+- [ ] T045 [US1] Extend the price book UI in `src/app/(office)/settings/price-book/page.tsx` with components, labor basis, crew selection, the staleness indicator, the per-item non-taxable flag (FR-022) and the waste-applies flag. **`updatePriceBookItem` currently re-splits components from `kind` on every reprice** — correct while nothing can author a split, but it will clobber a hand-entered one the moment this editor exists. Change it in the same commit as the editor, not after
+- [ ] T045a [US1] Migration `0043_estimate-line-enforce.sql`: add the `estimate_line` component sum CHECK (`NOT VALID` then `VALIDATE`) and make `base_quantity` NOT NULL. **Must land after T036/T036a/T038**, because the columns exist before the writers set them — adding the constraint in 0038 would have rejected every insert the shipped `addLine`, `insertAssembly` and AI-draft paths make. Group B asserted the invariant held for every existing row before it finished; this closes it for rows written from now on
 - [ ] T046 [US1] Migration `0042_drop-dead-cost-breakdown.sql`: drop `estimate_line.cost_breakdown` after an assertion query proves it is entirely NULL. Its own migration — never a half of one authored in a later phase
 - [ ] T047 [P] [US1] Integration test in `src/modules/estimate/index.test.ts`: a 6/12 roof carries no steep-slope charge; a 10/12 two-storey two-layer roof carries exactly `{STEEP_GT, HIGH_2STORY, ARMV_2}` (SC-001)
 - [ ] T048 [P] [US1] Test that approving an estimate then altering a condition's catalog definition leaves its totals unchanged (SC-009)
@@ -131,11 +132,11 @@ so the eval harness can import them under `tsx`.
 ### Implementation for User Story 2
 
 - [ ] T057 [US2] Implement line types in `src/modules/estimate/index.ts` and their totals treatment in `src/modules/estimate/totals.ts`
-- [ ] T058 [US2] Migration `0043_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
+- [ ] T058 [US2] Migration `0044_estimate-overhead-profit.sql`: overhead, profit, contingency and tax-basis columns on `estimate` and `company`, all neutral-defaulted (FR-038b)
 - [ ] T059 [US2] Implement overhead, profit, contingency and tax basis in `src/modules/estimate/totals.ts` per the computation order in contracts/api.md
 - [ ] T060 [US2] Implement largest-remainder allocation in `src/modules/estimate/totals.ts` so allocated prices reconcile exactly
 - [ ] T061 [US2] Enforce the mode invariant in `src/modules/estimate/index.ts`: `cost_plus` requires every line markup at zero
-- [ ] T062 [US2] Migration `0044_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
+- [ ] T062 [US2] Migration `0045_bidding.sql`: `bid_package`, `scope_statement`, `bid_addendum`, `bid_delivery` with RLS and indexes
 - [ ] T063 [P] [US2] Create `src/db/schema/bidding.ts` for the four tables
 - [ ] T064 [US2] Create `src/modules/bidding/index.ts`: package lifecycle with guarded transitions and rowcount checks, following the discipline established in the proposal and payment modules
 - [ ] T065 [US2] Implement scope statements in `src/modules/bidding/index.ts` — inclusions, exclusions, clarifications, assumptions as ordered rows
@@ -175,7 +176,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 3
 
-- [ ] T083 [US3] Migration `0045_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns (FR-033d)
+- [ ] T083 [US3] Migration `0046_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns (FR-033d)
 - [ ] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
 - [ ] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
 - [ ] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
@@ -202,7 +203,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0046_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T093 [US4] Migration `0047_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
 - [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
 - [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
 - [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
