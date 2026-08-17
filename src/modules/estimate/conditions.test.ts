@@ -243,6 +243,15 @@ async function linesOf(estimateId: string) {
   );
 }
 
+async function lineById(estimateLineId: string) {
+  const [row] = await withCompany(
+    companyId,
+    (tx) => tx.select().from(estimateLine).where(eq(estimateLine.id, estimateLineId)).limit(1),
+    testDb.db,
+  );
+  return row!;
+}
+
 async function modifiersOf(estimateLineId: string) {
   return withCompany(
     companyId,
@@ -1521,5 +1530,203 @@ describe("the FR-008/FR-010 gate covers conditions too (T040)", () => {
 
     const readiness = await getProposalReadiness(session, estimateId, testDb.db);
     expect(readiness.blockers.map((b) => b.reason)).toEqual(["baseline_modifier"]);
+  });
+});
+
+// --- T043: the line editor's own fields -------------------------------------------
+
+describe("editing a line's detail (T043)", () => {
+  /** A steep-roof line priced from a labour item, so it carries a real split AND real conditions. */
+  async function editableLine(label: string): Promise<{ estimateId: string; lineId: string }> {
+    const { assemblyId } = await makeAssembly(`Editable ${label}`, [
+      {
+        name: `Install Labor (${label})`,
+        kind: "labor",
+        unit: "sq",
+        unitCostCents: LABOR_BASE_CENTS,
+        quantityFormula: "squares",
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: steepReportId },
+      testDb.db,
+    );
+    const result = await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+    return { estimateId, lineId: result.insertedLineIds[0]! };
+  }
+
+  it("writes a supplied split verbatim, makes the unit cost its sum, and stops calling the cost unclassified", async () => {
+    const { lineId } = await editableLine("split");
+    // A typed total first, which is how a line ends up unattributed at all.
+    await updateLine(session, { estimateLineId: lineId, patch: { unitCostCents: 13_500 } }, testDb.db);
+    const beforeSplit = await lineById(lineId);
+    expect(beforeSplit.costUnclassified, "a typed total is not attributed").toBe(true);
+    expect(beforeSplit.otherCostCents).toBe(13_500);
+
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: {
+          components: {
+            materialCostCents: 6000,
+            laborCostCents: 7500,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        },
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    expect(after.materialCostCents).toBe(6000);
+    expect(after.laborCostCents).toBe(7500);
+    expect(after.otherCostCents).toBe(0);
+    expect(after.unitCostCents, "the total is the sum, not a second blank").toBe(13_500);
+    expect(after.costUnclassified, "somebody has now said what part is labour").toBe(false);
+  });
+
+  it("does NOT re-apply conditions to a split the estimator typed, and clears the ones on record", async () => {
+    const { lineId } = await editableLine("authored");
+    expect((await modifiersOf(lineId)).length, "the fixture priced with bands").toBeGreaterThan(0);
+
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: {
+          components: {
+            materialCostCents: 0,
+            laborCostCents: 10_000,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        },
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    // EXACTLY what was typed. A steep-slope band multiplying it afterwards
+    // would move a figure the estimator had just entered.
+    expect(after.laborCostCents).toBe(10_000);
+    expect(after.unitCostCents).toBe(10_000);
+    // And the recorded conditions go, because they described a catalog price
+    // this line no longer carries — leaving them would show a panel whose
+    // contributions no longer sum to the line beside them.
+    expect(await modifiersOf(lineId)).toEqual([]);
+  });
+
+  it("refuses a split and a total that disagree, rather than choosing one", async () => {
+    const { lineId } = await editableLine("disagree");
+    await expect(
+      updateLine(
+        session,
+        {
+          estimateLineId: lineId,
+          patch: {
+            unitCostCents: 9999,
+            components: {
+              materialCostCents: 100,
+              laborCostCents: 0,
+              equipmentCostCents: 0,
+              subCostCents: 0,
+              otherCostCents: 0,
+            },
+          },
+        },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "invalid_components" });
+  });
+
+  it("derives the billed quantity from a pre-waste figure and a factor", async () => {
+    const { lineId } = await editableLine("waste");
+
+    await updateLine(session, { estimateLineId: lineId, patch: { baseQuantity: 20, wasteBps: 1000 } }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.baseQuantity).toBe(20);
+    expect(after.wasteBps).toBe(1000);
+    // 20 x 1.10 — measured units stay fractional, and `sq` is a measure.
+    expect(after.quantity).toBe(22);
+  });
+
+  it("moves the billed quantity when only the FACTOR changes", async () => {
+    const { lineId } = await editableLine("factor-only");
+    await updateLine(session, { estimateLineId: lineId, patch: { baseQuantity: 20, wasteBps: 1000 } }, testDb.db);
+
+    await updateLine(session, { estimateLineId: lineId, patch: { wasteBps: 1500 } }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.baseQuantity, "the pre-waste figure is untouched").toBe(20);
+    expect(after.wasteBps).toBe(1500);
+    expect(after.quantity).toBe(23);
+  });
+
+  it("still treats a directly typed quantity as the BILLED one (FR-014)", async () => {
+    const { lineId } = await editableLine("typed-quantity");
+    await updateLine(session, { estimateLineId: lineId, patch: { baseQuantity: 20, wasteBps: 1000 } }, testDb.db);
+
+    // Somebody types 71 into the ledger row. They mean 71 billed.
+    await updateLine(session, { estimateLineId: lineId, patch: { quantity: 71 } }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.quantity).toBe(71);
+    expect(after.baseQuantity).toBe(71);
+    expect(after.wasteBps).toBe(0);
+  });
+
+  it("saves the line type and the tax flag, and the tax base follows", async () => {
+    const { estimateId, lineId } = await editableLine("line-type");
+
+    await updateLine(session, { estimateLineId: lineId, patch: { lineType: "alternate", taxable: false } }, testDb.db);
+
+    const after = await lineById(lineId);
+    expect(after.lineType).toBe("alternate");
+    expect(after.taxable).toBe(false);
+    const totals = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    // The line is still in the subtotal (line-type totals treatment is T057's,
+    // not this task's) and is OUT of the tax base, which is what `taxable`
+    // decides today.
+    expect(totals.subtotalCents).toBeGreaterThan(0);
+    expect(totals.taxBaseCents).toBe(0);
+  });
+
+  it("re-posting the same detail writes nothing at all", async () => {
+    const { lineId } = await editableLine("no-op");
+    const before = await lineById(lineId);
+
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: {
+          baseQuantity: before.baseQuantity,
+          wasteBps: before.wasteBps,
+          lineType: before.lineType,
+          taxable: before.taxable,
+          components: {
+            materialCostCents: before.materialCostCents,
+            laborCostCents: before.laborCostCents,
+            equipmentCostCents: before.equipmentCostCents,
+            subCostCents: before.subCostCents,
+            otherCostCents: before.otherCostCents,
+          },
+        },
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    expect(after.updatedAt.getTime(), "no UPDATE was issued").toBe(before.updatedAt.getTime());
+    // And the conditions on record survive — a Save that changed nothing must
+    // not clear them, which the authored-cost branch would do if it fired on
+    // key presence rather than on a real difference.
+    expect((await modifiersOf(lineId)).length).toBeGreaterThan(0);
   });
 });

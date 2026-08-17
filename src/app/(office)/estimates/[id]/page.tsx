@@ -1,20 +1,24 @@
 import type { CSSProperties } from "react";
 import Link from "next/link";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import { notFound } from "next/navigation";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
+import { conditionModifier } from "@/db/schema/conditions";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { getProposalReadiness } from "@/modules/estimate/dispositions";
+import { getConditionExplanations } from "@/modules/estimate/explain";
 import { listAssemblies } from "@/modules/pricebook";
 import { money, percentFromBps, relativeTime, ticketNo } from "@/app/_ui/format";
 import { ConfirmSubmitButton } from "@/app/_ui/confirm-submit-button";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Chip, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { CostMovedNotice, parseMovedCents } from "./cost-moved-notice";
+import { LineDetail } from "./line-detail";
 import { createProposalFromEstimateAction } from "../../proposals/actions";
 import {
   addLineAction,
@@ -29,8 +33,15 @@ import {
 
 interface EstimatePageProps {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{
+    error?: string;
+    /** T043a — the unit-cost movement a quantity edit picked up, carried across the action's redirect. */
+    costMovedLineId?: string;
+    costMovedFrom?: string;
+    costMovedTo?: string;
+  }>;
 }
+
 
 /** Human names for the five editable blanks — used verbatim inside each input's accessible name (polish audit C8). */
 const LINE_FIELD_LABELS = {
@@ -53,7 +64,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   }
 
   const { id: estimateId } = await params;
-  const { error } = await searchParams;
+  const { error, costMovedLineId, costMovedFrom, costMovedTo } = await searchParams;
 
   if (!hasIntegration("database")) {
     notFound();
@@ -70,7 +81,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   // serialized after (a full collapse into one withCompany transaction is
   // deferred; each of these helpers still opens its own).
   const isLockedForReadiness = estimate.status === "approved";
-  const [propertyRow, companyRow, assemblies, lineAuthors, readiness] = await Promise.all([
+  const [propertyRow, companyRow, assemblies, lineAuthors, readiness, explanations, liveConditionCount] = await Promise.all([
     withCompany(session.companyId, async (tx) => {
       const [row] = await tx
         .select({ addressLine1: property.addressLine1, city: property.city, state: property.state })
@@ -86,6 +97,21 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
     listAssemblies(session),
     withCompany(session.companyId, (tx) => tx.select({ id: appUser.id, name: appUser.name }).from(appUser)),
     isLockedForReadiness ? getProposalReadiness(session, estimateId) : Promise.resolve(null),
+    // T044 — the panel's own read: every line's applied conditions from its
+    // snapshot rows, and the ones that would not apply today with the reason.
+    getConditionExplanations(session, estimateId),
+    // T042a's second half: something that surfaces the conditions page to a
+    // company that has none. This is the surface where it matters — an
+    // estimate priced with no bands reflects nothing about the job, and the
+    // contractor has no way to know that is why.
+    withCompany(session.companyId, async (tx) => {
+      const rows = await tx
+        .select({ id: conditionModifier.id })
+        .from(conditionModifier)
+        .where(and(isNull(conditionModifier.deletedAt), eq(conditionModifier.active, true)))
+        .limit(1);
+      return rows.length;
+    }),
   ]);
 
   const authorNameById = new Map(lineAuthors.map((u) => [u.id, u.name]));
@@ -126,6 +152,8 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   // the Promise.all above — polish audit M2.)
   const canCreateProposal = isLocked && (readiness?.ready ?? false);
   const unreviewedCount = liveLines.filter((line) => line.reviewState === "unreviewed").length;
+  const movedFromCents = parseMovedCents(costMovedFrom);
+  const movedToCents = parseMovedCents(costMovedTo);
 
   return (
     <div className="flex flex-col gap-6">
@@ -158,6 +186,28 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
       />
 
       {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
+      {/* T043a — rendered here, at the top of the sheet, because the estimator
+          has just pressed Save on a row further down and the number that moved
+          is not the one they touched. */}
+      {movedFromCents !== null && movedToCents !== null && (
+        <CostMovedNotice
+          description={lines.find((line) => line.id === costMovedLineId)?.description ?? null}
+          fromCents={movedFromCents}
+          toCents={movedToCents}
+        />
+      )}
+
+      {liveConditionCount === 0 && (
+        <Notice tone="pencil" heading="No site conditions configured" role="status">
+          Nothing on this estimate reflects pitch, storey height or layer count — every line is priced at its flat
+          catalog cost.{" "}
+          <Link href="/settings/conditions" className="t-link">
+            Set up site conditions
+          </Link>{" "}
+          to price the jobs that are harder than the square footage says.
+        </Notice>
+      )}
 
       {taxNotConfigured && (
         <Notice tone="pencil" heading="Tax rate not filled in" role="status">
@@ -297,6 +347,43 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
               </Link>
               .
             </p>
+          )}
+
+          {/*
+            T044 / T043 — the margin notes. One drawer per line: why its number
+            is what it is, and (while the estimate is still open) the whole
+            line underneath — the pre-waste quantity and its factor, the line
+            type, the tax flag, and the five cost components.
+
+            Under the ledger rather than inside it, and for a reason: the table
+            is a ledger an estimator scans forty rows of, and a second row per
+            line would double its length and break table navigation for
+            everyone reading it a cell at a time. The explanation reads BELOW
+            the sheet, the way a ticket's notes do.
+          */}
+          {liveLines.length > 0 && (
+            <TicketFrame
+              title="Why these numbers"
+              note={`${liveLines.length} line${liveLines.length === 1 ? "" : "s"}`}
+            >
+              <p className="border-b border-rule px-4 py-2 text-sm text-ink-soft">
+                Each condition that moved a line, the reason it applied to this roof, and the cents it added — and the
+                amounts add up to the line exactly, because each one was rounded against the running cost and recorded
+                as it was applied.
+              </p>
+              <ul className="ruled">
+                {liveLines.map((line) => (
+                  <li key={line.id}>
+                    <LineDetail
+                      line={line}
+                      explanation={explanations.get(line.id)}
+                      estimateId={estimate.id}
+                      isLocked={isLocked}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </TicketFrame>
           )}
 
           {!isLocked && (

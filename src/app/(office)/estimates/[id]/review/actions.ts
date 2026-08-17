@@ -6,6 +6,7 @@ import { z } from "zod";
 import { AuthError, requireSession } from "@/lib/auth";
 import { EstimateDomainError } from "@/modules/estimate";
 import { acceptAllHighConfidence, acceptLine, editLine, rejectLine } from "@/modules/estimate/dispositions";
+import { costMovedSearch } from "../cost-moved-notice";
 
 /**
  * Server actions for the AI draft review UI (T038): every action
@@ -91,8 +92,9 @@ export async function editLineAction(formData: FormData): Promise<void> {
     redirectWithError(estimateId, "Enter a valid quantity and unit cost.");
   }
 
+  let result;
   try {
-    await editLine(session, {
+    result = await editLine(session, {
       estimateLineId,
       patch: { quantity: parsed.data.quantity, unitCostCents: parsed.data.unitCostDollars },
     });
@@ -104,7 +106,16 @@ export async function editLineAction(formData: FormData): Promise<void> {
   }
 
   revalidatePath(path(estimateId));
-  redirect(path(estimateId));
+
+  // T043b — THE MOVEMENT, ON THE SCREEN WHERE A QUANTITY IS LIKELIEST TO BE
+  // NUDGED. `editLine` threads `unitCostChange` through from `updateLineInTx`
+  // precisely so this surface can show it; a redirect discards a return value,
+  // so it travels in the query string. Group D measured what silence costs
+  // here: a quantity edit picking up a moved catalog price took a subtotal
+  // from $1,650.00 to $2,194.50 where the quantity alone accounts for
+  // $1,732.50 — $462.00 arriving on an act the estimator understood as
+  // "change a quantity".
+  redirect(`${path(estimateId)}${costMovedSearch(estimateLineId, result.unitCostChange)}`);
 }
 
 export async function acceptAllHighConfidenceAction(formData: FormData): Promise<void> {

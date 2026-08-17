@@ -13,6 +13,7 @@ import {
   estimateLine,
   lineCostFromCatalogItem,
   unclassifiedLineCost,
+  ESTIMATE_LINE_TYPES,
   type EstimateDraftStatus,
   type EstimateJobType,
   type EstimateLineConfidence,
@@ -31,6 +32,7 @@ import { evaluateCondition, parseConditionPredicate, ALWAYS } from "@/modules/pr
 import { itemCrewHoursPerUnit, resolveAssemblyScope, type AssemblyScope } from "@/modules/pricebook";
 import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
 import {
+  applyWasteToQuantity,
   lineLaborHours,
   loadLinePricingContext,
   measurementFormulaValues,
@@ -81,7 +83,9 @@ export class EstimateDomainError extends Error {
       | "wrong_job_type"
       | "draft_in_progress"
       /** The line is already soft-rejected ("deleted") — same code/idiom `softDeletePriceBookItem` uses for a replayed delete (polish audit M6). */
-      | "soft_deleted",
+      | "soft_deleted"
+      /** A supplied component split that disagrees with a supplied total. The components decide; saying so beats guessing. */
+      | "invalid_components",
   ) {
     super(message);
     this.name = "EstimateDomainError";
@@ -435,6 +439,14 @@ export type EstimateLineInput = z.input<typeof estimateLineInputSchema>;
  * omitted key parses to `undefined`, not a default value, and `updateLine`
  * below can tell "not in this patch" apart from "set to this value."
  */
+const lineComponentsSchema = z.object({
+  materialCostCents: z.number().int().min(0),
+  laborCostCents: z.number().int().min(0),
+  equipmentCostCents: z.number().int().min(0),
+  subCostCents: z.number().int().min(0),
+  otherCostCents: z.number().int().min(0),
+});
+
 const estimateLinePatchSchema = z.object({
   description: z.string().trim().min(1).optional(),
   quantity: z.number().finite().min(0).optional(),
@@ -444,6 +456,31 @@ const estimateLinePatchSchema = z.object({
   source: z.string().trim().min(1).optional(),
   confidence: z.enum(["high", "medium", "low"]).nullable().optional(),
   reviewState: z.enum(["unreviewed", "accepted", "edited", "rejected"]).optional(),
+  // --- T043, the line editor's own fields ------------------------------
+  /**
+   * AN EXPLICIT COMPONENT SPLIT, which is what turns a typed total back into
+   * something a condition could reach. `unit_cost_cents` becomes its sum and
+   * `cost_unclassified` becomes false, because somebody has now said what
+   * part of it was labour.
+   *
+   * It does NOT re-apply conditions. The five numbers are the estimator's
+   * final answer for this line, and multiplying them by a steep-slope band
+   * they did not ask for would move a figure they had just typed. The
+   * recorded modifiers are cleared for the same reason a typed total clears
+   * them: they described a catalog price this line no longer carries.
+   */
+  components: lineComponentsSchema.optional(),
+  /**
+   * The PRE-waste quantity, with `wasteBps` beside it. Supplying either
+   * derives `quantity` through `applyWasteToQuantity` — the same step-3
+   * arithmetic the assembly path uses — rather than letting the two drift
+   * apart. Supplying `quantity` DIRECTLY still means "this is the billed
+   * figure", and sets `base_quantity = quantity, waste_bps = 0` (FR-014).
+   */
+  baseQuantity: z.number().finite().min(0).optional(),
+  wasteBps: z.number().int().min(0).optional(),
+  lineType: z.enum(ESTIMATE_LINE_TYPES).optional(),
+  taxable: z.boolean().optional(),
 });
 export type EstimateLinePatch = z.input<typeof estimateLinePatchSchema>;
 
@@ -706,18 +743,47 @@ export async function updateLineInTx(
   if (isChanged(existing.source, parsedPatch.source)) changes.source = parsedPatch.source;
   if (isChanged(existing.confidence, parsedPatch.confidence)) changes.confidence = parsedPatch.confidence;
   if (isChanged(existing.reviewState, parsedPatch.reviewState)) changes.reviewState = parsedPatch.reviewState;
+  if (isChanged(existing.lineType, parsedPatch.lineType)) changes.lineType = parsedPatch.lineType;
+  if (isChanged(existing.taxable, parsedPatch.taxable)) changes.taxable = parsedPatch.taxable;
 
-  // A moved cost must move its components with it, or the sum invariant
-  // breaks the moment the enforce migration lands. A human typing over the
-  // unit cost has supplied a TOTAL — whatever split the line carried came
-  // from a catalog row it is no longer priced at — so the honest result is
-  // `other`, flagged (contracts/api.md §2). T043's component editor is what
-  // will let them take it apart again.
+  // A moved cost must move its components with it, or the sum CHECK
+  // (migration 0048) rejects the UPDATE outright. Two ways that can happen,
+  // and they are opposite acts:
   //
-  // Both blocks read off `changes`, never `parsedPatch`, so they inherit
-  // `isChanged`'s verdict verbatim: a re-posted identical cost or quantity
-  // still writes nothing at all.
-  if (changes.unitCostCents !== undefined) {
+  //   - A SUPPLIED SPLIT (T043's component editor). Somebody has now said
+  //     what part of this cost is labour, so `unit_cost_cents` becomes the
+  //     sum and `cost_unclassified` becomes false. This is how a typed total
+  //     is turned back into something the "why is this number" panel and
+  //     per-labour-hour overhead can read.
+  //   - A TYPED TOTAL. Whatever split the line carried came from a catalog
+  //     row it is no longer priced at, so the honest result is `other`,
+  //     flagged (contracts/api.md §2).
+  //
+  // Every block below reads off `changes`, never `parsedPatch`, so it
+  // inherits `isChanged`'s verdict verbatim: a re-posted identical cost,
+  // split or quantity still writes nothing at all.
+  const suppliedComponents = parsedPatch.components;
+  if (suppliedComponents !== undefined) {
+    const sum =
+      suppliedComponents.materialCostCents +
+      suppliedComponents.laborCostCents +
+      suppliedComponents.equipmentCostCents +
+      suppliedComponents.subCostCents +
+      suppliedComponents.otherCostCents;
+    if (parsedPatch.unitCostCents !== undefined && parsedPatch.unitCostCents !== sum) {
+      throw new EstimateDomainError(
+        `Estimate line ${params.estimateLineId}: the supplied components sum to ${sum} but the supplied unit cost is ${parsedPatch.unitCostCents} — they must agree, and the components are what decides.`,
+        "invalid_components",
+      );
+    }
+    if (isChanged(existing.unitCostCents, sum)) changes.unitCostCents = sum;
+    if (isChanged(existing.materialCostCents, suppliedComponents.materialCostCents)) changes.materialCostCents = suppliedComponents.materialCostCents;
+    if (isChanged(existing.laborCostCents, suppliedComponents.laborCostCents)) changes.laborCostCents = suppliedComponents.laborCostCents;
+    if (isChanged(existing.equipmentCostCents, suppliedComponents.equipmentCostCents)) changes.equipmentCostCents = suppliedComponents.equipmentCostCents;
+    if (isChanged(existing.subCostCents, suppliedComponents.subCostCents)) changes.subCostCents = suppliedComponents.subCostCents;
+    if (isChanged(existing.otherCostCents, suppliedComponents.otherCostCents)) changes.otherCostCents = suppliedComponents.otherCostCents;
+    if (isChanged(existing.costUnclassified, false)) changes.costUnclassified = false;
+  } else if (changes.unitCostCents !== undefined) {
     const attribution = unclassifiedLineCost(changes.unitCostCents);
     if (isChanged(existing.materialCostCents, attribution.materialCostCents)) changes.materialCostCents = attribution.materialCostCents;
     if (isChanged(existing.laborCostCents, attribution.laborCostCents)) changes.laborCostCents = attribution.laborCostCents;
@@ -726,12 +792,29 @@ export async function updateLineInTx(
     if (isChanged(existing.otherCostCents, attribution.otherCostCents)) changes.otherCostCents = attribution.otherCostCents;
     if (isChanged(existing.costUnclassified, attribution.costUnclassified)) changes.costUnclassified = attribution.costUnclassified;
   }
+
+  // THE QUANTITY, TWO WAYS ROUND.
+  //
   // A manually typed quantity sets `base_quantity = quantity, waste_bps = 0`
-  // (contracts/api.md §2) — an editor who types 71 means 71 billed, not 71
-  // before waste.
+  // (FR-014, contracts/api.md §2) — an estimator who types 71 means 71
+  // billed, not 71 before waste.
+  //
+  // A PRE-WASTE quantity or a waste factor works the other way: the billed
+  // figure is DERIVED, through the same step-3 arithmetic (and the same
+  // counted-unit rounding) the assembly path uses, so the three numbers on
+  // the line cannot drift apart. That is the whole point of splitting them
+  // (research.md D7): an estimator can see, defend and override the factor
+  // rather than finding it multiplied into a quantity nobody can explain.
   if (changes.quantity !== undefined) {
     if (isChanged(existing.baseQuantity, changes.quantity)) changes.baseQuantity = changes.quantity;
     if (isChanged(existing.wasteBps, 0)) changes.wasteBps = 0;
+  } else if (parsedPatch.baseQuantity !== undefined || parsedPatch.wasteBps !== undefined) {
+    const baseQuantity = parsedPatch.baseQuantity ?? existing.baseQuantity;
+    const wasteBps = parsedPatch.wasteBps ?? existing.wasteBps;
+    const quantity = applyWasteToQuantity(baseQuantity, wasteBps, parsedPatch.unit ?? existing.unit);
+    if (isChanged(existing.baseQuantity, baseQuantity)) changes.baseQuantity = baseQuantity;
+    if (isChanged(existing.wasteBps, wasteBps)) changes.wasteBps = wasteBps;
+    if (isChanged(existing.quantity, quantity)) changes.quantity = quantity;
   }
 
   // T036/T036a — RE-PRICE, when and only when the edit moved something the
@@ -762,20 +845,26 @@ export async function updateLineInTx(
   // that has moved since the line was inserted, the movement is RETURNED
   // (`LineMutationResult.unitCostChange`) for the caller to show, rather than
   // left in an audit row nobody is reading.
-  const repricedForQuantity = changes.quantity !== undefined && changes.unitCostCents === undefined;
-  const repricedForCost = changes.unitCostCents !== undefined;
+  //
+  // A SUPPLIED SPLIT COUNTS AS A COST THE HUMAN AUTHORED, and takes the same
+  // branch as a typed total: the five numbers are their final answer for this
+  // line, and re-applying a steep-slope band to them would move a figure they
+  // had just typed. The recorded modifiers go for the same reason a typed
+  // total's do — they described a catalog price this line no longer carries.
+  const authoredCost = changes.unitCostCents !== undefined || suppliedComponents !== undefined;
+  const repricedForQuantity = changes.quantity !== undefined && !authoredCost;
   let priced: PricedLine | null = null;
   let clearsModifiers = false;
 
-  if (repricedForQuantity || repricedForCost) {
+  if (repricedForQuantity || authoredCost) {
     const { item, crewRow } = await loadCatalogRow(tx, existing.priceBookItemId);
     const quantity = changes.quantity ?? existing.quantity;
 
-    if (repricedForCost) {
-      // A typed total is not attributed (handled above), and an unattributed
-      // cost carries no condition — the recorded ones described a catalog
-      // price this line no longer has, so they go rather than linger against
-      // a basis that is gone.
+    if (authoredCost) {
+      // A cost the human authored — a typed total (attributed to `other`
+      // above) or a split they entered themselves. Either way the recorded
+      // conditions described a catalog price this line no longer has, so they
+      // go rather than linger against a basis that is gone.
       clearsModifiers = true;
     } else if (item && !existing.costUnclassified) {
       // The one case where a true pre-condition base is recoverable: the
@@ -866,7 +955,7 @@ export async function updateLineInTx(
   }
 
   const totals = await recomputeEstimateTotalsInTx(tx, existing.estimateId);
-  return { existing, totals, unitCostChange: unitCostMovement(existing, changes, repricedForCost) };
+  return { existing, totals, unitCostChange: unitCostMovement(existing, changes, authoredCost) };
 }
 
 /**

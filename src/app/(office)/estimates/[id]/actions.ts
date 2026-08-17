@@ -3,6 +3,8 @@
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
+import { ESTIMATE_LINE_TYPES } from "@/db/schema/estimate";
+import { costMovedSearch } from "./cost-moved-notice";
 import { requestAndEnqueueEstimateDraft } from "@/jobs/estimate-draft";
 import { AuthError, requireSession } from "@/lib/auth";
 import {
@@ -50,7 +52,36 @@ function redirectWithError(estimateId: string, message: string): never {
   redirect(`${path(estimateId)}?error=${encodeURIComponent(message)}`);
 }
 
+/**
+ * T043a — CARRY THE UNIT-COST MOVEMENT ACROSS THE REDIRECT.
+ *
+ * A quantity edit re-reads the catalog, because the per-component
+ * pre-condition base genuinely cannot be recovered from the stored snapshot
+ * (see `updateLineInTx`). So an edit that only meant to change a quantity can
+ * pick up a catalog price that moved underneath the estimator. Measured on
+ * this codebase: 20 -> 21 took a subtotal from $1,650.00 to $2,194.50 where
+ * the quantity alone accounts for $1,732.50 — $462.00, +26.7%, with
+ * `review_state` untouched and nothing on screen saying so.
+ *
+ * The domain returns the movement precisely so a surface can show it. These
+ * actions redirect, which discards a return value, so it travels in the query
+ * string and the page prints it. Left in an audit row it would be nowhere the
+ * estimator is looking, which is the same as not returning it at all.
+ */
+function redirectAfterEdit(
+  base: string,
+  result: { unitCostChange?: { fromCents: number; toCents: number } },
+  lineId: string,
+): never {
+  redirect(`${base}${costMovedSearch(lineId, result.unitCostChange)}`);
+}
+
 const dollarsToCents = z.coerce.number().finite().min(0).transform((v) => Math.round(v * 100));
+/** A component blank means zero, not "leave it alone" — the five are posted together and decide the total between them. */
+const componentDollars = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? 0 : v),
+  z.coerce.number().finite().min(0),
+);
 const percentToBps = z.preprocess(
   (v) => (typeof v === "string" && v.trim() === "" ? 0 : v),
   z.coerce.number().finite().min(0).transform((v) => Math.round(v * 100)),
@@ -119,8 +150,9 @@ export async function updateLineAction(formData: FormData): Promise<void> {
     redirectWithError(estimateId, "Enter a valid description, quantity, unit, cost, and markup.");
   }
 
+  let result;
   try {
-    await updateLine(session, {
+    result = await updateLine(session, {
       estimateLineId,
       patch: {
         description: parsed.data.description,
@@ -138,6 +170,83 @@ export async function updateLineAction(formData: FormData): Promise<void> {
   }
 
   revalidatePath(path(estimateId));
+  redirectAfterEdit(path(estimateId), result, estimateLineId);
+}
+
+/**
+ * T043 — the line's whole detail: the pre-waste quantity and its factor, the
+ * line type, the tax flag, and the five cost components.
+ *
+ * SEPARATE FROM THE LEDGER ROW'S SAVE on purpose. The row is the fast path an
+ * estimator lives in; this is where a cost gets taken apart, and a form that
+ * posted both would make every quick markup edit re-assert a component split.
+ */
+const lineDetailSchema = z.object({
+  baseQuantity: z.coerce.number().finite().min(0),
+  wastePercent: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? 0 : v),
+    z.coerce.number().finite().min(0),
+  ),
+  lineType: z.enum(ESTIMATE_LINE_TYPES),
+  taxable: z.preprocess((v) => v === "on" || v === "true", z.boolean()),
+  materialDollars: componentDollars,
+  laborDollars: componentDollars,
+  equipmentDollars: componentDollars,
+  subDollars: componentDollars,
+  otherDollars: componentDollars,
+});
+
+export async function updateLineDetailAction(formData: FormData): Promise<void> {
+  const session = await requireSessionOrRedirectToSignIn();
+  const estimateId = String(formData.get("estimateId") ?? "");
+  const estimateLineId = String(formData.get("estimateLineId") ?? "");
+
+  const parsed = lineDetailSchema.safeParse({
+    baseQuantity: formData.get("baseQuantity"),
+    wastePercent: formData.get("wastePercent"),
+    lineType: formData.get("lineType"),
+    taxable: formData.get("taxable"),
+    materialDollars: formData.get("materialDollars"),
+    laborDollars: formData.get("laborDollars"),
+    equipmentDollars: formData.get("equipmentDollars"),
+    subDollars: formData.get("subDollars"),
+    otherDollars: formData.get("otherDollars"),
+  });
+  if (!parsed.success) {
+    redirectWithError(estimateId, "Enter a valid pre-waste quantity, waste factor, and component costs.");
+  }
+
+  const cents = (dollars: number): number => Math.round(dollars * 100);
+
+  try {
+    await updateLine(session, {
+      estimateLineId,
+      patch: {
+        baseQuantity: parsed.data.baseQuantity,
+        wasteBps: Math.round(parsed.data.wastePercent * 100),
+        lineType: parsed.data.lineType,
+        taxable: parsed.data.taxable,
+        components: {
+          materialCostCents: cents(parsed.data.materialDollars),
+          laborCostCents: cents(parsed.data.laborDollars),
+          equipmentCostCents: cents(parsed.data.equipmentDollars),
+          subCostCents: cents(parsed.data.subDollars),
+          otherCostCents: cents(parsed.data.otherDollars),
+        },
+      },
+    });
+  } catch (err) {
+    if (err instanceof EstimateDomainError) {
+      redirectWithError(estimateId, err.message);
+    }
+    throw err;
+  }
+
+  revalidatePath(path(estimateId));
+  // No cost-movement notice here, and that is correct rather than an
+  // omission: this form SUPPLIES the cost, so `unitCostChange` is undefined by
+  // construction — an estimator who typed a new price does not need telling
+  // that the price changed.
   redirect(path(estimateId));
 }
 

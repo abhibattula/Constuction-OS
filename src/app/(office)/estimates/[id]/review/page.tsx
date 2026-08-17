@@ -15,12 +15,19 @@ import { money, ticketNo } from "@/app/_ui/format";
 import { MeasurementPlate } from "@/app/_ui/plate";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Chip, Masthead, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { CostMovedNotice, parseMovedCents } from "../cost-moved-notice";
 import { acceptAllHighConfidenceAction, acceptLineAction, editLineAction, rejectLineAction } from "./actions";
 import { DraftStatusPoller } from "./draft-status-poller";
 
 interface ReviewPageProps {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{
+    error?: string;
+    /** T043b — the unit-cost movement `editLine` picked up, carried across the action's redirect. */
+    costMovedLineId?: string;
+    costMovedFrom?: string;
+    costMovedTo?: string;
+  }>;
 }
 
 /**
@@ -159,7 +166,7 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   }
 
   const { id: estimateId } = await params;
-  const { error } = await searchParams;
+  const { error, costMovedLineId, costMovedFrom, costMovedTo } = await searchParams;
 
   if (!hasIntegration("database")) {
     notFound();
@@ -180,6 +187,8 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
     loadPlate(session, estimate.measurementReportId, estimate.propertyId),
   ]);
 
+  const movedFromCents = parseMovedCents(costMovedFrom);
+  const movedToCents = parseMovedCents(costMovedTo);
   const hasUnreviewedHighConfidence = lines.some((line) => line.reviewState === "unreviewed" && line.confidence === "high");
   const pencilCount = lines.filter((line) => line.reviewState === "unreviewed").length;
   const inkedCount = lines.filter((line) => line.reviewState === "accepted" || line.reviewState === "edited").length;
@@ -226,6 +235,22 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
       />
 
       {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
+      {/*
+        T043b — THE MOVEMENT, ON THE SCREEN WHERE A QUANTITY IS LIKELIEST TO BE
+        NUDGED. "Change it" re-prices the line from the price book, so an edit
+        that only meant to move a quantity can pick up a catalog price that
+        changed since the draft landed. `editLine` threads the movement through
+        for exactly this; unrendered, the estimator sees only a total that no
+        longer matches their arithmetic.
+      */}
+      {movedFromCents !== null && movedToCents !== null && (
+        <CostMovedNotice
+          description={lines.find((line) => line.id === costMovedLineId)?.description ?? null}
+          fromCents={movedFromCents}
+          toCents={movedToCents}
+        />
+      )}
 
       {/* One live region at a stable position, filled as the draft's real state
           changes under the poller (polish audit I14) — never a fresh status
