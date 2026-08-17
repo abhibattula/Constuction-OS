@@ -19,7 +19,7 @@ import { EXPORT_JOB_LIVE_UNIQUE_INDEX, EXPORT_JOB_STATUSES, exportJob, type Expo
 import { importBatch } from "@/db/schema/import";
 import { lead } from "@/db/schema/lead";
 import { conversation, message } from "@/db/schema/messaging";
-import { measurementReport } from "@/db/schema/measurement";
+import { measurementFacet, measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
 import { smsOptOutRegistry } from "@/db/schema/opt-out";
 import { payment } from "@/db/schema/payment";
@@ -459,6 +459,10 @@ function exportEntities(): ExportEntitySpec[] {
       },
       redact: (row) => redactStorageKeyColumn(row, "reportDocumentUrl"),
     },
+    // Feature 002 (T025). A facet is per-plane measurement the contractor's
+    // own estimator recorded; the report's `facets` jsonb holds whatever a
+    // provider sent, and these are the rows the product reads. Both leave.
+    simple("measurement_facets", measurementFacet),
     simple("estimates", estimate),
     simple("estimate_lines", estimateLine),
     simple("proposals", proposal),

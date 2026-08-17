@@ -23,56 +23,151 @@ interface MeasurementPageProps {
 
 const PITCH_OPTIONS = ["1/12", "2/12", "3/12", "4/12", "5/12", "6/12", "7/12", "8/12", "9/12", "10/12", "11/12", "12/12"];
 
+const PITCH_RISE_OPTIONS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18];
+
+const ACCESS_RATING_OPTIONS: readonly (readonly [number, string])[] = [
+  [1, "1 — open, drive right up"],
+  [2, "2 — easy, minor obstruction"],
+  [3, "3 — tight, some hand-carry"],
+  [4, "4 — difficult, long carry"],
+  [5, "5 — no truck access at all"],
+];
+
+const DECKING_CONDITION_OPTIONS: readonly (readonly [string, string])[] = [
+  ["good", "Good — sound throughout"],
+  ["fair", "Fair — spot replacement likely"],
+  ["poor", "Poor — expect broad replacement"],
+];
+
+/** One labelled numeric blank. Blank means "not measured" everywhere on this form. */
+function Quantity({
+  name,
+  label,
+  value,
+  step = "0.1",
+}: {
+  name: string;
+  label: string;
+  value: number | null | undefined;
+  step?: string;
+}) {
+  return (
+    <Field label={label}>
+      <input type="number" step={step} name={name} defaultValue={value ?? ""} className="t-field text-right" />
+    </Field>
+  );
+}
+
+/** A named band of the plate. Nested inside the caller's report-naming fieldset, so a screen reader hears "Report 2 quantities, Roof and pitch, Squares". */
+function Group({ legend, children }: { legend: string; children: React.ReactNode }) {
+  return (
+    <fieldset className="flex flex-col gap-3 border border-rule p-3">
+      <legend className="t-label px-1">{legend}</legend>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">{children}</div>
+    </fieldset>
+  );
+}
+
 /**
- * Shared numeric/select quantity inputs, pre-filled from `defaults` when
- * editing an existing report.
+ * Shared quantity inputs, pre-filled from `defaults` when editing an
+ * existing report.
  *
  * These are the measurement plate: the quantities every estimate line is
  * priced from, typed into ruled blanks. Repeated instances are disambiguated
  * by the `<fieldset>`/`<legend>` each caller wraps them in (polish audit I15) —
  * without that, N reports produced N identical sets of labels and it was
  * genuinely easy to overwrite the wrong one.
+ *
+ * GROUPED, not listed (T026). Feature 002 takes this form from ten fields to
+ * twenty-four, and twenty-four undifferentiated blanks is a form people fill
+ * in wrongly and then stop filling in at all. The four bands below are the
+ * order a roof is actually measured: the planes, then their edges, then what
+ * sticks through them, then what the crew has to work around.
+ *
+ * EVERY NEW FIELD MAY BE LEFT BLANK, and blank is not zero. A blank
+ * `layer_count` means nobody counted the layers, which is what lets the
+ * estimate say a tear-off condition could not be evaluated instead of
+ * quietly pricing one layer.
  */
 function QuantityFields({ defaults }: { defaults?: MeasurementReportWithNames | null }) {
   return (
-    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-      <Field label="Total area (sqft)">
-        <input type="number" step="0.01" name="totalAreaSqft" defaultValue={defaults?.totalAreaSqft ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Squares">
-        <input type="number" step="0.01" name="squares" defaultValue={defaults?.squares ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Predominant pitch">
-        <select name="predominantPitch" defaultValue={defaults?.predominantPitch ?? ""} className="t-field">
-          <option value="">Unknown</option>
-          {PITCH_OPTIONS.map((pitch) => (
-            <option key={pitch} value={pitch}>
-              {pitch}
-            </option>
-          ))}
-        </select>
-      </Field>
-      <Field label="Ridge (ft)">
-        <input type="number" step="0.1" name="ridgeFt" defaultValue={defaults?.ridgeFt ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Hip (ft)">
-        <input type="number" step="0.1" name="hipFt" defaultValue={defaults?.hipFt ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Valley (ft)">
-        <input type="number" step="0.1" name="valleyFt" defaultValue={defaults?.valleyFt ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Eave (ft)">
-        <input type="number" step="0.1" name="eaveFt" defaultValue={defaults?.eaveFt ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Rake (ft)">
-        <input type="number" step="0.1" name="rakeFt" defaultValue={defaults?.rakeFt ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Penetrations (count)">
-        <input type="number" step="1" name="penetrationsCount" defaultValue={defaults?.penetrationsCount ?? ""} className="t-field text-right" />
-      </Field>
-      <Field label="Suggested waste (bps)">
-        <input type="number" step="1" name="wasteSuggestedBps" defaultValue={defaults?.wasteSuggestedBps ?? 0} className="t-field text-right" />
-      </Field>
+    <div className="flex flex-col gap-4">
+      <p className="text-sm text-ink-soft">
+        Leave a field blank when it was not measured. Blank is not zero — a blank field tells the estimate that a
+        condition could not be checked, instead of pricing the job as though the answer were none.
+      </p>
+
+      <Group legend="Roof and pitch">
+        <Quantity name="totalAreaSqft" label="Total area (sqft)" value={defaults?.totalAreaSqft} step="0.01" />
+        <Quantity name="squares" label="Squares" value={defaults?.squares} step="0.01" />
+        <Field label="Predominant pitch">
+          <select name="predominantPitch" defaultValue={defaults?.predominantPitch ?? ""} className="t-field">
+            <option value="">Unknown</option>
+            {PITCH_OPTIONS.map((pitch) => (
+              <option key={pitch} value={pitch}>
+                {pitch}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Pitch rise (per 12)">
+          <select name="pitchRise" defaultValue={defaults?.pitchRise ?? ""} className="t-field">
+            <option value="">Unknown</option>
+            {PITCH_RISE_OPTIONS.map((rise) => (
+              <option key={rise} value={rise}>
+                {rise}/12
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Quantity name="steepSqft" label="Steep area (sqft)" value={defaults?.steepSqft} step="0.01" />
+        <Quantity name="lowSlopeSqft" label="Low-slope area (sqft)" value={defaults?.lowSlopeSqft} step="0.01" />
+      </Group>
+
+      <Group legend="Edges and lines">
+        <Quantity name="ridgeFt" label="Ridge (ft)" value={defaults?.ridgeFt} />
+        <Quantity name="hipFt" label="Hip (ft)" value={defaults?.hipFt} />
+        <Quantity name="valleyFt" label="Valley (ft)" value={defaults?.valleyFt} />
+        <Quantity name="eaveFt" label="Eave (ft)" value={defaults?.eaveFt} />
+        <Quantity name="rakeFt" label="Rake (ft)" value={defaults?.rakeFt} />
+        <Quantity name="flashingFt" label="Flashing (ft)" value={defaults?.flashingFt} />
+        <Quantity name="stepFlashingFt" label="Step flashing (ft)" value={defaults?.stepFlashingFt} />
+        <Quantity name="gutterFt" label="Gutter (ft)" value={defaults?.gutterFt} />
+        <Quantity name="downspoutFt" label="Downspout (ft)" value={defaults?.downspoutFt} />
+      </Group>
+
+      <Group legend="Penetrations">
+        <Quantity name="penetrationsCount" label="Penetrations (count)" value={defaults?.penetrationsCount} step="1" />
+        <Quantity name="skylightCount" label="Skylights (count)" value={defaults?.skylightCount} step="1" />
+        <Quantity name="chimneyCount" label="Chimneys (count)" value={defaults?.chimneyCount} step="1" />
+      </Group>
+
+      <Group legend="Structure and access">
+        <Quantity name="stories" label="Stories" value={defaults?.stories} step="1" />
+        <Quantity name="layerCount" label="Existing layers" value={defaults?.layerCount} step="1" />
+        <Field label="Decking condition">
+          <select name="deckingCondition" defaultValue={defaults?.deckingCondition ?? ""} className="t-field">
+            <option value="">Not assessed</option>
+            {DECKING_CONDITION_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Quantity name="deckingSqft" label="Decking to replace (sqft)" value={defaults?.deckingSqft} step="0.01" />
+        <Field label="Access rating">
+          <select name="accessRating" defaultValue={defaults?.accessRating ?? ""} className="t-field">
+            <option value="">Not rated</option>
+            {ACCESS_RATING_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Quantity name="wasteSuggestedBps" label="Suggested waste (bps)" value={defaults?.wasteSuggestedBps ?? 0} step="1" />
+      </Group>
     </div>
   );
 }

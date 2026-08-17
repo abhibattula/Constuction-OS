@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { getProvider } from "@/integrations/measurement-providers/manual";
 import { AuthError, requireSession } from "@/lib/auth";
+import { MEASUREMENT_DECKING_CONDITIONS } from "@/db/schema/measurement";
 import { addPropertyPhoto } from "@/modules/measurement/photos";
 import { updateMeasurementQuantities, verifyMeasurementReport, type MeasurementQuantities } from "@/modules/measurement";
 
@@ -34,6 +35,37 @@ const optionalWasteBps = z.preprocess(
   z.coerce.number().int().min(0).max(10_000).optional(),
 );
 
+/**
+ * `pitch_rise` and `access_rating` are the two fields whose bounds are
+ * CHECK-enforced in the database (0040). Bounding them HERE too is not
+ * belt-and-braces: a constraint violation surfaces as a 500 with a
+ * Postgres message, and this is a form a contractor fills in.
+ */
+const nullablePitchRise = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.coerce.number().int().min(0).max(36).nullable(),
+);
+const nullableAccessRating = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.coerce.number().int().min(1).max(5).nullable(),
+);
+const nullableDeckingCondition = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.enum(MEASUREMENT_DECKING_CONDITIONS).nullable(),
+);
+const nullablePositiveInt = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.coerce.number().int().min(1).nullable(),
+);
+const nullableNonNegativeInt = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.coerce.number().int().min(0).nullable(),
+);
+const nullableNonNegativeFloat = z.preprocess(
+  (v) => (typeof v === "string" && v.trim() === "" ? null : v),
+  z.coerce.number().finite().min(0).nullable(),
+);
+
 const quantitiesFormSchema = z.object({
   totalAreaSqft: nullableFloat,
   squares: nullableFloat,
@@ -45,22 +77,32 @@ const quantitiesFormSchema = z.object({
   rakeFt: nullableFloat,
   penetrationsCount: nullableInt,
   wasteSuggestedBps: optionalWasteBps,
+  // --- Measurement detail (T026) ---------------------------------------
+  pitchRise: nullablePitchRise,
+  stories: nullablePositiveInt,
+  layerCount: nullableNonNegativeInt,
+  deckingCondition: nullableDeckingCondition,
+  deckingSqft: nullableNonNegativeFloat,
+  steepSqft: nullableNonNegativeFloat,
+  lowSlopeSqft: nullableNonNegativeFloat,
+  accessRating: nullableAccessRating,
+  flashingFt: nullableNonNegativeFloat,
+  stepFlashingFt: nullableNonNegativeFloat,
+  gutterFt: nullableNonNegativeFloat,
+  downspoutFt: nullableNonNegativeFloat,
+  skylightCount: nullableNonNegativeInt,
+  chimneyCount: nullableNonNegativeInt,
 });
 
 function readQuantities(formData: FormData): MeasurementQuantities {
-  const parsed = quantitiesFormSchema.parse({
-    totalAreaSqft: formData.get("totalAreaSqft"),
-    squares: formData.get("squares"),
-    predominantPitch: formData.get("predominantPitch"),
-    ridgeFt: formData.get("ridgeFt"),
-    hipFt: formData.get("hipFt"),
-    valleyFt: formData.get("valleyFt"),
-    eaveFt: formData.get("eaveFt"),
-    rakeFt: formData.get("rakeFt"),
-    penetrationsCount: formData.get("penetrationsCount"),
-    wasteSuggestedBps: formData.get("wasteSuggestedBps"),
-  });
-  return parsed;
+  // Read every declared field off the form by its own name — the field list
+  // lives in ONE place (the schema) rather than being restated as a second
+  // hand-maintained object literal that a new field can quietly fall off.
+  const raw: Record<string, FormDataEntryValue | null> = {};
+  for (const key of Object.keys(quantitiesFormSchema.shape)) {
+    raw[key] = formData.get(key);
+  }
+  return quantitiesFormSchema.parse(raw);
 }
 
 async function requireSessionOrRedirectToSignIn() {

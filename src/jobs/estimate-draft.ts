@@ -38,7 +38,7 @@ import { writeAudit } from "@/modules/audit";
 import { assertAccessible, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
-import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
+import { buildFormulaValues, evaluateFormula, FormulaError, type MeasurementFormulaInput } from "@/modules/pricebook/formula";
 import { inngest } from "./client";
 import { DOMAIN_EVENTS } from "./events";
 
@@ -147,6 +147,21 @@ interface LoadedContext {
   session: Session;
   jobType: "replacement" | "repair";
   measurement: EstimateDraftMeasurement;
+  /**
+   * The SAME report, in the shape `buildFormulaValues` reads, and carrying
+   * the measurement-detail columns migration 0040 added (T023/T025).
+   *
+   * Deliberately a SECOND object rather than more fields on `measurement`
+   * above. `measurement` is serialized wholesale into the model's prompt
+   * (`buildEstimateDraftPrompt`), so widening it would change what the model
+   * is shown — a change to AI behaviour, which belongs to the tasks that own
+   * the AI contract (T099-T103) and not to a formula-vocabulary change.
+   * What the SERVER needs is different and uncontroversial: `pitch_rise` and
+   * friends have to reach the quantity-sanity clamp, or a conditional
+   * assembly formula throws here and silently forfeits `hasFormulaBaseline`
+   * for that item.
+   */
+  formulaMeasurement: MeasurementFormulaInput;
   catalog: EstimateDraftCatalogItem[];
   assemblies: EstimateDraftAssembly[];
   /** price_book_item_id -> quantity_formula, for the quantity-sanity clamp (binding decision 2d): first matching assembly item wins. */
@@ -270,6 +285,23 @@ async function loadContextAndMarkDrafting(
         waste_suggested_bps: measurementRow.wasteSuggestedBps,
       };
 
+      const formulaMeasurement: MeasurementFormulaInput = {
+        ...measurement,
+        pitch_rise: measurementRow.pitchRise,
+        stories: measurementRow.stories,
+        layer_count: measurementRow.layerCount,
+        steep_sqft: measurementRow.steepSqft,
+        low_slope_sqft: measurementRow.lowSlopeSqft,
+        decking_sqft: measurementRow.deckingSqft,
+        flashing_ft: measurementRow.flashingFt,
+        step_flashing_ft: measurementRow.stepFlashingFt,
+        gutter_ft: measurementRow.gutterFt,
+        downspout_ft: measurementRow.downspoutFt,
+        skylight_count: measurementRow.skylightCount,
+        chimney_count: measurementRow.chimneyCount,
+        access_rating: measurementRow.accessRating,
+      };
+
       const catalog: EstimateDraftCatalogItem[] = catalogRows.map((row) => ({
         id: row.id,
         name: row.name,
@@ -304,6 +336,7 @@ async function loadContextAndMarkDrafting(
           session,
           jobType: estimateRow.jobType,
           measurement,
+          formulaMeasurement,
           catalog,
           assemblies,
           formulaByItemId,
@@ -346,13 +379,13 @@ interface PricedLine {
 function priceProposedLines(
   lines: DraftEstimateLinesResult["lines"],
   itemById: Map<string, typeof priceBookItem.$inferSelect>,
-  context: Pick<LoadedContext, "formulaByItemId" | "measurement" | "companyDefaultMarkupBps">,
+  context: Pick<LoadedContext, "formulaByItemId" | "formulaMeasurement" | "companyDefaultMarkupBps">,
 ): { priced: PricedLine[]; dropped: DroppedLine[]; clampedLineCount: number } {
   const priced: PricedLine[] = [];
   const dropped: DroppedLine[] = [];
   let clampedLineCount = 0;
 
-  const formulaValues = buildFormulaValues(context.measurement);
+  const formulaValues = buildFormulaValues(context.formulaMeasurement);
 
   for (const line of lines) {
     if (!Number.isFinite(line.quantity) || line.quantity <= 0) {

@@ -281,6 +281,13 @@
       "when": 1786932684432,
       "tag": "0039_estimate-line-cost-attribution",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1786944762282,
+      "tag": "0040_measurement-detail",
+      "breakpoints": true
     }
   ]
 }

@@ -9,6 +9,7 @@ import type { Database } from "@/db";
 import { withCompany } from "@/db";
 import {
   measurementReport,
+  type MeasurementDeckingCondition,
   type MeasurementProvenance,
   type MeasurementReportStatus,
 } from "@/db/schema/measurement";
@@ -35,23 +36,82 @@ export interface MeasurementQuantities {
   penetrationsCount?: number | null;
   wasteSuggestedBps?: number;
   facets?: unknown;
+  // --- Measurement detail (feature 002, T025) --------------------------
+  // Every one nullable, because NULL means "nobody measured this" and a
+  // condition that cannot be evaluated has to say so rather than price
+  // against a default (data-model.md §7).
+  pitchRise?: number | null;
+  stories?: number | null;
+  layerCount?: number | null;
+  deckingCondition?: MeasurementDeckingCondition | null;
+  deckingSqft?: number | null;
+  steepSqft?: number | null;
+  lowSlopeSqft?: number | null;
+  accessRating?: number | null;
+  flashingFt?: number | null;
+  stepFlashingFt?: number | null;
+  gutterFt?: number | null;
+  downspoutFt?: number | null;
+  skylightCount?: number | null;
+  chimneyCount?: number | null;
 }
+
+/**
+ * The quantity keys, in the order the entry form groups them. ONE list, read
+ * by `quantityColumns` below and by the no-op guard in
+ * `updateMeasurementQuantities` — a field that is added here is guarded
+ * automatically.
+ *
+ * That single list is the point. The guard used to be twenty-four
+ * hand-written `isChanged(existing.x, patched.x)` lines, and T025 was about
+ * to make it thirty-eight; a field missing from the guard does not fail
+ * loudly, it silently DROPS a contractor's edit to a roof number and skips
+ * its audit row, which is the no-op-write defect this codebase has already
+ * shipped four times in the other direction.
+ */
+const QUANTITY_KEYS = [
+  "totalAreaSqft",
+  "squares",
+  "predominantPitch",
+  "ridgeFt",
+  "hipFt",
+  "valleyFt",
+  "eaveFt",
+  "rakeFt",
+  "penetrationsCount",
+  "facets",
+  "pitchRise",
+  "stories",
+  "layerCount",
+  "deckingCondition",
+  "deckingSqft",
+  "steepSqft",
+  "lowSlopeSqft",
+  "accessRating",
+  "flashingFt",
+  "stepFlashingFt",
+  "gutterFt",
+  "downspoutFt",
+  "skylightCount",
+  "chimneyCount",
+] as const satisfies readonly (keyof MeasurementQuantities)[];
 
 function quantityColumns(quantities: MeasurementQuantities | undefined): Partial<typeof measurementReport.$inferInsert> {
   if (!quantities) return {};
-  const columns: Partial<typeof measurementReport.$inferInsert> = {};
-  if ("totalAreaSqft" in quantities) columns.totalAreaSqft = quantities.totalAreaSqft ?? null;
-  if ("squares" in quantities) columns.squares = quantities.squares ?? null;
-  if ("predominantPitch" in quantities) columns.predominantPitch = quantities.predominantPitch ?? null;
-  if ("ridgeFt" in quantities) columns.ridgeFt = quantities.ridgeFt ?? null;
-  if ("hipFt" in quantities) columns.hipFt = quantities.hipFt ?? null;
-  if ("valleyFt" in quantities) columns.valleyFt = quantities.valleyFt ?? null;
-  if ("eaveFt" in quantities) columns.eaveFt = quantities.eaveFt ?? null;
-  if ("rakeFt" in quantities) columns.rakeFt = quantities.rakeFt ?? null;
-  if ("penetrationsCount" in quantities) columns.penetrationsCount = quantities.penetrationsCount ?? null;
+  const columns: Record<string, unknown> = {};
+  for (const key of QUANTITY_KEYS) {
+    // Key PRESENCE, not truthiness: an omitted key means "leave it alone",
+    // an explicit `null` means "clear it". `facets` is the one column whose
+    // value may legitimately be an object, so it passes through unchanged
+    // rather than being `?? null`-ed.
+    if (key in quantities) {
+      columns[key] = key === "facets" ? quantities.facets : (quantities[key] ?? null);
+    }
+  }
+  // `waste_suggested_bps` is NOT NULL with a default, so it is the one
+  // quantity that cannot be cleared — only set.
   if (quantities.wasteSuggestedBps !== undefined) columns.wasteSuggestedBps = quantities.wasteSuggestedBps;
-  if ("facets" in quantities) columns.facets = quantities.facets;
-  return columns;
+  return columns as Partial<typeof measurementReport.$inferInsert>;
 }
 
 export interface CreateMeasurementReportParams {
@@ -250,19 +310,18 @@ export async function updateMeasurementQuantities(
       // `numeric(..., { mode: "number" })`/`integer` — plain JS numbers on
       // both sides, which is the only shape `isChanged` compares
       // numerically — and `facets` is `jsonb`, compared structurally.
+      //
+      // ITERATED, not hand-listed (T025): `quantityColumns` already produced
+      // exactly the columns this write would set, so comparing its entries
+      // is the same test the twenty-four hand-written lines performed — with
+      // no way for the twenty-fifth field to be left out of it.
       const patched = quantityColumns(params.quantities);
       const changes: Partial<typeof measurementReport.$inferInsert> = {};
-      if (isChanged(existing.totalAreaSqft, patched.totalAreaSqft)) changes.totalAreaSqft = patched.totalAreaSqft;
-      if (isChanged(existing.squares, patched.squares)) changes.squares = patched.squares;
-      if (isChanged(existing.predominantPitch, patched.predominantPitch)) changes.predominantPitch = patched.predominantPitch;
-      if (isChanged(existing.ridgeFt, patched.ridgeFt)) changes.ridgeFt = patched.ridgeFt;
-      if (isChanged(existing.hipFt, patched.hipFt)) changes.hipFt = patched.hipFt;
-      if (isChanged(existing.valleyFt, patched.valleyFt)) changes.valleyFt = patched.valleyFt;
-      if (isChanged(existing.eaveFt, patched.eaveFt)) changes.eaveFt = patched.eaveFt;
-      if (isChanged(existing.rakeFt, patched.rakeFt)) changes.rakeFt = patched.rakeFt;
-      if (isChanged(existing.penetrationsCount, patched.penetrationsCount)) changes.penetrationsCount = patched.penetrationsCount;
-      if (isChanged(existing.wasteSuggestedBps, patched.wasteSuggestedBps)) changes.wasteSuggestedBps = patched.wasteSuggestedBps;
-      if (isChanged(existing.facets, patched.facets)) changes.facets = patched.facets;
+      for (const [column, value] of Object.entries(patched)) {
+        if (isChanged((existing as Record<string, unknown>)[column], value)) {
+          (changes as Record<string, unknown>)[column] = value;
+        }
+      }
 
       // Nothing genuinely moved: no UPDATE (so `updated_at`, `entered_by`
       // and `verified_by` all survive untouched) and no audit row (one whose

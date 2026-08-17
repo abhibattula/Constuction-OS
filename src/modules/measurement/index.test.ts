@@ -257,6 +257,99 @@ describe("verified-values rule", () => {
     expect(previous.verifiedBy).toBe(session.userId); // and the sign-off it actually destroyed
   });
 
+  /**
+   * T025's fourteen new quantities, through the same three gates the
+   * original ten go through: they persist, a real edit to any ONE of them
+   * clears a verification, and a re-save of the identical values writes
+   * nothing.
+   *
+   * The third is the one that needed a test. The no-op guard used to be a
+   * hand-written line per field, and this group was about to take it from
+   * ten lines to twenty-four; a field missing from that list does not fail
+   * loudly, it silently drops an edit to a roof number and skips its audit
+   * row. The guard now iterates the columns `quantityColumns` produced, and
+   * this case is what says so for every field rather than for the four
+   * someone happened to think of.
+   */
+  const DETAIL_QUANTITIES = {
+    pitchRise: 10,
+    stories: 2,
+    layerCount: 2,
+    deckingCondition: "fair" as const,
+    deckingSqft: 320,
+    steepSqft: 900,
+    lowSlopeSqft: 150,
+    accessRating: 4,
+    flashingFt: 44,
+    stepFlashingFt: 26,
+    gutterFt: 130,
+    downspoutFt: 48,
+    skylightCount: 2,
+    chimneyCount: 1,
+  };
+
+  it("T025: every measurement-detail quantity round-trips through create and read", async () => {
+    const { id } = await createMeasurementReport(
+      session,
+      { propertyId, provenance: "manual", quantities: { squares: 20, ...DETAIL_QUANTITIES } },
+      testDb.db,
+    );
+    const row = await getMeasurementReport(session, id, testDb.db);
+    expect(row).toMatchObject(DETAIL_QUANTITIES);
+  });
+
+  it("T025: a report that records none of them keeps them NULL — blank is not zero", async () => {
+    const { id } = await createMeasurementReport(
+      session,
+      { propertyId, provenance: "manual", quantities: { squares: 20 } },
+      testDb.db,
+    );
+    const row = await getMeasurementReport(session, id, testDb.db);
+    for (const key of Object.keys(DETAIL_QUANTITIES) as (keyof typeof DETAIL_QUANTITIES)[]) {
+      expect(row?.[key], `${key} defaults to NULL, not to a value nobody measured`).toBeNull();
+    }
+  });
+
+  it("T025: EACH detail quantity is covered by the no-op guard, and by the verification-clearing rule", async () => {
+    // Per field, not per sample: a guard that covers thirteen of fourteen
+    // fields passes any test that only checks one of them.
+    for (const key of Object.keys(DETAIL_QUANTITIES) as (keyof typeof DETAIL_QUANTITIES)[]) {
+      const quantities = { squares: 20, ...DETAIL_QUANTITIES };
+      const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);
+      await verifyMeasurementReport(session, id, testDb.db);
+      const before = await getMeasurementReport(session, id, testDb.db);
+
+      // 1. Re-posting the identical value writes nothing at all.
+      await updateMeasurementQuantities(otherSession, { measurementReportId: id, quantities: { ...quantities } }, testDb.db);
+      const unmoved = await getMeasurementReport(session, id, testDb.db);
+      expect(unmoved?.verifiedBy, `${key}: a no-op save must not destroy a sign-off`).toBe(session.userId);
+      expect(unmoved?.updatedAt.getTime(), `${key}: a no-op save must issue no UPDATE`).toBe(before?.updatedAt.getTime());
+
+      // 2. Moving THIS field alone is a real change: it is written, the
+      //    verification is cleared, and the audit names the value replaced.
+      const moved = key === "deckingCondition" ? "poor" : (DETAIL_QUANTITIES[key] as number) + 1;
+      await updateMeasurementQuantities(
+        otherSession,
+        { measurementReportId: id, quantities: { ...quantities, [key]: moved } },
+        testDb.db,
+      );
+      const after = await getMeasurementReport(session, id, testDb.db);
+      expect(after?.[key], `${key}: a genuine edit is written`).toBe(moved);
+      expect(after?.verifiedBy, `${key}: a genuine edit clears the verification`).toBeNull();
+
+      const audits = await withCompany(
+        session.companyId,
+        (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+        testDb.db,
+      );
+      const cleared = audits.filter((a) => a.action === "quantities_updated_verification_cleared");
+      expect(cleared, `${key}: exactly one clearing audit row`).toHaveLength(1);
+      expect((cleared[0]!.previousValue as Record<string, unknown>)[key], `${key}: the pre-image is true`).toBe(
+        DETAIL_QUANTITIES[key],
+      );
+    }
+  });
+
   it("changing an UNVERIFIED report's quantities audits as quantities_updated", async () => {
     const quantities = { totalAreaSqft: 2400, squares: 24, ridgeFt: 40 };
     const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual", quantities }, testDb.db);

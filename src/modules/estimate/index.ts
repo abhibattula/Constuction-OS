@@ -820,6 +820,26 @@ export async function insertAssembly(
         rake_ft: measurementRow.rakeFt,
         penetrations_count: measurementRow.penetrationsCount,
         waste_suggested_bps: measurementRow.wasteSuggestedBps,
+        // T023/T025 — the measurement detail a conditional formula reads.
+        // `predominant_pitch` is passed alongside `pitch_rise` deliberately:
+        // it is the fallback `buildFormulaValues` parses a rise out of, so a
+        // report entered before migration 0040 existed still prices a
+        // pitch-conditional formula instead of failing on a missing
+        // identifier.
+        predominant_pitch: measurementRow.predominantPitch,
+        pitch_rise: measurementRow.pitchRise,
+        stories: measurementRow.stories,
+        layer_count: measurementRow.layerCount,
+        steep_sqft: measurementRow.steepSqft,
+        low_slope_sqft: measurementRow.lowSlopeSqft,
+        decking_sqft: measurementRow.deckingSqft,
+        flashing_ft: measurementRow.flashingFt,
+        step_flashing_ft: measurementRow.stepFlashingFt,
+        gutter_ft: measurementRow.gutterFt,
+        downspout_ft: measurementRow.downspoutFt,
+        skylight_count: measurementRow.skylightCount,
+        chimney_count: measurementRow.chimneyCount,
+        access_rating: measurementRow.accessRating,
       });
 
       const insertedLineIds: string[] = [];

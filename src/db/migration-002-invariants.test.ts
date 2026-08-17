@@ -61,20 +61,46 @@ const FEATURE_002_TAGS = [
   "0037_pricebook-cost-components",
   "0038_estimate-line-components",
   "0039_estimate-line-cost-attribution",
+  "0040_measurement-detail",
 ];
+
+function migrationStatements(tag: string): string[] {
+  const text = readFileSync(`${migrationsFolder}/${tag}.sql`, "utf8");
+  // The same split drizzle's migrator uses. Deliberately NOT a split on
+  // `;`: several migrations carry dollar-quoted plpgsql bodies whose
+  // semicolons are not statement terminators.
+  return text
+    .split("--> statement-breakpoint")
+    .map((chunk) => chunk.trim())
+    .filter((statement) => statement.length > 0);
+}
 
 async function applyMigrations(client: PGlite, tags: string[]): Promise<void> {
   for (const tag of tags) {
-    const text = readFileSync(`${migrationsFolder}/${tag}.sql`, "utf8");
-    // The same split drizzle's migrator uses. Deliberately NOT a split on
-    // `;`: several migrations carry dollar-quoted plpgsql bodies whose
-    // semicolons are not statement terminators.
-    for (const chunk of text.split("--> statement-breakpoint")) {
-      const statement = chunk.trim();
-      if (statement.length === 0) continue;
+    for (const statement of migrationStatements(tag)) {
       await client.exec(statement);
     }
   }
+}
+
+/**
+ * Re-run only a migration's DATA steps — every statement that is not DDL.
+ *
+ * `applyMigrations` cannot be used to test idempotence once a migration
+ * carries a `CREATE TABLE`: the second run dies on "already exists" before
+ * reaching the backfill, which says nothing about the backfill. This runs
+ * the backfill and its assertions again, which is the claim actually worth
+ * making — "a second run writes nothing" is a promise about data, not about
+ * `CREATE TABLE IF NOT EXISTS`.
+ */
+async function reapplyDataStatements(client: PGlite, tag: string): Promise<number> {
+  const dataStatements = migrationStatements(tag).filter(
+    (statement) => !/^\s*(?:--[^\n]*\n\s*)*(?:CREATE|ALTER|DROP)\b/i.test(statement),
+  );
+  for (const statement of dataStatements) {
+    await client.exec(statement);
+  }
+  return dataStatements.length;
 }
 
 // --- Deterministic fixture ids, so every assertion names a row by hand ------
@@ -111,7 +137,38 @@ const IDS = {
   // Its assembly formula contains `waste_bps` only as part of a LONGER
   // identifier — the case the whole-identifier regex exists for.
   itemWasteLookalike: "15151515-1515-4151-8151-151515151515",
+  // 0040's pitch backfill, one report per shape of `predominant_pitch`.
+  reportPitch6: "a0000000-0000-4000-8000-000000000001",
+  reportPitch10: "a0000000-0000-4000-8000-000000000002",
+  reportPitch12: "a0000000-0000-4000-8000-000000000003",
+  reportPitchSpaced: "a0000000-0000-4000-8000-000000000004",
+  reportPitchWords: "a0000000-0000-4000-8000-000000000005",
+  reportPitchOddDenominator: "a0000000-0000-4000-8000-000000000006",
+  reportPitchNull: "a0000000-0000-4000-8000-000000000007",
+  reportPitchFractional: "a0000000-0000-4000-8000-000000000008",
 } as const;
+
+/**
+ * What 0040's backfill must make of each `predominant_pitch` shape. Written
+ * out per row rather than derived, so the expectation cannot be computed by
+ * the same rule the migration uses and agree with it vacuously.
+ */
+const EXPECTED_PITCH_RISE: readonly (readonly [string, string | null, number | null])[] = [
+  [IDS.reportPitch6, "6/12", 6],
+  [IDS.reportPitch10, "10/12", 10],
+  [IDS.reportPitch12, "12/12", 12],
+  // Whitespace a human or an importer can leave behind.
+  [IDS.reportPitchSpaced, " 8 / 12 ", 8],
+  // NOT READ, all four: guessing a rise from any of these would put a
+  // number nobody measured into the identifier that decides whether a
+  // steep-slope charge appears on a homeowner's estimate.
+  [IDS.reportPitchWords, "steep", null],
+  [IDS.reportPitchOddDenominator, "6/10", null],
+  [IDS.reportPitchNull, null, null],
+  // The column is an integer; truncating 7.5 to 7 is a silent move across
+  // the steep threshold, so this is left to the app-side fallback parse.
+  [IDS.reportPitchFractional, "7.5/12", null],
+];
 
 let client: PGlite;
 
@@ -238,6 +295,17 @@ beforeAll(async () => {
     insert into "signature_record" ("id","company_id","contract_id","signer_name","signer_contact","signed_at","verification_mode","document_hash")
       values ('${IDS.signature}','${IDS.company}','${IDS.contract}','Sent Already','sent@halfway.test','2026-08-16T12:00:00Z','stub','0000000000000000000000000000000000000000000000000000000000000abc');
   `);
+
+  // One measurement report per `predominant_pitch` shape, for 0040's
+  // backfill. Written here, against the 0036 schema, because a backfill is
+  // only observable on rows that existed before it ran.
+  await client.exec(
+    EXPECTED_PITCH_RISE.map(
+      ([id, pitch]) =>
+        `insert into "measurement_report" ("id","company_id","property_id","provenance","status","total_area_sqft","squares","predominant_pitch","entered_by")
+         values ('${id}','${IDS.company}','${IDS.property}','manual','complete',2000,20,${pitch === null ? "null" : `'${pitch}'`},'${IDS.owner}');`,
+    ).join("\n"),
+  );
 });
 
 afterAll(async () => {
@@ -618,5 +686,78 @@ describe("feature 002's migrations, applied to a database that already has data"
     );
     expect(after.rows).toEqual(snapshot.rows);
     expect(await sentDocumentFingerprint()).toBe(fingerprint);
+  });
+
+  // --- 0040, the measurement detail ------------------------------------
+  //
+  // Same reason this whole file exists: on a fresh database 0040's backfill
+  // touches nothing, so asserting afterwards would prove only that
+  // `UPDATE ... WHERE false` ran without error. These reports were written
+  // against the 0036 schema above.
+
+  it("0040 T024: pitch_rise is READ out of predominant_pitch, and only where it genuinely parses", async () => {
+    const before0040 = await sentDocumentFingerprint();
+
+    await applyMigrations(client, [FEATURE_002_TAGS[3]!]);
+
+    const { rows } = await client.query<{ id: string; predominant_pitch: string | null; pitch_rise: number | null }>(
+      `select "id","predominant_pitch","pitch_rise" from "measurement_report" order by "id"`,
+    );
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    expect(rows, "every fixture report is present").toHaveLength(EXPECTED_PITCH_RISE.length);
+
+    for (const [id, pitch, expected] of EXPECTED_PITCH_RISE) {
+      const row = byId.get(id);
+      expect(row, `report ${id}`).toBeDefined();
+      expect(row!.pitch_rise, `predominant_pitch ${JSON.stringify(pitch)} -> pitch_rise`).toBe(expected);
+      // The source column is EVIDENCE and is not rewritten. A backfill that
+      // normalised it would destroy what the estimator actually typed.
+      expect(row!.predominant_pitch, `predominant_pitch ${JSON.stringify(pitch)} is untouched`).toBe(pitch);
+    }
+
+    // Every other new column stays NULL — "nobody measured this" is a fact,
+    // and a default would have made eight reports assert a single-storey,
+    // single-layer, entirely-standard-slope roof nobody looked at.
+    const untouched = await client.query<{ n: string }>(
+      `select count(*)::text as n from "measurement_report"
+       where "stories" is not null or "layer_count" is not null or "steep_sqft" is not null
+          or "low_slope_sqft" is not null or "access_rating" is not null or "decking_condition" is not null
+          or "skylight_count" is not null or "chimney_count" is not null`,
+    );
+    expect(Number(untouched.rows[0]!.n)).toBe(0);
+
+    // FR-038c, across 0040 as well.
+    expect(await sentDocumentFingerprint()).toBe(before0040);
+  });
+
+  it("0040 is idempotent — a second run overwrites no rise", async () => {
+    // And specifically: it cannot clobber a rise a human typed after the
+    // first run, which is what the `pitch_rise IS NULL` guard buys.
+    await client.exec(
+      `update "measurement_report" set "pitch_rise" = 9 where "id" = '${IDS.reportPitch6}';
+       update "measurement_report" set "pitch_rise" = 4 where "id" = '${IDS.reportPitchWords}';`,
+    );
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[3]!);
+    // Guard against a filter that matched nothing: re-running zero
+    // statements is idempotent for reasons that have nothing to do with
+    // the migration.
+    expect(rerun, "0040 carries data statements to re-run").toBeGreaterThanOrEqual(2);
+    const { rows } = await client.query<{ id: string; pitch_rise: number | null }>(
+      `select "id","pitch_rise" from "measurement_report" where "id" in ('${IDS.reportPitch6}','${IDS.reportPitchWords}','${IDS.reportPitch10}')`,
+    );
+    const byId = new Map(rows.map((r) => [r.id, r.pitch_rise]));
+    expect(byId.get(IDS.reportPitch6), "a hand-typed 9 survives a re-run over a '6/12' report").toBe(9);
+    expect(byId.get(IDS.reportPitchWords), "and so does one on a report whose pitch string never parsed").toBe(4);
+    expect(byId.get(IDS.reportPitch10)).toBe(10);
+  });
+
+  it("0040 creates measurement_facet as a real tenant table, not a bare one", async () => {
+    const { rows } = await client.query<{ relrowsecurity: boolean; has_policy: boolean }>(
+      `select cls.relrowsecurity,
+              exists (select 1 from pg_policy p where p.polrelid = cls.oid and p.polname = 'measurement_facet_tenant_isolation') as has_policy
+       from pg_class cls join pg_namespace ns on ns.oid = cls.relnamespace
+       where cls.relname = 'measurement_facet' and ns.nspname = 'public'`,
+    );
+    expect(rows).toEqual([{ relrowsecurity: true, has_policy: true }]);
   });
 });
