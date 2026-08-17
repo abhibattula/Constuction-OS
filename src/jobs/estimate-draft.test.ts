@@ -726,14 +726,29 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
     expect(rows[0]!.laborHours).not.toBe(0);
   });
 
-  it("treats the model's quantity as PRE-waste and applies waste once", async () => {
-    const { rows } = await draftBanded([{ price_book_item_id: shingleItemId, quantity: 60 }]);
+  it("treats the model's quantity as the FINAL one and does not apply waste on top", async () => {
+    // THIS CASE USED TO PIN THE WRONG READING (review R-1), and it is worth
+    // saying plainly so nobody reverts the fix to get it green again: it
+    // asserted `baseQuantity: 60, wasteBps: 1000, quantity: 66`, i.e. that
+    // the model returns a pre-waste figure. It does not. The system prompt
+    // tells it to adjust for the "waste factor" (rule 3), its worked example
+    // of a rationale is "40 ridge ft + 10% waste" (rule 4), the schema field
+    // is `quantity` rather than `base_quantity`, and the prompt hands it the
+    // assemblies WITH their `quantityFormula` — which on an un-migrated
+    // company multiplies waste in — as its "primary guide".
+    //
+    // Applying waste to that number applied it twice, and landed on T038's
+    // armed-trap number verbatim: 73 bundles where the same roof built by
+    // hand bills 66. $245.00 over on the largest material line, on the
+    // highest-volume path into an estimate.
+    const { rows } = await draftBanded([{ price_book_item_id: shingleItemId, quantity: 66 }]);
     const line = rows[0]!;
-    // contracts/api.md §5: the model returns `base_quantity`, "PRE-waste".
-    // 60 x 1.10 = 66, and the pre-waste figure stays visible beside it.
-    expect(line.baseQuantity).toBe(60);
-    expect(line.wasteBps).toBe(1000);
     expect(line.quantity).toBe(66);
+    expect(line.baseQuantity).toBe(66);
+    expect(line.wasteBps).toBe(0);
+    // 66 x 1.10 = 72.6, ceiled to 73 on a counted unit. The number the trap
+    // was armed against.
+    expect(line.quantity).not.toBe(73);
   });
 
   it("leaves a non-waste-taking item's quantity exactly as proposed", async () => {
@@ -746,9 +761,12 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
   it("prices an AI-drafted roof the same as the same roof built by hand", async () => {
     // The property the whole finding is about: two prices for one roof,
     // decided by which button was pressed. They must agree.
+    // The model is asked for post-waste quantities, so it supplies what the
+    // hand-built assembly BILLS — 20 squares of labour, and the 66 bundles
+    // `ceil(squares * 3)` plus a 10% waste factor comes to.
     const { rows: aiRows } = await draftBanded([
       { price_book_item_id: laborItemId, quantity: 20 },
-      { price_book_item_id: shingleItemId, quantity: 60 },
+      { price_book_item_id: shingleItemId, quantity: 66 },
     ]);
 
     const { id: manualEstimateId } = await createEstimate(
@@ -780,14 +798,17 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
       testDb.db,
     );
 
-    const shape = (rows: typeof manualRows) =>
-      rows.map((r) => ({
-        unitCostCents: r.unitCostCents,
-        quantity: r.quantity,
-        baseQuantity: r.baseQuantity,
-        wasteBps: r.wasteBps,
-        laborHours: r.laborHours,
-      }));
-    expect(shape(aiRows)).toEqual(shape(manualRows));
+    // THE BILLED NUMBERS MUST AGREE — that is the property the finding is
+    // about, and it is what a customer sees. `base_quantity` and `waste_bps`
+    // legitimately differ: the hand-built line records 60 pre-waste at 1000
+    // bps, while the AI line records 66 as supplied, because nobody can say
+    // what part of a model's figure was waste. Comparing those two columns
+    // would be asserting a provenance the AI path does not have.
+    const billed = (rows: typeof manualRows) =>
+      rows.map((r) => ({ unitCostCents: r.unitCostCents, quantity: r.quantity, laborHours: r.laborHours }));
+    expect(billed(aiRows)).toEqual(billed(manualRows));
+    // And the shingle line really is the one that could have diverged.
+    expect(aiRows.find((r) => r.description.startsWith("Shingles"))!.quantity).toBe(66);
+    expect(manualRows.find((r) => r.description.startsWith("Shingles"))!.quantity).toBe(66);
   });
 });

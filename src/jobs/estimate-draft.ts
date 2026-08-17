@@ -548,12 +548,41 @@ async function applyPricedLines(
       // per-labour-hour overhead (FR-005/FR-017) divided by zero hours on
       // exactly the highest-volume path into an estimate.
       //
-      // THE MODEL'S QUANTITY IS THE PRE-WASTE ONE (contracts/api.md §5:
-      // `base_quantity`, "PRE-waste"), so it enters as `baseQuantity` and
-      // waste is applied on top. `quantityFormula` is deliberately NOT
-      // passed: the double-application guard exists because a FORMULA
-      // produced the number with waste already folded in, and this number
-      // came from the model instead.
+      // THE MODEL'S QUANTITY IS POST-WASTE, AND THE FIRST VERSION OF THIS
+      // GOT IT BACKWARDS (review R-1). `contracts/api.md` §5 specifies a
+      // `base_quantity` field that is "PRE-waste" — but that contract is not
+      // built yet, and what the model is ACTUALLY asked for today says the
+      // opposite in five places:
+      //
+      //   * the system prompt's rule 3 tells it to adjust quantities for the
+      //     "waste factor";
+      //   * rule 4's worked example of a rationale is literally
+      //     "40 ridge ft + 10% waste";
+      //   * the output schema's field is `quantity`, not `base_quantity`;
+      //   * `buildEstimateDraftPrompt` JSON-stringifies the assemblies
+      //     INCLUDING `quantityFormula`, so on an un-migrated company the
+      //     model is shown a formula that multiplies waste in and told to
+      //     use it as its primary guide;
+      //   * `evals/runner.ts` grades the golden set against those same
+      //     post-waste formulas.
+      //
+      // Treating that number as pre-waste applied waste a second time, and
+      // it landed on T038's armed-trap number verbatim: 20 squares at 1000
+      // bps gave 66 bundles by hand and 73 through the AI, $245.00 over.
+      // The double-application guard could not catch it, because that guard
+      // reads a FORMULA and this quantity did not come from one.
+      //
+      // So the model's number is the FINAL quantity, marked as manually
+      // supplied — the same rule FR-014 applies to a figure an estimator
+      // types: `base_quantity = quantity`, `waste_bps = 0`, and no waste on
+      // top of arithmetic somebody else already did.
+      //
+      // THIS IS THE NEAR-TERM FIX, NOT THE END STATE. Moving the prompt, the
+      // output schema and the golden set to a genuinely pre-waste
+      // `base_quantity` is the AI-contract work in the polish phase (T099,
+      // T103), where the prompt is already being rewritten. Doing it here
+      // would change what the model is asked for without touching what it is
+      // graded against.
       //
       // CONDITIONS ARE STILL THE SERVER'S (contracts/api.md §5.2). Every
       // predicate is evaluated here against the measurement report's own
@@ -588,6 +617,8 @@ async function applyPricedLines(
             item,
             crewRow: item?.crewId ? (crewById.get(item.crewId) ?? null) : null,
             baseQuantity: line.quantity,
+            manualQuantity: true,
+            unit: line.unit,
             base: line.attribution,
             costUnclassified: line.attribution.costUnclassified,
           },

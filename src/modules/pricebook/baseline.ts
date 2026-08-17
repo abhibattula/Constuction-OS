@@ -478,26 +478,34 @@ export interface BaselineConditionModifier {
  * rule, not this contractor's measured cost of steep work.
  *
  * ============================================================
- * THE THREE PITCH BANDS SHIP SWITCHED OFF, AND THAT IS DELIBERATE
+ * THERE IS NO PITCH BAND HERE, AND THAT IS THE POINT
  * ============================================================
  *
  * The seed ALREADY charges for pitch, as a line item: `Steep-Slope Labor
- * Adder`, $25.00 a square, gated on `pitch_rise >= 8` by T029. Seeding an
- * ACTIVE pitch multiplier beside it charges the same physical fact twice. On
- * a 10/12 roof that is (60 + 75 + 25) x 1.5 = $240 a square of labour against
- * $135 flat — a 1.78x spread where the published figure for steepness alone
- * is nearer 1.3-1.5x. Roughly twenty points of overcharge, arriving silently
- * on the day a company is provisioned.
+ * Adder`, $25.00 a square, gated on `pitch_rise >= 8` by T029. A pitch
+ * MULTIPLIER beside it charges the same physical fact twice — on a 10/12 roof
+ * (60 + 75 + 25) x 1.5 = $240 a square of labour against $135 flat, a 1.78x
+ * spread where the published figure for steepness alone is nearer 1.3-1.5x.
  *
  * Both mechanisms are legitimate and the industry uses both: Xactimate prices
  * `RFG STEEP` as a per-square adder, NECA uses multipliers. Using BOTH for
- * one effect is the error, and choosing between them is a domain judgement
- * this seed cannot make on a contractor's behalf. So the bands are seeded,
- * labelled and visible — ready to switch on the moment someone decides
- * multipliers suit them better than the adder — and inert until then.
+ * one effect is the error.
+ *
+ * An earlier round seeded three pitch bands SWITCHED OFF, which was the wrong
+ * shape: it left two mechanisms for the same charge sitting in one catalog
+ * with nothing between them and a double charge except a boolean somebody
+ * could flip without knowing what the other one did. A duplicate kept "in
+ * case" is a trap with a longer fuse. The adder is the mechanism this product
+ * ships and grades its golden set against, so it is the one that stays, and
+ * the bands are gone rather than dormant.
+ *
+ * What the adder cannot do is GRADE — the same $25.00 a square at 8/12 as at
+ * 16/12, and 1.185x where the published figure is 1.3-1.5x. That is a real
+ * shortcoming and it belongs to whoever owns the seeded factors, not to a
+ * dormant row (`docs/known-limitations.md` 1.21).
  *
  * ============================================================
- * THE TWO LAYER BANDS SHIP SWITCHED OFF TOO, FOR A DIFFERENT REASON
+ * THE TWO LAYER BANDS SHIP SWITCHED OFF, FOR A DIFFERENT REASON
  * ============================================================
  *
  * They are not a double charge. They multiply the WRONG WORK (review I-7).
@@ -527,40 +535,6 @@ export interface BaselineConditionModifier {
  * (src/modules/pricebook/conditions.ts).
  */
 export const BASELINE_CONDITION_MODIFIERS: readonly BaselineConditionModifier[] = [
-  {
-    code: "STEEP",
-    name: "Steep slope 7/12 to 9/12",
-    category: "pitch",
-    target: "labor",
-    // Roped-off work at a pitch a roofer can no longer simply walk.
-    factorBps: 2500,
-    applyOrder: 10,
-    condition: { kind: "between", var: "pitch_rise", lower: 7, upper: 9 },
-    appliesToKinds: ["labor"],
-    active: false,
-  },
-  {
-    code: "STEEP_GT",
-    name: "Steep slope 10/12 to 12/12",
-    category: "pitch",
-    target: "labor",
-    factorBps: 5000,
-    applyOrder: 10,
-    condition: { kind: "between", var: "pitch_rise", lower: 10, upper: 12 },
-    appliesToKinds: ["labor"],
-    active: false,
-  },
-  {
-    code: "STEEP_GT2",
-    name: "Steep slope above 12/12",
-    category: "pitch",
-    target: "labor",
-    factorBps: 7500,
-    applyOrder: 10,
-    condition: { kind: "compare", var: "pitch_rise", op: "gt", value: 12 },
-    appliesToKinds: ["labor"],
-    active: false,
-  },
   {
     code: "HIGH_2STORY",
     name: "Two storeys or more",

@@ -24,7 +24,7 @@ import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { updateConditionModifier } from "@/modules/pricebook";
-import { getProposalReadiness } from "./dispositions";
+import { editLine, getProposalReadiness } from "./dispositions";
 import { addLine, approve, createEstimate, getWithLines, insertAssembly, newRevision, updateLine } from "./index";
 
 let testDb: TestDb;
@@ -1080,6 +1080,40 @@ describe("editing a quantity (review I-2, I-3)", () => {
     expect(result.unitCostChange).toBeUndefined();
   });
 
+  it("reports the movement through editLine too — the AI review screen (review R-2)", async () => {
+    // The review screen is the likeliest place in the whole product for a
+    // quantity to get nudged, so it is where a unit price that moved
+    // underneath the estimator matters most. `editLine` discarded
+    // `unitCostChange`, which left the one surface that most needs to
+    // surface the movement unable to — and threading it through was itself
+    // untested until a mutation said so.
+    const { estimateId, itemId, line } = await bandedLine("edit-line");
+
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(priceBookItem)
+          .set({ unitCostCents: 9500, laborCostCents: 9500 })
+          .where(eq(priceBookItem.id, itemId)),
+      testDb.db,
+    );
+
+    const result = await editLine(session, { estimateLineId: line.id, patch: { quantity: 21 } }, testDb.db);
+
+    const [after] = await linesOf(estimateId);
+    expect(after!.unitCostCents).toBe(15_022);
+    expect(result.unitCostChange).toEqual({ fromCents: LABOR_STACKED_CENTS, toCents: 15_022 });
+    // And `editLine`'s own job still happens.
+    expect(after!.reviewState).toBe("edited");
+  });
+
+  it("says nothing through editLine when the price did not move", async () => {
+    const { line } = await bandedLine("edit-line-steady");
+    const result = await editLine(session, { estimateLineId: line.id, patch: { quantity: 21 } }, testDb.db);
+    expect(result.unitCostChange).toBeUndefined();
+  });
+
   it("does not re-derive a line from a catalog row the contractor retired", async () => {
     // `insertAssembly` has always filtered soft-deleted rows; this path did
     // not, and it is reachable through the builder's Save.
@@ -1103,6 +1137,110 @@ describe("editing a quantity (review I-2, I-3)", () => {
     expect(after!.unitCostCents).toBe(LABOR_STACKED_CENTS);
     expect(after!.unitCostCents).not.toBe(15_022);
     expect(result.unitCostChange).toBeUndefined();
+  });
+});
+
+// --- R-5: the audit says what landed, and why the waste is what it is -------------
+
+describe("what the audit row records (review M-1, M-2, R-5)", () => {
+  async function auditFor(entityId: string, action: string) {
+    const rows = await withCompany(
+      companyId,
+      (tx) => tx.select().from(auditLog).where(and(eq(auditLog.entityId, entityId), eq(auditLog.action, action))),
+      testDb.db,
+    );
+    return rows[0]!.newValue as Record<string, unknown>;
+  }
+
+  it("records the cost that LANDED, keeping the caller's figure beside it", async () => {
+    // `addLine` takes a total; conditions then move it. The audit used to
+    // report the REQUEST — on a steep roof the row said 11550 and the audit
+    // said 7500. Constitution VII's "what" is the write.
+    const { assemblyId, itemIds } = await makeAssembly("Audit Landed", [
+      { name: "Install Labor (audit)", kind: "labor", unit: "sq", unitCostCents: LABOR_BASE_CENTS, quantityFormula: "squares" },
+    ]);
+    void assemblyId;
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: steepReportId },
+      testDb.db,
+    );
+    const { lineId } = await addLine(
+      session,
+      {
+        estimateId,
+        line: {
+          description: "Priced from the catalog",
+          quantity: 20,
+          unit: "sq",
+          unitCostCents: LABOR_BASE_CENTS,
+          source: "manual",
+          priceBookItemId: itemIds[0]!,
+        },
+      },
+      testDb.db,
+    );
+
+    const [line] = await linesOf(estimateId);
+    expect(line!.unitCostCents).toBe(LABOR_STACKED_CENTS);
+
+    const recorded = await auditFor(lineId, "created");
+    expect(recorded.unitCostCents).toBe(LABOR_STACKED_CENTS);
+    expect(recorded.unitCostCents).not.toBe(LABOR_BASE_CENTS);
+    // The request is not lost — it is named as a request.
+    expect(recorded.requestedUnitCostCents).toBe(LABOR_BASE_CENTS);
+    expect(recorded.appliedConditions).toEqual(["STEEP_GT", "HIGH_2STORY", "ARMV_2"]);
+  });
+
+  it("says WHY a line's waste landed where it did, so a zero is explainable", async () => {
+    // A zero in `waste_bps` has at least three different meanings and the
+    // column cannot tell them apart. `wasteReason` can.
+    const { assemblyId } = await makeAssembly("Audit Waste", [
+      { name: "Shingles (audit waste)", kind: "material", unit: "bundle", unitCostCents: 3500, quantityFormula: "ceil(squares * 3)", wasteApplies: true },
+      { name: "Drip Edge (audit no waste)", kind: "material", unit: "lf", unitCostCents: 180, quantityFormula: "eave_ft + rake_ft" },
+      {
+        name: "Shingles (audit legacy formula)",
+        kind: "material",
+        unit: "bundle",
+        unitCostCents: 3500,
+        quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)",
+        wasteApplies: true,
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const recorded = await auditFor(estimateId, "assembly_inserted");
+    const waste = recorded.waste as { name: string; wasteBps: number; reason: string }[];
+    const byName = new Map(waste.map((w) => [w.name, w]));
+
+    expect(byName.get("Shingles (audit waste)")).toMatchObject({ wasteBps: 1000, reason: "measurement" });
+    // Not "nobody set one" — this item does not take waste at all (FR-013).
+    expect(byName.get("Drip Edge (audit no waste)")).toMatchObject({ wasteBps: 0, reason: "item_does_not_take_waste" });
+    // Nor is THIS a zero because nobody set one: the formula applied waste
+    // itself, so the line declines to apply it again. Two zeros, two
+    // different facts, and the column alone cannot say which.
+    expect(byName.get("Shingles (audit legacy formula)")).toMatchObject({ wasteBps: 0, reason: "already_in_formula" });
+  });
+
+  it("records the item's own default as the reason when it outranks the measurement", async () => {
+    const { assemblyId } = await makeAssembly("Audit Waste Default", [
+      { name: "Shingles (audit default)", kind: "material", unit: "bundle", unitCostCents: 3500, quantityFormula: "ceil(squares * 3)", wasteApplies: true, defaultWasteBps: 1500 },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const recorded = await auditFor(estimateId, "assembly_inserted");
+    const waste = recorded.waste as { name: string; wasteBps: number; reason: string }[];
+    expect(waste[0]).toMatchObject({ wasteBps: 1500, reason: "item_default" });
   });
 });
 

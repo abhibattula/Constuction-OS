@@ -202,12 +202,17 @@ export async function editLine(session: Session, params: EditLineParams, db?: Da
       // for AI-drafted lines now (polish audit I6 — so the BUILDER's own
       // edit path is covered too, not just this review-screen path); no
       // second recordDispositionInTx call here.
-      const { totals } = await updateLineInTx(tx, session, {
+      const { totals, unitCostChange } = await updateLineInTx(tx, session, {
         estimateLineId: params.estimateLineId,
         patch: { ...params.patch, reviewState: "edited" },
       });
 
-      return { totals };
+      // THREADED THROUGH, not dropped (review R-2). This is the AI review
+      // screen — the likeliest place in the whole product for a quantity to
+      // get nudged — so it is the surface where a unit price that moved
+      // underneath the estimator matters MOST. Discarding it here left the
+      // one path that can surface the movement unable to.
+      return { totals, ...(unitCostChange ? { unitCostChange } : {}) };
     },
     db,
   );

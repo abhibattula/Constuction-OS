@@ -1072,56 +1072,55 @@ describe("T039: the starter crew and the industry bands", () => {
     }
   });
 
-  it("ships every band that would charge the wrong thing SWITCHED OFF", async () => {
+  it("seeds NO pitch band at all, because the seed already charges for pitch", async () => {
+    const fx = await provisionCompany("band-pitch", { withBaseline: true });
+    const bands = await withCompany(fx.companyId, (tx) => tx.select().from(conditionModifier), testDb.db);
+
+    // `Steep-Slope Labor Adder` already bills $25.00 a square above 8/12
+    // (T029). A pitch MULTIPLIER beside it charges the same physical fact
+    // twice — on a 10/12 roof (60 + 75 + 25) x 1.5 = $240 a square against
+    // $135 flat, a 1.78x spread where the published figure for steepness
+    // alone is nearer 1.3-1.5x.
+    //
+    // An earlier round seeded them switched OFF, which left two mechanisms
+    // for one charge in one catalog with a boolean between them and a
+    // double charge. Gone, not dormant.
+    expect(bands.map((b) => b.code)).not.toContain("STEEP");
+    expect(bands.map((b) => b.code)).not.toContain("STEEP_GT");
+    expect(bands.map((b) => b.code)).not.toContain("STEEP_GT2");
+    expect(bands.filter((b) => b.category === "pitch")).toEqual([]);
+
+    // The one pitch mechanism that DOES ship is still there and still
+    // conditional, so this is "one of them", not "neither".
+    const steepItem = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(priceBookItem).where(eq(priceBookItem.name, STEEP_SLOPE_LABOR_ADDER_NAME)).limit(1),
+      testDb.db,
+    );
+    expect(steepItem).toHaveLength(1);
+  });
+
+  it("ships the layer bands SWITCHED OFF, and the height band ON", async () => {
     const fx = await provisionCompany("band-active", { withBaseline: true });
     const bands = await withCompany(fx.companyId, (tx) => tx.select().from(conditionModifier), testDb.db);
     const activeByCode = new Map(bands.map((b) => [b.code, b.active]));
-
-    // PITCH: `Steep-Slope Labor Adder` already bills $25.00 a square above
-    // 8/12 (T029). An ACTIVE pitch multiplier beside it charges the same
-    // physical fact twice — on a 10/12 roof, (60 + 75 + 25) x 1.5 = $240 a
-    // square against $135 flat, a 1.78x spread where the published figure
-    // for steepness alone is nearer 1.3-1.5x.
-    expect(activeByCode.get("STEEP")).toBe(false);
-    expect(activeByCode.get("STEEP_GT")).toBe(false);
-    expect(activeByCode.get("STEEP_GT2")).toBe(false);
 
     // LAYERS: not a double charge — the wrong work. Scoped to `labor` these
     // land on INSTALL (putting new shingles down takes the same time
     // whatever was under them) and on the steep adder, while missing
     // `Tear-Off Disposal`, which is `kind = 'disposal'`. $880 of a $1,408
     // band on work the layer count does not drive. The schema cannot aim
-    // them at an item, so they ship labelled and off.
+    // them at an item (known-limitations 1.22), so they ship labelled and
+    // off rather than charging the wrong thing.
     expect(activeByCode.get("ARMV_2")).toBe(false);
     expect(activeByCode.get("ARMV_GT2")).toBe(false);
 
     // HEIGHT is the one that ships on: storey height genuinely drives ALL
     // labour — staging, ladder time, material handling — so `labor` is the
-    // right scope, and nothing else in the seed expresses it.
+    // right scope, and nothing else in the seed expresses it. One correctly
+    // aimed band beats three that charge the wrong work.
     expect(activeByCode.get("HIGH_2STORY")).toBe(true);
-  });
-
-  it("gives the three pitch bands non-overlapping ranges, so at most one can fire", async () => {
-    // `between` is inclusive at both ends, so 9 and 10 are the boundary that
-    // matters. A gap or an overlap here would either miss a roof or charge
-    // one twice for the same pitch.
-    const pitchBands = BASELINE_CONDITION_MODIFIERS.filter((b) => b.category === "pitch");
-    expect(pitchBands).toHaveLength(3);
-    for (const rise of [7, 8, 9, 10, 11, 12, 13, 20]) {
-      const matched = pitchBands.filter((band) => {
-        const c = band.condition as { kind: string; lower?: number; upper?: number; value?: number };
-        return c.kind === "between" ? rise >= c.lower! && rise <= c.upper! : rise > c.value!;
-      });
-      expect(matched.map((b) => b.code), `pitch rise ${rise}`).toHaveLength(1);
-    }
-    // And nothing fires below the trade's own steep threshold.
-    for (const rise of [0, 4, 6]) {
-      const matched = pitchBands.filter((band) => {
-        const c = band.condition as { kind: string; lower?: number; upper?: number; value?: number };
-        return c.kind === "between" ? rise >= c.lower! && rise <= c.upper! : rise > c.value!;
-      });
-      expect(matched, `pitch rise ${rise}`).toEqual([]);
-    }
+    expect(bands.filter((b) => b.active).map((b) => b.code)).toEqual(["HIGH_2STORY"]);
   });
 
   it("gives the two layer bands non-overlapping counts", async () => {
