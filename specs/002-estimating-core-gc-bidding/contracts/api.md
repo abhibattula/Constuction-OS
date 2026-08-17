@@ -1,0 +1,159 @@
+# Interface Contracts: Real Estimating Core, Commercial Bidding, and Public Bid Search
+
+**Feature**: 002-estimating-core-gc-bidding | **Date**: 2026-08-16
+
+Surfaces follow feature 001's conventions: mutations are server actions in the office app, called
+through a domain module whose only database access is `withCompany`; route handlers exist only where
+an external caller or a download requires one. Every mutation is role-guarded and audited. Money
+crosses no boundary as a float.
+
+---
+
+## 1. Pricing computation contract (internal, the load-bearing one)
+
+The computation order is normative. Any implementation that produces a different order produces
+different money.
+
+```text
+PER LINE
+ 1  base_quantity        formula result | manual entry
+ 2  waste_bps            assembly_item ?? item.default_waste_bps ?? measurement.waste_suggested_bps ?? 0
+                         forced to 0 unless item.waste_applies
+ 3  quantity             round(base_quantity × (1 + waste_bps/10000), 3)
+ 4  m,l,e,s,o            catalog component costs (labor already derived and materialised)
+ 5  modifiers            active condition_modifiers whose predicate matches the VERIFIED measurement
+                         and whose applies_to_kinds covers this item, ordered by (apply_order, code)
+ 6  per modifier         basis = running component
+                         delta = round_half_up(basis × factor_bps / 10000)
+                         running += delta;  write estimate_line_modifier
+ 7  unit_cost_cents      m'+l'+e'+s'+o'                              [CHECK-enforced]
+ 8  line_cost_cents      round_half_up(quantity × unit_cost_cents)   [BigInt]
+ 9  line_labor_cents     round_half_up(quantity × l')
+10  labor_hours          round(quantity × crew_hours_per_unit, 2)
+11  line_markup mode     customer_price = round_half_up(quantity × unit_cost × (1 + markup_bps/10000))
+
+PER ESTIMATE  (standard + allowance lines only; rejected, unit_price, alternate, optional excluded)
+12  direct_cost          Σ line_cost_cents
+13  total_labor_hours    Σ labor_hours
+14  contingency          round_half_up(direct_cost × contingency_bps/10000)
+15  overhead             per_labor_hour   → round_half_up(total_labor_hours × overhead_rate_cents_per_hour)
+                         percent_of_cost  → round_half_up((direct + contingency) × overhead_bps/10000)
+                         none             → 0
+16  burdened_cost        direct + contingency + overhead
+17  cost_plus mode       profit = markup → round_half_up(burdened × profit_bps/10000)
+                                  margin → round_half_up(burdened × profit_bps / (10000 − profit_bps))
+                         subtotal = burdened + profit
+18                       allocate subtotal across lines proportional to line_cost_cents,
+                         LARGEST REMAINDER so Σ allocated == subtotal EXACTLY
+    line_markup mode     subtotal = Σ customer_price   (overhead, contingency, profit are 0)
+19  tax_base             full_subtotal → Σ price over taxable lines
+                         material_only → Σ round(price × m'/unit_cost) over taxable lines
+                         none          → 0
+20  tax                  round_half_up(tax_base × tax_rate_bps/10000)
+21  total                subtotal + tax
+22  gross_profit         subtotal − direct_cost;  margin_bps as today
+```
+
+**Invariants that are tests, not comments**
+
+| Invariant | Where |
+|---|---|
+| `Σ components == unit_cost_cents` | database CHECK + property test |
+| `final_component == base_component + Σ delta_cents` | `modifiers.test.ts` (closure) |
+| `Σ line_delta_cents == (post − pre) line component cost` | `modifiers.test.ts` |
+| `Σ allocated_price == subtotal` exactly, ≥1000 generated estimates | `totals.overhead.test.ts` |
+| Pre-existing estimates produce byte-identical totals | `totals.regression.test.ts` |
+| `cost_plus` ⇒ every line `markup_bps = 0` | domain layer + test |
+
+---
+
+## 2. Estimating surfaces
+
+| Action | Role | Contract |
+|---|---|---|
+| `addLine` / `updateLine` / `deleteLine` | owner_office, estimator | Accepts components or a total; a supplied total with no components is attributed to `other` and flagged uncategorised. A manually typed quantity sets `base_quantity = quantity`, `waste_bps = 0` |
+| `insertAssembly` | owner_office, estimator | Evaluates variables then item formulas; a missing measurement variable returns which variable was missing rather than a generic failure |
+| `applyConditions` | server-internal | Never callable with a caller-supplied factor. Returns the applied set with reasons and the unapplied set with the reason each did not match |
+| `recomputeDerivedLabor` | owner_office | Explicit, audited, per-item pre-image. **Never implicit** |
+| `setPricingMode` | owner_office | Refuses `cost_plus` while any line carries a non-zero markup, naming the offending lines |
+
+**Error contract**: a domain refusal names what is required. `"soft_deleted"`, `"baseline_modifier"`,
+`"markup_conflict"`, `"missing_measurement:<var>"` — never a bare 500, never a raw enum in user text.
+
+---
+
+## 3. Bidding surfaces
+
+| Action | Role | Contract |
+|---|---|---|
+| `createBidPackage` | owner_office, estimator | From scratch, from a lead, or from an accepted opportunity (carrying `official_url` and `due_at`) |
+| `recordBidNoBid` | owner_office, estimator | Reason required. Terminal |
+| `attachEstimate` | owner_office, estimator | Estimate must be approved |
+| `recordAddendum` | owner_office, estimator | Number unique per package; sets `requires_reprice` when the estimate was priced before it arrived |
+| `acknowledgeAddendum` | owner_office, estimator | |
+| `submitBid` | **owner_office only** | Refuses while any addendum is unacknowledged, naming them. Refuses when a required compliance document has expired, naming it. Records a `bid_delivery` row |
+| `recordOutcome` | owner_office | `awarded` \| `lost` \| `no_decision`; awarded may carry subcontract value and execution date |
+
+**Bid document contract** — the generated package contains, in order: letterhead; project and GC
+identification; base bid; priced alternates as adds/deducts; unit-price schedule (rate, unit, and the
+statement that it bills at actual); allowances with caps; scope statement (inclusions, exclusions,
+clarifications, assumptions); addenda acknowledged by number; validity period; signature block for
+the subcontractor. **No share token, no e-signature request, no payment affordance** (FR-029a).
+
+---
+
+## 4. Opportunity surfaces
+
+| Action | Role | Contract |
+|---|---|---|
+| `refreshOpportunities` | owner_office, estimator | User-initiated only. Iterates `opportunity_source` where `enabled`. Returns counts of new, updated and withdrawn, plus `retrieved_at`. Partial source failure is reported per source, not swallowed |
+| `listOpportunities` | owner_office, estimator | Filtered by the company's trade classification and service area; always accompanied by `retrieved_at` |
+| `recordOpportunityDecision` | owner_office, estimator | `pursue` creates a bid package; `no_bid` requires a reason. Retained after close |
+
+**Ingestion contract**: an adapter receives a source registry row and returns normalised
+opportunities. It MUST NOT be given credentials belonging to a contractor. A source not present in
+the registry is unreachable — there is no ad-hoc fetch path.
+
+**Copy contract** (FR-038): opportunity surfaces say "public bid opportunities" and name the source.
+No wording may imply coverage of private bid networks.
+
+---
+
+## 5. AI contract (extends feature 001)
+
+**Model output** — quantities and judgement, never money:
+
+```jsonc
+{
+  "lines": [{
+    "price_book_item_id": "…",
+    "base_quantity": 31.5,          // PRE-waste
+    "quantity_basis": "measurement" | "assembly_formula" | "assumption",
+    "line_type": "standard" | "unit_price" | "note",   // never allowance/alternate
+    "measurement_refs": ["squares", "eave_ft"],
+    "rationale": "…",
+    "confidence": "high" | "medium" | "low"
+  }],
+  "modifier_codes_suggested": ["STEEP_GT"],   // ADVISORY ONLY
+  "conditions_observed": { "layer_count": 2 },// NEVER feeds pricing
+  "scope_notes": ["…"],
+  "exclusions": ["…"],
+  "unknowns": [{ "item": "decking", "recommend": "unit_price" }]
+}
+```
+
+**Server authority, non-negotiable**:
+
+1. Every cent is computed server-side. The model's context no longer contains catalog unit costs.
+2. `modifier_codes_suggested` is advisory. The server evaluates every predicate independently. A
+   suggestion whose predicate fails is recorded on the `ai_event` as rejected and **not applied**; a
+   matching condition the model did not suggest is applied anyway.
+3. `conditions_observed` **never** feeds pricing. A model-supplied value for a NULL measurement field
+   becomes a measurement *suggestion* requiring human confirmation, routed through the existing
+   "editing quantities clears verification" path, and holds affected lines at low confidence until
+   confirmed.
+4. Waste resolution and `waste_applies` ignore the model entirely.
+5. `allowance` and `alternate` line types are human-only — an allowance is a dollar figure, which is
+   a price.
+6. Quantity caps and the clamp against a formula baseline run against `base_quantity`, so a waste
+   factor cannot eat the clamp headroom.
