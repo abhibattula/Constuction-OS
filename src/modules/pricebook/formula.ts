@@ -1,17 +1,18 @@
 /**
  * Assembly quantity formula parser + evaluator (T033 originally; split into
- * parse and evaluate by T003). data-model.md "assembly / assembly_item":
+ * parse and evaluate by T003; conditions and the measurement-detail
+ * vocabulary added by T022/T023). data-model.md "assembly / assembly_item":
  * `quantity_formula` strings bridge measurement -> line quantity, e.g.
  * `"squares * (1 + waste_bps/10000)"`, `"eave_ft + rake_ft"`,
- * `"ceil(squares / 3)"`.
+ * `"ceil(squares / 3)"`, and now `"if(pitch_rise >= 8, squares, 0)"`.
  *
  * Deliberately NOT `eval()`/`new Function()` (arbitrary code execution from
  * a text column would be a standing RCE risk): this is a tiny hand-rolled
  * recursive-descent parser over a closed grammar — numbers, whitelisted
- * identifiers, `+ - * / ( )`, and the three functions `round`, `ceil`,
- * `max`. No DB dependency: pure, deterministic, server-side-safe, and
- * importable from evals/runner.ts (which runs standalone via `tsx`,
- * outside any server-only-gated context).
+ * identifiers, `+ - * / ( )`, the comparison operators, and a closed set of
+ * functions. No DB dependency: pure, deterministic, server-side-safe, and
+ * importable from evals/runner.ts (which runs standalone via `tsx`, outside
+ * any server-only-gated context).
  *
  * PARSE AND EVALUATE ARE SEPARATE PASSES (T003), and that separation is
  * load-bearing rather than tidy. The parser used to compute values during
@@ -31,9 +32,36 @@
  * still are, so no caller can tell the difference. A missing or non-finite
  * VALUE stays an evaluation error, because it is a fact about the
  * measurement rather than about the formula.
+ *
+ * WHY EXTENDING THIS GRAMMAR IS SAFE (research.md D5, and the acceptance
+ * criterion for T021). Every token the extension introduces was previously
+ * a HARD ERROR, so no formula string that parses today can change meaning:
+ *
+ *   - `<`, `>`, `=` and `!` were TOKENIZER errors ("Unexpected character").
+ *   - `min`, `floor`, `abs`, `if`, `and`, `or` and `not` were UNKNOWN
+ *     FUNCTION errors, exactly as `sqrt` still is.
+ *   - Unary `-`/`+` was a parse error ("Unexpected token").
+ *
+ * src/modules/pricebook/formula.test.ts is the proof and must keep passing
+ * UNMODIFIED; src/modules/pricebook/formula.conditions.test.ts mechanises
+ * the argument by asserting that file's case count and that not one of its
+ * formula strings contains a token this extension gives a new meaning to.
  */
 
-/** Every identifier a formula may reference: the measurement_report quantity keys, plus `waste_bps`. */
+/**
+ * Every identifier a formula may reference.
+ *
+ * ORDER IS PART OF THE CONTRACT: `referencedVariables` returns its answer
+ * in this declaration order so that two formulas reading the same fields
+ * produce the same list however they were written. The nine original keys
+ * therefore keep their original positions and T023's measurement-detail
+ * vocabulary is APPENDED — an insertion in the middle would silently
+ * reorder answers callers may already have persisted or compared.
+ *
+ * Most of these are columns on `measurement_report` (migration 0040).
+ * Three are DERIVED in `buildFormulaValues` rather than stored, and are
+ * marked as such below.
+ */
 export const MEASUREMENT_FORMULA_KEYS = [
   "total_area_sqft",
   "squares",
@@ -44,13 +72,55 @@ export const MEASUREMENT_FORMULA_KEYS = [
   "rake_ft",
   "penetrations_count",
   "waste_bps",
+  // --- T023, the measurement-detail vocabulary conditions need -----------
+  /** Rise per 12 of run. 8 means 8/12. Backfilled from `predominant_pitch` by migration 0040. */
+  "pitch_rise",
+  /** DERIVED: `sqrt(1 + (pitch_rise/12)^2)` — the slope factor that turns plan area into roof area. */
+  "pitch_multiplier",
+  "stories",
+  "layer_count",
+  /** DERIVED: `squares` less the steep and low-slope portions — see `buildFormulaValues`. */
+  "field_squares",
+  "steep_sqft",
+  "low_slope_sqft",
+  "decking_sqft",
+  "flashing_ft",
+  "step_flashing_ft",
+  "gutter_ft",
+  "downspout_ft",
+  "skylight_count",
+  "chimney_count",
+  /** 1 (open, drive-up) to 5 (no access for a truck). Ordinal, so it compares. */
+  "access_rating",
 ] as const;
 export type MeasurementFormulaKey = (typeof MEASUREMENT_FORMULA_KEYS)[number];
 
 const MEASUREMENT_FORMULA_KEY_SET: ReadonlySet<string> = new Set(MEASUREMENT_FORMULA_KEYS);
 
-/** Values a formula may read, keyed by the whitelisted identifiers above. Partial: a formula only needs to supply what it actually references. */
-export type FormulaValues = Partial<Record<MeasurementFormulaKey, number>>;
+/**
+ * Values a formula may read. Keyed by the whitelisted identifiers above,
+ * and PARTIAL: a formula only needs to supply what it actually references.
+ *
+ * The string index signature is what lets an assembly's own named variables
+ * (T028, `assembly_variable`) share one value bag with the measurement keys
+ * — those names are not knowable at compile time. The parser is still the
+ * gate: an identifier that is neither a measurement key nor in the scope
+ * passed to `parseFormula` is a parse error, so the loose index signature
+ * widens what can be STORED here, never what a formula may reference.
+ */
+export type FormulaValues = Partial<Record<MeasurementFormulaKey, number>> & Partial<Record<string, number>>;
+
+/**
+ * Extra identifiers a formula may reference beyond `MEASUREMENT_FORMULA_KEYS`.
+ *
+ * The one caller today is the assembly-variable evaluator (T028,
+ * src/modules/pricebook/index.ts): each variable's name joins the scope for
+ * every formula evaluated after it. Omitted or empty means the measurement
+ * whitelist and nothing else — the default every existing caller gets.
+ */
+export interface FormulaScopeOptions {
+  readonly scope?: readonly string[];
+}
 
 /**
  * Thrown for every formula problem: unknown identifier/function, malformed
@@ -70,7 +140,23 @@ export class FormulaError extends Error {
 
 // --- Tokenizer ---------------------------------------------------------------
 
-type TokenType = "number" | "ident" | "+" | "-" | "*" | "/" | "(" | ")" | "," | "eof";
+type TokenType =
+  | "number"
+  | "ident"
+  | "+"
+  | "-"
+  | "*"
+  | "/"
+  | "("
+  | ")"
+  | ","
+  | "<"
+  | "<="
+  | ">"
+  | ">="
+  | "="
+  | "!="
+  | "eof";
 
 interface Token {
   type: TokenType;
@@ -79,6 +165,27 @@ interface Token {
 }
 
 const SINGLE_CHAR_TOKENS = new Set(["+", "-", "*", "/", "(", ")", ","]);
+
+/**
+ * The comparison spellings the grammar accepts, longest first so `<=` is
+ * never mis-read as `<` followed by a stray `=`.
+ *
+ * Three of them are aliases, deliberately: a contractor writing a formula
+ * is not a programmer, and `=`, `==`, `<>` and `!=` are all things people
+ * actually type. They normalise onto two token types (`=` and `!=`) here,
+ * so downstream there is exactly one equality operator and one inequality
+ * operator to reason about.
+ */
+const COMPARISON_SPELLINGS: readonly (readonly [string, TokenType])[] = [
+  ["<=", "<="],
+  [">=", ">="],
+  ["==", "="],
+  ["!=", "!="],
+  ["<>", "!="],
+  ["<", "<"],
+  [">", ">"],
+  ["=", "="],
+];
 
 function tokenize(formula: string): Token[] {
   const tokens: Token[] = [];
@@ -126,6 +233,17 @@ function tokenize(formula: string): Token[] {
       continue;
     }
 
+    // T022. Every character reached here — `<`, `>`, `=`, `!` — was an
+    // "Unexpected character" tokenizer error before this block existed,
+    // which is precisely why adding it cannot change what an existing
+    // formula means. A lone `!` still is one: `!` only appears as `!=`.
+    const comparison = COMPARISON_SPELLINGS.find((spelling) => formula.startsWith(spelling[0], i));
+    if (comparison) {
+      tokens.push({ type: comparison[1], value: comparison[0], pos: i });
+      i += comparison[0].length;
+      continue;
+    }
+
     throw new FormulaError(`Unexpected character "${c}" at position ${i}`, formula);
   }
 
@@ -135,12 +253,37 @@ function tokenize(formula: string): Token[] {
 
 // --- The AST -------------------------------------------------------------------
 
-const FUNCTION_ARITY = { round: 1, ceil: 1, max: 2 } as const;
+/**
+ * The closed set of functions the grammar admits, with their arity.
+ *
+ * `if`, `and` and `or` are LAZY — see `evaluateCall`. Everything else
+ * evaluates all of its arguments.
+ *
+ * Looked up with `Object.hasOwn` rather than a bare index (T113): a plain
+ * `FUNCTION_ARITY[name]` reaches `Object.prototype`, so `toString(squares)`
+ * resolved to a function and reported its arity mismatch against native
+ * code instead of saying the function does not exist.
+ */
+const FUNCTION_ARITY = {
+  round: 1,
+  ceil: 1,
+  floor: 1,
+  abs: 1,
+  max: 2,
+  min: 2,
+  if: 3,
+  and: 2,
+  or: 2,
+  not: 1,
+} as const;
 
 /** The closed set of functions the grammar admits. */
 export type FormulaFunctionName = keyof typeof FUNCTION_ARITY;
 
 export type FormulaBinaryOperator = "+" | "-" | "*" | "/";
+
+/** Comparison operators, after the spelling aliases have been normalised. */
+export type FormulaComparisonOperator = "<" | "<=" | ">" | ">=" | "=" | "!=";
 
 /**
  * A parsed formula. Every node is shape-checked at parse time — an
@@ -150,25 +293,47 @@ export type FormulaBinaryOperator = "+" | "-" | "*" | "/";
  *
  * `pos` rides along on `variable` so an evaluation-time "no value supplied"
  * message can still point at the character the reader is looking for.
+ *
+ * `variable.name` is a plain `string` rather than `MeasurementFormulaKey`
+ * because an assembly's own named variables (T028) are not knowable at
+ * compile time. The parser still refuses anything outside the whitelist
+ * plus the scope it was given, so the widening costs no safety.
  */
 export type FormulaNode =
   | { readonly kind: "number"; readonly value: number }
-  | { readonly kind: "variable"; readonly name: MeasurementFormulaKey; readonly pos: number }
+  | { readonly kind: "variable"; readonly name: string; readonly pos: number }
   | {
       readonly kind: "binary";
       readonly operator: FormulaBinaryOperator;
       readonly left: FormulaNode;
       readonly right: FormulaNode;
     }
+  | {
+      readonly kind: "compare";
+      readonly operator: FormulaComparisonOperator;
+      readonly left: FormulaNode;
+      readonly right: FormulaNode;
+    }
+  | { readonly kind: "unary"; readonly operator: "-" | "+"; readonly operand: FormulaNode }
   | { readonly kind: "call"; readonly name: FormulaFunctionName; readonly args: readonly FormulaNode[] };
 
 // --- Parser (recursive descent, no evaluation) -----------------------------------
 //
-// Grammar (standard arithmetic precedence: * / bind tighter than + -):
-//   expr   := term (('+' | '-') term)*
-//   term   := factor (('*' | '/') factor)*
-//   factor := NUMBER | IDENT | IDENT '(' args ')' | '(' expr ')'
-//   args   := expr (',' expr)*
+// Grammar (standard arithmetic precedence: * / bind tighter than + -, and
+// a comparison binds loosest of all so `squares + 1 > 2` reads the way it
+// looks):
+//   expr     := additive (COMPARE additive)?     -- NON-associative
+//   additive := term (('+' | '-') term)*
+//   term     := unary (('*' | '/') unary)*
+//   unary    := ('-' | '+') unary | factor
+//   factor   := NUMBER | IDENT | IDENT '(' args ')' | '(' expr ')'
+//   args     := expr (',' expr)*
+//
+// The two levels T022 inserted (`expr`'s comparison tail and `unary`) are
+// both pass-throughs for any formula that uses neither, so every existing
+// formula parses to the byte-identical tree it did before.
+
+const COMPARISON_TOKEN_TYPES: ReadonlySet<TokenType> = new Set<TokenType>(["<", "<=", ">", ">=", "=", "!="]);
 
 class FormulaParser {
   private pos = 0;
@@ -176,6 +341,7 @@ class FormulaParser {
   constructor(
     private readonly tokens: Token[],
     private readonly formula: string,
+    private readonly scope: ReadonlySet<string>,
   ) {}
 
   parse(): FormulaNode {
@@ -206,7 +372,36 @@ class FormulaParser {
     return this.advance();
   }
 
+  /**
+   * A comparison is NON-associative: `a < b` is a formula, `a < b < c` is a
+   * syntax error rather than the silent `(a < b) < c` a left-associative
+   * loop would build. Comparing a 1/0 against a measurement is never what
+   * the author meant, and this is a money path — refusing beats guessing.
+   */
   private parseExpr(): FormulaNode {
+    const left = this.parseAdditive();
+    const token = this.peek();
+    if (!COMPARISON_TOKEN_TYPES.has(token.type)) {
+      return left;
+    }
+    this.advance();
+    const node: FormulaNode = {
+      kind: "compare",
+      operator: token.type as FormulaComparisonOperator,
+      left,
+      right: this.parseAdditive(),
+    };
+    const trailing = this.peek();
+    if (COMPARISON_TOKEN_TYPES.has(trailing.type)) {
+      throw new FormulaError(
+        `Comparisons do not chain — write and(a ${token.value} b, b ${trailing.value} c) instead (position ${trailing.pos})`,
+        this.formula,
+      );
+    }
+    return node;
+  }
+
+  private parseAdditive(): FormulaNode {
     let node = this.parseTerm();
     for (;;) {
       const token = this.peek();
@@ -221,17 +416,26 @@ class FormulaParser {
   }
 
   private parseTerm(): FormulaNode {
-    let node = this.parseFactor();
+    let node = this.parseUnary();
     for (;;) {
       const token = this.peek();
       if (token.type === "*" || token.type === "/") {
         this.advance();
-        node = { kind: "binary", operator: token.type, left: node, right: this.parseFactor() };
+        node = { kind: "binary", operator: token.type, left: node, right: this.parseUnary() };
       } else {
         break;
       }
     }
     return node;
+  }
+
+  private parseUnary(): FormulaNode {
+    const token = this.peek();
+    if (token.type === "-" || token.type === "+") {
+      this.advance();
+      return { kind: "unary", operator: token.type, operand: this.parseUnary() };
+    }
+    return this.parseFactor();
   }
 
   private parseFactor(): FormulaNode {
@@ -264,10 +468,10 @@ class FormulaParser {
   }
 
   private parseFunctionCall(name: string): FormulaNode {
-    const arity = FUNCTION_ARITY[name as FormulaFunctionName];
-    if (arity === undefined) {
+    if (!Object.hasOwn(FUNCTION_ARITY, name)) {
       throw new FormulaError(`Unknown function "${name}"`, this.formula);
     }
+    const arity = FUNCTION_ARITY[name as FormulaFunctionName];
     this.expect("(");
     const args: FormulaNode[] = [this.parseExpr()];
     while (this.peek().type === ",") {
@@ -287,35 +491,58 @@ class FormulaParser {
   }
 
   private parseIdentifier(name: string, pos: number): FormulaNode {
-    if (!MEASUREMENT_FORMULA_KEY_SET.has(name)) {
+    if (!MEASUREMENT_FORMULA_KEY_SET.has(name) && !this.scope.has(name)) {
       throw new FormulaError(`Unknown identifier "${name}" at position ${pos}`, this.formula);
     }
-    return { kind: "variable", name: name as MeasurementFormulaKey, pos };
+    return { kind: "variable", name, pos };
   }
+}
+
+const EMPTY_SCOPE: ReadonlySet<string> = new Set<string>();
+
+function scopeSet(options?: FormulaScopeOptions): ReadonlySet<string> {
+  if (!options?.scope || options.scope.length === 0) return EMPTY_SCOPE;
+  return new Set(options.scope);
 }
 
 /**
  * Parse a `quantity_formula` string into its AST. Throws `FormulaError` for
  * an empty formula, an invalid character, malformed syntax, an identifier
- * outside the whitelist, an unknown function, or a call with the wrong
- * argument count — every problem that is a property of the formula TEXT
- * rather than of the measurement it will later be evaluated against.
+ * outside the whitelist (plus `options.scope`), an unknown function, or a
+ * call with the wrong argument count — every problem that is a property of
+ * the formula TEXT rather than of the measurement it will later be
+ * evaluated against.
  *
  * Reads no values and needs none. Parsing is cheap and deterministic, so
  * callers holding a formula string are free to re-parse; callers evaluating
  * one formula against many measurements should parse once and reuse the node.
  */
-export function parseFormula(formula: string): FormulaNode {
+export function parseFormula(formula: string, options?: FormulaScopeOptions): FormulaNode {
   if (typeof formula !== "string" || formula.trim() === "") {
     throw new FormulaError("Formula must be a non-empty string", formula);
   }
-  return new FormulaParser(tokenize(formula), formula).parse();
+  return new FormulaParser(tokenize(formula), formula, scopeSet(options)).parse();
 }
 
 // --- Evaluator -------------------------------------------------------------------
 
 function roundHalfUp(x: number): number {
   return Math.floor(x + 0.5);
+}
+
+/**
+ * Truth, for a grammar whose only value type is a number: anything but zero.
+ *
+ * Guarded on finiteness so a condition can never silently pick a branch on
+ * a NaN. Nothing reachable produces one today (values are checked finite on
+ * the way in and division by zero throws), which is exactly why the guard
+ * is cheap and worth having before someone adds an operator that can.
+ */
+function isTruthy(value: number, formula?: string): boolean {
+  if (!Number.isFinite(value)) {
+    throw new FormulaError(`Condition value is not finite: ${value}`, formula);
+  }
+  return value !== 0;
 }
 
 /**
@@ -328,8 +555,9 @@ function roundHalfUp(x: number): number {
  * pass it when the original text is to hand.
  *
  * Recursive over the node's children, so a node type may choose which of its
- * children to visit: that is the property a lazily-evaluated `if` needs, and
- * the reason parsing no longer computes as it descends.
+ * children to visit: that is the property `if`, `and` and `or` need, and
+ * the reason parsing no longer computes as it descends. `if(x > 0, y/x, 0)`
+ * evaluates ONE branch and therefore does not divide by zero.
  *
  * The result is a raw number: NOT range-checked, and legitimately negative or
  * non-finite for a sub-expression (`max(hip_ft - eave_ft, 0)` needs its first
@@ -344,12 +572,18 @@ export function evaluateAst(node: FormulaNode, values: FormulaValues, formula?: 
       return resolveVariable(node.name, values, formula);
     case "binary":
       return evaluateBinary(node, values, formula);
+    case "compare":
+      return evaluateCompare(node, values, formula);
+    case "unary": {
+      const operand = evaluateAst(node.operand, values, formula);
+      return node.operator === "-" ? -operand : operand;
+    }
     case "call":
       return evaluateCall(node, values, formula);
   }
 }
 
-function resolveVariable(name: MeasurementFormulaKey, values: FormulaValues, formula?: string): number {
+function resolveVariable(name: string, values: FormulaValues, formula?: string): number {
   const value = values[name];
   if (value === undefined || value === null) {
     throw new FormulaError(`No value supplied for identifier "${name}"`, formula);
@@ -382,6 +616,39 @@ function evaluateBinary(
   }
 }
 
+/**
+ * Comparisons yield 1 or 0 (research.md D5) so they compose with the
+ * arithmetic already in the grammar: `squares * (pitch_rise >= 8)` is a
+ * legitimate way to write the same thing `if(pitch_rise >= 8, squares, 0)`
+ * says more plainly.
+ *
+ * `=` is exact. That is the honest behaviour for a grammar with one numeric
+ * type and no epsilon to pick, and it is why the measurement fields worth
+ * testing for equality (`stories`, `layer_count`, counts) are integers.
+ */
+function evaluateCompare(
+  node: Extract<FormulaNode, { kind: "compare" }>,
+  values: FormulaValues,
+  formula?: string,
+): number {
+  const left = evaluateAst(node.left, values, formula);
+  const right = evaluateAst(node.right, values, formula);
+  switch (node.operator) {
+    case "<":
+      return left < right ? 1 : 0;
+    case "<=":
+      return left <= right ? 1 : 0;
+    case ">":
+      return left > right ? 1 : 0;
+    case ">=":
+      return left >= right ? 1 : 0;
+    case "=":
+      return left === right ? 1 : 0;
+    case "!=":
+      return left !== right ? 1 : 0;
+  }
+}
+
 function evaluateCall(
   node: Extract<FormulaNode, { kind: "call" }>,
   values: FormulaValues,
@@ -392,8 +659,36 @@ function evaluateCall(
       return roundHalfUp(evaluateAst(node.args[0]!, values, formula));
     case "ceil":
       return Math.ceil(evaluateAst(node.args[0]!, values, formula));
+    case "floor":
+      return Math.floor(evaluateAst(node.args[0]!, values, formula));
+    case "abs":
+      return Math.abs(evaluateAst(node.args[0]!, values, formula));
     case "max":
       return Math.max(evaluateAst(node.args[0]!, values, formula), evaluateAst(node.args[1]!, values, formula));
+    case "min":
+      return Math.min(evaluateAst(node.args[0]!, values, formula), evaluateAst(node.args[1]!, values, formula));
+    // --- The lazy three (T022) ------------------------------------------
+    // THE WHOLE POINT of T003's parse/evaluate split. Each of these visits
+    // only the children it needs, so the branch not taken cannot throw:
+    // `if(x > 0, y/x, 0)` never divides, and `and(squares > 0, hip_ft > 0)`
+    // never asks for `hip_ft` on a measurement that has none once the first
+    // test has already decided the answer.
+    case "if":
+      return isTruthy(evaluateAst(node.args[0]!, values, formula), formula)
+        ? evaluateAst(node.args[1]!, values, formula)
+        : evaluateAst(node.args[2]!, values, formula);
+    case "and":
+      return isTruthy(evaluateAst(node.args[0]!, values, formula), formula) &&
+        isTruthy(evaluateAst(node.args[1]!, values, formula), formula)
+        ? 1
+        : 0;
+    case "or":
+      return isTruthy(evaluateAst(node.args[0]!, values, formula), formula) ||
+        isTruthy(evaluateAst(node.args[1]!, values, formula), formula)
+        ? 1
+        : 0;
+    case "not":
+      return isTruthy(evaluateAst(node.args[0]!, values, formula), formula) ? 0 : 1;
   }
 }
 
@@ -404,12 +699,16 @@ function evaluateCall(
  * non-finite value, or a non-finite/negative overall result (a line
  * quantity can never be negative).
  *
+ * ZERO IS A LEGITIMATE ANSWER and always was — it is what a conditional
+ * formula returns when its condition does not hold, which is the entire
+ * point of T029's steep-slope fix.
+ *
  * A parse-then-evaluate wrapper since T003; the signature and every observable
  * behaviour are unchanged, which is what src/modules/pricebook/formula.test.ts
  * pins.
  */
-export function evaluateFormula(formula: string, values: FormulaValues): number {
-  const result = evaluateAst(parseFormula(formula), values, formula);
+export function evaluateFormula(formula: string, values: FormulaValues, options?: FormulaScopeOptions): number {
+  const result = evaluateAst(parseFormula(formula, options), values, formula);
 
   if (!Number.isFinite(result)) {
     throw new FormulaError(`Formula result is not finite: ${result}`, formula);
@@ -423,7 +722,7 @@ export function evaluateFormula(formula: string, values: FormulaValues): number 
 
 // --- Inspection without a measurement (T004) ---------------------------------------
 
-function collectVariables(node: FormulaNode, into: Set<MeasurementFormulaKey>): void {
+function collectVariables(node: FormulaNode, into: Set<string>): void {
   switch (node.kind) {
     case "number":
       return;
@@ -431,8 +730,12 @@ function collectVariables(node: FormulaNode, into: Set<MeasurementFormulaKey>): 
       into.add(node.name);
       return;
     case "binary":
+    case "compare":
       collectVariables(node.left, into);
       collectVariables(node.right, into);
+      return;
+    case "unary":
+      collectVariables(node.operand, into);
       return;
     case "call":
       for (const arg of node.args) collectVariables(arg, into);
@@ -451,13 +754,17 @@ function collectVariables(node: FormulaNode, into: Set<MeasurementFormulaKey>): 
  * failure, which reports one missing field per attempt and reports it as an
  * error rather than as a requirement.
  *
+ * Names from `options.scope` are deliberately EXCLUDED from the answer: an
+ * assembly variable is resolved by the assembly itself before any item
+ * formula runs, so it is never something the caller has to go and find.
+ *
  * Throws `FormulaError` if the formula does not parse — an unparseable
  * formula has no answer to give, and a silent `[]` would read as "needs
  * nothing".
  */
-export function referencedVariables(formula: string): MeasurementFormulaKey[] {
-  const found = new Set<MeasurementFormulaKey>();
-  collectVariables(parseFormula(formula), found);
+export function referencedVariables(formula: string, options?: FormulaScopeOptions): MeasurementFormulaKey[] {
+  const found = new Set<string>();
+  collectVariables(parseFormula(formula, options), found);
   return MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key));
 }
 
@@ -484,10 +791,10 @@ export type FormulaValidation =
  * propagates — a bug in the parser must not be reported to a contractor as
  * a syntax error in their formula.
  */
-export function validateFormula(formula: string): FormulaValidation {
+export function validateFormula(formula: string, options?: FormulaScopeOptions): FormulaValidation {
   try {
-    const found = new Set<MeasurementFormulaKey>();
-    collectVariables(parseFormula(formula), found);
+    const found = new Set<string>();
+    collectVariables(parseFormula(formula, options), found);
     return { valid: true, variables: MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key)) };
   } catch (error) {
     if (error instanceof FormulaError) {
@@ -495,6 +802,44 @@ export function validateFormula(formula: string): FormulaValidation {
     }
     throw error;
   }
+}
+
+// --- Building values from a measurement report -------------------------------------
+
+/**
+ * Rise per 12 of run, read out of the free-text `predominant_pitch` a
+ * measurement report has carried since feature 001 ("6/12", "10/12" — the
+ * exact vocabulary `PITCH_OPTIONS` on the measurement page offers).
+ *
+ * Returns `null` for anything it cannot read WITHOUT GUESSING. Only the
+ * `n/12` form is accepted, because that is the only form this product has
+ * ever produced; inferring a rise from "steep" or from "6/10" would be a
+ * guess about a format nothing writes, on a value that decides money.
+ * Migration 0040's backfill applies the identical rule in SQL, so a report
+ * migrated by the database and one read by this function agree.
+ */
+export function parsePitchRise(predominantPitch: string | null | undefined): number | null {
+  if (typeof predominantPitch !== "string") return null;
+  const match = /^\s*(\d+(?:\.\d+)?)\s*\/\s*12\s*$/.exec(predominantPitch);
+  if (!match) return null;
+  const rise = Number(match[1]);
+  return Number.isFinite(rise) ? rise : null;
+}
+
+/**
+ * `pitch_multiplier = sqrt(1 + (rise/12)^2)` — the factor that turns plan
+ * area into actual roof area, and the reason a 12/12 roof carries 41% more
+ * shingle than its footprint suggests.
+ *
+ * Computed HERE rather than exposed as a `sqrt()` function in the grammar
+ * (research.md D5). A contractor should write `pitch_multiplier`, not
+ * re-derive Pythagoras in a text field where a typo is a wrong price.
+ * Gives exactly the published values: 4/12 -> 1.0541, 6/12 -> 1.1180,
+ * 8/12 -> 1.2019, 12/12 -> 1.4142.
+ */
+export function pitchMultiplier(pitchRise: number): number {
+  const run = pitchRise / 12;
+  return Math.sqrt(1 + run * run);
 }
 
 /**
@@ -517,6 +862,22 @@ export interface MeasurementFormulaInput {
   rake_ft?: number | null;
   penetrations_count?: number | null;
   waste_suggested_bps?: number | null;
+  // --- T023 -------------------------------------------------------------
+  /** The free-text pitch feature 001 already collects. Read only when `pitch_rise` is absent. */
+  predominant_pitch?: string | null;
+  pitch_rise?: number | null;
+  stories?: number | null;
+  layer_count?: number | null;
+  steep_sqft?: number | null;
+  low_slope_sqft?: number | null;
+  decking_sqft?: number | null;
+  flashing_ft?: number | null;
+  step_flashing_ft?: number | null;
+  gutter_ft?: number | null;
+  downspout_ft?: number | null;
+  skylight_count?: number | null;
+  chimney_count?: number | null;
+  access_rating?: number | null;
 }
 
 export function buildFormulaValues(measurement: MeasurementFormulaInput): FormulaValues {
@@ -530,5 +891,50 @@ export function buildFormulaValues(measurement: MeasurementFormulaInput): Formul
   if (measurement.rake_ft != null) values.rake_ft = measurement.rake_ft;
   if (measurement.penetrations_count != null) values.penetrations_count = measurement.penetrations_count;
   if (measurement.waste_suggested_bps != null) values.waste_bps = measurement.waste_suggested_bps;
+
+  // --- T023, the measurement-detail vocabulary ---------------------------
+  if (measurement.stories != null) values.stories = measurement.stories;
+  if (measurement.layer_count != null) values.layer_count = measurement.layer_count;
+  if (measurement.steep_sqft != null) values.steep_sqft = measurement.steep_sqft;
+  if (measurement.low_slope_sqft != null) values.low_slope_sqft = measurement.low_slope_sqft;
+  if (measurement.decking_sqft != null) values.decking_sqft = measurement.decking_sqft;
+  if (measurement.flashing_ft != null) values.flashing_ft = measurement.flashing_ft;
+  if (measurement.step_flashing_ft != null) values.step_flashing_ft = measurement.step_flashing_ft;
+  if (measurement.gutter_ft != null) values.gutter_ft = measurement.gutter_ft;
+  if (measurement.downspout_ft != null) values.downspout_ft = measurement.downspout_ft;
+  if (measurement.skylight_count != null) values.skylight_count = measurement.skylight_count;
+  if (measurement.chimney_count != null) values.chimney_count = measurement.chimney_count;
+  if (measurement.access_rating != null) values.access_rating = measurement.access_rating;
+
+  // DERIVED 1 of 2 — the pitch pair.
+  //
+  // The stored column wins; `predominant_pitch` is the fallback, so a
+  // report entered before migration 0040 existed (or by a caller that only
+  // knows the old field) still prices a pitch-conditional formula instead
+  // of failing on a missing identifier. Reading "6/12" as a rise of 6 is a
+  // read of recorded data, not a guess — and when the string is unreadable
+  // BOTH identifiers stay absent, so a formula that needs them says so
+  // rather than pricing against a fabricated flat roof.
+  const pitchRise = measurement.pitch_rise ?? parsePitchRise(measurement.predominant_pitch);
+  if (pitchRise != null && Number.isFinite(pitchRise)) {
+    values.pitch_rise = pitchRise;
+    values.pitch_multiplier = pitchMultiplier(pitchRise);
+  }
+
+  // DERIVED 2 of 2 — field area, the part of the roof that is neither steep
+  // nor low-slope, in squares.
+  //
+  // An absent `steep_sqft`/`low_slope_sqft` contributes ZERO, which means a
+  // report that records no breakdown yields `field_squares == squares`.
+  // That is the correct reading rather than a convenient one: those columns
+  // record a SUBDIVISION of the roof, and a roof nobody subdivided is all
+  // field. It is also the safe direction — the derivation can only ever
+  // shrink a quantity below `squares`, never inflate one. Floored at zero
+  // so an over-stated breakdown produces no negative area.
+  if (measurement.squares != null) {
+    const excluded = (measurement.steep_sqft ?? 0) + (measurement.low_slope_sqft ?? 0);
+    values.field_squares = Math.max(measurement.squares - excluded / 100, 0);
+  }
+
   return values;
 }
