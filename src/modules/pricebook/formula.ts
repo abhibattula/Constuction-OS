@@ -1,17 +1,36 @@
 /**
- * Assembly quantity formula evaluator (T033 — makes T026's
- * src/modules/pricebook/formula.test.ts pass). data-model.md "assembly /
- * assembly_item": `quantity_formula` strings bridge measurement -> line
- * quantity, e.g. `"squares * (1 + waste_bps/10000)"`, `"eave_ft + rake_ft"`,
+ * Assembly quantity formula parser + evaluator (T033 originally; split into
+ * parse and evaluate by T003). data-model.md "assembly / assembly_item":
+ * `quantity_formula` strings bridge measurement -> line quantity, e.g.
+ * `"squares * (1 + waste_bps/10000)"`, `"eave_ft + rake_ft"`,
  * `"ceil(squares / 3)"`.
  *
  * Deliberately NOT `eval()`/`new Function()` (arbitrary code execution from
  * a text column would be a standing RCE risk): this is a tiny hand-rolled
- * recursive-descent parser/evaluator over a closed grammar — numbers,
- * whitelisted identifiers, `+ - * / ( )`, and the three functions `round`,
- * `ceil`, `max`. No DB dependency: pure, deterministic, server-side-safe,
- * and importable from evals/runner.ts (which runs standalone via `tsx`,
+ * recursive-descent parser over a closed grammar — numbers, whitelisted
+ * identifiers, `+ - * / ( )`, and the three functions `round`, `ceil`,
+ * `max`. No DB dependency: pure, deterministic, server-side-safe, and
+ * importable from evals/runner.ts (which runs standalone via `tsx`,
  * outside any server-only-gated context).
+ *
+ * PARSE AND EVALUATE ARE SEPARATE PASSES (T003), and that separation is
+ * load-bearing rather than tidy. The parser used to compute values during
+ * its descent, which makes a lazily-evaluated conditional impossible: for
+ * `if(x > 0, y/x, 0)` the descent would evaluate BOTH branches and throw on
+ * the division the condition exists to avoid. Parsing to an AST first means
+ * `evaluateAst` decides which children to visit. It is also what lets
+ * `validateFormula` and `referencedVariables` (T004) answer questions about
+ * a formula with no measurement in hand at all — before T004 the price-book
+ * editor could only check a formula by evaluating it against a fabricated
+ * measurement, and `insertAssembly` could only discover a missing field by
+ * catching a failure.
+ *
+ * The split moves WHEN two errors are raised, never WHETHER: an unknown
+ * identifier or function name, and a wrong argument count, are now parse
+ * errors rather than evaluation errors. Both were `FormulaError` before and
+ * still are, so no caller can tell the difference. A missing or non-finite
+ * VALUE stays an evaluation error, because it is a fact about the
+ * measurement rather than about the formula.
  */
 
 /** Every identifier a formula may reference: the measurement_report quantity keys, plus `waste_bps`. */
@@ -114,7 +133,36 @@ function tokenize(formula: string): Token[] {
   return tokens;
 }
 
-// --- Parser / evaluator (recursive descent) -----------------------------------
+// --- The AST -------------------------------------------------------------------
+
+const FUNCTION_ARITY = { round: 1, ceil: 1, max: 2 } as const;
+
+/** The closed set of functions the grammar admits. */
+export type FormulaFunctionName = keyof typeof FUNCTION_ARITY;
+
+export type FormulaBinaryOperator = "+" | "-" | "*" | "/";
+
+/**
+ * A parsed formula. Every node is shape-checked at parse time — an
+ * identifier that is not whitelisted, a function that does not exist, and a
+ * call with the wrong argument count can none of them be represented here —
+ * so `evaluateAst` below never re-validates structure, only values.
+ *
+ * `pos` rides along on `variable` so an evaluation-time "no value supplied"
+ * message can still point at the character the reader is looking for.
+ */
+export type FormulaNode =
+  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "variable"; readonly name: MeasurementFormulaKey; readonly pos: number }
+  | {
+      readonly kind: "binary";
+      readonly operator: FormulaBinaryOperator;
+      readonly left: FormulaNode;
+      readonly right: FormulaNode;
+    }
+  | { readonly kind: "call"; readonly name: FormulaFunctionName; readonly args: readonly FormulaNode[] };
+
+// --- Parser (recursive descent, no evaluation) -----------------------------------
 //
 // Grammar (standard arithmetic precedence: * / bind tighter than + -):
 //   expr   := term (('+' | '-') term)*
@@ -122,28 +170,21 @@ function tokenize(formula: string): Token[] {
 //   factor := NUMBER | IDENT | IDENT '(' args ')' | '(' expr ')'
 //   args   := expr (',' expr)*
 
-const FUNCTION_ARITY: Record<string, number> = { round: 1, ceil: 1, max: 2 };
-
-function roundHalfUp(x: number): number {
-  return Math.floor(x + 0.5);
-}
-
 class FormulaParser {
   private pos = 0;
 
   constructor(
     private readonly tokens: Token[],
     private readonly formula: string,
-    private readonly values: FormulaValues,
   ) {}
 
-  parse(): number {
-    const value = this.parseExpr();
+  parse(): FormulaNode {
+    const node = this.parseExpr();
     const trailing = this.peek();
     if (trailing.type !== "eof") {
       throw new FormulaError(`Unexpected token "${trailing.value}" at position ${trailing.pos}`, this.formula);
     }
-    return value;
+    return node;
   }
 
   private peek(): Token {
@@ -165,57 +206,47 @@ class FormulaParser {
     return this.advance();
   }
 
-  private parseExpr(): number {
-    let value = this.parseTerm();
+  private parseExpr(): FormulaNode {
+    let node = this.parseTerm();
     for (;;) {
       const token = this.peek();
-      if (token.type === "+") {
+      if (token.type === "+" || token.type === "-") {
         this.advance();
-        value += this.parseTerm();
-      } else if (token.type === "-") {
-        this.advance();
-        value -= this.parseTerm();
+        node = { kind: "binary", operator: token.type, left: node, right: this.parseTerm() };
       } else {
         break;
       }
     }
-    return value;
+    return node;
   }
 
-  private parseTerm(): number {
-    let value = this.parseFactor();
+  private parseTerm(): FormulaNode {
+    let node = this.parseFactor();
     for (;;) {
       const token = this.peek();
-      if (token.type === "*") {
+      if (token.type === "*" || token.type === "/") {
         this.advance();
-        value *= this.parseFactor();
-      } else if (token.type === "/") {
-        this.advance();
-        const divisor = this.parseFactor();
-        if (divisor === 0) {
-          throw new FormulaError("Division by zero", this.formula);
-        }
-        value /= divisor;
+        node = { kind: "binary", operator: token.type, left: node, right: this.parseFactor() };
       } else {
         break;
       }
     }
-    return value;
+    return node;
   }
 
-  private parseFactor(): number {
+  private parseFactor(): FormulaNode {
     const token = this.peek();
 
     if (token.type === "number") {
       this.advance();
-      return Number(token.value);
+      return { kind: "number", value: Number(token.value) };
     }
 
     if (token.type === "(") {
       this.advance();
-      const value = this.parseExpr();
+      const node = this.parseExpr();
       this.expect(")");
-      return value;
+      return node;
     }
 
     if (token.type === "ident") {
@@ -223,7 +254,7 @@ class FormulaParser {
       if (this.peek().type === "(") {
         return this.parseFunctionCall(token.value);
       }
-      return this.resolveIdentifier(token.value, token.pos);
+      return this.parseIdentifier(token.value, token.pos);
     }
 
     throw new FormulaError(
@@ -232,13 +263,13 @@ class FormulaParser {
     );
   }
 
-  private parseFunctionCall(name: string): number {
-    const arity = FUNCTION_ARITY[name];
+  private parseFunctionCall(name: string): FormulaNode {
+    const arity = FUNCTION_ARITY[name as FormulaFunctionName];
     if (arity === undefined) {
       throw new FormulaError(`Unknown function "${name}"`, this.formula);
     }
     this.expect("(");
-    const args: number[] = [this.parseExpr()];
+    const args: FormulaNode[] = [this.parseExpr()];
     while (this.peek().type === ",") {
       this.advance();
       args.push(this.parseExpr());
@@ -252,31 +283,117 @@ class FormulaParser {
       );
     }
 
-    switch (name) {
-      case "round":
-        return roundHalfUp(args[0]!);
-      case "ceil":
-        return Math.ceil(args[0]!);
-      case "max":
-        return Math.max(args[0]!, args[1]!);
-      default:
-        // Unreachable: FUNCTION_ARITY only has these three keys.
-        throw new FormulaError(`Unknown function "${name}"`, this.formula);
-    }
+    return { kind: "call", name: name as FormulaFunctionName, args };
   }
 
-  private resolveIdentifier(name: string, pos: number): number {
+  private parseIdentifier(name: string, pos: number): FormulaNode {
     if (!MEASUREMENT_FORMULA_KEY_SET.has(name)) {
       throw new FormulaError(`Unknown identifier "${name}" at position ${pos}`, this.formula);
     }
-    const value = this.values[name as MeasurementFormulaKey];
-    if (value === undefined || value === null) {
-      throw new FormulaError(`No value supplied for identifier "${name}"`, this.formula);
-    }
-    if (!Number.isFinite(value)) {
-      throw new FormulaError(`Value supplied for identifier "${name}" is not finite`, this.formula);
-    }
-    return value;
+    return { kind: "variable", name: name as MeasurementFormulaKey, pos };
+  }
+}
+
+/**
+ * Parse a `quantity_formula` string into its AST. Throws `FormulaError` for
+ * an empty formula, an invalid character, malformed syntax, an identifier
+ * outside the whitelist, an unknown function, or a call with the wrong
+ * argument count — every problem that is a property of the formula TEXT
+ * rather than of the measurement it will later be evaluated against.
+ *
+ * Reads no values and needs none. Parsing is cheap and deterministic, so
+ * callers holding a formula string are free to re-parse; callers evaluating
+ * one formula against many measurements should parse once and reuse the node.
+ */
+export function parseFormula(formula: string): FormulaNode {
+  if (typeof formula !== "string" || formula.trim() === "") {
+    throw new FormulaError("Formula must be a non-empty string", formula);
+  }
+  return new FormulaParser(tokenize(formula), formula).parse();
+}
+
+// --- Evaluator -------------------------------------------------------------------
+
+function roundHalfUp(x: number): number {
+  return Math.floor(x + 0.5);
+}
+
+/**
+ * Evaluate a parsed formula against a set of measurement values. Throws
+ * `FormulaError` for a whitelisted identifier with no value supplied, a
+ * non-finite supplied value, or division by zero — the three failures that
+ * depend on the measurement rather than on the formula text.
+ *
+ * `formula` is optional and carries only error context (`FormulaError.formula`);
+ * pass it when the original text is to hand.
+ *
+ * Recursive over the node's children, so a node type may choose which of its
+ * children to visit: that is the property a lazily-evaluated `if` needs, and
+ * the reason parsing no longer computes as it descends.
+ *
+ * The result is a raw number: NOT range-checked, and legitimately negative or
+ * non-finite for a sub-expression (`max(hip_ft - eave_ft, 0)` needs its first
+ * argument to be allowed to go negative). `evaluateFormula` applies the
+ * line-quantity rules to the FINAL value.
+ */
+export function evaluateAst(node: FormulaNode, values: FormulaValues, formula?: string): number {
+  switch (node.kind) {
+    case "number":
+      return node.value;
+    case "variable":
+      return resolveVariable(node.name, values, formula);
+    case "binary":
+      return evaluateBinary(node, values, formula);
+    case "call":
+      return evaluateCall(node, values, formula);
+  }
+}
+
+function resolveVariable(name: MeasurementFormulaKey, values: FormulaValues, formula?: string): number {
+  const value = values[name];
+  if (value === undefined || value === null) {
+    throw new FormulaError(`No value supplied for identifier "${name}"`, formula);
+  }
+  if (!Number.isFinite(value)) {
+    throw new FormulaError(`Value supplied for identifier "${name}" is not finite`, formula);
+  }
+  return value;
+}
+
+function evaluateBinary(
+  node: Extract<FormulaNode, { kind: "binary" }>,
+  values: FormulaValues,
+  formula?: string,
+): number {
+  const left = evaluateAst(node.left, values, formula);
+  const right = evaluateAst(node.right, values, formula);
+  switch (node.operator) {
+    case "+":
+      return left + right;
+    case "-":
+      return left - right;
+    case "*":
+      return left * right;
+    case "/":
+      if (right === 0) {
+        throw new FormulaError("Division by zero", formula);
+      }
+      return left / right;
+  }
+}
+
+function evaluateCall(
+  node: Extract<FormulaNode, { kind: "call" }>,
+  values: FormulaValues,
+  formula?: string,
+): number {
+  switch (node.name) {
+    case "round":
+      return roundHalfUp(evaluateAst(node.args[0]!, values, formula));
+    case "ceil":
+      return Math.ceil(evaluateAst(node.args[0]!, values, formula));
+    case "max":
+      return Math.max(evaluateAst(node.args[0]!, values, formula), evaluateAst(node.args[1]!, values, formula));
   }
 }
 
@@ -286,15 +403,13 @@ class FormulaParser {
  * malformed syntax, an unknown identifier/function, division by zero, a
  * non-finite value, or a non-finite/negative overall result (a line
  * quantity can never be negative).
+ *
+ * A parse-then-evaluate wrapper since T003; the signature and every observable
+ * behaviour are unchanged, which is what src/modules/pricebook/formula.test.ts
+ * pins.
  */
 export function evaluateFormula(formula: string, values: FormulaValues): number {
-  if (typeof formula !== "string" || formula.trim() === "") {
-    throw new FormulaError("Formula must be a non-empty string", formula);
-  }
-
-  const tokens = tokenize(formula);
-  const parser = new FormulaParser(tokens, formula, values);
-  const result = parser.parse();
+  const result = evaluateAst(parseFormula(formula), values, formula);
 
   if (!Number.isFinite(result)) {
     throw new FormulaError(`Formula result is not finite: ${result}`, formula);
@@ -304,6 +419,82 @@ export function evaluateFormula(formula: string, values: FormulaValues): number 
   }
 
   return result;
+}
+
+// --- Inspection without a measurement (T004) ---------------------------------------
+
+function collectVariables(node: FormulaNode, into: Set<MeasurementFormulaKey>): void {
+  switch (node.kind) {
+    case "number":
+      return;
+    case "variable":
+      into.add(node.name);
+      return;
+    case "binary":
+      collectVariables(node.left, into);
+      collectVariables(node.right, into);
+      return;
+    case "call":
+      for (const arg of node.args) collectVariables(arg, into);
+      return;
+  }
+}
+
+/**
+ * Which measurement keys a formula needs a value for, deduplicated and
+ * returned in `MEASUREMENT_FORMULA_KEYS` declaration order — canonical, so
+ * two formulas reading the same fields produce the same list however they
+ * were written, and a caller may compare or persist it.
+ *
+ * The question `insertAssembly` actually wants to ask. Today it can only
+ * find out that an assembly needs `hip_ft` by evaluating it and catching the
+ * failure, which reports one missing field per attempt and reports it as an
+ * error rather than as a requirement.
+ *
+ * Throws `FormulaError` if the formula does not parse — an unparseable
+ * formula has no answer to give, and a silent `[]` would read as "needs
+ * nothing".
+ */
+export function referencedVariables(formula: string): MeasurementFormulaKey[] {
+  const found = new Set<MeasurementFormulaKey>();
+  collectVariables(parseFormula(formula), found);
+  return MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key));
+}
+
+export type FormulaValidation =
+  | { readonly valid: true; readonly variables: MeasurementFormulaKey[] }
+  | { readonly valid: false; readonly error: string };
+
+/**
+ * Check a formula's syntax and identifiers WITHOUT any values — what the
+ * price-book editor needs when a contractor is typing a `quantity_formula`
+ * into a text field and there is no measurement in the room. Returns a
+ * result rather than throwing, because "this formula is invalid" is the
+ * normal outcome of validation, not an exceptional one; `error` is the
+ * `FormulaError` message, already written for a human.
+ *
+ * A `valid` result carries `variables` (same contract as
+ * `referencedVariables`) so the editor can tell the contractor which
+ * measurement fields the formula will require — one call, not two parses.
+ *
+ * "Valid" means it will parse and, given values for `variables`, evaluate.
+ * It does NOT mean every evaluation will succeed: division by zero and a
+ * negative result depend on the measurement, and no amount of static
+ * checking can rule them out. Anything that is not a `FormulaError`
+ * propagates — a bug in the parser must not be reported to a contractor as
+ * a syntax error in their formula.
+ */
+export function validateFormula(formula: string): FormulaValidation {
+  try {
+    const found = new Set<MeasurementFormulaKey>();
+    collectVariables(parseFormula(formula), found);
+    return { valid: true, variables: MEASUREMENT_FORMULA_KEYS.filter((key) => found.has(key)) };
+  } catch (error) {
+    if (error instanceof FormulaError) {
+      return { valid: false, error: error.message };
+    }
+    throw error;
+  }
 }
 
 /**
