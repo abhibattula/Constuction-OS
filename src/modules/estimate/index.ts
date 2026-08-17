@@ -539,6 +539,10 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
           costUnclassified: priced.costUnclassified,
           laborHours: priced.laborHours,
           priceBookItemId: item?.id ?? null,
+          // FR-022 — see the same line in `insertAssembly`. A line with no
+          // catalog row behind it stays taxable, which is what every line
+          // written before the flag existed effectively was.
+          taxable: item?.taxable ?? true,
           markupBps: parsed.markupBps,
           confidence: parsed.confidence ?? null,
           source: parsed.source,
@@ -1130,6 +1134,29 @@ export async function insertAssembly(
       /** Review M-1: why each inserted line's waste landed where it did, for the audit row. */
       const wasteReasons: { name: string; wasteBps: number; reason: string }[] = [];
       for (const row of items) {
+        // THE READER `assembly_item.optional` HAS NEVER HAD (T045,
+        // known-limitations 1.15). The column has said "not inserted unless
+        // the estimator asks for it" since migration 0041 and nothing has
+        // honoured it, which was inert only because nothing could author a
+        // `true`. T045's price-book editor is where that stops being true,
+        // and the failure mode is silent in the worst direction: an item
+        // marked optional priced into every estimate, at full cost, with
+        // nothing on screen saying it was supposed to be a choice.
+        //
+        // Reported like a condition that did not hold, because that is what
+        // it is from the estimate's point of view — a line that is not here,
+        // with a reason. Inert on every row that exists today, all of which
+        // are `false`.
+        if (row.item.optional) {
+          skipped.push({
+            priceBookItemId: row.priced.id,
+            name: row.priced.name,
+            reason: "it is marked optional on this assembly, so it is only added when you ask for it",
+            missingVars: [],
+          });
+          continue;
+        }
+
         // T036 — `assembly_item.condition`, which has been in the schema
         // since migration 0041 with nothing reading it (known-limitation
         // 1.13). A formula that evaluates to zero still produces a line at
@@ -1225,6 +1252,14 @@ export async function insertAssembly(
             costUnclassified: priced.costUnclassified,
             laborHours: priced.laborHours,
             lineType: row.item.lineType,
+            // FR-022, and the READER that makes the catalog's flag mean
+            // something (T045). `price_book_item.taxable` has existed since
+            // 0037 with nothing propagating it, so an item marked non-taxable
+            // was still taxed on every estimate. `computeEstimateTotals`
+            // already excludes a non-taxable LINE from the tax base; this is
+            // the step that gets the fact from the catalog onto the line.
+            // Inert on existing data, where every item is `true`.
+            taxable: row.priced.taxable,
             markupBps: row.priced.defaultMarkupBps ?? 0,
             confidence: null,
             source: `assembly:${params.assemblyId}`,

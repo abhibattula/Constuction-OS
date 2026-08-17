@@ -21,6 +21,7 @@ import {
   crew,
   priceBookItem,
   type AssemblyJobType,
+  type CostComponentCents,
   type CrewOrigin,
   type PriceBookItemKind,
   type PriceBookItemOrigin,
@@ -68,7 +69,11 @@ export class PriceBookDomainError extends Error {
       /** A crew or rate that cannot produce a cost — the `LaborError` message, surfaced with the domain's own code so the settings form can show it beside the input. */
       | "invalid_labor_basis"
       /** A stored predicate that cannot be read — a band that can never fire is a row that is silently useless. */
-      | "invalid_condition",
+      | "invalid_condition"
+      /** A supplied component split that disagrees with a supplied total. The components decide; saying so beats guessing. */
+      | "invalid_components"
+      /** A bare unit cost over a split nobody can re-derive from `kind` — the refusal names the component editor. */
+      | "authored_split",
   ) {
     super(message);
     this.name = "PriceBookDomainError";
@@ -182,6 +187,60 @@ export interface UpdatePriceBookItemParams {
   unitCostCents?: number;
   defaultMarkupBps?: number | null;
   sku?: string | null;
+  /**
+   * AN EXPLICIT FIVE-COMPONENT SPLIT (T045). When supplied, `unit_cost_cents`
+   * becomes its sum and `kind` decides nothing — the whole point of the
+   * component editor is that a human can say $60 of this $135 is labour, and
+   * `kind` cannot express that.
+   */
+  components?: CostComponentCents;
+  /** research.md D7. False is the important default; the editor is what makes it settable per item. */
+  wasteApplies?: boolean;
+  defaultWasteBps?: number | null;
+  /** FR-022's per-item non-taxable flag. Copied onto every line priced from this item. */
+  taxable?: boolean;
+}
+
+function componentsOf(row: CostComponentCents): CostComponentCents {
+  return {
+    materialCostCents: row.materialCostCents,
+    laborCostCents: row.laborCostCents,
+    equipmentCostCents: row.equipmentCostCents,
+    subCostCents: row.subCostCents,
+    otherCostCents: row.otherCostCents,
+  };
+}
+
+function componentsSum(components: CostComponentCents): number {
+  return (
+    components.materialCostCents +
+    components.laborCostCents +
+    components.equipmentCostCents +
+    components.subCostCents +
+    components.otherCostCents
+  );
+}
+
+/**
+ * Is this row's split just its `kind` restated — i.e. has nobody authored one?
+ *
+ * The question the re-split rule turns on. Migration 0037 and every writer
+ * before the component editor derived the split from `kind`, so a row in that
+ * shape carries no human judgement about where its cost sits and re-deriving
+ * it from `kind` loses nothing. A row that does NOT match has a split somebody
+ * decided on, and quietly overwriting it is the defect this predicate exists
+ * to prevent.
+ */
+function splitIsJustTheKind(row: typeof priceBookItem.$inferSelect): boolean {
+  const derived = costComponentsForKind(row.kind, row.unitCostCents);
+  const actual = componentsOf(row);
+  return (
+    derived.materialCostCents === actual.materialCostCents &&
+    derived.laborCostCents === actual.laborCostCents &&
+    derived.equipmentCostCents === actual.equipmentCostCents &&
+    derived.subCostCents === actual.subCostCents &&
+    derived.otherCostCents === actual.otherCostCents
+  );
 }
 
 /**
@@ -240,6 +299,26 @@ export interface UpdatePriceBookItemParams {
  *      `baseline_labeled: true` going to `false` next to the cost that
  *      moved it, which matters because this write changes what may be sent
  *      to a homeowner.
+ *
+ *   4. **A HAND-AUTHORED SPLIT IS NOT RE-DERIVED FROM `kind` (T045).** Until
+ *      this group nothing could author one, so re-splitting from `kind` on
+ *      every reprice was correct and this function did exactly that. The
+ *      component editor makes it destructive: an item whose $135 a square is
+ *      $75 labour and $60 material would silently become $135 of whichever
+ *      single component its `kind` names, on a Save that only meant to move
+ *      the price. The rule now has three branches:
+ *
+ *        - `components` supplied  -> those five columns, and
+ *          `unit_cost_cents` becomes their sum. `kind` decides nothing.
+ *        - only `unitCostCents`, and the row's split IS just its `kind`
+ *          restated -> re-split from `kind`, exactly as before. This is
+ *          every row nobody has taken apart, which is most of them.
+ *        - only `unitCostCents`, and the row carries an AUTHORED split ->
+ *          REFUSED, naming what to do instead. A domain refusal that names
+ *          the requirement (contracts/api.md §2) beats silently choosing
+ *          which of the two numbers the caller meant. No shipped surface can
+ *          reach this branch — the editor posts components — so it is a
+ *          guard for the next writer, which is who it is for.
  */
 export async function updatePriceBookItem(
   session: Session,
@@ -277,46 +356,94 @@ export async function updatePriceBookItem(
         );
       }
 
+      // Rule 4's first branch: a supplied split decides the total, so it is
+      // resolved BEFORE `unitCostCents` is compared. A caller that supplies
+      // both and disagrees with itself is a programming error, not a pricing
+      // scenario — say so rather than silently preferring one.
+      const suppliedComponents = params.components;
+      if (suppliedComponents !== undefined) {
+        const sum = componentsSum(suppliedComponents);
+        if (params.unitCostCents !== undefined && params.unitCostCents !== sum) {
+          throw new PriceBookDomainError(
+            `updatePriceBookItem: the supplied components sum to ${sum} but the supplied unit cost is ${params.unitCostCents} — they must agree, and the components are what decides.`,
+            "invalid_components",
+          );
+        }
+      }
+      const effectiveUnitCostCents =
+        suppliedComponents !== undefined ? componentsSum(suppliedComponents) : params.unitCostCents;
+
       const changes: Partial<typeof priceBookItem.$inferInsert> = {};
       if (isChanged(existing.name, params.name)) changes.name = params.name;
-      if (isChanged(existing.unitCostCents, params.unitCostCents)) changes.unitCostCents = params.unitCostCents;
+      if (isChanged(existing.unitCostCents, effectiveUnitCostCents)) changes.unitCostCents = effectiveUnitCostCents;
       if (isChanged(existing.defaultMarkupBps, params.defaultMarkupBps)) changes.defaultMarkupBps = params.defaultMarkupBps;
       if (isChanged(existing.sku, params.sku)) changes.sku = params.sku;
+      if (isChanged(existing.wasteApplies, params.wasteApplies)) changes.wasteApplies = params.wasteApplies;
+      if (isChanged(existing.defaultWasteBps, params.defaultWasteBps)) changes.defaultWasteBps = params.defaultWasteBps;
+      if (isChanged(existing.taxable, params.taxable)) changes.taxable = params.taxable;
 
-      // Feature 002: a moved `unit_cost_cents` must move the components with
-      // it, or `price_book_item_components_sum_check` rejects the UPDATE.
-      // Re-split from `kind` — the same rule the insert path and migration
-      // 0037 use — and still through `isChanged`, so a re-posted identical
-      // cost writes nothing at all (the no-op-write defect this codebase
-      // shipped four times before `isChanged` existed).
-      if (changes.unitCostCents !== undefined) {
+      // Feature 002: the components and `unit_cost_cents` move together, or
+      // `price_book_item_components_sum_check` rejects the UPDATE. Which set
+      // of numbers is authoritative is rule 4's whole subject.
+      let componentsMoved = false;
+      if (suppliedComponents !== undefined) {
+        for (const [column, value] of Object.entries(suppliedComponents) as [keyof CostComponentCents, number][]) {
+          if (isChanged(existing[column], value)) {
+            changes[column] = value;
+            componentsMoved = true;
+          }
+        }
+      } else if (changes.unitCostCents !== undefined) {
+        if (!splitIsJustTheKind(existing)) {
+          // Rule 4's third branch. Refusing is the only answer that does not
+          // guess: with a hand-authored split and a bare new total, nobody
+          // has said which component absorbed the change.
+          throw new PriceBookDomainError(
+            `updatePriceBookItem: "${existing.name}" has a cost split across components that nobody can re-derive from its kind — edit the components instead of the total, and the unit cost follows their sum.`,
+            "authored_split",
+          );
+        }
+        // Re-split from `kind` — the same rule the insert path and migration
+        // 0037 use — and still through `isChanged`, so a re-posted identical
+        // cost writes nothing at all (the no-op-write defect this codebase
+        // shipped four times before `isChanged` existed).
         const components = costComponentsForKind(existing.kind, changes.unitCostCents);
         for (const [column, value] of Object.entries(components) as [keyof typeof components, number][]) {
-          if (isChanged(existing[column], value)) changes[column] = value;
+          if (isChanged(existing[column], value)) {
+            changes[column] = value;
+            componentsMoved = true;
+          }
         }
-        // FR-002's second half, made real: "MUST allow an estimator to
-        // override the derived value." Typing a cost over a DERIVED labour
-        // figure IS that override — the number in the column is now the
-        // human's, so the row stops claiming to be derived and stops
-        // appearing in the staleness list. Its `crew_id` and rate stay
-        // exactly where they are: they record what the figure was once
-        // derived FROM, which a later edit does not change (the same
-        // reasoning that leaves `origin` at `baseline` after a reprice).
-        //
-        // Without this the re-split above would silently discard a derived
-        // labour cost and leave `labor_cost_source = 'derived'` asserting it
-        // was still the crew's number — an item permanently "stale" against
-        // a figure nobody would recognise.
-        if (existing.laborCostSource === "derived") {
-          changes.laborCostSource = "override";
-          changes.laborCostRecomputedAt = null;
-        }
+      }
+
+      // FR-002's second half, made real: "MUST allow an estimator to
+      // override the derived value." Typing a cost over a DERIVED labour
+      // figure IS that override — the number in the column is now the
+      // human's, so the row stops claiming to be derived and stops
+      // appearing in the staleness list. Its `crew_id` and rate stay
+      // exactly where they are: they record what the figure was once
+      // derived FROM, which a later edit does not change (the same
+      // reasoning that leaves `origin` at `baseline` after a reprice).
+      //
+      // Keyed on the LABOUR component specifically, not on any component
+      // moving: editing the material half of a split leaves the derived
+      // labour figure exactly as the crew produced it, so demoting it to an
+      // override there would falsely claim a human had replaced it.
+      if (existing.laborCostSource === "derived" && changes.laborCostCents !== undefined) {
+        changes.laborCostSource = "override";
+        changes.laborCostRecomputedAt = null;
       }
 
       // Rule 3 (see docstring). Reads off `changes`, never off `params`, so
       // it inherits `isChanged`'s verdict verbatim: a re-posted identical
       // cost is not a reprice, and a no-op Save cannot strip the label.
-      const repriced = "unitCostCents" in changes || "defaultMarkupBps" in changes;
+      //
+      // A COMPONENT MOVE COUNTS AS A REPRICE even at a constant total.
+      // Deciding that $60 of a $135 square is material is as much the
+      // contractor's own claim about their costs as changing the $135 — and
+      // it is a claim the derived-labour arithmetic and per-labour-hour
+      // overhead both read.
+      const repriced = "unitCostCents" in changes || "defaultMarkupBps" in changes || componentsMoved;
       if (repriced && existing.baselineLabeled) {
         changes.baselineLabeled = false;
       }
@@ -1185,6 +1312,34 @@ export async function addAssemblyItem(
   return withCompany(
     session.companyId,
     async (tx) => {
+      // T045a1 — LOCK THE PARENT, then read the last position.
+      //
+      // `max + 1` with no lock races: two concurrent appends read the same
+      // maximum and both claim the same slot. Migration 0044's unique index
+      // turns that from a silent collision into a loud constraint error,
+      // which is the right direction and not the end of the job — this
+      // group's price-book editor makes a double-click reachable, and a
+      // contractor should not be shown a constraint violation for pressing a
+      // button twice. Locking the ASSEMBLY row rather than the last ITEM is
+      // what makes it work on an empty assembly, where there is no item row
+      // to lock and both writers would otherwise compute 1.
+      //
+      // It also closes a second hole in passing. This function trusted a
+      // caller-supplied `assemblyId` outright, and FK integrity triggers run
+      // as the table owner (RLS-exempt) — so a foreign id created a
+      // cross-tenant `assembly_item`, exactly the shape polish audit M5
+      // fixed in `createEstimate`. The lookup below is RLS-scoped, so
+      // another tenant's assembly simply is not found.
+      const [parent] = await tx
+        .select({ id: assembly.id })
+        .from(assembly)
+        .where(eq(assembly.id, params.assemblyId))
+        .limit(1)
+        .for("update");
+      if (!parent) {
+        throw new PriceBookDomainError(`addAssemblyItem: assembly ${params.assemblyId} not found`, "not_found");
+      }
+
       // APPENDED AT THE END, not dropped on the column default (review
       // finding 7). Migration 0041 backfilled every existing assembly to a
       // dense 1..n and then ASSERTS that shape, raising otherwise — and

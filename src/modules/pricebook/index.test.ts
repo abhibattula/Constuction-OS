@@ -9,6 +9,8 @@ import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import {
+  assembly,
+  assemblyItem,
   PRICE_BOOK_ITEM_KINDS,
   priceBookItem,
   type CostComponentCents,
@@ -22,6 +24,7 @@ import {
   addAssemblyItem,
   createAssembly,
   createConditionModifier,
+  createCrew,
   createPriceBookItem,
   listAssemblies,
   listAssemblyItems,
@@ -29,6 +32,7 @@ import {
   listConditionModifiers,
   listPriceBookItems,
   PriceBookDomainError,
+  setDerivedLabor,
   softDeletePriceBookItem,
   updateConditionModifier,
   updatePriceBookItem,
@@ -503,6 +507,335 @@ describe("every price_book_item's components sum to unit_cost_cents (T016)", () 
         ),
       ),
     ).toBe("price_book_item_components_sum_check");
+  });
+});
+
+/**
+ * T045 — THE COMPONENT EDITOR, and the re-split rule it makes destructive.
+ *
+ * `updatePriceBookItem` re-derived the five components from `kind` on every
+ * reprice. That was correct while nothing could author a split: `kind` was the
+ * only categorical fact anyone had supplied about a row. The editor changes
+ * what a Save means, and the failure it would otherwise cause is silent — an
+ * item whose $135 a square is $75 labour and $60 material becomes $135 of one
+ * component, on a Save that only meant to move the price, and every condition
+ * scoped to labour then multiplies the wrong number.
+ */
+describe("authoring a cost split (T045)", () => {
+  async function itemWithSplit(name: string): Promise<string> {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "labor", name, unit: "sq", unitCostCents: 13_500, origin: "manual" },
+      testDb.db,
+    );
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: id,
+        components: {
+          materialCostCents: 6000,
+          laborCostCents: 7500,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+      },
+      testDb.db,
+    );
+    return id;
+  }
+
+  async function read(id: string) {
+    return (await listPriceBookItems(session, testDb.db)).find((row) => row.id === id)!;
+  }
+
+  it("writes the five components verbatim and makes the unit cost their sum", async () => {
+    const id = await itemWithSplit("Install Labor (split)");
+    const row = await read(id);
+
+    expect(row.materialCostCents).toBe(6000);
+    expect(row.laborCostCents).toBe(7500);
+    expect(row.unitCostCents).toBe(13_500);
+    // `kind` is `labor`, and it decided nothing: the whole cost did NOT land
+    // in the labour column.
+    expect(row.kind).toBe("labor");
+  });
+
+  it("refuses a bare unit cost over an authored split, naming what to do instead", async () => {
+    const id = await itemWithSplit("Install Labor (bare cost refused)");
+
+    await expect(
+      updatePriceBookItem(session, { priceBookItemId: id, unitCostCents: 15_000 }, testDb.db),
+    ).rejects.toMatchObject({ code: "authored_split" });
+
+    // And nothing moved — the refusal is not a partial write.
+    const row = await read(id);
+    expect(row.unitCostCents).toBe(13_500);
+    expect(row.materialCostCents).toBe(6000);
+    expect(row.laborCostCents).toBe(7500);
+  });
+
+  it("still re-splits from kind when nobody has authored a split", async () => {
+    // The commonest row, and the behaviour that must not change: a cost that
+    // is just its kind restated carries no human judgement about where it
+    // sits, so re-deriving it loses nothing.
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "equipment", name: "Dumpster (kind split)", unit: "ea", unitCostCents: 40_000, origin: "manual" },
+      testDb.db,
+    );
+    await updatePriceBookItem(session, { priceBookItemId: id, unitCostCents: 45_000 }, testDb.db);
+
+    const row = await read(id);
+    expect(row.equipmentCostCents).toBe(45_000);
+    expect(row.unitCostCents).toBe(45_000);
+  });
+
+  it("refuses components and a total that disagree with each other", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "Disagreeing Save", unit: "ea", unitCostCents: 1000, origin: "manual" },
+      testDb.db,
+    );
+
+    await expect(
+      updatePriceBookItem(
+        session,
+        {
+          priceBookItemId: id,
+          unitCostCents: 9999,
+          components: {
+            materialCostCents: 500,
+            laborCostCents: 0,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "invalid_components" });
+  });
+
+  it("re-posting the same split writes nothing and audits nothing", async () => {
+    const id = await itemWithSplit("Install Labor (no-op save)");
+    const before = await read(id);
+
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: id,
+        components: {
+          materialCostCents: 6000,
+          laborCostCents: 7500,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+      },
+      testDb.db,
+    );
+
+    const after = await read(id);
+    expect(after.updatedAt.getTime()).toBe(before.updatedAt.getTime());
+    const audits = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, id)),
+      testDb.db,
+    );
+    expect(audits.filter((a) => a.action === "updated")).toHaveLength(1); // the split that created it, and no second
+  });
+
+  it("clears the industry-baseline label when the split moves at a CONSTANT total", async () => {
+    // Deciding that $60 of a $135 square is material is as much the
+    // contractor's own claim about their costs as changing the $135 — and it
+    // is a claim per-labour-hour overhead and every labour-scoped condition
+    // read. A rule keyed on the total alone would leave the label (and the
+    // FR-008 block) standing over a number that is now theirs.
+    const { id } = await createPriceBookItem(
+      session,
+      {
+        kind: "labor",
+        name: "Baseline Split Mover",
+        unit: "sq",
+        unitCostCents: 13_500,
+        origin: "baseline",
+        baselineLabeled: true,
+      },
+      testDb.db,
+    );
+
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: id,
+        components: {
+          materialCostCents: 6000,
+          laborCostCents: 7500,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+      },
+      testDb.db,
+    );
+
+    const row = await read(id);
+    expect(row.unitCostCents, "the total did not move").toBe(13_500);
+    expect(row.baselineLabeled, "but the split is now the contractor's").toBe(false);
+    // `origin` records how the row ENTERED the catalog, which a later edit
+    // does not change.
+    expect(row.origin).toBe("baseline");
+  });
+
+  it("demotes a DERIVED labour cost only when the labour component itself is edited", async () => {
+    // FR-002's second half: typing over a derived figure IS the estimator's
+    // override, and the row must stop claiming to be the crew's number.
+    // Editing the MATERIAL half is not that — the labour figure is still
+    // exactly what the crew produced, and demoting it there would falsely
+    // claim a human had replaced it AND drop the item out of the staleness
+    // list it belongs in.
+    const { id: crewId } = await createCrew(
+      session,
+      { name: "Split Crew", size: 4, baseHourlyCents: 2800, burdenBps: 4500, hoursPerDay: 8 },
+      testDb.db,
+    );
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "labor", name: "Derived Then Edited", unit: "sq", unitCostCents: 0, origin: "manual" },
+      testDb.db,
+    );
+    const derivedResult = await setDerivedLabor(
+      session,
+      { priceBookItemId: id, crewId, basis: "crew_hours", crewHoursPerUnit: 1 },
+      testDb.db,
+    );
+    const derivedLaborCents = derivedResult.laborCostCents;
+    expect(derivedLaborCents).toBeGreaterThan(0);
+
+    // Material only. Labour untouched.
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: id,
+        components: {
+          materialCostCents: 2500,
+          laborCostCents: derivedLaborCents,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+      },
+      testDb.db,
+    );
+    const afterMaterial = await read(id);
+    expect(afterMaterial.laborCostSource).toBe("derived");
+    expect(afterMaterial.laborCostRecomputedAt).not.toBeNull();
+    expect(afterMaterial.unitCostCents).toBe(2500 + derivedLaborCents);
+
+    // Now the labour half. That IS the override.
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: id,
+        components: {
+          materialCostCents: 2500,
+          laborCostCents: derivedLaborCents + 1000,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+      },
+      testDb.db,
+    );
+    const afterLabor = await read(id);
+    expect(afterLabor.laborCostSource).toBe("override");
+    expect(afterLabor.laborCostRecomputedAt).toBeNull();
+    // The crew and the rate stay: they record what the figure was once
+    // derived FROM, which a later edit does not change.
+    expect(afterLabor.crewId).toBe(crewId);
+    expect(afterLabor.crewHoursPerUnit).toBe(1);
+  });
+});
+
+/**
+ * T045a1 — `addAssemblyItem` computed `max(position) + 1` with no lock, so two
+ * concurrent appends read the same maximum. Migration 0044's unique index
+ * turns that from a silent collision into a loud constraint error, which is
+ * the right direction and not the end of the job: T045's editor makes a
+ * double-click reachable, and a contractor should not be shown a constraint
+ * violation for pressing a button twice.
+ *
+ * Locking the PARENT assembly is what serialises it, including on an empty
+ * assembly where there is no item row to lock. The lookup that takes the lock
+ * closes a second hole in passing, and that is the half a test can state
+ * directly: the function trusted a caller-supplied `assemblyId` outright, and
+ * FK integrity triggers run as the table owner (RLS-exempt), so a foreign id
+ * created a cross-tenant `assembly_item` — the same shape polish audit M5
+ * fixed in `createEstimate`.
+ */
+describe("addAssemblyItem's parent lookup (T045a1)", () => {
+  it("refuses another tenant's assembly instead of writing a cross-tenant row", async () => {
+    const otherCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "Rival Roofing", slug: "rival-roofing-pricebook" })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+    const otherAssemblyId = await withCompany(
+      otherCompanyId,
+      async (tx) => {
+        const [user] = await tx
+          .insert(appUser)
+          .values({ companyId: otherCompanyId, email: "owner@rival-roofing.test", name: "Rival", role: "owner_office" })
+          .returning({ id: appUser.id });
+        expect(user).toBeDefined();
+        const otherSession: Session = { userId: user!.id, companyId: otherCompanyId, role: "owner_office" };
+        expect(otherSession.companyId).toBe(otherCompanyId);
+        const [asm] = await tx
+          .insert(assembly)
+          .values({ companyId: otherCompanyId, name: "Rival Assembly", jobType: "replacement" })
+          .returning({ id: assembly.id });
+        return asm!.id;
+      },
+      testDb.db,
+    );
+
+    const { id: itemId } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "Our Own Shingle", unit: "bundle", unitCostCents: 3500, origin: "manual" },
+      testDb.db,
+    );
+
+    await expect(
+      addAssemblyItem(session, { assemblyId: otherAssemblyId, priceBookItemId: itemId, quantityFormula: "squares" }, testDb.db),
+    ).rejects.toMatchObject({ code: "not_found" });
+
+    const leaked = await withoutTenant(
+      (tx) => tx.select().from(assemblyItem).where(eq(assemblyItem.assemblyId, otherAssemblyId)),
+      testDb.db,
+    );
+    expect(leaked, "nothing was written into the rival's assembly").toHaveLength(0);
+  });
+
+  it("appends onto an EMPTY assembly at position 1, which is where the lock has no item row to take", async () => {
+    const { id: assemblyId } = await createAssembly(
+      session,
+      { name: "Empty Then Appended", jobType: "replacement" },
+      testDb.db,
+    );
+    const { id: itemId } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "First Item In", unit: "ea", unitCostCents: 100, origin: "manual" },
+      testDb.db,
+    );
+
+    await addAssemblyItem(session, { assemblyId, priceBookItemId: itemId, quantityFormula: "1" }, testDb.db);
+    await addAssemblyItem(session, { assemblyId, priceBookItemId: itemId, quantityFormula: "2" }, testDb.db);
+
+    const rows = await listAssemblyItems(session, assemblyId, testDb.db);
+    expect(rows.map((r) => r.position).sort((a, b) => a - b)).toEqual([1, 2]);
   });
 });
 

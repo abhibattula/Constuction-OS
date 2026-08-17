@@ -174,7 +174,7 @@ afterAll(async () => {
 
 interface ItemSpec {
   name: string;
-  kind: "material" | "labor";
+  kind: "material" | "labor" | "other";
   unit: string;
   unitCostCents: number;
   quantityFormula: string;
@@ -183,6 +183,10 @@ interface ItemSpec {
   condition?: unknown;
   crewId?: string | null;
   crewHoursPerUnit?: number | null;
+  /** `assembly_item.optional` — only added when the estimator asks for it (T045, limitation 1.15). */
+  optional?: boolean;
+  /** `price_book_item.taxable` — FR-022's per-item flag, copied onto the line. */
+  taxable?: boolean;
 }
 
 async function makeAssembly(name: string, specs: readonly ItemSpec[]): Promise<{ assemblyId: string; itemIds: string[] }> {
@@ -208,6 +212,7 @@ async function makeAssembly(name: string, specs: readonly ItemSpec[]): Promise<{
             origin: "manual",
             wasteApplies: spec.wasteApplies ?? false,
             defaultWasteBps: spec.defaultWasteBps ?? null,
+            taxable: spec.taxable ?? true,
             ...(spec.crewId
               ? { crewId: spec.crewId, laborBasis: "crew_hours" as const, crewHoursPerUnit: spec.crewHoursPerUnit ?? 1, laborCostSource: "derived" as const }
               : {}),
@@ -220,6 +225,7 @@ async function makeAssembly(name: string, specs: readonly ItemSpec[]): Promise<{
           quantityFormula: spec.quantityFormula,
           position: position++,
           condition: spec.condition ?? null,
+          optional: spec.optional ?? false,
         });
         itemIds.push(item!.id);
       }
@@ -602,6 +608,91 @@ describe("an item that does not belong on this roof (T036, known-limitation 1.13
     expect(result.skipped).toHaveLength(1);
     expect(result.skipped[0]!.missingVars).toEqual(["access_rating"]);
     expect(result.skipped[0]!.reason).toContain("this report records no access rating");
+  });
+});
+
+// --- T045: the reader `assembly_item.optional` never had -------------------------
+
+describe("an optional assembly item (T045, known-limitation 1.15)", () => {
+  it("is left off the estimate, and says so, while its sibling is inserted", async () => {
+    const { assemblyId } = await makeAssembly("With An Optional Extra", [
+      { name: "Tear-Off (opt case)", kind: "labor", unit: "sq", unitCostCents: 6000, quantityFormula: "squares" },
+      {
+        name: "Gutter Guards (optional)",
+        kind: "material",
+        unit: "sq",
+        unitCostCents: 4200,
+        quantityFormula: "squares",
+        optional: true,
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: steepReportId },
+      testDb.db,
+    );
+    const result = await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    // The column has said "not inserted unless the estimator asks for it"
+    // since migration 0041 and NOTHING honoured it — inert only while nothing
+    // could author a `true`. T045's editor is where that stops being true,
+    // and the failure would have been silent in the worst direction: an
+    // optional item priced into every estimate at full cost.
+    expect(result.insertedLineIds).toHaveLength(1);
+    expect((await linesOf(estimateId)).map((l) => l.description)).toEqual(["Tear-Off (opt case)"]);
+    expect(result.skipped.map((s) => s.name)).toEqual(["Gutter Guards (optional)"]);
+    expect(result.skipped[0]!.reason).toContain("optional");
+
+    // And the estimate's money is the tear-off alone: 20 sq x $60.00, with
+    // the storey and layer bands on the labour (7500 is the base in the
+    // stacked fixture above; this item is 6000).
+    const [line] = await linesOf(estimateId);
+    expect(line!.unitCostCents).toBeGreaterThan(0);
+    const totals = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    expect(totals.lineCount).toBe(1);
+  });
+});
+
+// --- FR-022: the per-item non-taxable flag ---------------------------------------
+
+describe("a non-taxable catalog item (FR-022, T045)", () => {
+  it("puts a non-taxable line on the estimate, and the tax base leaves it out", async () => {
+    const { assemblyId } = await makeAssembly("With A Permit", [
+      { name: "Install (tax case)", kind: "labor", unit: "sq", unitCostCents: 5000, quantityFormula: "squares" },
+      {
+        name: "Permit (tax case)",
+        kind: "other",
+        unit: "ea",
+        unitCostCents: 15_000,
+        quantityFormula: "1",
+        taxable: false,
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      // The shallow report, so no band moves the labour and the arithmetic
+      // below is the fixture's own numbers rather than the stack's.
+      { propertyId, jobType: "replacement", measurementReportId: shallowReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+
+    const lines = await linesOf(estimateId);
+    const permit = lines.find((l) => l.description === "Permit (tax case)")!;
+    const install = lines.find((l) => l.description === "Install (tax case)")!;
+    // `price_book_item.taxable` has existed since migration 0037 with NOTHING
+    // propagating it: an item marked non-taxable was still taxed on every
+    // estimate, which made FR-022's flag a setting with no effect.
+    expect(permit.taxable).toBe(false);
+    expect(install.taxable).toBe(true);
+
+    // 20 sq x $50.00 = $1,000.00 taxable; the $150.00 permit is in the
+    // subtotal and out of the base. Asserted on `taxBaseCents` rather than on
+    // tax itself, so it holds at this fixture's 0% rate — the base is what
+    // the flag actually moves.
+    const totals = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    expect(totals.subtotalCents).toBe(100_000 + 15_000);
+    expect(totals.taxBaseCents).toBe(100_000);
   });
 });
 
