@@ -72,6 +72,7 @@ const FEATURE_002_TAGS = [
   "0041_assembly-structure",
   "0042_steep-slope-conditional",
   "0043_steep-slope-relabeled",
+  "0044_assembly-item-position-unique",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1210,5 +1211,81 @@ describe("feature 002's migrations, applied to a database that already has data"
     );
     expect(afterFormulas.rows).toEqual(beforeFormulas.rows);
     expect(Number(afterAudits.rows[0]!.n)).toBe(Number(beforeAudits.rows[0]!.n));
+  });
+
+  // --- 0044, the structural guard ---------------------------------------
+
+  it("0044 repairs the duplicate positions the writer window produced, THEN enforces uniqueness", async () => {
+    // The window is real: every row written between 0041 and the commit that
+    // taught the writers to set `position` sits at the column default of 1.
+    // Simulated here rather than assumed, because a repair that runs against
+    // nothing proves only that `UPDATE ... WHERE false` executes — which is
+    // the whole reason this file migrates halfway.
+    const windowA = "c0000000-0000-4000-8000-00000000001a";
+    const windowB = "c0000000-0000-4000-8000-00000000001b";
+    await client.exec(`
+      insert into "assembly_item" ("id","company_id","assembly_id","price_book_item_id","quantity_formula")
+        values
+          ('${windowA}','${IDS.company}','${IDS.assembly}','${IDS.itemShingle}','1'),
+          ('${windowB}','${IDS.company}','${IDS.assembly}','${IDS.itemRidgeCap}','1');
+    `);
+
+    const before = await client.query<{ id: string; position: number }>(
+      `select "id","position" from "assembly_item" where "assembly_id" = '${IDS.assembly}' order by "position", "created_at", "id"`,
+    );
+    expect(before.rows.filter((r) => r.position === 1).length, "three rows now claim position 1").toBe(3);
+    const arrangedOrder = before.rows.filter((r) => r.id !== windowA && r.id !== windowB).map((r) => r.id);
+
+    await applyMigrations(client, [FEATURE_002_TAGS[7]!]);
+
+    const { rows } = await client.query<{ id: string; position: number }>(
+      `select "id","position" from "assembly_item" where "assembly_id" = '${IDS.assembly}' order by "position"`,
+    );
+    expect(rows.map((r) => r.position), "renumbered to a dense 1..n").toEqual(
+      Array.from({ length: rows.length }, (_, index) => index + 1),
+    );
+
+    // THE ARRANGED ORDER SURVIVES. The numbers move — they have to, because
+    // two more rows are being fitted between them — but the sequence a human
+    // arranged is unchanged, which is the property that actually matters.
+    // The window rows land immediately after the row they tied with, since
+    // the repair breaks a tie on `created_at` and they arrived later.
+    expect(rows.filter((r) => !(r.id === windowA || r.id === windowB)).map((r) => r.id)).toEqual(arrangedOrder);
+    const first = rows.find((r) => r.position === 1)!;
+    expect(first.id, "the genuine first item keeps position 1").toBe(arrangedOrder[0]);
+
+    // And nothing about the document already signed moved.
+    expect(await sentDocumentFingerprint()).toContain("Architectural Shingles (bundle)");
+  });
+
+  it("0044's index refuses a duplicate from ANY writer, including one that does not exist yet", async () => {
+    // This is the point of the index over another enumerated test: it does
+    // not need to know who is inserting.
+    await expect(
+      client.exec(
+        `insert into "assembly_item" ("company_id","assembly_id","price_book_item_id","quantity_formula","position")
+         values ('${IDS.company}','${IDS.assembly}','${IDS.itemShingle}','1',1);`,
+      ),
+    ).rejects.toThrow(/assembly_item_assembly_position_unique/);
+
+    // A position no sibling holds is still fine, and so is position 1 on a
+    // DIFFERENT assembly — the index is scoped, or it would reject every
+    // second assembly in the company.
+    await client.exec(
+      `insert into "assembly_item" ("company_id","assembly_id","price_book_item_id","quantity_formula","position")
+       values ('${IDS.company}','${IDS.assembly}','${IDS.itemShingle}','1',99);`,
+    );
+    const { rows } = await client.query<{ n: string }>(
+      `select count(*)::text as n from "assembly_item" where "position" = 1`,
+    );
+    expect(Number(rows[0]!.n), "several assemblies each still hold a position 1").toBeGreaterThan(1);
+  });
+
+  it("0044's repair is idempotent — a second run renumbers nothing", async () => {
+    const before = await client.query(`select "id","position" from "assembly_item" order by "id"`);
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[7]!);
+    expect(rerun, "0044 carries a data statement to re-run").toBeGreaterThanOrEqual(1);
+    const after = await client.query(`select "id","position" from "assembly_item" order by "id"`);
+    expect(after.rows).toEqual(before.rows);
   });
 });

@@ -239,8 +239,12 @@ beforeAll(async () => {
         .values({ companyId, name: "Agreement Assembly", jobType: "replacement" })
         .returning({ id: assembly.id });
       await tx.insert(assemblyItem).values([
-        { companyId, assemblyId: asm!.id, priceBookItemId: laborItem!.id, quantityFormula: "squares" },
-        { companyId, assemblyId: asm!.id, priceBookItemId: materialItem!.id, quantityFormula: "squares * 3" },
+        // `position` is explicit: `assembly_item_assembly_position_unique`
+        // (migration 0044) refuses a second row at the column default, which
+        // is the point of it — a fixture that omits it is the same forgetful
+        // writer the index exists to catch.
+        { companyId, assemblyId: asm!.id, priceBookItemId: laborItem!.id, quantityFormula: "squares", position: 1 },
+        { companyId, assemblyId: asm!.id, priceBookItemId: materialItem!.id, quantityFormula: "squares * 3", position: 2 },
       ]);
 
       const byPosition = new Map(inserted.map((row) => [row.position, row.id]));

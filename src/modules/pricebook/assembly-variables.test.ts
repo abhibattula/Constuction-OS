@@ -321,13 +321,27 @@ describe("insertAssembly with variables and positions", () => {
     // keeps finding.
     const created = await withCompany(
       session.companyId,
-      (tx) => tx.select({ id: assemblyItem.id }).from(assemblyItem).where(eq(assemblyItem.assemblyId, assemblyId)),
+      (tx) =>
+        tx
+          .select({ id: assemblyItem.id })
+          .from(assemblyItem)
+          .where(eq(assemblyItem.assemblyId, assemblyId))
+          .orderBy(assemblyItem.position),
       testDb.db,
     );
     expect(created).toHaveLength(3);
     await withCompany(
       session.companyId,
       async (tx) => {
+        // TWO PASSES, because `assembly_item_assembly_position_unique`
+        // (migration 0044) forbids even a TRANSIENT duplicate: assigning
+        // 3, 2, 1 one row at a time collides the moment the first row
+        // claims a position a later row still holds. Park them all out of
+        // range first, then assign — the shape any real reorder action will
+        // need too.
+        for (const [index, row] of created.entries()) {
+          await tx.update(assemblyItem).set({ position: 100 + index }).where(eq(assemblyItem.id, row.id));
+        }
         // "Zulu item" was created first; give it the LAST position.
         for (const [index, row] of created.entries()) {
           await tx.update(assemblyItem).set({ position: 3 - index }).where(eq(assemblyItem.id, row.id));

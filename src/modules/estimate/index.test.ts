@@ -129,8 +129,11 @@ beforeAll(async () => {
         .values({ companyId, name: "Test Replacement Assembly", jobType: "replacement" })
         .returning({ id: assembly.id });
       await tx.insert(assemblyItem).values([
-        { companyId, assemblyId: asm!.id, priceBookItemId: shingle!.id, quantityFormula: "ceil(squares * 3)" },
-        { companyId, assemblyId: asm!.id, priceBookItemId: labor!.id, quantityFormula: "squares" },
+        // Explicit `position`: migration 0044 refuses a second row at the
+        // column default, which is exactly the forgetful-writer shape the
+        // index exists to catch.
+        { companyId, assemblyId: asm!.id, priceBookItemId: shingle!.id, quantityFormula: "ceil(squares * 3)", position: 1 },
+        { companyId, assemblyId: asm!.id, priceBookItemId: labor!.id, quantityFormula: "squares", position: 2 },
       ]);
 
       const [badAsm] = await tx

@@ -357,6 +357,21 @@ export const assemblyItem = tenantTable(
     index("assembly_item_assembly_id_idx").on(t.assemblyId),
     index("assembly_item_price_book_item_id_idx").on(t.priceBookItemId),
     check("assembly_item_position_check", sql`${t.position} > 0`),
+    /**
+     * THE STRUCTURAL GUARD FOR A FORGETFUL WRITER (migration 0044, fix round
+     * 2). `position` is a column migration 0041 derived and then ASSERTED,
+     * and two writers had to be taught to set it. A test that provisions a
+     * company and checks the result catches the writers it knows about; it
+     * cannot catch the one nobody told it about, because it enumerates its
+     * subjects. This does — at the database, on the second row.
+     *
+     * `DEFAULT 1` stays, and that is deliberate rather than an oversight.
+     * With uniqueness enforced, the default is only ever reachable for an
+     * assembly's FIRST item, where 1 is the right answer; the second insert
+     * from a writer that forgot fails here. Dropping the default would
+     * additionally reject a one-item assembly whose position is correct.
+     */
+    uniqueIndex("assembly_item_assembly_position_unique").on(t.assemblyId, t.position),
     check("assembly_item_waste_bps_check", sql`${t.wasteBps} is null or ${t.wasteBps} >= 0`),
     check(
       "assembly_item_line_type_check",
