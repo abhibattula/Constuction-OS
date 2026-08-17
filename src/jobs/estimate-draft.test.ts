@@ -208,6 +208,44 @@ describe("runEstimateDraft — happy path", () => {
     expect(notifications.some((n) => n.kind === "estimate_draft_ready")).toBe(true);
   });
 
+  it("attributes each drafted line's cost to the catalog row's own components, and records the item (review N1)", async () => {
+    // THE HIGHEST-VOLUME WRITER OF `estimate_line`, and until this test the
+    // only one of the six with no guard on its attribution. Deleting
+    // `...line.attribution` from src/jobs/estimate-draft.ts left the whole
+    // suite green, which would have returned every AI-drafted line to the
+    // state FR-038d exists to prevent: five zero components against a real
+    // unit cost, and `cost_unclassified = false` asserting that split was
+    // attributed.
+    //
+    // The model supplies neither the price nor the split — both come from
+    // the company's own price book, which is the point (constitution II).
+    const estimateId = await createDraftableEstimate();
+    await mockDraftResolvesWith([
+      { price_book_item_id: itemAId, quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
+    ]);
+
+    await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
+
+    const [line] = await getLines(estimateId);
+    // itemA is `kind: material` at 3500 — so the whole cost lands in
+    // material, classified, and the line points back at the item it was
+    // priced from.
+    expect(line).toMatchObject({
+      materialCostCents: 3500,
+      laborCostCents: 0,
+      equipmentCostCents: 0,
+      subCostCents: 0,
+      otherCostCents: 0,
+      costUnclassified: false,
+      priceBookItemId: itemAId,
+      baseQuantity: 63,
+      wasteBps: 0,
+    });
+    expect(
+      line!.materialCostCents + line!.laborCostCents + line!.equipmentCostCents + line!.subCostCents + line!.otherCostCents,
+    ).toBe(line!.unitCostCents);
+  });
+
   it("drops lines referencing unknown or soft-deleted price_book_item ids, recording the reason, without dropping valid lines", async () => {
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([

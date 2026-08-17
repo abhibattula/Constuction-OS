@@ -520,7 +520,8 @@ describe("feature 002's migrations, applied to a database that already has data"
       values
         ('f0000000-0000-4000-8000-00000000000a','${IDS.company}','${IDS.estimate}',20,'Written after 0038, manual total',2,'ea',150000,0,'manual','accepted','${IDS.owner}'),
         ('f0000000-0000-4000-8000-00000000000b','${IDS.company}','${IDS.estimate}',21,'Written after 0038, from the catalog',22,'sq',6000,2000,'baseline:${IDS.itemTearOffLabor}','accepted','${IDS.owner}'),
-        ('f0000000-0000-4000-8000-00000000000c','${IDS.company}','${IDS.estimate}',22,'Written after 0038, free of charge',1,'ea',0,0,'manual','accepted','${IDS.owner}');
+        ('f0000000-0000-4000-8000-00000000000c','${IDS.company}','${IDS.estimate}',22,'Written after 0038, free of charge',1,'ea',0,0,'manual','accepted','${IDS.owner}'),
+        ('f0000000-0000-4000-8000-00000000000d','${IDS.company}','${IDS.estimate}',23,'Written after 0038, naming a rival company id',10,'sq',7500,2000,'price_book:${IDS.otherCompanyItem}','accepted','${IDS.owner}');
     `);
 
     const broken = await client.query<{ n: string }>(
@@ -529,10 +530,10 @@ describe("feature 002's migrations, applied to a database that already has data"
           or "material_cost_cents" + "labor_cost_cents" + "equipment_cost_cents" + "sub_cost_cents" + "other_cost_cents"
              <> "unit_cost_cents"`,
     );
-    // Two of the three are genuinely broken (the free line's 0 = 0 already
-    // adds up); all three have a NULL base_quantity. Asserted so this case
+    // Three of the four are genuinely broken (the free line's 0 = 0 already
+    // adds up); all four have a NULL base_quantity. Asserted so this case
     // cannot pass by having reproduced nothing.
-    expect(Number(broken.rows[0]!.n)).toBe(3);
+    expect(Number(broken.rows[0]!.n)).toBe(4);
 
     const beforeRepair = await sentDocumentFingerprint();
     await applyMigrations(client, [FEATURE_002_TAGS[2]!]);
@@ -551,7 +552,7 @@ describe("feature 002's migrations, applied to a database that already has data"
               "cost_unclassified","price_book_item_id"
        from "estimate_line" where "position" >= 20 order by "position"`,
     );
-    const [manual, fromCatalog, free] = rows;
+    const [manual, fromCatalog, free, crossTenant] = rows;
 
     // A typed total: `other`, and it says so.
     expect(manual).toMatchObject({
@@ -572,6 +573,22 @@ describe("feature 002's migrations, applied to a database that already has data"
     // The one whose sum was never broken. Nothing to re-split, but the FLAG
     // was still lying: nobody attributed a zero-cost total either.
     expect(free).toMatchObject({ base_quantity: "1.000", other_cost_cents: 0, cost_unclassified: true });
+    // REVIEW N2 — 0039 carries its OWN copy of the tenant-isolation clause,
+    // and it had no coverage: removing it turned nothing red, the same gap
+    // as F3 one migration later. This line's source names a real, live
+    // `labor` item belonging to ANOTHER company. Without the clause 0039
+    // resolves it, writes that company's `price_book_item_id` into this
+    // company's `estimate_line`, and calls the cost classified labour — a
+    // stored cross-tenant reference RLS cannot retroactively undo, and a
+    // labour figure in the per-labour-hour overhead basis that no human
+    // ever asserted.
+    expect(crossTenant).toMatchObject({
+      base_quantity: "10.000",
+      labor_cost_cents: 0,
+      other_cost_cents: 7500,
+      cost_unclassified: true,
+      price_book_item_id: null,
+    });
 
     const stillBroken = await client.query<{ n: string }>(
       `select count(*)::text as n from "estimate_line"
