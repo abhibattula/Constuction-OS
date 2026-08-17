@@ -27,11 +27,11 @@ so the eval harness can import them under `tsx`.
 
 **Purpose**: Establish the seams the rebuild needs. No schema change, no behaviour change.
 
-- [ ] T001 Lift the half-up rounding primitive out of `src/modules/estimate/totals.ts` into a new `src/lib/money.ts`, re-exporting so existing callers are untouched
-- [ ] T002 [P] Unit tests for the money primitive in `src/lib/money.test.ts` covering half-up at .5 boundaries, negative values, and BigInt overflow beyond Number.MAX_SAFE_INTEGER
-- [ ] T003 Split `src/modules/pricebook/formula.ts` into parse-to-AST and evaluate, keeping the existing `evaluateFormula` signature intact as a wrapper
-- [ ] T004 Add `validateFormula` and `referencedVariables` to `src/modules/pricebook/formula.ts` so a formula can be checked without inventing a measurement
-- [ ] T005 Relabel the eval harness's deterministic mode as "coherence only, not accuracy" in `evals/runner.ts`, since golden expectations are formula-derived
+- [X] T001 Lift the half-up rounding primitive out of `src/modules/estimate/totals.ts` into a new `src/lib/money.ts`, re-exporting so existing callers are untouched
+- [X] T002 [P] Unit tests for the money primitive in `src/lib/money.test.ts` covering half-up at .5 boundaries, negative values, and BigInt overflow beyond Number.MAX_SAFE_INTEGER
+- [X] T003 Split `src/modules/pricebook/formula.ts` into parse-to-AST and evaluate, keeping the existing `evaluateFormula` signature intact as a wrapper
+- [X] T004 Add `validateFormula` and `referencedVariables` to `src/modules/pricebook/formula.ts` so a formula can be checked without inventing a measurement
+- [X] T005 Relabel the eval harness's deterministic mode as "coherence only, not accuracy" in `evals/runner.ts`, since golden expectations are formula-derived
 
 **Checkpoint**: `pnpm test` fully green with **zero test-file edits**. This is the acceptance gate for Phase 1.
 
