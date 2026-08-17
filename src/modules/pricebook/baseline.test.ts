@@ -26,6 +26,8 @@
  *   the company's own — including a line a human has already ACCEPTED, and
  *   including one accepted by the very bulk action the fix unlocks.
  */
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -44,15 +46,20 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { runEstimateDraft } from "@/jobs/estimate-draft";
-import { approve, createEstimate } from "@/modules/estimate";
+import { approve, createEstimate, getWithLines, insertAssembly } from "@/modules/estimate";
 import { acceptAllHighConfidence, acceptLine, getProposalReadiness } from "@/modules/estimate/dispositions";
 import { buildFormulaValues, evaluateFormula } from "@/modules/pricebook/formula";
 import { createProposal } from "@/modules/proposal";
 import { createTestDb, type TestDb } from "@/test/db";
 import {
   applyBaselineCatalog,
+  BASELINE_ASSEMBLY_DESCRIPTION,
   BASELINE_ASSEMBLY_NAME,
   BASELINE_PRICE_BOOK_ITEMS,
+  STEEP_SLOPE_LABOR_ADDER_FORMULA,
+  STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA,
+  STEEP_SLOPE_LABOR_ADDER_NAME,
+  STEEP_SLOPE_PITCH_THRESHOLD,
 } from "./baseline";
 import { softDeletePriceBookItem, updatePriceBookItem } from "./index";
 
@@ -74,6 +81,22 @@ const MEASUREMENT = {
 
 const SHINGLE_NAME = "Architectural Shingles (bundle)";
 const SHINGLE_FORMULA_QUANTITY = 66;
+
+/** The fixture measurement at an arbitrary pitch — the one input T029's fix turns on. */
+function valuesFor(predominantPitch: string | null) {
+  return buildFormulaValues({
+    total_area_sqft: MEASUREMENT.totalAreaSqft,
+    squares: MEASUREMENT.squares,
+    ridge_ft: MEASUREMENT.ridgeFt,
+    hip_ft: MEASUREMENT.hipFt,
+    valley_ft: MEASUREMENT.valleyFt,
+    eave_ft: MEASUREMENT.eaveFt,
+    rake_ft: MEASUREMENT.rakeFt,
+    penetrations_count: MEASUREMENT.penetrationsCount,
+    waste_suggested_bps: MEASUREMENT.wasteSuggestedBps,
+    predominant_pitch: predominantPitch,
+  });
+}
 
 interface Fixture {
   companyId: string;
@@ -248,20 +271,18 @@ describe("applyBaselineCatalog", () => {
   it("every seeded formula actually evaluates against a real measurement report", async () => {
     // Guards the whole point of seeding these: a formula that throws leaves
     // `hasFormulaBaseline` false and silently re-imposes the medium cap.
-    const values = buildFormulaValues({
-      total_area_sqft: MEASUREMENT.totalAreaSqft,
-      squares: MEASUREMENT.squares,
-      ridge_ft: MEASUREMENT.ridgeFt,
-      hip_ft: MEASUREMENT.hipFt,
-      valley_ft: MEASUREMENT.valleyFt,
-      eave_ft: MEASUREMENT.eaveFt,
-      rake_ft: MEASUREMENT.rakeFt,
-      penetrations_count: MEASUREMENT.penetrationsCount,
-      waste_suggested_bps: MEASUREMENT.wasteSuggestedBps,
-    });
+    const values = valuesFor(MEASUREMENT.predominantPitch);
     for (const item of BASELINE_PRICE_BOOK_ITEMS) {
       const quantity = evaluateFormula(item.quantityFormula, values);
-      expect(quantity).toBeGreaterThan(0); // zero also disables the check (estimate-draft.ts)
+      // Zero also disables the check (estimate-draft.ts), so every
+      // unconditional item has to produce a real quantity. The steep-slope
+      // adder is the ONE that is allowed to be zero, and on this 6/12
+      // fixture it must be — that is T029's whole point, asserted below.
+      if (item.name === STEEP_SLOPE_LABOR_ADDER_NAME) {
+        expect(quantity, "the steep adder does not fire on a 6/12 roof").toBe(0);
+      } else {
+        expect(quantity, item.name).toBeGreaterThan(0);
+      }
     }
     expect(evaluateFormula(BASELINE_PRICE_BOOK_ITEMS.find((i) => i.name === SHINGLE_NAME)!.quantityFormula, values)).toBe(
       SHINGLE_FORMULA_QUANTITY,
@@ -696,5 +717,127 @@ describe("replacing a seeded price IN THE PRODUCT clears the block (known-limita
     expect(readiness.ready).toBe(false);
     expect(readiness.blockers).toEqual([{ lineId, reason: "baseline" }]);
     await expect(sendIt(fx, estimateId, lineId)).rejects.toMatchObject({ code: "not_ready" });
+  });
+});
+
+/**
+ * T029 — THE LIVE PRICING BUG.
+ *
+ * The seeded Steep-Slope Labor Adder charged $25.00 per square on every
+ * square of every roof, at any pitch, because the formula grammar could not
+ * express a condition. These are the assertions that say it no longer does.
+ */
+describe("T029: the steep-slope adder is conditional on the pitch", () => {
+  const steepItem = () => BASELINE_PRICE_BOOK_ITEMS.find((i) => i.name === STEEP_SLOPE_LABOR_ADDER_NAME)!;
+
+  it("is no longer the unconditional formula", () => {
+    expect(steepItem().quantityFormula).not.toBe(STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA);
+    expect(steepItem().quantityFormula).toBe(STEEP_SLOPE_LABOR_ADDER_FORMULA);
+  });
+
+  it.each([
+    [1, 0],
+    [3, 0],
+    [4, 0],
+    [6, 0],
+    [7, 0],
+    [8, MEASUREMENT.squares],
+    [9, MEASUREMENT.squares],
+    [10, MEASUREMENT.squares],
+    [12, MEASUREMENT.squares],
+  ])("bills %i/12 as %i squares", (rise, expected) => {
+    // The whole band, not one shallow sample and one steep one: the
+    // boundary is where a threshold bug lives, and 7 vs 8 is the boundary.
+    expect(evaluateFormula(steepItem().quantityFormula, valuesFor(`${rise}/12`))).toBe(expected);
+  });
+
+  it("uses the threshold this product's own golden set has always scored against", () => {
+    expect(STEEP_SLOPE_PITCH_THRESHOLD).toBe(8);
+    expect(evaluateFormula(steepItem().quantityFormula, valuesFor(`${STEEP_SLOPE_PITCH_THRESHOLD}/12`))).toBe(
+      MEASUREMENT.squares,
+    );
+    expect(evaluateFormula(steepItem().quantityFormula, valuesFor(`${STEEP_SLOPE_PITCH_THRESHOLD - 1}/12`))).toBe(0);
+  });
+
+  it("REFUSES to price a roof whose pitch nobody recorded, rather than treating it as flat", () => {
+    // The safe direction is a named failure, not a silent zero and not a
+    // silent full charge. `insertAssembly` surfaces the identifier.
+    expect(() => evaluateFormula(steepItem().quantityFormula, valuesFor(null))).toThrow(/pitch_rise/);
+    expect(() => evaluateFormula(steepItem().quantityFormula, valuesFor("steep"))).toThrow(/pitch_rise/);
+  });
+
+  it("reads the pitch a feature-001 report already carries, with no new column filled in", () => {
+    // `valuesFor` supplies only `predominant_pitch`; `pitch_rise` is derived
+    // from it. Without that fallback every report entered before migration
+    // 0040 would fail to price this line at all.
+    expect(evaluateFormula(steepItem().quantityFormula, valuesFor("10/12"))).toBe(MEASUREMENT.squares);
+  });
+
+  it("migration 0042 carries the same two strings this module does", () => {
+    // The migration cannot import them, so this is the drift guard: if the
+    // seeded formula changes and the migration does not, a freshly
+    // provisioned company and a migrated one price steep roofs differently
+    // and nothing else would notice.
+    const sql = readFileSync(
+      fileURLToPath(new URL("../../db/migrations/0042_steep-slope-conditional.sql", import.meta.url)),
+      "utf8",
+    );
+    expect(sql).toContain(`fixed_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_FORMULA}'`);
+    expect(sql).toContain(`legacy_formula CONSTANT text := '${STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA}'`);
+    expect(sql).toContain(`'${STEEP_SLOPE_LABOR_ADDER_NAME}'`);
+    expect(sql).toContain(`'${BASELINE_ASSEMBLY_NAME}'`);
+    // The description is the migration's third condition and the longest
+    // string it matches on. A one-character drift makes it decline to fix
+    // every row it exists for, silently and with nothing else red.
+    expect(sql).toContain(BASELINE_ASSEMBLY_DESCRIPTION.replace(/'/g, "''"));
+  });
+
+  it("END TO END: a freshly provisioned company charges nothing for steepness on a 6/12 roof, and the real amount on a 10/12", async () => {
+    const fx = await provisionCompany("steep-slope-e2e", { withBaseline: true });
+    const [assemblyRow] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select({ id: assembly.id }).from(assembly).limit(1),
+      testDb.db,
+    );
+
+    async function steepLineOn(pitch: string): Promise<{ quantity: number; costCents: number }> {
+      const [report] = await withCompany(
+        fx.companyId,
+        (tx) =>
+          tx
+            .insert(measurementReport)
+            .values({
+              companyId: fx.companyId,
+              propertyId: fx.propertyId,
+              provenance: "manual",
+              status: "complete",
+              enteredBy: fx.session.userId,
+              ...MEASUREMENT,
+              predominantPitch: pitch,
+            })
+            .returning({ id: measurementReport.id }),
+        testDb.db,
+      );
+      const { id: estimateId } = await createEstimate(
+        fx.session,
+        { propertyId: fx.propertyId, jobType: "replacement", measurementReportId: report!.id },
+        testDb.db,
+      );
+      await insertAssembly(fx.session, { estimateId, assemblyId: assemblyRow!.id }, testDb.db);
+      const withLines = (await getWithLines(fx.session, estimateId, testDb.db))!;
+      const line = withLines.lines.find((l) => l.description === STEEP_SLOPE_LABOR_ADDER_NAME)!;
+      expect(line, `a steep-slope line exists at ${pitch}`).toBeDefined();
+      return { quantity: Number(line.quantity), costCents: line.costCents };
+    }
+
+    const shallow = await steepLineOn("6/12");
+    // THE BUG, IN ONE ASSERTION. Before T029 this was 20 squares at
+    // $25.00 = $500 of steep-slope labor on a roof nobody has to rope off.
+    expect(shallow.quantity).toBe(0);
+    expect(shallow.costCents).toBe(0);
+
+    const steep = await steepLineOn("10/12");
+    expect(steep.quantity).toBe(MEASUREMENT.squares);
+    expect(steep.costCents).toBe(MEASUREMENT.squares * 2500);
   });
 });

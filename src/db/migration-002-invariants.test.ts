@@ -43,6 +43,13 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  BASELINE_ASSEMBLY_DESCRIPTION,
+  BASELINE_ASSEMBLY_NAME,
+  STEEP_SLOPE_LABOR_ADDER_FORMULA,
+  STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA,
+  STEEP_SLOPE_LABOR_ADDER_NAME,
+} from "@/modules/pricebook/baseline";
 
 const migrationsFolder = fileURLToPath(new URL("./migrations", import.meta.url));
 
@@ -63,6 +70,7 @@ const FEATURE_002_TAGS = [
   "0039_estimate-line-cost-attribution",
   "0040_measurement-detail",
   "0041_assembly-structure",
+  "0042_steep-slope-conditional",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -147,7 +155,54 @@ const IDS = {
   reportPitchOddDenominator: "a0000000-0000-4000-8000-000000000006",
   reportPitchNull: "a0000000-0000-4000-8000-000000000007",
   reportPitchFractional: "a0000000-0000-4000-8000-000000000008",
+
+  // --- 0042, the steep-slope fix ---------------------------------------
+  // A third company, so the matrix below cannot disturb the counts the
+  // 0037/0038 cases assert over company A.
+  steepCompany: "b0000000-0000-4000-8000-0000000000c0",
+  steepOwner: "b0000000-0000-4000-8000-0000000000c1",
+  /** The seeded assembly, name AND full baseline description intact. */
+  steepAssembly: "b0000000-0000-4000-8000-0000000000a1",
+  /** Same name, description edited by the contractor — the assembly is theirs now. */
+  steepAssemblyRedescribed: "b0000000-0000-4000-8000-0000000000a2",
+  itemPristine: "b0000000-0000-4000-8000-0000000000e1",
+  itemRelabeled: "b0000000-0000-4000-8000-0000000000e2",
+  itemEditedFormula: "b0000000-0000-4000-8000-0000000000e3",
+  itemManualOrigin: "b0000000-0000-4000-8000-0000000000e4",
+  itemUnderRedescribed: "b0000000-0000-4000-8000-0000000000e5",
+  aiPristine: "b0000000-0000-4000-8000-0000000000f1",
+  aiRelabeled: "b0000000-0000-4000-8000-0000000000f2",
+  aiEditedFormula: "b0000000-0000-4000-8000-0000000000f3",
+  aiManualOrigin: "b0000000-0000-4000-8000-0000000000f4",
+  aiUnderRedescribed: "b0000000-0000-4000-8000-0000000000f5",
 } as const;
+
+/** SQL literal escaping — the ONLY transformation applied to the real constants below. */
+const sqlLiteral = (value: string): string => value.replace(/'/g, "''");
+
+// The seeded shapes are IMPORTED, not retyped. 0042 matches an assembly on
+// its full baseline description, and a hand-copied description that drifted
+// by one character would make this whole file assert that the migration
+// correctly declined to touch a row it should have fixed — green, and
+// exactly backwards.
+const BASELINE_ASSEMBLY_DESCRIPTION_SQL = sqlLiteral(BASELINE_ASSEMBLY_DESCRIPTION);
+const STEEP_ADDER_NAME = STEEP_SLOPE_LABOR_ADDER_NAME;
+const LEGACY_STEEP_FORMULA = STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA;
+const FIXED_STEEP_FORMULA = STEEP_SLOPE_LABOR_ADDER_FORMULA;
+
+/**
+ * 0042's decision matrix, written out per row. Exactly ONE row is the seeded
+ * shape it is allowed to touch; the other four each break a different one of
+ * its three conditions, and every one of them is a real thing a contractor
+ * does.
+ */
+const STEEP_MATRIX: readonly (readonly [string, string, boolean, string])[] = [
+  [IDS.aiPristine, LEGACY_STEEP_FORMULA, true, "the seeded row, untouched — the one this migration exists for"],
+  [IDS.aiRelabeled, LEGACY_STEEP_FORMULA, false, "baseline_labeled cleared: the contractor typed their own price over ours"],
+  [IDS.aiEditedFormula, "squares * 1.05", false, "the formula itself has been edited"],
+  [IDS.aiManualOrigin, LEGACY_STEEP_FORMULA, false, "a same-named item the contractor created themselves"],
+  [IDS.aiUnderRedescribed, LEGACY_STEEP_FORMULA, false, "the assembly has been re-described"],
+];
 
 /**
  * What 0040's backfill must make of each `predominant_pitch` shape. Written
@@ -295,6 +350,32 @@ beforeAll(async () => {
       values ('${IDS.contract}','${IDS.company}','${IDS.proposal}','good',552000,55200,'0000000000000000000000000000000000000000000000000000000000000abc','stub');
     insert into "signature_record" ("id","company_id","contract_id","signer_name","signer_contact","signed_at","verification_mode","document_hash")
       values ('${IDS.signature}','${IDS.company}','${IDS.contract}','Sent Already','sent@halfway.test','2026-08-16T12:00:00Z','stub','0000000000000000000000000000000000000000000000000000000000000abc');
+  `);
+
+  // 0042's matrix: a company whose steep-slope adder exists in five
+  // different states of contractor ownership.
+  await client.exec(`
+    insert into "company" ("id","name","slug") values ('${IDS.steepCompany}','Steep Roofing','steep-roofing');
+    insert into "app_user" ("id","company_id","email","name","role")
+      values ('${IDS.steepOwner}','${IDS.steepCompany}','owner@steep.test','Owner','owner_office');
+
+    insert into "assembly" ("id","company_id","name","job_type","description") values
+      ('${IDS.steepAssembly}','${IDS.steepCompany}','${BASELINE_ASSEMBLY_NAME}','replacement','${BASELINE_ASSEMBLY_DESCRIPTION_SQL}'),
+      ('${IDS.steepAssemblyRedescribed}','${IDS.steepCompany}','${BASELINE_ASSEMBLY_NAME}','replacement','Our own steep-slope package.');
+
+    insert into "price_book_item" ("id","company_id","kind","name","unit","unit_cost_cents","default_markup_bps","origin","baseline_labeled") values
+      ('${IDS.itemPristine}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true),
+      ('${IDS.itemRelabeled}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',3100,2000,'baseline',false),
+      ('${IDS.itemEditedFormula}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true),
+      ('${IDS.itemManualOrigin}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2800,2000,'manual',false),
+      ('${IDS.itemUnderRedescribed}','${IDS.steepCompany}','labor','${STEEP_ADDER_NAME}','sq',2500,2000,'baseline',true);
+
+    insert into "assembly_item" ("id","company_id","assembly_id","price_book_item_id","quantity_formula") values
+      ('${IDS.aiPristine}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemPristine}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiRelabeled}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemRelabeled}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiEditedFormula}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemEditedFormula}','squares * 1.05'),
+      ('${IDS.aiManualOrigin}','${IDS.steepCompany}','${IDS.steepAssembly}','${IDS.itemManualOrigin}','${LEGACY_STEEP_FORMULA}'),
+      ('${IDS.aiUnderRedescribed}','${IDS.steepCompany}','${IDS.steepAssemblyRedescribed}','${IDS.itemUnderRedescribed}','${LEGACY_STEEP_FORMULA}');
   `);
 
   // One measurement report per `predominant_pitch` shape, for 0040's
@@ -848,5 +929,80 @@ describe("feature 002's migrations, applied to a database that already has data"
          values ('${IDS.company}','${IDS.assembly}','steep_squares','squares * 3',2);`,
       ),
     ).rejects.toThrow();
+  });
+
+  // --- 0042, THE STEEP-SLOPE FIX ----------------------------------------
+  //
+  // The migration that changes what a contractor's assembly charges. Its
+  // whole value is in what it does NOT touch, and that is only observable
+  // against rows written before it ran — which is why the matrix above sits
+  // in the 0036 fixture.
+
+  it("0042 T029: fixes the seeded steep-slope formula and leaves every contractor-edited one alone", async () => {
+    const before0042 = await sentDocumentFingerprint();
+
+    await applyMigrations(client, [FEATURE_002_TAGS[5]!]);
+
+    const { rows } = await client.query<{ id: string; quantity_formula: string }>(
+      `select "id","quantity_formula" from "assembly_item" where "company_id" = '${IDS.steepCompany}' order by "id"`,
+    );
+    const formulaById = new Map(rows.map((r) => [r.id, r.quantity_formula]));
+    expect(rows, "the whole matrix is present").toHaveLength(STEEP_MATRIX.length);
+
+    for (const [id, originalFormula, shouldChange, why] of STEEP_MATRIX) {
+      expect(formulaById.get(id), why).toBe(shouldChange ? FIXED_STEEP_FORMULA : originalFormula);
+    }
+
+    // And nothing outside this company moved: company A's `Tear-Off Labor`
+    // assembly item is also on the bare `squares` formula, and it is not a
+    // steep-slope adder.
+    const { rows: elsewhere } = await client.query<{ n: string }>(
+      `select count(*)::text as n from "assembly_item" where "company_id" = '${IDS.company}' and "quantity_formula" = '${LEGACY_STEEP_FORMULA}'`,
+    );
+    expect(Number(elsewhere[0]!.n), "the fixture's own tear-off and disposal formulas are untouched").toBe(2);
+
+    expect(await sentDocumentFingerprint()).toBe(before0042);
+  });
+
+  it("0042 leaves an audit trail for the one row it changed, and none for the four it did not", async () => {
+    // Constitution VII: this migration moves money on every future
+    // estimate. A data migration is not an exception to "who, what, when,
+    // previous value".
+    const { rows } = await client.query<{
+      entity_id: string;
+      entity_type: string;
+      actor: string;
+      previous_value: { quantityFormula?: string };
+      new_value: { quantityFormula?: string };
+    }>(
+      `select "entity_id","entity_type","actor","previous_value","new_value"
+       from "audit_log" where "action" = 'steep_slope_formula_corrected' and "company_id" = '${IDS.steepCompany}'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      entity_id: IDS.aiPristine,
+      entity_type: "assembly_item",
+      actor: "system",
+    });
+    expect(rows[0]!.previous_value.quantityFormula).toBe(LEGACY_STEEP_FORMULA);
+    expect(rows[0]!.new_value.quantityFormula).toBe(FIXED_STEEP_FORMULA);
+  });
+
+  it("0042 is idempotent — a second run changes nothing and writes no second audit row", async () => {
+    const rerun = await reapplyDataStatements(client, FEATURE_002_TAGS[5]!);
+    expect(rerun, "0042 is entirely a data statement").toBeGreaterThanOrEqual(1);
+
+    const { rows } = await client.query<{ id: string; quantity_formula: string }>(
+      `select "id","quantity_formula" from "assembly_item" where "company_id" = '${IDS.steepCompany}' order by "id"`,
+    );
+    const formulaById = new Map(rows.map((r) => [r.id, r.quantity_formula]));
+    for (const [id, originalFormula, shouldChange] of STEEP_MATRIX) {
+      expect(formulaById.get(id)).toBe(shouldChange ? FIXED_STEEP_FORMULA : originalFormula);
+    }
+
+    const { rows: audits } = await client.query<{ n: string }>(
+      `select count(*)::text as n from "audit_log" where "action" = 'steep_slope_formula_corrected'`,
+    );
+    expect(Number(audits[0]!.n)).toBe(1);
   });
 });

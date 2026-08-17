@@ -66,6 +66,54 @@ export const BASELINE_ASSEMBLY_DESCRIPTION =
   "Construction OS's published industry baseline, NOT this company's own costs — " +
   "review and replace each one before sending a proposal.";
 
+/**
+ * THE STEEP-SLOPE FIX (T029) — the highest-value line in feature 002.
+ *
+ * This item's quantity formula was literally `squares`, so it billed a
+ * steep-slope labor charge on every square of every roof, at any pitch. A
+ * 4/12 walk-on roof and a 12/12 roped-off one were charged identically, and
+ * every company provisioned since `applyBaselineCatalog` existed carries
+ * that row. It was not a coding slip: the formula grammar had no
+ * conditionals, so `squares` was the only thing expressible. T022 added
+ * them; this is what they were for.
+ *
+ * THE THRESHOLD IS THE PRODUCT'S OWN, not a new opinion. evals/README.md
+ * has said since feature 001 that the adder "is included only when
+ * `predominant_pitch >= 8/12`", and golden cases 04 (10/12) and 06 (8/12,
+ * "at the steep threshold") carry it while the eight shallower cases do
+ * not. This makes the seeded formula agree with the rule the golden set was
+ * already scoring against.
+ *
+ * WHAT IT CHARGES WHEN IT FIRES: the whole roof, because `pitch_rise` is
+ * the PREDOMINANT pitch — a roof that is predominantly 10/12 is worked as a
+ * steep roof throughout. `steep_sqft` exists for the roof with a steep
+ * SECTION, and a company that records it can write a formula against it;
+ * reaching for it here would fail on every report that leaves it NULL,
+ * which is nearly all of them.
+ *
+ * WHAT HAPPENS WITH NO PITCH RECORDED: the formula throws "No value
+ * supplied for identifier pitch_rise" and `insertAssembly` refuses, naming
+ * it. That is the intended behaviour and the safe direction — a pitch is
+ * not optional information for a roof, `buildFormulaValues` already falls
+ * back to parsing the `predominant_pitch` string feature 001 collected, and
+ * the alternative (defaulting the rise to 0) would silently price every
+ * unmeasured roof as flat.
+ *
+ * A NON-STEEP ROOF STILL GETS A LINE, at quantity zero and zero cost. The
+ * cleaner outcome — no line at all — is `assembly_item.condition`
+ * (migration 0041), which is in the schema and not yet read by the pricing
+ * path (T036). Zero money now beats the right shape later.
+ */
+export const STEEP_SLOPE_LABOR_ADDER_NAME = "Steep-Slope Labor Adder";
+
+/** Rise per 12 at or above which the adder applies. Xactimate's `RFG STEEP` band starts at 7/12; this product's own golden set has used 8 since feature 001. */
+export const STEEP_SLOPE_PITCH_THRESHOLD = 8;
+
+/** What the row used to say, and the ONLY value migration 0042 will overwrite. */
+export const STEEP_SLOPE_LABOR_ADDER_LEGACY_FORMULA = "squares";
+
+export const STEEP_SLOPE_LABOR_ADDER_FORMULA = `if(pitch_rise >= ${STEEP_SLOPE_PITCH_THRESHOLD}, squares, 0)`;
+
 export interface BaselineCatalogItem {
   kind: PriceBookItemKind;
   name: string;
@@ -178,11 +226,13 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
   },
   {
     kind: "labor",
-    name: "Steep-Slope Labor Adder",
+    name: STEEP_SLOPE_LABOR_ADDER_NAME,
     unit: "sq",
     unitCostCents: 2500,
     defaultMarkupBps: 2000,
-    quantityFormula: "squares",
+    // T029. See STEEP_SLOPE_LABOR_ADDER_FORMULA above — this was `squares`,
+    // and it billed a steep-slope charge on every roof at every pitch.
+    quantityFormula: STEEP_SLOPE_LABOR_ADDER_FORMULA,
   },
   {
     kind: "disposal",
