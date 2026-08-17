@@ -16,16 +16,40 @@
  *     column default of 1. Every company provisioned after 0041 violated
  *     the invariant 0041 itself enforces.
  *
- * Two point fixes would have closed those two. This closes the CLASS: every
- * column a migration derives is a column some writer must now derive, and
- * the cheapest way to notice the third instance is to provision a company
- * through the real path and assert the derived invariants on the result.
+ * WHAT THIS FILE IS, STATED HONESTLY (fix round 2). It was described in the
+ * first round as a guard for the CLASS, in the shape of
+ * `rls-coverage.test.ts`. It is not, and the difference matters: those files
+ * derive their SUBJECTS from `pg_catalog`, which is why they catch a table
+ * nobody told them about. This one derives its EXPECTATIONS but enumerates
+ * its SUBJECTS — three call sites, by name. A fourth writer inserting three
+ * rows at `position: 1` left it 6/6 green, which the review demonstrated.
  *
- * DERIVED, NOT HAND-LISTED. The expectations below are computed from the
- * seeded formulas by the same rule 0037's SQL used, so a new baseline item
- * is covered the day it is added and a changed formula moves the
- * expectation with it — an enumerated list of item names would go stale
- * silently, which is the failure mode this file is about.
+ * So the two columns are guarded differently, and deliberately:
+ *
+ *   - `assembly_item.position` is guarded STRUCTURALLY, by
+ *     `assembly_item_assembly_position_unique` (migration 0044). A writer
+ *     that forgets fails at the database on its second row, whoever wrote
+ *     it. That is the class-level guard; the cases here are its companion,
+ *     covering catalog ORDER and density, which an index cannot express.
+ *   - `price_book_item.waste_applies` is guarded by ENUMERATION, because no
+ *     structural guard exists and — more importantly — none SHOULD. The
+ *     flag is a human's assertion about a catalog item, not a derivable
+ *     fact: an item is created before any assembly wires a formula to it,
+ *     so `createPriceBookItem` and the CSV importer have nothing to derive
+ *     from and the flag is genuinely theirs to be told. 0037's
+ *     "formula mentions `waste_bps`" rule was a BACKFILL HEURISTIC for rows
+ *     that already had formulas, not an invariant — and once T038 resolves
+ *     waste from `waste_applies` + `default_waste_bps`, a contractor may
+ *     legitimately set it on an item whose formula never mentions
+ *     `waste_bps` at all. A CHECK cannot see another table, and a trigger
+ *     asserting a non-invariant would be worse than the gap. The SEED is
+ *     the one writer that authors item and formula together, so the seed is
+ *     the one place the rule is checkable, and that is what is checked.
+ *
+ * DERIVED, NOT HAND-LISTED, for the expectations. They are computed from the
+ * seeded formulas by 0037's own rule, so a new baseline item is covered the
+ * day it is added — and computed by an INDEPENDENT implementation of that
+ * rule, so the expectation cannot move with the bug (review N3).
  *
  * Real Postgres (pglite), zero env vars.
  */
@@ -37,7 +61,7 @@ import { assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { applyBaselineCatalog, BASELINE_PRICE_BOOK_ITEMS } from "@/modules/pricebook/baseline";
-import { referencedVariables } from "@/modules/pricebook/formula";
+import { referencedVariables, requiredVariables } from "@/modules/pricebook/formula";
 import { addAssemblyItem, createAssembly, createPriceBookItem } from "@/modules/pricebook";
 import { createTestDb, type TestDb } from "@/test/db";
 
@@ -82,6 +106,23 @@ beforeAll(async () => {
 afterAll(async () => {
   await testDb.close();
 });
+
+/**
+ * Every message in a rejection's `cause` chain, joined. Drizzle wraps the
+ * driver's error, and the constraint name lives on the wrapped one — so
+ * asserting the CONSTRAINT rather than merely "it threw" needs the chain.
+ */
+function errorChainText(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 5; depth += 1) {
+    const node = current as { message?: unknown; constraint_name?: unknown; cause?: unknown };
+    if (typeof node.message === "string") parts.push(node.message);
+    if (typeof node.constraint_name === "string") parts.push(node.constraint_name);
+    current = node.cause;
+  }
+  return parts.join(" | ");
+}
 
 interface ItemRow {
   itemId: string;
@@ -166,17 +207,116 @@ describe("a freshly provisioned company satisfies what migration 0041 backfilled
     expect(rows.map((row) => row.position)).toEqual([1, 2, 3]);
     expect(created).toHaveLength(3);
   });
+
+  /**
+   * THE GUARD THAT NEEDS NO LIST (migration 0044, fix round 2).
+   *
+   * Everything above this point enumerates its subjects: it knows
+   * `applyBaselineCatalog` and `addAssemblyItem` by name. The review proved
+   * that is not enough by adding a fourth, `duplicateAssembly`-shaped writer
+   * that omits `position` — three rows at 1, and this file stayed green.
+   *
+   * These two cases exercise the database constraint instead, through a raw
+   * insert that deliberately does NOT go through either domain writer —
+   * standing in for the writer nobody has written yet.
+   */
+  describe("the database refuses a duplicate position, whoever wrote the row", () => {
+    it("rejects the SECOND row a forgetful writer inserts, at the column default", async () => {
+      const { id: assemblyId } = await createAssembly(
+        session,
+        { name: "Forgetful writer", jobType: "replacement" },
+        testDb.db,
+      );
+      const items: string[] = [];
+      for (const name of ["Forgetful A", "Forgetful B"]) {
+        const { id } = await createPriceBookItem(
+          session,
+          { kind: "material", name, unit: "ea", unitCostCents: 100, origin: "manual" },
+          testDb.db,
+        );
+        items.push(id);
+      }
+
+      // A writer that omits `position` entirely — the exact shape
+      // `applyBaselineCatalog` and `addAssemblyItem` both had, and the shape
+      // the review's fourth writer had.
+      const insertForgetfully = (priceBookItemId: string) =>
+        withCompany(
+          companyId,
+          (tx) => tx.insert(assemblyItem).values({ companyId, assemblyId, priceBookItemId, quantityFormula: "1" }),
+          testDb.db,
+        );
+
+      // The first row is FINE, and that is why `DEFAULT 1` stays: for an
+      // assembly's first item, 1 is the right answer.
+      await expect(insertForgetfully(items[0]!)).resolves.toBeDefined();
+
+      const rejection: unknown = await insertForgetfully(items[1]!).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(rejection, "the second insert is refused").not.toBeNull();
+      // NAMED, not merely thrown. Drizzle wraps the driver error, so a bare
+      // `rejects.toThrow()` here would pass on a NOT NULL violation, a
+      // foreign-key failure or a typo in the fixture — every reason except
+      // the one under test.
+      expect(errorChainText(rejection)).toContain("assembly_item_assembly_position_unique");
+    });
+
+    it("does not stop two DIFFERENT assemblies from each having a position 1", async () => {
+      // The index is scoped to the assembly. Without that it would reject
+      // every second assembly in the company, which would be a far louder
+      // bug than the one it is preventing.
+      const rows = await withCompany(
+        companyId,
+        (tx) => tx.select({ position: assemblyItem.position, assemblyId: assemblyItem.assemblyId }).from(assemblyItem),
+        testDb.db,
+      );
+      const firsts = rows.filter((row) => row.position === 1);
+      expect(new Set(firsts.map((row) => row.assemblyId)).size, "several assemblies each hold a position 1").toBe(
+        firsts.length,
+      );
+      expect(firsts.length).toBeGreaterThan(1);
+    });
+  });
 });
 
 describe("a freshly provisioned company satisfies what migration 0037 backfilled", () => {
   /**
-   * 0037's rule, in TypeScript: an item takes waste when its own assembly
-   * formula references the `waste_bps` identifier. Computed here rather
-   * than enumerated, so this expectation cannot drift from the seed.
+   * 0037's rule, restated INDEPENDENTLY of the implementation (review N3).
+   *
+   * This is migration 0037's own SQL regex — a whole-identifier match on
+   * `waste_bps` — transcribed, not `referencedVariables` called a second
+   * time. The first fix round computed the expectation with the very
+   * function under test, so when that function was pointed at the wrong
+   * query the implementation and the expectation moved together and the
+   * test was structurally incapable of noticing. That is the
+   * circular-expectation shape this project already knows from the golden
+   * evals: the test asking the code what the answer should be.
+   *
+   * Two independent implementations of one rule, required to agree: a
+   * parser on one side, a regex on the other.
    */
+  const WASTE_BPS_IDENTIFIER = /(^|[^A-Za-z0-9_])waste_bps([^A-Za-z0-9_]|$)/;
+
   function expectedWasteApplies(formula: string): boolean {
-    return referencedVariables(formula).includes("waste_bps");
+    return WASTE_BPS_IDENTIFIER.test(formula);
   }
+
+  it("the independent rule really is independent — it disagrees with the NECESSITY query", () => {
+    // Guards the guard. If `expectedWasteApplies` were `requiredVariables`
+    // in disguise, every assertion below would pass against a wrong
+    // implementation. A conditional formula is where the two part company.
+    const conditional = "if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000)), squares)";
+    expect(expectedWasteApplies(conditional), "the regex sees waste_bps on the branch that takes it").toBe(true);
+    expect(referencedVariables(conditional), "and so does the capability query").toContain("waste_bps");
+    expect(requiredVariables(conditional), "the necessity query does NOT — which is why it is the wrong one").not.toContain(
+      "waste_bps",
+    );
+    // And it is not simply always true.
+    expect(expectedWasteApplies("squares * waste_bps_override / 10000")).toBe(false);
+    expect(expectedWasteApplies("ridge_ft + hip_ft")).toBe(false);
+  });
 
   it("sets `waste_applies` on exactly the items whose formula references waste_bps", async () => {
     const rows = await assemblyItemRows();

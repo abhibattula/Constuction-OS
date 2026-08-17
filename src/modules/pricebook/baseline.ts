@@ -276,9 +276,21 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
  * that is right once and wrong from then on, and T038's waste resolution
  * would have inherited it silently.
  *
- * `referencedVariables` rather than a regex: the parser already knows what
- * an identifier is, and 0037's SQL needed a whole-identifier regex only
- * because SQL has no parser to hand.
+ * `referencedVariables` — the UNION — and NOT `requiredVariables` (review
+ * N3). This is a CAPABILITY question: "could this formula ever apply a waste
+ * factor?" Asking the necessity question instead drops `waste_bps` from a
+ * conditional formula like
+ * `if(pitch_rise >= 8, ceil(squares*(1+waste_bps/10000)), squares)`, which
+ * does take waste on the branch that fires, and 0037's regex — union
+ * semantics, since a regex cannot know about branches — would have set the
+ * flag. The first fix round pointed this at the necessity query and the
+ * result was a silent `false` on exactly the item that most obviously takes
+ * waste.
+ *
+ * A parser rather than a regex: 0037's SQL needed a whole-identifier regex
+ * only because SQL has no parser to hand. The two must agree, and
+ * src/db/provisioning-invariants.test.ts checks that with an INDEPENDENT
+ * regex rather than by calling this function back.
  */
 function wasteAppliesTo(item: BaselineCatalogItem): boolean {
   return referencedVariables(item.quantityFormula).includes("waste_bps");
