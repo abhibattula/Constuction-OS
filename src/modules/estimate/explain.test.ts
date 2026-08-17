@@ -374,6 +374,75 @@ describe("the panel's pure arithmetic", () => {
     expect(lineComponentCostCents(0, components)).toBe(0);
   });
 
+  it("keeps a contribution that moved no money — the ROW SET is a claim, not just the sums", () => {
+    // REVIEW M4. Every other assertion in this file is about the amounts
+    // adding up, and a zero-delta row adds zero: drop it and the
+    // reconciliation still holds to the cent. So dropping one SURVIVED —
+    // `[...modifiers].filter((m) => m.lineDeltaCents !== 0)` passed
+    // `explain.test.ts` + `conditions.test.ts` outright. The panel's list of
+    // rows has to be pinned separately from its arithmetic, or "the amounts
+    // add up" silently permits a shorter list.
+    //
+    // Zero-delta rows are real, and one of them decides a gate. An
+    // unrestricted band writes a zero-cent row against every material line
+    // (index.test.ts's T047 case says so), and any band whose
+    // `round(basis x factorBps / 10000)` floors to zero writes one too. A
+    // `baseline_labeled` band still blocks the proposal under FR-010 whatever
+    // its delta — so hiding it would tell the estimator "no site condition
+    // applied to this line" while the readiness gate told them the line is
+    // priced with an industry baseline factor, with nothing connecting them.
+    const stored = [
+      { applyOrder: 10, code: "MOVED", lineDeltaCents: 400, baselineLabeled: false },
+      { applyOrder: 20, code: "ZERO_BASELINE", lineDeltaCents: 0, baselineLabeled: true },
+      { applyOrder: 30, code: "ALSO_MOVED", lineDeltaCents: 100, baselineLabeled: false },
+    ].map((row, index) => ({
+      id: `id-${index}`,
+      companyId: "c",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      estimateLineId: "line",
+      conditionModifierId: null,
+      code: row.code,
+      name: row.code,
+      target: "labor" as const,
+      factorBps: 1000,
+      applyOrder: row.applyOrder,
+      basisCents: 1000,
+      deltaCents: 0,
+      lineDeltaCents: row.lineDeltaCents,
+      reason: "because",
+      source: "auto" as const,
+      baselineLabeled: row.baselineLabeled,
+    }));
+
+    const explanation = explainLine(
+      {
+        estimateLineId: "line",
+        quantity: 1,
+        components: {
+          materialCostCents: 0,
+          laborCostCents: 1000,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+        },
+        costUnclassified: false,
+      },
+      stored,
+    );
+
+    expect(explanation.applied.map((c) => c.code)).toEqual(["MOVED", "ZERO_BASELINE", "ALSO_MOVED"]);
+    expect(explanation.applied.map((c) => c.lineDeltaCents)).toEqual([400, 0, 100]);
+    // The zero row carries the flag the panel prints "Industry baseline" from
+    // and the flag FR-010 blocks on. Losing the row loses both.
+    expect(explanation.applied.find((c) => c.code === "ZERO_BASELINE")?.baselineLabeled).toBe(true);
+    // And the sums are untouched by its presence — 1000 as it stands, less the
+    // 500 the three of them added between them — which is exactly why the
+    // reconciliation cases cannot catch its absence.
+    expect(explanation.adjustedLineCostCents).toBe(1000);
+    expect(explanation.baseLineCostCents).toBe(500);
+  });
+
   it("orders contributions the way the engine applied them, not the way they were stored", async () => {
     // `(apply_order, code)`, the same tie-break FR-006 requires of the engine.
     // A panel in a different order tells a story the money did not follow.
