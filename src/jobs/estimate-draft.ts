@@ -18,7 +18,13 @@ import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
-import { estimate, estimateLine, type EstimateDraftStatus } from "@/db/schema/estimate";
+import {
+  estimate,
+  estimateLine,
+  lineCostFromCatalogItem,
+  type EstimateDraftStatus,
+  type LineCostAttribution,
+} from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
@@ -315,6 +321,14 @@ interface PricedLine {
   quantity: number;
   unit: string;
   unitCostCents: number;
+  /**
+   * The catalog row's own five-component split, carried onto the line so it
+   * lands attributed rather than as five zeros silently claiming to be one
+   * (FR-038d, src/db/schema/estimate.ts's `LineCostAttribution`). The model
+   * never sees or supplies these — they come from the company's price book,
+   * same as `unitCostCents`.
+   */
+  attribution: LineCostAttribution;
   markupBps: number;
   confidence: "high" | "medium" | "low";
   rationale: string;
@@ -408,6 +422,7 @@ function priceProposedLines(
       quantity: line.quantity,
       unit: item.unit,
       unitCostCents: item.unitCostCents,
+      attribution: lineCostFromCatalogItem(item, item.unitCostCents),
       markupBps: item.defaultMarkupBps ?? context.companyDefaultMarkupBps,
       confidence,
       rationale: line.rationale,
@@ -497,11 +512,14 @@ async function applyPricedLines(
             position,
             description: line.description,
             quantity: line.quantity,
+            baseQuantity: line.quantity,
             unit: line.unit,
             unitCostCents: line.unitCostCents,
+            ...line.attribution,
             markupBps: line.markupBps,
             confidence: line.confidence,
             source: `price_book:${line.priceBookItemId}`,
+            priceBookItemId: line.priceBookItemId,
             reviewState: "unreviewed",
             aiEventId,
             updatedBy: session.userId,

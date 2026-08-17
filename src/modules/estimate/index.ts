@@ -11,6 +11,8 @@ import { company } from "@/db/schema/company";
 import {
   estimate,
   estimateLine,
+  lineCostFromCatalogItem,
+  unclassifiedLineCost,
   type EstimateDraftStatus,
   type EstimateJobType,
   type EstimateLineConfidence,
@@ -27,8 +29,9 @@ import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pri
 import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
 import {
   computeEstimateTotals,
-  computeLineAmounts,
+  lineAmountsFromRow,
   recomputeEstimateTotalsInTx,
+  type LineAmounts,
   type RecomputeEstimateTotalsResult,
 } from "./totals";
 
@@ -228,11 +231,18 @@ export async function createEstimate(
   );
 }
 
-/** A raw estimate_line row plus its computed (never stored — see totals.ts) cost/customer-price, for direct display in the lines table. */
-export type EstimateLineWithAmounts = typeof estimateLine.$inferSelect & {
-  costCents: number;
-  customerPriceCents: number;
-};
+/**
+ * A raw estimate_line row plus its computed (never stored — see totals.ts)
+ * amounts, for direct display in the lines table.
+ *
+ * `LineAmounts` rather than a two-field restatement of it: the row and its
+ * amounts are merged into one object here, so any field the amounts carry
+ * has to be visible in this type or the merge silently drops it. That is
+ * also why totals.ts names the computed labour figure `lineLaborCostCents`
+ * — the row's own `laborCostCents` is the PER-UNIT component, and the two
+ * would otherwise collide in exactly this object.
+ */
+export type EstimateLineWithAmounts = typeof estimateLine.$inferSelect & LineAmounts;
 
 export interface EstimateWithLines {
   estimate: typeof estimate.$inferSelect;
@@ -270,10 +280,12 @@ export async function getWithLines(
         .from(estimateLine)
         .where(eq(estimateLine.estimateId, estimateId))
         .orderBy(estimateLine.position);
-      const lines = rawLines.map((line) => ({
-        ...line,
-        ...computeLineAmounts({ quantity: line.quantity, unitCostCents: line.unitCostCents, markupBps: line.markupBps }),
-      }));
+      // Through the SAME conversion `recomputeEstimateTotalsInTx` uses
+      // (totals.ts's `lineAmountsFromRow`), never a second hand-rolled call
+      // that drops the row's components on the floor — this read path and
+      // that mutation path must never be able to disagree about the same
+      // estimate. `call-site-agreement.test.ts` is what says so.
+      const lines = rawLines.map((line) => ({ ...line, ...lineAmountsFromRow(line) }));
       // Polish audit M3: totals come from the rows ALREADY in hand via the
       // pure math (`computeEstimateTotals`), not a recompute helper that
       // re-selects the estimate + its lines — two redundant queries on the
@@ -281,10 +293,11 @@ export async function getWithLines(
       // excluded from every total (group-H binding decision 5).
       const countedLines = lines.filter((line) => line.reviewState !== "rejected");
       const totals: RecomputeEstimateTotalsResult = {
-        ...computeEstimateTotals(
-          countedLines.map((line) => ({ costCents: line.costCents, customerPriceCents: line.customerPriceCents })),
-          row.taxRateBps,
-        ),
+        // The WHOLE `LineAmounts`, not a two-field copy of it: projecting
+        // out `lineLaborCostCents`/`materialPriceCents`/`laborHours`/
+        // `taxable` here is exactly how this path came to disagree with the
+        // mutation path in the first place.
+        ...computeEstimateTotals(countedLines.map(lineAmountsFromRow), row.taxRateBps),
         lineCount: countedLines.length,
       };
       return { estimate: row, lines, totals };
@@ -417,8 +430,17 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
           position,
           description: parsed.description,
           quantity: parsed.quantity,
+          // A manually typed quantity IS the pre-waste quantity
+          // (contracts/api.md §2). T038 replaces this with the real
+          // resolution order; until then `waste_bps` stays at its neutral 0
+          // and the invariant `quantity = base_quantity` holds.
+          baseQuantity: parsed.quantity,
           unit: parsed.unit,
           unitCostCents: parsed.unitCostCents,
+          // `addLine` takes a TOTAL and no components, so the cost is
+          // attributed to `other` and FLAGGED — never left as five zeros
+          // silently claiming to be a classified split.
+          ...unclassifiedLineCost(parsed.unitCostCents),
           markupBps: parsed.markupBps,
           costBreakdown: parsed.costBreakdown ?? null,
           confidence: parsed.confidence ?? null,
@@ -529,6 +551,33 @@ export async function updateLineInTx(
   if (isChanged(existing.confidence, parsedPatch.confidence)) changes.confidence = parsedPatch.confidence;
   if (isChanged(existing.reviewState, parsedPatch.reviewState)) changes.reviewState = parsedPatch.reviewState;
   if (isChanged(existing.costBreakdown, parsedPatch.costBreakdown)) changes.costBreakdown = parsedPatch.costBreakdown;
+
+  // A moved cost must move its components with it, or the sum invariant
+  // breaks the moment the enforce migration lands. A human typing over the
+  // unit cost has supplied a TOTAL — whatever split the line carried came
+  // from a catalog row it is no longer priced at — so the honest result is
+  // `other`, flagged (contracts/api.md §2). T043's component editor is what
+  // will let them take it apart again.
+  //
+  // Both blocks read off `changes`, never `parsedPatch`, so they inherit
+  // `isChanged`'s verdict verbatim: a re-posted identical cost or quantity
+  // still writes nothing at all.
+  if (changes.unitCostCents !== undefined) {
+    const attribution = unclassifiedLineCost(changes.unitCostCents);
+    if (isChanged(existing.materialCostCents, attribution.materialCostCents)) changes.materialCostCents = attribution.materialCostCents;
+    if (isChanged(existing.laborCostCents, attribution.laborCostCents)) changes.laborCostCents = attribution.laborCostCents;
+    if (isChanged(existing.equipmentCostCents, attribution.equipmentCostCents)) changes.equipmentCostCents = attribution.equipmentCostCents;
+    if (isChanged(existing.subCostCents, attribution.subCostCents)) changes.subCostCents = attribution.subCostCents;
+    if (isChanged(existing.otherCostCents, attribution.otherCostCents)) changes.otherCostCents = attribution.otherCostCents;
+    if (isChanged(existing.costUnclassified, attribution.costUnclassified)) changes.costUnclassified = attribution.costUnclassified;
+  }
+  // A manually typed quantity sets `base_quantity = quantity, waste_bps = 0`
+  // (contracts/api.md §2) — an editor who types 71 means 71 billed, not 71
+  // before waste.
+  if (changes.quantity !== undefined) {
+    if (isChanged(existing.baseQuantity, changes.quantity)) changes.baseQuantity = changes.quantity;
+    if (isChanged(existing.wasteBps, 0)) changes.wasteBps = 0;
+  }
 
   if (Object.keys(changes).length > 0) {
     // Fix round 1, review finding 2: an AI-drafted line edited WITHOUT an
@@ -790,11 +839,22 @@ export async function insertAssembly(
             position,
             description: row.priced.name,
             quantity,
+            baseQuantity: quantity,
             unit: row.priced.unit,
             unitCostCents: row.priced.unitCostCents,
+            // The catalog row HAS a split (its own components are
+            // CHECK-enforced to sum), and this line is charging exactly its
+            // price — so copy it rather than pretending the cost is
+            // unattributable. contracts/api.md §1 step 4.
+            ...lineCostFromCatalogItem(row.priced, row.priced.unitCostCents),
             markupBps: row.priced.defaultMarkupBps ?? 0,
             confidence: null,
             source: `assembly:${params.assemblyId}`,
+            // `source` records the ASSEMBLY, which cannot say WHICH of its
+            // items a line came from — the exact shape 0038's backfill has
+            // to give up on. We are holding the item; record it, and the
+            // gap stops growing from here.
+            priceBookItemId: row.priced.id,
             reviewState: "accepted",
             updatedBy: session.userId,
           })
@@ -977,6 +1037,22 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
             source: line.source,
             reviewState: line.reviewState,
             aiEventId: line.aiEventId,
+            // A revision is a COPY, so every derived column comes across
+            // verbatim. Recomputing them here would let a revision quietly
+            // reclassify a cost a human had already split. (T037 adds the
+            // `estimate_line_modifier` children to this same clone.)
+            baseQuantity: line.baseQuantity,
+            wasteBps: line.wasteBps,
+            laborHours: line.laborHours,
+            lineType: line.lineType,
+            taxable: line.taxable,
+            priceBookItemId: line.priceBookItemId,
+            materialCostCents: line.materialCostCents,
+            laborCostCents: line.laborCostCents,
+            equipmentCostCents: line.equipmentCostCents,
+            subCostCents: line.subCostCents,
+            otherCostCents: line.otherCostCents,
+            costUnclassified: line.costUnclassified,
             updatedBy: session.userId,
           })),
         );

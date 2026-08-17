@@ -3,7 +3,7 @@ import { index, boolean, check, integer, jsonb, numeric, text, timestamp, uuid }
 import { aiEvent } from "./ai";
 import { lead } from "./lead";
 import { measurementReport } from "./measurement";
-import { priceBookItem } from "./pricebook";
+import { priceBookItem, type CostComponentCents } from "./pricebook";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -80,6 +80,74 @@ export const estimate = tenantTable(
 /** `estimate_line.confidence` — AI-assigned trust level; NULL means manual (never AI-touched). */
 export const ESTIMATE_LINE_CONFIDENCES = ["high", "medium", "low"] as const;
 export type EstimateLineConfidence = (typeof ESTIMATE_LINE_CONFIDENCES)[number];
+
+/**
+ * What a line says about where its cost came from: the five component
+ * columns plus the flag that admits when nobody attributed them.
+ *
+ * `cost_unclassified` is not a convenience. `false` is an ASSERTION — "this
+ * split was attributed" — that per-labour-hour overhead and the builder's
+ * uncategorised-cost panel both read. A writer that leaves five zeros
+ * against a non-zero `unit_cost_cents` and lets the flag default to `false`
+ * is making that assertion falsely, which is the same distortion FR-038d
+ * exists to prevent, arriving from the writer side instead of the backfill
+ * side. So every writer of `estimate_line` goes through one of the two
+ * functions below, and neither of them can produce that state.
+ */
+export interface LineCostAttribution extends CostComponentCents {
+  costUnclassified: boolean;
+}
+
+/**
+ * A cost supplied as a TOTAL, with nobody saying what part of it was
+ * material or labour. contracts/api.md §2: "a supplied total with no
+ * components is attributed to `other` and flagged uncategorised." That is
+ * this function, and it is what `addLine` and a manual cost override use.
+ *
+ * The whole cost lands in `other` so the sum invariant holds, and the flag
+ * says plainly that `other` here means "not taken apart" rather than "judged
+ * to be other".
+ */
+export function unclassifiedLineCost(unitCostCents: number): LineCostAttribution {
+  return {
+    materialCostCents: 0,
+    laborCostCents: 0,
+    equipmentCostCents: 0,
+    subCostCents: 0,
+    otherCostCents: unitCostCents,
+    costUnclassified: true,
+  };
+}
+
+/**
+ * A cost taken from a catalog row, which HAS a split — contracts/api.md §1
+ * step 4, "catalog component costs". The line copies the item's five
+ * components verbatim, so the line's sum invariant inherits the catalog's
+ * CHECK-enforced one.
+ *
+ * The guard matters: the copy is only valid while the line is charging the
+ * catalog's own price. A caller that priced the line at something else has,
+ * by definition, an unattributed number — so it falls back to
+ * `unclassifiedLineCost` rather than copying a split that no longer adds up.
+ * Without this the function would be a way to write a row the sum CHECK
+ * refuses.
+ */
+export function lineCostFromCatalogItem(
+  item: CostComponentCents & { unitCostCents: number },
+  lineUnitCostCents: number,
+): LineCostAttribution {
+  if (lineUnitCostCents !== item.unitCostCents) {
+    return unclassifiedLineCost(lineUnitCostCents);
+  }
+  return {
+    materialCostCents: item.materialCostCents,
+    laborCostCents: item.laborCostCents,
+    equipmentCostCents: item.equipmentCostCents,
+    subCostCents: item.subCostCents,
+    otherCostCents: item.otherCostCents,
+    costUnclassified: false,
+  };
+}
 
 /**
  * `estimate_line.line_type` — the scope a general contractor actually reads

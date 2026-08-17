@@ -548,10 +548,15 @@ describe("a Save that changes nothing changes nothing", () => {
     );
     const updates = audits.filter((a) => a.action === "updated");
     expect(updates).toHaveLength(1);
-    // Only the field that moved is recorded as new — the other four are not
-    // restated as if they had been rewritten.
+    // Only the fields that moved are recorded as new — the others are not
+    // restated as if they had been rewritten. `baseQuantity` moves WITH the
+    // quantity (contracts/api.md §2: a manually typed quantity sets
+    // `base_quantity = quantity, waste_bps = 0`), so the audit naming it is
+    // the trail telling the truth. `wasteBps` is absent precisely because it
+    // was already 0 — the `isChanged` no-op discipline still holds on the
+    // very write that widened this list.
     expect(Object.keys(updates[0]!.newValue as Record<string, unknown>).sort()).toEqual(
-      ["quantity", "reviewState", "updatedBy"].sort(),
+      ["quantity", "baseQuantity", "reviewState", "updatedBy"].sort(),
     );
   });
 });

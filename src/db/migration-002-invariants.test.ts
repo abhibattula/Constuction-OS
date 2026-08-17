@@ -57,7 +57,11 @@ function migrationTags(): string[] {
 
 /** The last migration before feature 002 — everything at or below this is "what shipped". */
 const LAST_FEATURE_001_TAG = "0036_governance-guard-refinements";
-const FEATURE_002_TAGS = ["0037_pricebook-cost-components", "0038_estimate-line-components"];
+const FEATURE_002_TAGS = [
+  "0037_pricebook-cost-components",
+  "0038_estimate-line-components",
+  "0039_estimate-line-cost-attribution",
+];
 
 async function applyMigrations(client: PGlite, tags: string[]): Promise<void> {
   for (const tag of tags) {
@@ -96,6 +100,17 @@ const IDS = {
   lineManualSoundsLikeLabor: "f0000000-0000-4000-8000-000000000004",
   lineFromDisposalItem: "f0000000-0000-4000-8000-000000000005",
   lineDanglingReference: "f0000000-0000-4000-8000-000000000006",
+  lineCrossTenant: "f0000000-0000-4000-8000-000000000007",
+  lineFromDeletedItem: "f0000000-0000-4000-8000-000000000008",
+  // A second company, used only to prove the backfill's tenant-isolation
+  // clause is doing something.
+  otherCompany: "12121212-1212-4121-8121-121212121212",
+  otherCompanyItem: "13131313-1313-4131-8131-131313131313",
+  // Soft-deleted in company A's own catalog.
+  itemDeletedEquipment: "14141414-1414-4141-8141-141414141414",
+  // Its assembly formula contains `waste_bps` only as part of a LONGER
+  // identifier — the case the whole-identifier regex exists for.
+  itemWasteLookalike: "15151515-1515-4151-8151-151515151515",
 } as const;
 
 let client: PGlite;
@@ -169,7 +184,18 @@ beforeAll(async () => {
         ('${IDS.itemShingle}','${IDS.company}','material','Architectural Shingles (bundle)','bundle',3500,3500,'manual',false),
         ('${IDS.itemTearOffLabor}','${IDS.company}','labor','Tear-Off Labor','sq',6000,2000,'baseline',true),
         ('${IDS.itemDisposal}','${IDS.company}','disposal','Tear-Off Disposal','sq',4000,1500,'manual',false),
-        ('${IDS.itemRidgeCap}','${IDS.company}','material','Ridge Cap Shingles','lf',250,3000,'manual',false);
+        ('${IDS.itemRidgeCap}','${IDS.company}','material','Ridge Cap Shingles','lf',250,3000,'manual',false),
+        ('${IDS.itemDeletedEquipment}','${IDS.company}','equipment','Retired Lift Rental','ea',12000,0,'manual',false),
+        ('${IDS.itemWasteLookalike}','${IDS.company}','material','Field Shingle Lookalike','sq',1100,3000,'manual',false);
+    -- Soft-deleted AFTER insert, the way a contractor retires a catalog row.
+    update "price_book_item" set "deleted_at" = '2026-08-01T00:00:00Z' where "id" = '${IDS.itemDeletedEquipment}';
+
+    -- A SECOND COMPANY, with its own labor item. Company A will carry a line
+    -- whose source column names it — a cross-tenant claim the backfill must
+    -- refuse (and must not record as a stored foreign-key reference).
+    insert into "company" ("id","name","slug") values ('${IDS.otherCompany}','Other Roofing','other-roofing');
+    insert into "price_book_item" ("id","company_id","kind","name","unit","unit_cost_cents","default_markup_bps","origin","baseline_labeled")
+      values ('${IDS.otherCompanyItem}','${IDS.otherCompany}','labor','Other Co Install Labor','sq',7500,2000,'manual',false);
 
     insert into "assembly" ("id","company_id","name","job_type")
       values ('${IDS.assembly}','${IDS.company}','Standard Asphalt Replacement','replacement');
@@ -181,7 +207,11 @@ beforeAll(async () => {
         -- in the catalog after the one that does.
         ('${IDS.company}','${IDS.assembly}','${IDS.itemRidgeCap}','ridge_ft + hip_ft'),
         ('${IDS.company}','${IDS.assembly}','${IDS.itemTearOffLabor}','squares'),
-        ('${IDS.company}','${IDS.assembly}','${IDS.itemDisposal}','squares');
+        ('${IDS.company}','${IDS.assembly}','${IDS.itemDisposal}','squares'),
+        -- waste_bps_override CONTAINS the characters waste_bps and is
+        -- not that identifier. A LIKE '%waste_bps%' backfill sets the flag
+        -- here and is wrong; the whole-identifier regex does not.
+        ('${IDS.company}','${IDS.assembly}','${IDS.itemWasteLookalike}','squares * waste_bps_override / 10000');
 
     insert into "estimate" ("id","company_id","property_id","created_by","job_type","revision","status","tax_rate_bps")
       values ('${IDS.estimate}','${IDS.company}','${IDS.property}','${IDS.owner}','replacement',1,'approved',825);
@@ -194,7 +224,9 @@ beforeAll(async () => {
       ('${IDS.lineFromAssembly}','${IDS.company}','${IDS.estimate}',3,'Ridge Cap Shingles',57,'lf',250,3000,'assembly:${IDS.assembly}','accepted','${IDS.owner}'),
       ('${IDS.lineManualSoundsLikeLabor}','${IDS.company}','${IDS.estimate}',4,'Tear-off labour and haul away, whole roof',1,'ea',420000,0,'manual','accepted','${IDS.owner}'),
       ('${IDS.lineFromDisposalItem}','${IDS.company}','${IDS.estimate}',5,'Tear-Off Disposal',22,'sq',4000,1500,'price_book:${IDS.itemDisposal}','accepted','${IDS.owner}'),
-      ('${IDS.lineDanglingReference}','${IDS.company}','${IDS.estimate}',6,'Item since deleted from another company',3,'ea',999,0,'price_book:00000000-0000-4000-8000-0000000000ff','accepted','${IDS.owner}');
+      ('${IDS.lineDanglingReference}','${IDS.company}','${IDS.estimate}',6,'Item since deleted from another company',3,'ea',999,0,'price_book:00000000-0000-4000-8000-0000000000ff','accepted','${IDS.owner}'),
+      ('${IDS.lineCrossTenant}','${IDS.company}','${IDS.estimate}',7,'Priced from a rival company id',10,'sq',7500,2000,'price_book:${IDS.otherCompanyItem}','accepted','${IDS.owner}'),
+      ('${IDS.lineFromDeletedItem}','${IDS.company}','${IDS.estimate}',8,'Retired Lift Rental',2,'ea',12000,0,'price_book:${IDS.itemDeletedEquipment}','accepted','${IDS.owner}');
 
     insert into "proposal" ("id","company_id","estimate_id","version","status","share_token","expires_at","sent_at","approved_by","terms_snapshot","payment_schedule")
       values ('${IDS.proposal}','${IDS.company}','${IDS.estimate}',1,'signed','halfway-share-token','2026-09-16T00:00:00Z','2026-08-16T00:00:00Z','${IDS.owner}','Standard terms.','[{"label":"Deposit","percentBps":3000},{"label":"Due on completion","percentBps":7000}]'::jsonb);
@@ -219,7 +251,9 @@ describe("feature 002's migrations, applied to a database that already has data"
     before = await sentDocumentFingerprint();
     expect(before).toContain("Architectural Shingles (bundle)"); // the fixture is really there
 
-    await applyMigrations(client, FEATURE_002_TAGS);
+    // 0039 is applied later, in its own case, with rows written BETWEEN the
+    // two — because that window is the whole point of it.
+    await applyMigrations(client, FEATURE_002_TAGS.slice(0, 2));
 
     const columns = await client.query<{ column_name: string }>(
       `select column_name from information_schema.columns where table_name = 'estimate_line' and column_name like '%cost_cents'`,
@@ -256,7 +290,7 @@ describe("feature 002's migrations, applied to a database that already has data"
     const { rows } = await client.query<{ id: string; quantity: string; base_quantity: string; waste_bps: number }>(
       `select "id","quantity","base_quantity","waste_bps" from "estimate_line" order by "position"`,
     );
-    expect(rows).toHaveLength(6);
+    expect(rows).toHaveLength(8);
     for (const row of rows) {
       expect(row.base_quantity, `line ${row.id}`).toBe(row.quantity);
       expect(row.waste_bps, `line ${row.id}`).toBe(0);
@@ -349,6 +383,34 @@ describe("feature 002's migrations, applied to a database that already has data"
       cost_unclassified: true,
       price_book_item_id: null,
     });
+    // F3 — THE TENANT-ISOLATION CLAUSE, which had no coverage at all: the
+    // dangling case above misses the join for the wrong reason (the id does
+    // not exist anywhere). Here the id DOES exist, is a perfectly good
+    // `labor` item, and belongs to another company. Dropping
+    // `pbi.company_id = line.company_id` from the backfill does not merely
+    // mis-classify this line — it writes another tenant's
+    // `price_book_item_id` into `estimate_line`, a stored cross-tenant
+    // reference that RLS cannot retroactively undo.
+    expect(byId.get(IDS.lineCrossTenant)).toMatchObject({
+      other_cost_cents: 7500,
+      labor_cost_cents: 0,
+      cost_unclassified: true,
+      price_book_item_id: null,
+    });
+    // F4 — a SOFT-DELETED catalog row still resolves, deliberately. Its
+    // `kind` is a fact a human recorded and it stays true after the row is
+    // retired; the line snapshotted its price at insert time regardless.
+    // Refusing to use it would push a perfectly attributable cost into
+    // `other` and mark it unclassified — losing information to honour a
+    // distinction that does not matter. 0038's own comment said "still
+    // there", which was never what the SQL did; 0039 states the rule
+    // correctly and this pins it either way.
+    expect(byId.get(IDS.lineFromDeletedItem)).toMatchObject({
+      equipment_cost_cents: 12_000,
+      other_cost_cents: 0,
+      cost_unclassified: false,
+      price_book_item_id: IDS.itemDeletedEquipment,
+    });
   });
 
   it("0037 backfill 1: each catalog row's components sum to its unit cost, split by kind", async () => {
@@ -364,9 +426,11 @@ describe("feature 002's migrations, applied to a database that already has data"
       other_cost_cents: number;
     }>(
       `select "id","name","kind","unit_cost_cents","material_cost_cents","labor_cost_cents","equipment_cost_cents",
-              "sub_cost_cents","other_cost_cents" from "price_book_item" order by "name"`,
+              "sub_cost_cents","other_cost_cents" from "price_book_item" where "company_id" = '${IDS.company}' order by "name"`,
     );
-    expect(rows).toHaveLength(4);
+    // Company A's six items; the second company's row is excluded by the
+    // WHERE below so this count does not silently absorb it.
+    expect(rows).toHaveLength(6);
     for (const row of rows) {
       expect(
         row.material_cost_cents + row.labor_cost_cents + row.equipment_cost_cents + row.sub_cost_cents + row.other_cost_cents,
@@ -383,7 +447,7 @@ describe("feature 002's migrations, applied to a database that already has data"
 
   it("0037 backfill 2 (T008): waste_applies follows the FORMULA, not the name", async () => {
     const { rows } = await client.query<{ id: string; name: string; waste_applies: boolean }>(
-      `select "id","name","waste_applies" from "price_book_item" order by "name"`,
+      `select "id","name","waste_applies" from "price_book_item" where "company_id" = '${IDS.company}' order by "name"`,
     );
     const byId = new Map(rows.map((r) => [r.id, r.waste_applies]));
 
@@ -395,6 +459,18 @@ describe("feature 002's migrations, applied to a database that already has data"
     expect(byId.get(IDS.itemRidgeCap), "ridge cap does NOT take waste — its formula is ridge_ft + hip_ft").toBe(false);
     expect(byId.get(IDS.itemTearOffLabor), "labor priced per square takes no waste").toBe(false);
     expect(byId.get(IDS.itemDisposal), "disposal priced per square takes no waste").toBe(false);
+    // F7. `waste_bps_override` contains `waste_bps` and is not it. This is
+    // the case the whole-identifier regex draws, and it is not reachable
+    // through today's formula grammar (identifiers are whitelisted in
+    // src/modules/pricebook/formula.ts) — but `assembly_item.quantity_formula`
+    // is an unvalidated text column, and T023 is about to add fifteen new
+    // identifiers to that whitelist. Kept and pinned rather than simplified
+    // to a LIKE, because the cheap version is wrong the first time a
+    // `waste_bps_*` identifier exists.
+    expect(
+      byId.get(IDS.itemWasteLookalike),
+      "an identifier that merely CONTAINS waste_bps does not set the flag",
+    ).toBe(false);
   });
 
   it("0037: the new catalog defaults are all neutral, so nothing prices differently", async () => {
@@ -427,5 +503,103 @@ describe("feature 002's migrations, applied to a database that already has data"
     for (const row of rows) {
       expect(row).toEqual({ line_type: "standard", taxable: true, labor_hours: "0.00" });
     }
+  });
+  it("0039 repairs the rows written between 0038 and the writers learning to attribute cost", async () => {
+    // THE WINDOW. 0038 added the columns; the shipped writers went on
+    // writing a total and no split. Every line inserted in between carries
+    // five zeros against a non-zero unit cost — a broken sum — AND
+    // `cost_unclassified = false`, which is worse: it is an affirmative
+    // claim that the split was attributed, and per-labour-hour overhead
+    // reads it. Four such rows came out of the project's own quickstart.
+    //
+    // These three inserts reproduce that shape exactly (only the columns the
+    // pre-fix writers named), on a database where 0038 has already run.
+    await client.exec(`
+      insert into "estimate_line"
+        ("id","company_id","estimate_id","position","description","quantity","unit","unit_cost_cents","markup_bps","source","review_state","updated_by")
+      values
+        ('f0000000-0000-4000-8000-00000000000a','${IDS.company}','${IDS.estimate}',20,'Written after 0038, manual total',2,'ea',150000,0,'manual','accepted','${IDS.owner}'),
+        ('f0000000-0000-4000-8000-00000000000b','${IDS.company}','${IDS.estimate}',21,'Written after 0038, from the catalog',22,'sq',6000,2000,'baseline:${IDS.itemTearOffLabor}','accepted','${IDS.owner}'),
+        ('f0000000-0000-4000-8000-00000000000c','${IDS.company}','${IDS.estimate}',22,'Written after 0038, free of charge',1,'ea',0,0,'manual','accepted','${IDS.owner}');
+    `);
+
+    const broken = await client.query<{ n: string }>(
+      `select count(*)::text as n from "estimate_line"
+       where "base_quantity" is null
+          or "material_cost_cents" + "labor_cost_cents" + "equipment_cost_cents" + "sub_cost_cents" + "other_cost_cents"
+             <> "unit_cost_cents"`,
+    );
+    // Two of the three are genuinely broken (the free line's 0 = 0 already
+    // adds up); all three have a NULL base_quantity. Asserted so this case
+    // cannot pass by having reproduced nothing.
+    expect(Number(broken.rows[0]!.n)).toBe(3);
+
+    const beforeRepair = await sentDocumentFingerprint();
+    await applyMigrations(client, [FEATURE_002_TAGS[2]!]);
+
+    const { rows } = await client.query<{
+      id: string;
+      quantity: string;
+      base_quantity: string;
+      unit_cost_cents: number;
+      labor_cost_cents: number;
+      other_cost_cents: number;
+      cost_unclassified: boolean;
+      price_book_item_id: string | null;
+    }>(
+      `select "id","quantity","base_quantity","unit_cost_cents","labor_cost_cents","other_cost_cents",
+              "cost_unclassified","price_book_item_id"
+       from "estimate_line" where "position" >= 20 order by "position"`,
+    );
+    const [manual, fromCatalog, free] = rows;
+
+    // A typed total: `other`, and it says so.
+    expect(manual).toMatchObject({
+      base_quantity: "2.000",
+      other_cost_cents: 150_000,
+      cost_unclassified: true,
+      price_book_item_id: null,
+    });
+    // A line whose source still names a live catalog row is RESOLVED rather
+    // than swept into `other` — 0039 re-runs the resolve step first.
+    expect(fromCatalog).toMatchObject({
+      base_quantity: "22.000",
+      labor_cost_cents: 6000,
+      other_cost_cents: 0,
+      cost_unclassified: false,
+      price_book_item_id: IDS.itemTearOffLabor,
+    });
+    // The one whose sum was never broken. Nothing to re-split, but the FLAG
+    // was still lying: nobody attributed a zero-cost total either.
+    expect(free).toMatchObject({ base_quantity: "1.000", other_cost_cents: 0, cost_unclassified: true });
+
+    const stillBroken = await client.query<{ n: string }>(
+      `select count(*)::text as n from "estimate_line"
+       where "base_quantity" is null
+          or "material_cost_cents" + "labor_cost_cents" + "equipment_cost_cents" + "sub_cost_cents" + "other_cost_cents"
+             <> "unit_cost_cents"`,
+    );
+    expect(Number(stillBroken.rows[0]!.n)).toBe(0);
+
+    // FR-038c again, across 0039 this time: repairing the new rows moved
+    // nothing about the document already signed.
+    expect(await sentDocumentFingerprint()).toBe(beforeRepair);
+  });
+
+  it("0039 is idempotent — a second run writes nothing", async () => {
+    const fingerprint = await sentDocumentFingerprint();
+    const snapshot = await client.query(
+      `select "id","material_cost_cents","labor_cost_cents","equipment_cost_cents","sub_cost_cents",
+              "other_cost_cents","cost_unclassified","base_quantity"
+       from "estimate_line" order by "position"`,
+    );
+    await applyMigrations(client, [FEATURE_002_TAGS[2]!]);
+    const after = await client.query(
+      `select "id","material_cost_cents","labor_cost_cents","equipment_cost_cents","sub_cost_cents",
+              "other_cost_cents","cost_unclassified","base_quantity"
+       from "estimate_line" order by "position"`,
+    );
+    expect(after.rows).toEqual(snapshot.rows);
+    expect(await sentDocumentFingerprint()).toBe(fingerprint);
   });
 });

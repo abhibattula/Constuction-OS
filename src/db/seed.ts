@@ -45,7 +45,7 @@ import * as schema from "./schema";
 import { company } from "./schema/company";
 import { conversation, message } from "./schema/messaging";
 import { customer } from "./schema/customer";
-import { estimate, estimateLine } from "./schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost } from "./schema/estimate";
 import { lead } from "./schema/lead";
 import { measurementReport } from "./schema/measurement";
 import { property } from "./schema/property";
@@ -310,8 +310,17 @@ export async function seedInto(db: Database): Promise<SeedResult> {
         position: i + 1,
         description: line.description,
         quantity: line.quantity,
+        baseQuantity: line.quantity,
         unit: line.unit,
         unitCostCents: line.unitCostCents,
+        // These are `source: "manual"` lines — a total was typed and nobody
+        // said what part of it was material or labour — so they are
+        // attributed to `other` and FLAGGED (FR-038d), exactly as `addLine`
+        // would write them. Leaving five zeros here would give every fresh
+        // developer database four rows that violate the component sum and
+        // falsely claim to be classified, which is what the enforce
+        // migration would then abort on.
+        ...unclassifiedLineCost(line.unitCostCents),
         markupBps: line.markupBps,
         source: "manual" as const,
         reviewState: "accepted" as const,
