@@ -1,6 +1,6 @@
 {
   "id": "low-slope-section-18sq",
-  "description": "Low-slope 3/12 roof section, 18 squares. Below standard-slope minimums, manufacturer spec calls for full ice & water shield deck coverage in place of standard synthetic underlayment (not a doubled-up combination of both), and no steep-slope labor adder applies.",
+  "description": "Low-slope 3/12 roof section, 18 squares. Below standard-slope minimums, manufacturer spec calls for full ice & water shield deck coverage in place of standard synthetic underlayment (not a doubled-up combination of both), and no steep-slope labor adder applies. Single storey over a single existing layer, so no site-condition band applies.",
   "measurement": {
     "provenance": "manual",
     "status": "complete",
@@ -14,7 +14,9 @@
     "rake_ft": 20,
     "penetrations_count": 2,
     "waste_suggested_bps": 500,
-    "facets": null
+    "facets": null,
+    "stories": 1,
+    "layer_count": 1
   },
   "price_book": [
     {
@@ -268,5 +270,10 @@
     "tolerance": {
       "quantity_pct": 5
     }
+  },
+  "expected_conditions": {
+    "codes": [],
+    "cost_band_cents": null,
+    "note": "One storey and one layer: the height band is evaluated and definitely does not apply, which is different from not being checked."
   }
 }

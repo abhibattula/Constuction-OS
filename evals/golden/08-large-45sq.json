@@ -1,6 +1,6 @@
 {
   "id": "large-45sq",
-  "description": "Large roof, 45 squares, 6/12 pitch.",
+  "description": "Large roof, 45 squares, 6/12 pitch. Two storeys, so the seeded height band applies to its labor lines.",
   "measurement": {
     "provenance": "provider",
     "status": "complete",
@@ -14,7 +14,9 @@
     "rake_ft": 100,
     "penetrations_count": 5,
     "waste_suggested_bps": 1000,
-    "facets": null
+    "facets": null,
+    "stories": 2,
+    "layer_count": 1
   },
   "price_book": [
     {
@@ -286,5 +288,12 @@
     "tolerance": {
       "quantity_pct": 5
     }
+  },
+  "expected_conditions": {
+    "codes": [
+      "HIGH_2STORY"
+    ],
+    "cost_band_cents": null,
+    "note": "Two storeys: HIGH_2STORY applies to labor items."
   }
 }

@@ -1,6 +1,6 @@
 {
   "id": "steep-10-12-40sq",
-  "description": "Steep 10/12 pitch roof, 40 squares — steep-slope labor adder applies (>= 8/12).",
+  "description": "Steep 10/12 pitch roof, 40 squares — steep-slope labor adder applies (>= 8/12). Two storeys, one existing layer, so the seeded height band applies on top of the adder.",
   "measurement": {
     "provenance": "photo_assisted",
     "status": "complete",
@@ -14,7 +14,9 @@
     "rake_ft": 90,
     "penetrations_count": 4,
     "waste_suggested_bps": 1250,
-    "facets": null
+    "facets": null,
+    "stories": 2,
+    "layer_count": 1
   },
   "price_book": [
     {
@@ -304,5 +306,12 @@
     "tolerance": {
       "quantity_pct": 5
     }
+  },
+  "expected_conditions": {
+    "codes": [
+      "HIGH_2STORY"
+    ],
+    "cost_band_cents": null,
+    "note": "Two storeys: HIGH_2STORY applies to labor items. The steep charge itself is the adder LINE, not a band."
   }
 }

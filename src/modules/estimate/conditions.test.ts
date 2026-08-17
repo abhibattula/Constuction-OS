@@ -1730,3 +1730,121 @@ describe("editing a line's detail (T043)", () => {
     expect((await modifiersOf(lineId)).length).toBeGreaterThan(0);
   });
 });
+
+// --- T048: an APPROVED estimate is beyond the catalog's reach --------------------
+
+describe("an approved estimate does not move when a condition is retuned (T048, SC-009)", () => {
+  /**
+   * Distinct from the snapshot case above, and the difference is the whole
+   * point. That one shows a DRAFT line keeping the factor it was priced with.
+   * This one shows the state a customer has actually been shown — approved,
+   * locked, the figures a proposal is built from — surviving every kind of
+   * change to the band that priced it: the magnitude, the scope, the switch,
+   * and the row's existence.
+   *
+   * Asserted on the ESTIMATE'S TOTALS, not on the snapshot rows. A test that
+   * only checked `estimate_line_modifier` would stay green if the totals were
+   * recomputed from the catalog on read, which is the failure a contractor
+   * would actually meet: a number they quoted changing after they quoted it.
+   */
+  async function approvedBandedEstimate(label: string) {
+    const { assemblyId } = await makeAssembly(`Approved ${label}`, [
+      {
+        name: `Install Labor (${label})`,
+        kind: "labor",
+        unit: "sq",
+        unitCostCents: LABOR_BASE_CENTS,
+        quantityFormula: "squares",
+      },
+    ]);
+    const { id: estimateId } = await createEstimate(
+      session,
+      { propertyId, jobType: "replacement", measurementReportId: steepReportId },
+      testDb.db,
+    );
+    await insertAssembly(session, { estimateId, assemblyId }, testDb.db);
+    await approve(session, estimateId, testDb.db);
+    return estimateId;
+  }
+
+  it("keeps every total after the factor, the scope, the switch and the row itself are changed", async () => {
+    const estimateId = await approvedBandedEstimate("retuned");
+    const before = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    // Non-vacuity: this estimate genuinely carries banded labour, so "nothing
+    // moved" is a claim about something rather than about zero.
+    expect(before.totalCostCents).toBe(SQUARES * LABOR_STACKED_CENTS);
+
+    const bandId = await withCompany(
+      companyId,
+      async (tx) => {
+        const [row] = await tx
+          .select()
+          .from(conditionModifier)
+          .where(eq(conditionModifier.code, "HIGH_2STORY"))
+          .limit(1);
+        return row!.id;
+      },
+      testDb.db,
+    );
+
+    // 1. The magnitude, through the real domain writer (which also clears the
+    //    baseline label — a full, ordinary retune).
+    await updateConditionModifier(session, { conditionModifierId: bandId, factorBps: 9000 }, testDb.db);
+    expect((await getWithLines(session, estimateId, testDb.db))!.totals).toEqual(before);
+
+    // 2. What it multiplies, and which items it reaches.
+    await updateConditionModifier(
+      session,
+      { conditionModifierId: bandId, target: "all", appliesToKinds: null },
+      testDb.db,
+    );
+    expect((await getWithLines(session, estimateId, testDb.db))!.totals).toEqual(before);
+
+    // 3. Switched off entirely.
+    await updateConditionModifier(session, { conditionModifierId: bandId, active: false }, testDb.db);
+    expect((await getWithLines(session, estimateId, testDb.db))!.totals).toEqual(before);
+
+    // 4. Retired outright — the strongest version, and the one T042's delete
+    //    made producible at all.
+    await deleteConditionModifier(session, bandId, testDb.db);
+    const after = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    expect(after).toEqual(before);
+
+    // And the line still says WHY it costs what it does, on its own copy of
+    // the factor — the explanation survives the catalog row that produced it.
+    const [line] = await linesOf(estimateId);
+    const snapshot = await modifiersOf(line!.id);
+    expect(snapshot.map((row) => row.code)).toContain("HIGH_2STORY");
+    expect(snapshot.find((row) => row.code === "HIGH_2STORY")!.factorBps).toBe(1000);
+    expect(snapshot.find((row) => row.code === "HIGH_2STORY")!.reason).toBe(
+      "number of stories is 2, which is at least 2",
+    );
+
+    // Restore the shared fixture for the cases that follow.
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(conditionModifier)
+          .set({
+            factorBps: 1000,
+            target: "labor",
+            appliesToKinds: ["labor"],
+            active: true,
+            baselineLabeled: false,
+            deletedAt: null,
+          })
+          .where(eq(conditionModifier.id, bandId)),
+      testDb.db,
+    );
+  });
+
+  it("refuses to re-price the locked line at all, so the totals cannot move by that route either", async () => {
+    const estimateId = await approvedBandedEstimate("locked");
+    const [line] = await linesOf(estimateId);
+
+    await expect(
+      updateLine(session, { estimateLineId: line!.id, patch: { quantity: 21 } }, testDb.db),
+    ).rejects.toMatchObject({ code: "locked" });
+  });
+});

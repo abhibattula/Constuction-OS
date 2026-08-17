@@ -73,7 +73,12 @@ import {
   type EstimateDraftCatalogItem,
 } from "../src/modules/ai/prompts/estimate";
 import { buildFormulaValues, evaluateFormula, FormulaError } from "../src/modules/pricebook/formula";
-import { STEEP_SLOPE_LABOR_ADDER_FORMULA, STEEP_SLOPE_LABOR_ADDER_NAME } from "../src/modules/pricebook/baseline";
+import { evaluateCondition, parseConditionPredicate } from "../src/modules/pricebook/conditions";
+import {
+  BASELINE_CONDITION_MODIFIERS,
+  STEEP_SLOPE_LABOR_ADDER_FORMULA,
+  STEEP_SLOPE_LABOR_ADDER_NAME,
+} from "../src/modules/pricebook/baseline";
 
 const GOLDEN_DIR = fileURLToPath(new URL("./golden", import.meta.url));
 
@@ -93,6 +98,13 @@ const goldenMeasurementSchema = z.object({
   penetrations_count: z.number().nullish(),
   waste_suggested_bps: z.number().nullish(),
   facets: z.unknown().nullish(),
+  // T050 — the facts a CONDITION reads, as distinct from the ones a formula
+  // reads. Absent means the report does not record it, which is a real state
+  // with its own consequence: an unreadable predicate never matches, so a
+  // condition on an unrecorded field cannot fire.
+  stories: z.number().nullish(),
+  layer_count: z.number().nullish(),
+  access_rating: z.number().nullish(),
 });
 
 const goldenPriceBookItemSchema = z.object({
@@ -124,6 +136,27 @@ const goldenExpectedLineSchema = z.object({
   unit: z.string(),
 });
 
+/**
+ * T050 — WHICH SITE CONDITIONS THIS ROOF SHOULD FIRE.
+ *
+ * `codes` is the exact set of SEEDED band codes that must apply, evaluated
+ * against this case's own measurement. Exact, not a superset: a band that
+ * fires on a job it does not belong on is the failure this whole feature is
+ * about, and only an equality catches it.
+ *
+ * `cost_band_cents` IS DELIBERATELY NULL EVERYWHERE, and non-blocking. A
+ * plausible-looking dollar range invented by whoever wrote the fixture would
+ * be graded against, believed, and would be worth nothing — the same trap
+ * T005 relabelled the whole harness for. It stays empty until a domain expert
+ * supplies a range from a real estimate, and the runner PRINTS that it is
+ * unscored so a green run cannot be read as one.
+ */
+const goldenExpectedConditionsSchema = z.object({
+  codes: z.array(z.string()),
+  cost_band_cents: z.object({ lower: z.number(), upper: z.number() }).nullable(),
+  note: z.string().optional(),
+});
+
 const goldenCaseSchema = z.object({
   id: z.string(),
   description: z.string(),
@@ -134,6 +167,9 @@ const goldenCaseSchema = z.object({
     lines: z.array(goldenExpectedLineSchema),
     tolerance: z.object({ quantity_pct: z.number() }),
   }),
+  // REQUIRED, so a case added tomorrow cannot silently omit it and be graded
+  // on quantities alone.
+  expected_conditions: goldenExpectedConditionsSchema,
 });
 
 export type GoldenCase = z.infer<typeof goldenCaseSchema>;
@@ -270,10 +306,49 @@ function scoreSeededSteepSlope(goldenCase: GoldenCase): string[] {
   return [];
 }
 
+/**
+ * T050 — THE SEEDED BANDS, SCORED AGAINST THE GOLDEN SET.
+ *
+ * Same reasoning as `scoreSeededSteepSlope` above, one mechanism across: the
+ * cases carry their own catalogs, so nothing here would notice if the shipped
+ * `BASELINE_CONDITION_MODIFIERS` changed shape, lost a predicate, or came back
+ * switched on. This evaluates the real seeded constants against each case's
+ * own measurement and compares the matched set to what the case declares.
+ *
+ * ONLY THE `active` BANDS COUNT, and that is the assertion doing the most
+ * work. `ARMV_2` and `ARMV_GT2` ship switched off because `applies_to_kinds`
+ * cannot aim a condition at an ITEM — scoped to `labor` they land on install
+ * labour and miss disposal entirely (known-limitations 1.22) — so a case with
+ * two layers must NOT fire them. Turning one on without also aiming it would
+ * turn this red, which is the point.
+ */
+function scoreSeededConditions(goldenCase: GoldenCase): string[] {
+  const values = buildFormulaValues(goldenCase.measurement);
+  const fired: string[] = [];
+  for (const band of BASELINE_CONDITION_MODIFIERS) {
+    if (!band.active) continue;
+    const parsed = parseConditionPredicate(band.condition);
+    if (!parsed.valid) {
+      return [`the SEEDED band "${band.code}" has a condition that cannot be read: ${parsed.error}`];
+    }
+    if (evaluateCondition(parsed.predicate, values).matched) fired.push(band.code);
+  }
+
+  const expected = [...goldenCase.expected_conditions.codes].sort();
+  const actual = fired.sort();
+  if (expected.join("|") !== actual.join("|")) {
+    return [
+      `the SEEDED condition bands fired {${actual.join(", ") || "none"}} against this case's measurement, ` +
+        `but it expects {${expected.join(", ") || "none"}}`,
+    ];
+  }
+  return [];
+}
+
 function scoreCase(goldenCase: GoldenCase): EvalCaseResult {
   try {
     const scored = scoreActualLines(goldenCase, buildActualLines(goldenCase));
-    const seeded = scoreSeededSteepSlope(goldenCase);
+    const seeded = [...scoreSeededSteepSlope(goldenCase), ...scoreSeededConditions(goldenCase)];
     if (seeded.length === 0) return scored;
     return { ...scored, passed: false, details: [...scored.details, ...seeded] };
   } catch (error) {
@@ -460,6 +535,17 @@ function printSummary(summary: EvalSummary, mode: EvalMode): void {
   }
   console.log(`\n${summary.passed}/${summary.total} golden cases passed (${mode} mode).`);
   console.log(MODE_CAVEAT[mode]);
+  // T050. Said every run, in the same place as the coherence caveat and for
+  // the same reason: a figure nobody has scored must not be mistaken for one
+  // that passed. Every case declares `cost_band_cents: null`, deliberately —
+  // an invented dollar range would be graded against, believed, and worth
+  // nothing. It stays empty until a domain expert supplies one from a real
+  // estimate.
+  console.log(
+    "Condition CODES are scored; condition COST BANDS are not — every case carries\n" +
+      "`cost_band_cents: null` until a domain expert supplies a range. No band was\n" +
+      "invented to fill the field.",
+  );
 }
 
 function resolveMode(): EvalMode {

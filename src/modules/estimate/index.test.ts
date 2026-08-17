@@ -3,13 +3,14 @@
  * (pglite, zero env vars): create/line CRUD/assembly insert/revision
  * clone/approve lock, plus the sales-vs-owner visibility scope.
  */
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
+import { estimateLineModifier } from "@/db/schema/conditions";
 import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
@@ -17,6 +18,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { applyBaselineCatalog, STEEP_SLOPE_LABOR_ADDER_NAME } from "@/modules/pricebook/baseline";
 import { AI_DRAFT_STALE_THRESHOLD_MS } from "./draft-staleness";
 import {
   addLine,
@@ -902,5 +904,236 @@ describe("listEstimates visibility scope (FR-021)", () => {
     const ownerView = await listEstimates(ownerSession, testDb.db);
     expect(ownerView.some((e) => e.id === salesEstimate.id)).toBe(true);
     expect(ownerView.some((e) => e.id === ownerEstimate.id)).toBe(true);
+  });
+});
+
+/**
+ * T047 (SC-001) — THE SEED, PRICED ON TWO REAL ROOFS.
+ *
+ * Every other pricing case in this repo builds its own catalog, which proves
+ * the engine and says nothing about what a freshly provisioned contractor
+ * actually gets. This one runs `applyBaselineCatalog` — the same function
+ * `scripts/provision-company.ts` and `seedInto` call — and prices the shipped
+ * assembly against a 6/12 single-storey single-layer roof and a 10/12
+ * two-storey two-layer one.
+ *
+ * WHAT THE EXPECTED SET IS, AND WHY IT IS NOT WHAT THE TASK ORIGINALLY SAID.
+ * tasks.md asked for `{STEEP_GT, HIGH_2STORY, ARMV_2}`, and that set is no
+ * longer producible from the seed:
+ *
+ *   - `STEEP_GT` was REMOVED outright. The seed already charges for pitch as a
+ *     line item — `Steep-Slope Labor Adder`, $25.00 a square above 8/12 — and
+ *     a pitch MULTIPLIER beside it charges the same physical fact twice
+ *     (known-limitations 1.21). Two mechanisms for one charge, with a boolean
+ *     between them and a double charge, is a trap with a longer fuse than a
+ *     flat rate.
+ *   - `ARMV_2` ships `active: false`, because `applies_to_kinds` scopes by
+ *     `price_book_item.kind` and that is the wrong axis for "which work does
+ *     the layer count drive": scoped to `labor` it lands on INSTALL labour and
+ *     on the steep adder, and misses `Tear-Off Disposal` entirely because that
+ *     row is `kind = 'disposal'` (1.22, task T042b).
+ *
+ * So the assertion is `{HIGH_2STORY}` — the one band the seed ships live —
+ * PLUS the steep-slope LINE, which is the mechanism that actually prices pitch
+ * here. Both halves matter: a set assertion alone would pass on a seed that
+ * had quietly lost the adder.
+ */
+describe("the shipped seed, priced on a shallow roof and a steep two-storey one (T047, SC-001)", () => {
+  let seedCompanyId: string;
+  let seedSession: Session;
+  let seedPropertyId: string;
+  let seedAssemblyId: string;
+  let shallowReportId: string;
+  let steepReportId: string;
+
+  const SQUARES = 20;
+
+  /** The measurement columns both reports share, so the only difference between them is the job. */
+  const SHARED_MEASUREMENT = {
+    provenance: "manual" as const,
+    status: "complete" as const,
+    totalAreaSqft: SQUARES * 100,
+    squares: SQUARES,
+    ridgeFt: 40,
+    hipFt: 0,
+    valleyFt: 0,
+    eaveFt: 100,
+    rakeFt: 80,
+    penetrationsCount: 3,
+    wasteSuggestedBps: 1000,
+  };
+
+  beforeAll(async () => {
+    seedCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "Seeded Roofing", slug: "seeded-roofing-t047", taxRateBps: 0 })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const setup = await withCompany(
+      seedCompanyId,
+      async (tx) => {
+        const [owner] = await tx
+          .insert(appUser)
+          .values({ companyId: seedCompanyId, email: "owner@seeded-t047.test", name: "Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        const [cust] = await tx
+          .insert(customer)
+          .values({ companyId: seedCompanyId, primaryName: "Seed Customer" })
+          .returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({
+            companyId: seedCompanyId,
+            customerId: cust!.id,
+            addressLine1: "1 Seeded Way",
+            city: "Austin",
+            state: "TX",
+            zip: "78745",
+          })
+          .returning({ id: property.id });
+        const [shallow] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: seedCompanyId,
+            propertyId: prop!.id,
+            enteredBy: owner!.id,
+            ...SHARED_MEASUREMENT,
+            predominantPitch: "6/12",
+            pitchRise: 6,
+            stories: 1,
+            layerCount: 1,
+          })
+          .returning({ id: measurementReport.id });
+        const [steep] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: seedCompanyId,
+            propertyId: prop!.id,
+            enteredBy: owner!.id,
+            ...SHARED_MEASUREMENT,
+            predominantPitch: "10/12",
+            pitchRise: 10,
+            stories: 2,
+            layerCount: 2,
+          })
+          .returning({ id: measurementReport.id });
+        return {
+          ownerId: owner!.id,
+          propertyId: prop!.id,
+          shallowReportId: shallow!.id,
+          steepReportId: steep!.id,
+        };
+      },
+      testDb.db,
+    );
+
+    seedSession = { userId: setup.ownerId, companyId: seedCompanyId, role: "owner_office" };
+    seedPropertyId = setup.propertyId;
+    shallowReportId = setup.shallowReportId;
+    steepReportId = setup.steepReportId;
+
+    // THE REAL PROVISIONING PATH, on the bare handle — the same
+    // system context `scripts/provision-company.ts` runs in.
+    const applied = await applyBaselineCatalog(testDb.db, seedCompanyId);
+    expect(applied.applied, "the baseline catalog was written").toBe(true);
+    expect(applied.assemblyId).not.toBeNull();
+    seedAssemblyId = applied.assemblyId!;
+  });
+
+  async function priceAgainst(reportId: string) {
+    const { id: estimateId } = await createEstimate(
+      seedSession,
+      { propertyId: seedPropertyId, jobType: "replacement", measurementReportId: reportId },
+      testDb.db,
+    );
+    const result = await insertAssembly(seedSession, { estimateId, assemblyId: seedAssemblyId }, testDb.db);
+    const lines = await withCompany(
+      seedCompanyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId)).orderBy(estimateLine.position),
+      testDb.db,
+    );
+    const modifiers = await withCompany(
+      seedCompanyId,
+      (tx) =>
+        tx
+          .select()
+          .from(estimateLineModifier)
+          .where(
+            inArray(
+              estimateLineModifier.estimateLineId,
+              lines.map((line) => line.id),
+            ),
+          ),
+      testDb.db,
+    );
+    return { estimateId, result, lines, modifiers };
+  }
+
+  it("a 6/12 single-storey single-layer roof carries NO steep-slope charge at all", async () => {
+    const { result, lines, modifiers } = await priceAgainst(shallowReportId);
+
+    // NOT a line at quantity zero, which is what shipped before the adder
+    // carried `assembly_item.condition`: a charge that does not belong on the
+    // job should not be on the estimate.
+    expect(lines.map((line) => line.description)).not.toContain(STEEP_SLOPE_LABOR_ADDER_NAME);
+    expect(result.skipped.map((item) => item.name)).toContain(STEEP_SLOPE_LABOR_ADDER_NAME);
+    expect(result.skipped.find((item) => item.name === STEEP_SLOPE_LABOR_ADDER_NAME)!.reason).toContain("pitch rise is 6");
+
+    // And no band fires either: the seeded height band needs two storeys.
+    expect(modifiers.map((row) => row.code)).toEqual([]);
+  });
+
+  it("a 10/12 two-storey two-layer roof carries exactly {HIGH_2STORY}, plus the steep-slope LINE", async () => {
+    const { lines, modifiers } = await priceAgainst(steepReportId);
+
+    // THE LINE — the mechanism the seed actually prices pitch with.
+    const adder = lines.find((line) => line.description === STEEP_SLOPE_LABOR_ADDER_NAME);
+    expect(adder, "the steep-slope adder is on the estimate").toBeDefined();
+    expect(adder!.quantity, "at every square of the roof").toBe(SQUARES);
+
+    // THE BAND SET — exactly one code, and it is the height band.
+    expect([...new Set(modifiers.map((row) => row.code))]).toEqual(["HIGH_2STORY"]);
+    // `ARMV_2` ships switched off and MUST NOT have fired on a two-layer
+    // roof — which is the only thing standing between this seed and a
+    // surcharge on work the layer count does not drive (1.22).
+    expect(modifiers.map((row) => row.code)).not.toContain("ARMV_2");
+    // `STEEP_GT` is not in the catalog at all; a band beside the adder would
+    // charge for pitch twice (1.21).
+    expect(modifiers.map((row) => row.code)).not.toContain("STEEP_GT");
+
+    // The band reached the LABOUR lines and nothing else — `applies_to_kinds`
+    // is `['labor']`, and a material line with a zero-delta snapshot row would
+    // be noise in a panel whose job is to explain.
+    const bandedLineIds = new Set(modifiers.map((row) => row.estimateLineId));
+    const bandedDescriptions = lines.filter((line) => bandedLineIds.has(line.id)).map((line) => line.description).sort();
+    expect(bandedDescriptions).toEqual(["Install Labor", "Steep-Slope Labor Adder", "Tear-Off Labor"]);
+
+    // Every applied row carries its reason and its own arithmetic, which is
+    // what the "why is this number" panel prints.
+    for (const row of modifiers) {
+      expect(row.reason).toBe("number of stories is 2, which is at least 2");
+      expect(row.baselineLabeled, "the seeded band is ours until a human retunes it").toBe(true);
+      expect(row.deltaCents).toBe(Math.round((row.basisCents * row.factorBps) / 10_000));
+    }
+  });
+
+  it("the two roofs differ in the money, not just in the rows", async () => {
+    // The feature's whole claim, in dollars. Both estimates are the same
+    // assembly over the same 20 squares; only the job differs.
+    const shallow = await priceAgainst(shallowReportId);
+    const steep = await priceAgainst(steepReportId);
+
+    const shallowTotals = (await getWithLines(seedSession, shallow.estimateId, testDb.db))!.totals;
+    const steepTotals = (await getWithLines(seedSession, steep.estimateId, testDb.db))!.totals;
+
+    expect(steepTotals.totalCostCents).toBeGreaterThan(shallowTotals.totalCostCents);
+    // The steep roof's extra cost is the adder LINE plus the height band on
+    // the labour lines — both, not one dressed as the other.
+    expect(steep.lines.length).toBe(shallow.lines.length + 1);
+    expect(steep.modifiers.length).toBeGreaterThan(0);
+    expect(shallow.modifiers.length).toBe(0);
   });
 });

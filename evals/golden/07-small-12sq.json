@@ -286,5 +286,10 @@
     "tolerance": {
       "quantity_pct": 5
     }
+  },
+  "expected_conditions": {
+    "codes": [],
+    "cost_band_cents": null,
+    "note": "This report records no storey count, so the height band cannot be evaluated and does not apply."
   }
 }

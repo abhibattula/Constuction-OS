@@ -1,6 +1,6 @@
 {
   "id": "high-waste-cutup-26sq",
-  "description": "Highly cut-up roof driving a high waste factor, 26 squares, 8/12 pitch — steep-slope labor adder applies (>= 8/12).",
+  "description": "Highly cut-up roof driving a high waste factor, 26 squares, 8/12 pitch — steep-slope labor adder applies (>= 8/12). Single storey over TWO existing layers — the layer bands ship switched off (they cannot be aimed at tear-off alone), so nothing fires on the layer count.",
   "measurement": {
     "provenance": "provider",
     "status": "complete",
@@ -14,7 +14,9 @@
     "rake_ft": 70,
     "penetrations_count": 6,
     "waste_suggested_bps": 2000,
-    "facets": null
+    "facets": null,
+    "stories": 1,
+    "layer_count": 2
   },
   "price_book": [
     {
@@ -304,5 +306,10 @@
     "tolerance": {
       "quantity_pct": 5
     }
+  },
+  "expected_conditions": {
+    "codes": [],
+    "cost_band_cents": null,
+    "note": "Two layers and NOTHING fires: ARMV_2 ships active:false because applies_to_kinds cannot aim a condition at an item, so it would land on install labour and miss disposal (known-limitations 1.22)."
   }
 }
