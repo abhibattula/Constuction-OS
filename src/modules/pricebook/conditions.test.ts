@@ -205,6 +205,19 @@ describe("missingVars: a field nobody measured is UNKNOWN, never false and never
     expect(result.missingVars).toEqual(["stories"]);
   });
 
+  it("`any` does NOT claim 'none of these held' when one of them was never checked", () => {
+    // The distinction is only visible in the sentence, and it is the
+    // difference between an honest answer and a false one: "none held"
+    // asserts that every clause was tested, and here one of them could not
+    // be. An `any` with an unreadable clause is UNKNOWN, not false.
+    const either: ConditionPredicate = { kind: "any", of: [steepGt, twoStorey] };
+    const result = evaluateCondition(either, buildFormulaValues({ pitch_rise: 4 }));
+    expect(result.matched).toBe(false);
+    expect(result.missingVars).toEqual(["stories"]);
+    expect(result.reason).toBe("this report records no number of stories");
+    expect(result.reason).not.toContain("none of these held");
+  });
+
   it("deduplicates a field the predicate reads more than once", () => {
     const twice: ConditionPredicate = {
       kind: "all",
