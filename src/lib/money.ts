@@ -62,3 +62,26 @@ export function roundHalfUpDiv(numerator: bigint, denominator: bigint): bigint {
   const doubledDenominator = denominator * 2n;
   return floorDivBigInt(doubledNumerator, doubledDenominator);
 }
+
+/**
+ * Convert a quantity (up to 3 decimal places — matches `estimate_line`'s
+ * `numeric(12,3)` column) to an exact integer count of thousandths.
+ *
+ * MOVED HERE FROM src/modules/estimate/totals.ts (T112), unchanged, for the
+ * reason T111 gives about `roundHalfUpDivNonNegative`: feature 002 gave it a
+ * second caller. `src/modules/estimate/modifiers.ts` has to convert exactly
+ * the same column to exactly the same scale in order to round each per-step
+ * line delta against the running basis, and totals.ts carries
+ * `import "server-only"` — so reaching it through that module is unusable
+ * from a pure one. Restating the conversion would be the same mistake one
+ * layer down: two spellings of "a quantity is thousandths" is how they come
+ * to disagree at the third decimal place.
+ *
+ * This is the ONLY floating-point operation in the whole computation: safe
+ * because `quantity * 1000` stays far below `Number.MAX_SAFE_INTEGER` at any
+ * quantity this product actually deals in, so the float error introduced is
+ * always far smaller than the 0.5 needed to flip `Math.round`'s outcome.
+ */
+export function quantityToMilliBigInt(quantity: number): bigint {
+  return BigInt(Math.round(quantity * 1000));
+}

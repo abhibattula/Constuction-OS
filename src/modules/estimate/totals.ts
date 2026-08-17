@@ -20,7 +20,7 @@ import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import type { Session } from "@/lib/auth";
-import { roundHalfUpDiv } from "@/lib/money";
+import { quantityToMilliBigInt, roundHalfUpDiv } from "@/lib/money";
 
 // --- Half-up BigInt rounding --------------------------------------------------
 
@@ -37,16 +37,13 @@ import { roundHalfUpDiv } from "@/lib/money";
 export { roundHalfUpDiv };
 
 /**
- * Convert a quantity (up to 3 decimal places — matches `estimate_line`'s
- * `numeric(12,3)` column) to an exact integer count of thousandths. This is
- * the ONLY floating-point operation in the whole computation: safe because
- * `quantity * 1000` stays far below `Number.MAX_SAFE_INTEGER` at any
- * quantity this product actually deals in, so the float error introduced is
- * always far smaller than the 0.5 needed to flip `Math.round`'s outcome.
+ * The quantity->thousandths conversion now lives in src/lib/money.ts (T112),
+ * for the same reason the rounding rule does: `src/modules/estimate/
+ * modifiers.ts` needs the identical conversion and cannot reach it through
+ * this module's `server-only` import. Re-exported here so nothing that knew
+ * it by this location has to move.
  */
-function quantityToMilliBigInt(quantity: number): bigint {
-  return BigInt(Math.round(quantity * 1000));
-}
+export { quantityToMilliBigInt };
 
 // --- Line-level math -----------------------------------------------------------
 
