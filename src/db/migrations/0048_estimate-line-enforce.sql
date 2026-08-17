@@ -1,7 +1,7 @@
 -- 0048 — the estimate_line invariant stops being a promise and becomes a
 -- constraint (T045a).
 --
--- data-model.md has required `Σ components = unit_cost_cents` on
+-- data-model.md has required `sum of components = unit_cost_cents` on
 -- `estimate_line` since feature 002 was specified, and src/db/schema/estimate.ts
 -- has carried a comment saying why it was not enforced yet: the columns
 -- necessarily exist before the writers that populate them, so adding the CHECK
