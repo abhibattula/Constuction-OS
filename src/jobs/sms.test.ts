@@ -54,13 +54,34 @@ interface CompanyFixture {
   twilioNumber: string;
 }
 
+/**
+ * Monotonic, never random — the same convention
+ * src/jobs/lead-created.test.ts uses, and for a reason this file learned the
+ * hard way (review N5).
+ *
+ * The previous version drew `+1512555${1000 + random*8999}`: 20 draws from
+ * ~8999 values, with no dedupe and no retry, against a suite that shares ONE
+ * pglite instance and never cleans up between tests. Birthday collision
+ * probability is 2.07% — about one run in 48 — and it surfaced as a bare
+ * `23505 ... Key (twilio_number)=(+1512555xxxx) already exists`, in a file
+ * whose own comment said the collision was impossible.
+ *
+ * That comment WAS true when it was written and was falsified by migration
+ * `0031_company-twilio-number-unique.sql`, which added a global partial
+ * unique index — so the code went on telling every later reader that a
+ * uniqueness failure could not happen, while it happened twice a hundred
+ * runs. A counter makes it not happen at all.
+ */
+let twilioNumberSeq = 0;
+
 async function makeCompany(overrides: Partial<typeof company.$inferInsert> = {}): Promise<CompanyFixture> {
-  // twilioNumber MUST be unique per test: `company.twilio_number` has no DB
-  // uniqueness constraint, and every test in this file shares ONE pglite
-  // instance with no per-test cleanup — a shared/hardcoded number would
-  // make the inbound-processing tests' "lookup company by To number"
-  // resolve to an ARBITRARY earlier test's company instead of this one.
-  const twilioNumber = `+1512555${Math.floor(1000 + Math.random() * 8999)}`;
+  // Unique per company for TWO independent reasons, both load-bearing:
+  //   1. `company_twilio_number_unique` (migration 0031) makes a repeat a
+  //      constraint violation outright;
+  //   2. the inbound-processing tests look a company up BY its To number, so
+  //      a shared number would resolve to an arbitrary earlier test's
+  //      company even if the database allowed it.
+  const twilioNumber = `+1512555${String(twilioNumberSeq++).padStart(4, "0")}`;
   return withoutTenant(async (tx) => {
     const [row] = await tx
       .insert(company)
