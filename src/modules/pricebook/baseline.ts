@@ -50,7 +50,8 @@
  */
 import { eq } from "drizzle-orm";
 import type { Database } from "../../db";
-import { assembly, assemblyItem, costComponentsForKind, priceBookItem } from "../../db/schema/pricebook";
+import { conditionModifier } from "../../db/schema/conditions";
+import { assembly, assemblyItem, costComponentsForKind, crew, priceBookItem } from "../../db/schema/pricebook";
 import type { AssemblyJobType, PriceBookItemKind, PriceBookItemUnit } from "../../db/schema/pricebook";
 import { referencedVariables } from "./formula";
 
@@ -126,8 +127,31 @@ export interface BaselineCatalogItem {
    * measurement identifiers in src/modules/pricebook/formula.ts
    * (`MEASUREMENT_FORMULA_KEYS`), never a price. Evaluated server-side by
    * `evaluateFormula`.
+   *
+   * IT MUST NOT REFERENCE `waste_bps` (T038). Waste is applied to the LINE
+   * now — `quantity = round(base_quantity x (1 + waste_bps/10000), 3)`,
+   * contracts/api.md §1 step 3 — so a formula that also multiplies it in
+   * applies it twice. `applyBaselineCatalog` refuses to seed one that does.
    */
   quantityFormula: string;
+  /**
+   * DECLARED, not inferred from the formula (T038).
+   *
+   * Until this feature the only way to express waste was inside the formula,
+   * so "does this item take waste" could be READ OFF the formula — which is
+   * what migration 0037's backfill and this module's own seeding both did.
+   * Splitting waste out onto the line (research.md D7) removes the evidence
+   * that inference rested on: the shingle formula no longer mentions
+   * `waste_bps`, and inferring from it would now answer `false` for the one
+   * item in the trade that most obviously takes waste.
+   *
+   * So it is stated. Field shingles and the underlayment that goes under
+   * them take waste; ridge cap, drip edge, starter and flashing are measured
+   * lengths and take none — which is exactly why they are the most commonly
+   * forgotten items in the trade, and why a name-matched guess would be
+   * wrong in both directions.
+   */
+  wasteApplies: boolean;
 }
 
 /**
@@ -143,7 +167,15 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unit: "bundle",
     unitCostCents: 3500,
     defaultMarkupBps: 3500,
-    quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)",
+    // T038 — THE WASTE TERM IS GONE FROM HERE, and `wasteApplies` says so
+    // instead. This formula used to read
+    // `ceil(squares * (1 + waste_bps/10000) * 3)`, which was the only way to
+    // express waste before it had a home on the line. Leaving it while the
+    // line ALSO applies waste bills it twice: 66 bundles becomes 73 at 20
+    // squares and 1000 bps, roughly 10% over on the largest material line on
+    // the estimate.
+    quantityFormula: "ceil(squares * 3)",
+    wasteApplies: true,
   },
   {
     kind: "material",
@@ -152,6 +184,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 250,
     defaultMarkupBps: 3000,
     quantityFormula: "ridge_ft + hip_ft",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -159,7 +192,10 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unit: "roll",
     unitCostCents: 8500,
     defaultMarkupBps: 3000,
-    quantityFormula: "ceil(squares * (1 + waste_bps/10000) / 4)",
+    // T038, same as the shingles above: was
+    // `ceil(squares * (1 + waste_bps/10000) / 4)`.
+    quantityFormula: "ceil(squares / 4)",
+    wasteApplies: true,
   },
   {
     kind: "material",
@@ -168,6 +204,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 9500,
     defaultMarkupBps: 3000,
     quantityFormula: "ceil((eave_ft + valley_ft) / 65)",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -176,6 +213,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 180,
     defaultMarkupBps: 3000,
     quantityFormula: "eave_ft + rake_ft",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -184,6 +222,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 150,
     defaultMarkupBps: 3000,
     quantityFormula: "eave_ft",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -192,6 +231,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 4500,
     defaultMarkupBps: 2500,
     quantityFormula: "ceil(squares / 15)",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -200,6 +240,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 1800,
     defaultMarkupBps: 3000,
     quantityFormula: "penetrations_count",
+    wasteApplies: false,
   },
   {
     kind: "material",
@@ -208,6 +249,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 900,
     defaultMarkupBps: 3000,
     quantityFormula: "ridge_ft",
+    wasteApplies: false,
   },
   {
     kind: "labor",
@@ -216,6 +258,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 6000,
     defaultMarkupBps: 2000,
     quantityFormula: "squares",
+    wasteApplies: false,
   },
   {
     kind: "labor",
@@ -224,6 +267,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 7500,
     defaultMarkupBps: 2000,
     quantityFormula: "squares",
+    wasteApplies: false,
   },
   {
     kind: "labor",
@@ -234,6 +278,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     // T029. See STEEP_SLOPE_LABOR_ADDER_FORMULA above — this was `squares`,
     // and it billed a steep-slope charge on every roof at every pitch.
     quantityFormula: STEEP_SLOPE_LABOR_ADDER_FORMULA,
+    wasteApplies: false,
   },
   {
     kind: "disposal",
@@ -242,6 +287,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 4000,
     defaultMarkupBps: 1500,
     quantityFormula: "squares",
+    wasteApplies: false,
   },
   {
     kind: "other",
@@ -250,6 +296,7 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 15000,
     defaultMarkupBps: 0,
     quantityFormula: "1",
+    wasteApplies: false,
   },
   {
     kind: "other",
@@ -258,34 +305,35 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
     unitCostCents: 5000,
     defaultMarkupBps: 0,
     quantityFormula: "1",
+    wasteApplies: false,
   },
 ] as const;
 
 /**
- * Does this item take a waste factor? READ FROM ITS OWN FORMULA, exactly as
- * migration 0037's backfill read it from the assembly formulas it found —
- * so a company provisioned today is split the same way a company migrated
- * in 0037 was.
+ * Does this quantity formula apply a waste factor BY ITSELF?
  *
- * WHY THIS EXISTS AT ALL (review finding 6). 0037 backfilled `waste_applies`
- * once, from the formulas, and then NO writer set it: not this module, not
- * `createPriceBookItem`, not the CSV importer. Every catalog row created
- * after 0037 by any route carried `false`, including
- * `Architectural Shingles (bundle)` whose formula multiplies by
- * `(1 + waste_bps/10000)`. A backfilled column with no writer is a column
- * that is right once and wrong from then on, and T038's waste resolution
- * would have inherited it silently.
+ * ITS MEANING INVERTED WITH T038, and the rename records that. It began life
+ * (as `wasteAppliesToFormula`) answering "does this item take waste?", read
+ * off the formula, because before waste had a home on the line the formula
+ * was the only place it could be expressed — which is exactly what migration
+ * 0037's backfill read. Splitting waste onto the line makes the same fact
+ * mean the opposite thing: a formula that still multiplies waste in is a
+ * formula that will apply it TWICE, once itself and once at the line.
+ *
+ * So this is now the DOUBLE-APPLICATION DETECTOR. `applyBaselineCatalog`
+ * refuses to seed a formula that trips it, and
+ * src/modules/estimate/line-pricing.ts forces the line's waste to zero for
+ * any formula that does — which is what protects a contractor's own
+ * waste-bearing formula, and any seeded row migration 0046 deliberately
+ * declined to rewrite, without either of them needing to be on a list.
  *
  * `referencedVariables` — the UNION — and NOT `requiredVariables` (review
  * N3). This is a CAPABILITY question: "could this formula ever apply a waste
  * factor?" Asking the necessity question instead drops `waste_bps` from a
  * conditional formula like
  * `if(pitch_rise >= 8, ceil(squares*(1+waste_bps/10000)), squares)`, which
- * does take waste on the branch that fires, and 0037's regex — union
- * semantics, since a regex cannot know about branches — would have set the
- * flag. The first fix round pointed this at the necessity query and the
- * result was a silent `false` on exactly the item that most obviously takes
- * waste.
+ * does take waste on the branch that fires — and applying it twice on that
+ * branch is just as wrong as applying it twice unconditionally.
  *
  * A parser rather than a regex: 0037's SQL needed a whole-identifier regex
  * only because SQL has no parser to hand. The two must agree, and
@@ -293,22 +341,197 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
  * regex rather than by calling this function back.
  *
  * EXPORTED so the rule can be tested directly, and that is not tidiness.
- * Every formula in the seed today is unconditional, so union and necessity
- * agree on all fifteen — pointing this at the wrong query left the
- * provisioning test green, proved by mutation. The distinguishing case is a
- * CONDITIONAL formula, which T039's banded seeds will introduce; the rule
- * has to be pinned on its own terms rather than through whatever the seed
- * happens to contain this week.
+ * Every formula in the seed is unconditional, so union and necessity agree on
+ * all fifteen — pointing this at the wrong query left the provisioning test
+ * green, proved by mutation. The rule has to be pinned on its own terms
+ * rather than through whatever the seed happens to contain this week.
  */
-export function wasteAppliesToFormula(quantityFormula: string): boolean {
+export function formulaAppliesWasteItself(quantityFormula: string): boolean {
   return referencedVariables(quantityFormula).includes("waste_bps");
 }
+
+// --- The starter crew and the industry condition bands (T039) --------------------
+
+/**
+ * ONE starter crew, so `labor_basis = crew_production` is reachable on the
+ * first day rather than blocked behind a settings page nobody has opened.
+ *
+ * FOUR PEOPLE AT $28.00/HR WITH A 45% BURDEN. The wage is a placeholder and
+ * the contractor will replace it; the BURDEN is the number worth shipping,
+ * because it is the one contractors most reliably leave out of their own
+ * arithmetic. Workers' compensation in roofing is quoted per $100 of payroll
+ * and commonly runs $15-50, against roughly $0.50 for office staff, so the
+ * generic construction figure of 20-35% understates roofing badly and
+ * practitioners report 40%+ routinely (research.md D3). Seeding 20% would
+ * teach a new company the wrong shape of the problem.
+ *
+ * `baseline_labeled`, like every other seeded number: it is ours until a
+ * human replaces it, and `updateCrew` clears the flag the moment they touch
+ * a figure that decides money.
+ */
+export const BASELINE_CREW = {
+  name: "Standard roofing crew",
+  size: 4,
+  baseHourlyCents: 2800,
+  burdenBps: 4500,
+  hoursPerDay: 8,
+} as const;
+
+export interface BaselineConditionModifier {
+  code: string;
+  name: string;
+  category: "pitch" | "story" | "layers" | "access" | "shift" | "complexity" | "region" | "other";
+  target: "material" | "labor" | "equipment" | "sub" | "other" | "all";
+  factorBps: number;
+  applyOrder: number;
+  condition: Record<string, unknown>;
+  appliesToKinds: string[] | null;
+  /**
+   * SEEDED SWITCHED OFF, for the three pitch bands only — see the note on
+   * `BASELINE_CONDITION_MODIFIERS`. `active` exists in the schema precisely
+   * for "present but not firing", and it is the honest way to ship a band
+   * that would otherwise double-charge against a mechanism already in the
+   * seed.
+   */
+  active: boolean;
+}
+
+/**
+ * THE INDUSTRY BANDS (T039, research.md D4). Not an invention: Xactimate
+ * carries `RFG STEEP` for 7/12-9/12, `STEEP>` for 10/12-12/12, `STEEP>>`
+ * above that, `RFG HIGH` for two storeys and above, and `ARMV`/`ARMV>` for
+ * tear-off by layer count. NECA's Manual of Labor Units does the same for
+ * electrical, with height factors from +0% at one to two floors up to +13% at
+ * twenty to thirty. A product that cannot express a band cannot price the
+ * jobs that lose money.
+ *
+ * EVERY ONE TARGETS `labor`, AND ONLY LABOUR ITEMS. A steep roof costs more
+ * time on the roof and not one cent more shingle. Scoping to
+ * `applies_to_kinds: ['labor']` also keeps the "why is this number what it
+ * is" panel readable: an unrestricted band writes a zero-delta snapshot row
+ * against every material line on the estimate, which is noise in a panel
+ * whose whole job is to explain.
+ *
+ * THE THREE PITCH BANDS ARE MUTUALLY EXCLUSIVE by construction — `between`
+ * is inclusive at both ends and the bands do not overlap, so at most one
+ * fires. They stack with height and layers, which are independent physical
+ * effects (research.md D4: additive stacking underprices exactly the steep,
+ * multi-storey, multi-layer jobs).
+ *
+ * `apply_order` puts pitch first, then height, then layers — the order the
+ * trade reasons in. It is not cosmetic: multiplication commutes, but
+ * multiplication with a rounding step after each factor does not, so this is
+ * the column that decides the cents.
+ *
+ * CONSTITUTION VI / FR-010: every one is `baseline_labeled`, and that blocks
+ * BOTH sending a proposal and submitting a bid until a human has looked at
+ * the factor and made it theirs. These numbers are the shape of the industry
+ * rule, not this contractor's measured cost of steep work.
+ *
+ * ============================================================
+ * THE THREE PITCH BANDS SHIP SWITCHED OFF, AND THAT IS DELIBERATE
+ * ============================================================
+ *
+ * The seed ALREADY charges for pitch, as a line item: `Steep-Slope Labor
+ * Adder`, $25.00 a square, gated on `pitch_rise >= 8` by T029. Seeding an
+ * ACTIVE pitch multiplier beside it charges the same physical fact twice. On
+ * a 10/12 roof that is (60 + 75 + 25) x 1.5 = $240 a square of labour against
+ * $135 flat — a 1.78x spread where the published figure for steepness alone
+ * is nearer 1.3-1.5x. Roughly twenty points of overcharge, arriving silently
+ * on the day a company is provisioned.
+ *
+ * Both mechanisms are legitimate and the industry uses both: Xactimate prices
+ * `RFG STEEP` as a per-square adder, NECA uses multipliers. Using BOTH for
+ * one effect is the error, and choosing between them is a domain judgement
+ * this seed cannot make on a contractor's behalf. So the bands are seeded,
+ * labelled and visible — ready to switch on the moment someone decides
+ * multipliers suit them better than the adder — and inert until then.
+ *
+ * HEIGHT AND LAYERS SHIP ACTIVE, because nothing else in the seed expresses
+ * them at all: there is no storey adder and no layer adder, so there is
+ * nothing to double. They are also inert on every report written before this
+ * feature, since `stories` and `layer_count` are new and NULL, and an
+ * unreadable predicate never matches (src/modules/pricebook/conditions.ts).
+ */
+export const BASELINE_CONDITION_MODIFIERS: readonly BaselineConditionModifier[] = [
+  {
+    code: "STEEP",
+    name: "Steep slope 7/12 to 9/12",
+    category: "pitch",
+    target: "labor",
+    // Roped-off work at a pitch a roofer can no longer simply walk.
+    factorBps: 2500,
+    applyOrder: 10,
+    condition: { kind: "between", var: "pitch_rise", lower: 7, upper: 9 },
+    appliesToKinds: ["labor"],
+    active: false,
+  },
+  {
+    code: "STEEP_GT",
+    name: "Steep slope 10/12 to 12/12",
+    category: "pitch",
+    target: "labor",
+    factorBps: 5000,
+    applyOrder: 10,
+    condition: { kind: "between", var: "pitch_rise", lower: 10, upper: 12 },
+    appliesToKinds: ["labor"],
+    active: false,
+  },
+  {
+    code: "STEEP_GT2",
+    name: "Steep slope above 12/12",
+    category: "pitch",
+    target: "labor",
+    factorBps: 7500,
+    applyOrder: 10,
+    condition: { kind: "compare", var: "pitch_rise", op: "gt", value: 12 },
+    appliesToKinds: ["labor"],
+    active: false,
+  },
+  {
+    code: "HIGH_2STORY",
+    name: "Two storeys or more",
+    category: "story",
+    target: "labor",
+    // Staging, ladder time and material handling, not the roof work itself.
+    factorBps: 1000,
+    applyOrder: 20,
+    condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+    appliesToKinds: ["labor"],
+    active: true,
+  },
+  {
+    code: "ARMV_2",
+    name: "Tear-off, two existing layers",
+    category: "layers",
+    target: "labor",
+    factorBps: 4000,
+    applyOrder: 30,
+    condition: { kind: "compare", var: "layer_count", op: "eq", value: 2 },
+    appliesToKinds: ["labor"],
+    active: true,
+  },
+  {
+    code: "ARMV_GT2",
+    name: "Tear-off, three or more existing layers",
+    category: "layers",
+    target: "labor",
+    factorBps: 7500,
+    applyOrder: 30,
+    condition: { kind: "compare", var: "layer_count", op: "gte", value: 3 },
+    appliesToKinds: ["labor"],
+    active: true,
+  },
+];
 
 export interface BaselineCatalogResult {
   /** False when the company already had a price book or an assembly — nothing was written. */
   applied: boolean;
   priceBookItemCount: number;
   assemblyId: string | null;
+  /** T039: the starter crew, and the industry bands seeded alongside it. */
+  crewId: string | null;
+  conditionModifierCount: number;
 }
 
 /**
@@ -330,7 +553,36 @@ export interface BaselineCatalogResult {
  * which the next run reports as "already present". That is the same
  * re-runnability limit `seedInto` already documents for itself.
  */
+/**
+ * THE TRAP, DISARMED AT ITS SOURCE (T038). A seeded formula that applies
+ * waste itself, on an item flagged `waste_applies`, bills it twice — 66
+ * bundles becomes 73 at 20 squares and 1000 bps. That combination is exactly
+ * what shipped, and the reason it survived review is that both halves were
+ * individually correct: the formula was the only way to express waste, and
+ * the flag was read off the formula.
+ *
+ * Checked on every provisioning run rather than trusted to stay true — the
+ * seed is edited by hand and the failure is silent, arithmetic, and 10% of
+ * the largest material line on the estimate.
+ *
+ * TAKES THE LIST AS AN ARGUMENT, so the refusal can be exercised on a
+ * deliberately re-armed seed. A guard whose only witness is the constant it
+ * guards is a guard nothing can prove works.
+ */
+export function assertBaselineFormulasDoNotApplyWaste(items: readonly BaselineCatalogItem[]): void {
+  const doubleApplying = items.filter((item) => formulaAppliesWasteItself(item.quantityFormula));
+  if (doubleApplying.length > 0) {
+    throw new Error(
+      `applyBaselineCatalog: the baseline quantity formula for ${doubleApplying
+        .map((item) => `"${item.name}"`)
+        .join(", ")} applies waste itself, and the line applies it again — take the (1 + waste_bps/10000) term out and set wasteApplies instead.`,
+    );
+  }
+}
+
 export async function applyBaselineCatalog(db: Database, companyId: string): Promise<BaselineCatalogResult> {
+  assertBaselineFormulasDoNotApplyWaste(BASELINE_PRICE_BOOK_ITEMS);
+
   const [existingItem] = await db
     .select({ id: priceBookItem.id })
     .from(priceBookItem)
@@ -342,7 +594,7 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
     .where(eq(assembly.companyId, companyId))
     .limit(1);
   if (existingItem || existingAssembly) {
-    return { applied: false, priceBookItemCount: 0, assemblyId: null };
+    return { applied: false, priceBookItemCount: 0, assemblyId: null, crewId: null, conditionModifierCount: 0 };
   }
 
   const priceBookRows = await db
@@ -360,11 +612,11 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         // is split exactly as migration 0037 split an existing one's.
         ...costComponentsForKind(item.kind, item.unitCostCents),
         defaultMarkupBps: item.defaultMarkupBps,
-        // Feature 002 (review finding 6): read from this item's own formula,
-        // the same rule migration 0037's backfill applied to the rows it
-        // found. Without it every freshly provisioned company carries
-        // `false` on the one item that most obviously takes waste.
-        wasteApplies: wasteAppliesToFormula(item.quantityFormula),
+        // T038: DECLARED on the item, not read off the formula. The
+        // formulas no longer mention `waste_bps` — the line applies it now —
+        // so inferring from them would answer `false` for field shingles,
+        // the one item in the trade that most obviously takes waste.
+        wasteApplies: item.wasteApplies,
         // Constitution VI / FR-008 — see this module's docstring.
         origin: "baseline" as const,
         baselineLabeled: true,
@@ -417,5 +669,52 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
     }),
   );
 
-  return { applied: true, priceBookItemCount: priceBookRows.length, assemblyId: assemblyRow.id };
+  // T039 — the starter crew, so `labor_basis = crew_production` is reachable
+  // on day one rather than blocked behind a settings page nobody has opened.
+  const [crewRow] = await db
+    .insert(crew)
+    .values({
+      companyId,
+      name: BASELINE_CREW.name,
+      size: BASELINE_CREW.size,
+      baseHourlyCents: BASELINE_CREW.baseHourlyCents,
+      burdenBps: BASELINE_CREW.burdenBps,
+      hoursPerDay: BASELINE_CREW.hoursPerDay,
+      origin: "baseline" as const,
+      baselineLabeled: true,
+    })
+    .returning({ id: crew.id });
+  if (!crewRow) {
+    throw new Error("applyBaselineCatalog: crew insert returned no row");
+  }
+
+  // T039 — the industry bands. Baseline-labelled, so FR-010 blocks both a
+  // proposal and a bid until a human has made each factor theirs.
+  const conditionRows = await db
+    .insert(conditionModifier)
+    .values(
+      BASELINE_CONDITION_MODIFIERS.map((band) => ({
+        companyId,
+        code: band.code,
+        name: band.name,
+        category: band.category,
+        target: band.target,
+        factorBps: band.factorBps,
+        applyOrder: band.applyOrder,
+        condition: band.condition,
+        appliesToKinds: band.appliesToKinds,
+        active: band.active,
+        origin: "baseline" as const,
+        baselineLabeled: true,
+      })),
+    )
+    .returning({ id: conditionModifier.id });
+
+  return {
+    applied: true,
+    priceBookItemCount: priceBookRows.length,
+    assemblyId: assemblyRow.id,
+    crewId: crewRow.id,
+    conditionModifierCount: conditionRows.length,
+  };
 }

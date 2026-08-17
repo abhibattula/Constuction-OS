@@ -35,13 +35,14 @@ const { draftEstimateLinesMock } = vi.hoisted(() => ({ draftEstimateLinesMock: v
 vi.mock("@/modules/ai/draft-estimate", () => ({ draftEstimateLines: draftEstimateLinesMock }));
 
 import { withCompany, withoutTenant } from "@/db";
+import { conditionModifier } from "@/db/schema/conditions";
 import { aiEvent } from "@/db/schema/ai";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, assembly, assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -55,6 +56,8 @@ import { createTestDb, type TestDb } from "@/test/db";
 import {
   applyBaselineCatalog,
   BASELINE_ASSEMBLY_DESCRIPTION,
+  BASELINE_CONDITION_MODIFIERS,
+  BASELINE_CREW,
   BASELINE_ASSEMBLY_NAME,
   BASELINE_PRICE_BOOK_ITEMS,
   STEEP_SLOPE_LABOR_ADDER_FORMULA,
@@ -66,7 +69,16 @@ import { softDeletePriceBookItem, updatePriceBookItem } from "./index";
 
 let testDb: TestDb;
 
-/** The measurement every case below drafts against. `squares`/`waste_bps` chosen so the shingle formula lands on a whole number: ceil(20 * 1.10 * 3) = 66. */
+/**
+ * The measurement every case below drafts against. `squares`/`waste_bps`
+ * chosen so the shingle line lands on a whole number.
+ *
+ * T038 SPLIT THAT NUMBER IN TWO. The formula used to read
+ * `ceil(squares * (1 + waste_bps/10000) * 3)` and produce 66 in one step;
+ * it now produces the PRE-WASTE 60, and the LINE multiplies the 1000 bps
+ * back in to reach the same 66. Waste applied once, in the one place an
+ * estimator can see, defend and override it (research.md D7).
+ */
 const MEASUREMENT = {
   totalAreaSqft: 2000,
   squares: 20,
@@ -81,7 +93,10 @@ const MEASUREMENT = {
 } as const;
 
 const SHINGLE_NAME = "Architectural Shingles (bundle)";
-const SHINGLE_FORMULA_QUANTITY = 66;
+/** `ceil(20 * 3)` — PRE-waste. The line takes it to 66; see `MEASUREMENT` above. */
+const SHINGLE_FORMULA_QUANTITY = 60;
+/** What the line bills once `waste_suggested_bps` of 1000 is applied: 60 x 1.10. */
+const SHINGLE_BILLED_QUANTITY = 66;
 
 /** The fixture measurement at an arbitrary pitch — the one input T029's fix turns on. */
 function valuesFor(predominantPitch: string | null) {
@@ -285,16 +300,22 @@ describe("applyBaselineCatalog", () => {
         expect(quantity, item.name).toBeGreaterThan(0);
       }
     }
-    expect(evaluateFormula(BASELINE_PRICE_BOOK_ITEMS.find((i) => i.name === SHINGLE_NAME)!.quantityFormula, values)).toBe(
-      SHINGLE_FORMULA_QUANTITY,
-    );
+    const shingle = BASELINE_PRICE_BOOK_ITEMS.find((i) => i.name === SHINGLE_NAME)!;
+    expect(evaluateFormula(shingle.quantityFormula, values)).toBe(SHINGLE_FORMULA_QUANTITY);
+    // T038: the formula gives the PRE-waste figure and nothing else — the
+    // waste term is gone from it, and the item declares that the line should
+    // apply one. Both halves asserted, because the defect this replaced was
+    // exactly the two halves agreeing when they should not have.
+    expect(shingle.quantityFormula).not.toMatch(/waste_bps/);
+    expect(shingle.wasteApplies).toBe(true);
+    expect(SHINGLE_FORMULA_QUANTITY * (1 + MEASUREMENT.wasteSuggestedBps / 10000)).toBe(SHINGLE_BILLED_QUANTITY);
   });
 
   it("is idempotent — a second call writes nothing and reports applied:false", async () => {
     const fx = await provisionCompany("idempotent", { withBaseline: true });
 
     const second = await applyBaselineCatalog(testDb.db, fx.companyId);
-    expect(second).toEqual({ applied: false, priceBookItemCount: 0, assemblyId: null });
+    expect(second).toEqual({ applied: false, priceBookItemCount: 0, assemblyId: null, crewId: null, conditionModifierCount: 0 });
 
     const items = await withCompany(fx.companyId, (tx) => tx.select({ id: priceBookItem.id }).from(priceBookItem), testDb.db);
     const assemblies = await withCompany(fx.companyId, (tx) => tx.select({ id: assembly.id }).from(assembly), testDb.db);
@@ -935,5 +956,116 @@ describe("T029: the steep-slope adder is conditional on the pitch", () => {
     const steep = await steepLineOn("10/12");
     expect(steep.quantity).toBe(MEASUREMENT.squares);
     expect(steep.costCents).toBe(MEASUREMENT.squares * 2500);
+  });
+});
+
+/**
+ * T039 — the starter crew and the industry condition bands.
+ */
+describe("T039: the starter crew and the industry bands", () => {
+  it("seeds one baseline-labelled crew with a roofing-shaped burden", async () => {
+    const fx = await provisionCompany("crew-seed", { withBaseline: true });
+    const crews = await withCompany(fx.companyId, (tx) => tx.select().from(crew), testDb.db);
+
+    expect(crews).toHaveLength(1);
+    expect(crews[0]).toMatchObject({
+      name: BASELINE_CREW.name,
+      size: 4,
+      baseHourlyCents: 2800,
+      // 45%, not the generic construction 20-35%: workers' compensation in
+      // roofing is quoted per $100 of payroll and commonly runs $15-50
+      // against roughly $0.50 for office staff (research.md D3). Seeding a
+      // small burden teaches a new company the wrong shape of the problem.
+      burdenBps: 4500,
+      hoursPerDay: 8,
+      origin: "baseline",
+      baselineLabeled: true,
+    });
+  });
+
+  it("seeds every band baseline-labelled, targeting labour and scoped to labour items", async () => {
+    const fx = await provisionCompany("band-seed", { withBaseline: true });
+    const bands = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(conditionModifier).orderBy(conditionModifier.applyOrder, conditionModifier.code),
+      testDb.db,
+    );
+
+    expect(bands.map((b) => b.code).sort()).toEqual(
+      [...BASELINE_CONDITION_MODIFIERS].map((b) => b.code).sort(),
+    );
+    for (const band of bands) {
+      // Constitution VI / FR-010: an industry band blocks a proposal AND a
+      // bid until a human makes the factor theirs.
+      expect(band.baselineLabeled, band.code).toBe(true);
+      expect(band.origin, band.code).toBe("baseline");
+      // A steep roof costs more TIME and not one cent more shingle.
+      expect(band.target, band.code).toBe("labor");
+      expect(band.appliesToKinds, band.code).toEqual(["labor"]);
+      expect(band.condition, band.code).not.toBeNull();
+    }
+  });
+
+  it("ships the pitch bands SWITCHED OFF, because the seed already charges for pitch", async () => {
+    const fx = await provisionCompany("band-active", { withBaseline: true });
+    const bands = await withCompany(fx.companyId, (tx) => tx.select().from(conditionModifier), testDb.db);
+    const activeByCode = new Map(bands.map((b) => [b.code, b.active]));
+
+    // `Steep-Slope Labor Adder` already bills $25.00 a square above 8/12
+    // (T029). An ACTIVE pitch multiplier beside it charges the same physical
+    // fact twice — on a 10/12 roof, (60 + 75 + 25) x 1.5 = $240 a square
+    // against $135 flat, a 1.78x spread where the published figure for
+    // steepness alone is nearer 1.3-1.5x.
+    expect(activeByCode.get("STEEP")).toBe(false);
+    expect(activeByCode.get("STEEP_GT")).toBe(false);
+    expect(activeByCode.get("STEEP_GT2")).toBe(false);
+
+    // Height and layers have no counterpart anywhere in the seed, so there
+    // is nothing to double and they ship ready to work.
+    expect(activeByCode.get("HIGH_2STORY")).toBe(true);
+    expect(activeByCode.get("ARMV_2")).toBe(true);
+    expect(activeByCode.get("ARMV_GT2")).toBe(true);
+  });
+
+  it("gives the three pitch bands non-overlapping ranges, so at most one can fire", async () => {
+    // `between` is inclusive at both ends, so 9 and 10 are the boundary that
+    // matters. A gap or an overlap here would either miss a roof or charge
+    // one twice for the same pitch.
+    const pitchBands = BASELINE_CONDITION_MODIFIERS.filter((b) => b.category === "pitch");
+    expect(pitchBands).toHaveLength(3);
+    for (const rise of [7, 8, 9, 10, 11, 12, 13, 20]) {
+      const matched = pitchBands.filter((band) => {
+        const c = band.condition as { kind: string; lower?: number; upper?: number; value?: number };
+        return c.kind === "between" ? rise >= c.lower! && rise <= c.upper! : rise > c.value!;
+      });
+      expect(matched.map((b) => b.code), `pitch rise ${rise}`).toHaveLength(1);
+    }
+    // And nothing fires below the trade's own steep threshold.
+    for (const rise of [0, 4, 6]) {
+      const matched = pitchBands.filter((band) => {
+        const c = band.condition as { kind: string; lower?: number; upper?: number; value?: number };
+        return c.kind === "between" ? rise >= c.lower! && rise <= c.upper! : rise > c.value!;
+      });
+      expect(matched, `pitch rise ${rise}`).toEqual([]);
+    }
+  });
+
+  it("gives the two layer bands non-overlapping counts", async () => {
+    const layerBands = BASELINE_CONDITION_MODIFIERS.filter((b) => b.category === "layers");
+    expect(layerBands).toHaveLength(2);
+    for (const layers of [2, 3, 4]) {
+      const matched = layerBands.filter((band) => {
+        const c = band.condition as { op: string; value: number };
+        return c.op === "eq" ? layers === c.value : layers >= c.value;
+      });
+      expect(matched.map((b) => b.code), `${layers} layers`).toHaveLength(1);
+    }
+    // A single-layer tear-off is the base case and carries no band.
+    expect(
+      layerBands.filter((band) => {
+        const c = band.condition as { op: string; value: number };
+        return c.op === "eq" ? 1 === c.value : 1 >= c.value;
+      }),
+    ).toEqual([]);
   });
 });

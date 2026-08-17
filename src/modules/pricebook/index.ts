@@ -6,6 +6,12 @@ import "server-only";
 import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import type { Database } from "@/db";
 import { withCompany } from "@/db";
+import {
+  conditionModifier,
+  type ConditionCategory,
+  type ConditionModifierOrigin,
+  type ConditionTarget,
+} from "@/db/schema/conditions";
 import type { EstimateLineType } from "@/db/schema/line-type";
 import {
   assembly,
@@ -23,6 +29,7 @@ import {
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
+import { parseConditionPredicate } from "./conditions";
 import {
   crewHoursPerUnit,
   derivedLaborCostCents,
@@ -59,7 +66,9 @@ export class PriceBookDomainError extends Error {
       /** A role that may not do this (contracts/api.md §2: `recomputeDerivedLabor` is owner_office). The refusal names the role required, never a bare 403. */
       | "forbidden"
       /** A crew or rate that cannot produce a cost — the `LaborError` message, surfaced with the domain's own code so the settings form can show it beside the input. */
-      | "invalid_labor_basis",
+      | "invalid_labor_basis"
+      /** A stored predicate that cannot be read — a band that can never fire is a row that is silently useless. */
+      | "invalid_condition",
   ) {
     super(message);
     this.name = "PriceBookDomainError";
@@ -890,6 +899,205 @@ export async function recomputeDerivedLabor(
 
 /** Re-exported so a settings page can show the loaded cost beside the inputs without importing two modules. */
 export { isDerivedLaborStale, loadedDailyCostCents, loadedHourlyCostCents };
+
+// --- condition_modifier (T040, T042) ----------------------------------------------
+
+export interface CreateConditionModifierParams {
+  code: string;
+  name: string;
+  category: ConditionCategory;
+  target: ConditionTarget;
+  factorBps: number;
+  applyOrder?: number;
+  /** NULL means MANUAL ONLY — deliberately not "always". See the column's docstring. */
+  condition?: unknown;
+  appliesToKinds?: string[] | null;
+  origin?: ConditionModifierOrigin;
+  baselineLabeled?: boolean;
+  active?: boolean;
+}
+
+/**
+ * Define a condition band. The predicate is VALIDATED before it is written —
+ * a band whose condition does not parse is one that can never fire, and a row
+ * that is silently useless is worse than a loud rejection (the same rule
+ * `addAssemblyVariable` applies to an expression).
+ */
+export async function createConditionModifier(
+  session: Session,
+  params: CreateConditionModifierParams,
+  db?: Database,
+): Promise<PriceBookItemResult> {
+  if (params.condition !== undefined && params.condition !== null) {
+    const parsed = parseConditionPredicate(params.condition);
+    if (!parsed.valid) {
+      throw new PriceBookDomainError(
+        `createConditionModifier: "${params.code}" has a condition that cannot be read — ${parsed.error}`,
+        "invalid_condition",
+      );
+    }
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(conditionModifier)
+        .values({
+          companyId: session.companyId,
+          code: params.code,
+          name: params.name,
+          category: params.category,
+          target: params.target,
+          factorBps: params.factorBps,
+          applyOrder: params.applyOrder ?? 100,
+          condition: params.condition ?? null,
+          appliesToKinds: params.appliesToKinds ?? null,
+          origin: params.origin ?? "manual",
+          baselineLabeled: params.baselineLabeled ?? false,
+          active: params.active ?? true,
+        })
+        .returning({ id: conditionModifier.id });
+      if (!row) {
+        throw new Error("createConditionModifier: insert returned no row");
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "condition_modifier",
+        entityId: row.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: params,
+      });
+
+      return { id: row.id };
+    },
+    db,
+  );
+}
+
+/** Live condition bands, in the order the pricing path applies them. */
+export async function listConditionModifiers(
+  session: Session,
+  db?: Database,
+): Promise<(typeof conditionModifier.$inferSelect)[]> {
+  return withCompany(
+    session.companyId,
+    (tx) =>
+      tx
+        .select()
+        .from(conditionModifier)
+        .where(isNull(conditionModifier.deletedAt))
+        .orderBy(conditionModifier.applyOrder, conditionModifier.code),
+    db,
+  );
+}
+
+export interface UpdateConditionModifierParams {
+  conditionModifierId: string;
+  name?: string;
+  factorBps?: number;
+  applyOrder?: number;
+  target?: ConditionTarget;
+  condition?: unknown;
+  appliesToKinds?: string[] | null;
+  active?: boolean;
+}
+
+/**
+ * Update a condition band.
+ *
+ * EDITING THE FACTOR CLEARS `baseline_labeled` (T040), by exactly the rule
+ * `updatePriceBookItem` applies to a price. The flag means one thing: "this
+ * number came from us, not from you." The moment a human types their own
+ * steep-slope percentage that stops being true, so the label — and with it
+ * the FR-008/FR-010 block that refuses to put the band's contribution in
+ * front of a homeowner or a general contractor — has to go.
+ *
+ * ONLY THE MAGNITUDE COUNTS. `factor_bps` is the number that decides money,
+ * and it is the analogue of `unit_cost_cents`. Renaming a band, reordering
+ * it, or narrowing which kinds it applies to does NOT make the FACTOR the
+ * contractor's own — clearing on a rename is precisely the constitution VI
+ * violation the flag exists to prevent. `target` is deliberately in the same
+ * category as a rename: moving a band from `labor` to `all` changes what it
+ * multiplies, not whose number it is.
+ *
+ * `origin` is left at `baseline`: it records how the row entered the catalog,
+ * which is a historical fact a later edit does not change.
+ */
+export async function updateConditionModifier(
+  session: Session,
+  params: UpdateConditionModifierParams,
+  db?: Database,
+): Promise<void> {
+  if (params.condition !== undefined && params.condition !== null) {
+    const parsed = parseConditionPredicate(params.condition);
+    if (!parsed.valid) {
+      throw new PriceBookDomainError(
+        `updateConditionModifier: the condition cannot be read — ${parsed.error}`,
+        "invalid_condition",
+      );
+    }
+  }
+
+  await withCompany(
+    session.companyId,
+    async (tx) => {
+      const [existing] = await tx
+        .select()
+        .from(conditionModifier)
+        .where(eq(conditionModifier.id, params.conditionModifierId))
+        .limit(1)
+        .for("update");
+      if (!existing) {
+        throw new PriceBookDomainError(
+          `updateConditionModifier: condition ${params.conditionModifierId} not found`,
+          "not_found",
+        );
+      }
+      if (existing.deletedAt !== null) {
+        throw new PriceBookDomainError(
+          `updateConditionModifier: condition ${params.conditionModifierId} is deleted and cannot be updated`,
+          "soft_deleted",
+        );
+      }
+
+      const changes: Partial<typeof conditionModifier.$inferInsert> = {};
+      if (isChanged(existing.name, params.name)) changes.name = params.name;
+      if (isChanged(existing.factorBps, params.factorBps)) changes.factorBps = params.factorBps;
+      if (isChanged(existing.applyOrder, params.applyOrder)) changes.applyOrder = params.applyOrder;
+      if (isChanged(existing.target, params.target)) changes.target = params.target;
+      if (isChanged(existing.condition, params.condition)) changes.condition = params.condition;
+      if (isChanged(existing.appliesToKinds, params.appliesToKinds)) changes.appliesToKinds = params.appliesToKinds;
+      if (isChanged(existing.active, params.active)) changes.active = params.active;
+
+      // Reads off `changes`, never off `params`, so it inherits `isChanged`'s
+      // verdict verbatim: a re-posted identical factor is not an edit, and a
+      // no-op Save cannot strip the label.
+      if ("factorBps" in changes && existing.baselineLabeled) {
+        changes.baselineLabeled = false;
+      }
+
+      if (Object.keys(changes).length === 0) {
+        return;
+      }
+
+      await tx.update(conditionModifier).set(changes).where(eq(conditionModifier.id, params.conditionModifierId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "condition_modifier",
+        entityId: params.conditionModifierId,
+        action: "updated",
+        actorUserId: session.userId,
+        previousValue: existing,
+        newValue: changes,
+      });
+    },
+    db,
+  );
+}
 
 // --- assembly / assembly_item --------------------------------------------------
 

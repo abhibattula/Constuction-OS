@@ -60,7 +60,12 @@ import { company } from "@/db/schema/company";
 import { assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
-import { applyBaselineCatalog, BASELINE_PRICE_BOOK_ITEMS, wasteAppliesToFormula } from "@/modules/pricebook/baseline";
+import {
+  applyBaselineCatalog,
+  assertBaselineFormulasDoNotApplyWaste,
+  BASELINE_PRICE_BOOK_ITEMS,
+  formulaAppliesWasteItself,
+} from "@/modules/pricebook/baseline";
 import { referencedVariables, requiredVariables } from "@/modules/pricebook/formula";
 import { addAssemblyItem, createAssembly, createPriceBookItem } from "@/modules/pricebook";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -308,23 +313,23 @@ describe("a freshly provisioned company satisfies what migration 0037 backfilled
    *
    * Every formula in the seed today is unconditional, so the capability
    * query and the necessity query agree on all fifteen — pointing
-   * `wasteAppliesToFormula` at the wrong one left every case below green.
+   * `formulaAppliesWasteItself` at the wrong one left every case below green.
    * Proved by mutation, and fixed by testing the rule rather than only its
    * effect on this week's seed. T039's banded seeds bring the
    * distinguishing case into the catalog for real.
    */
-  it("wasteAppliesToFormula is a CAPABILITY question — it sees waste on a branch", () => {
+  it("formulaAppliesWasteItself is a CAPABILITY question — it sees waste on a branch", () => {
     // The case that separates the two queries. This formula applies waste on
     // the branch that fires; a necessity query drops `waste_bps` because the
     // other branch does not read it, and the item would be seeded `false`.
-    expect(wasteAppliesToFormula("if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000)), squares)")).toBe(true);
-    expect(wasteAppliesToFormula("and(squares > 0, waste_bps > 0)")).toBe(true);
-    expect(wasteAppliesToFormula("or(waste_bps > 0, squares > 0)")).toBe(true);
+    expect(formulaAppliesWasteItself("if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000)), squares)")).toBe(true);
+    expect(formulaAppliesWasteItself("and(squares > 0, waste_bps > 0)")).toBe(true);
+    expect(formulaAppliesWasteItself("or(waste_bps > 0, squares > 0)")).toBe(true);
 
     // And the unconditional cases the seed actually contains.
-    expect(wasteAppliesToFormula("ceil(squares * (1 + waste_bps/10000) * 3)")).toBe(true);
-    expect(wasteAppliesToFormula("ridge_ft + hip_ft")).toBe(false);
-    expect(wasteAppliesToFormula("squares")).toBe(false);
+    expect(formulaAppliesWasteItself("ceil(squares * (1 + waste_bps/10000) * 3)")).toBe(true);
+    expect(formulaAppliesWasteItself("ridge_ft + hip_ft")).toBe(false);
+    expect(formulaAppliesWasteItself("squares")).toBe(false);
   });
 
   it("agrees with the independent regex on every one of those", () => {
@@ -337,7 +342,7 @@ describe("a freshly provisioned company satisfies what migration 0037 backfilled
       "ridge_ft + hip_ft",
       "squares",
     ]) {
-      expect(wasteAppliesToFormula(formula), formula).toBe(WASTE_BPS_IDENTIFIER.test(formula));
+      expect(formulaAppliesWasteItself(formula), formula).toBe(WASTE_BPS_IDENTIFIER.test(formula));
     }
   });
 
@@ -356,11 +361,36 @@ describe("a freshly provisioned company satisfies what migration 0037 backfilled
     expect(expectedWasteApplies("ridge_ft + hip_ft")).toBe(false);
   });
 
-  it("sets `waste_applies` on exactly the items whose formula references waste_bps", async () => {
+  /**
+   * T038 — THE INVARIANT THAT KEEPS THE TRAP DISARMED, and it is stronger
+   * than the one it replaces.
+   *
+   * The old rule was `waste_applies == formula mentions waste_bps`, which was
+   * true because the formula was the only place waste could live. Once the
+   * LINE applies waste (contracts/api.md §1 step 3), that same agreement
+   * becomes the bug: a formula that multiplies waste in, on an item flagged
+   * to take waste, applies it twice — 66 bundles becomes 73 at 20 squares and
+   * 1000 bps, roughly 10% over on the largest material line on the estimate.
+   *
+   * So the rule inverts. No seeded formula may reference `waste_bps` AT ALL,
+   * and `waste_applies` is a DECLARED property of the catalog item. Written
+   * as two independent assertions — the flag matches what the seed declares,
+   * and no seeded formula mentions the identifier — because the second is
+   * what would have caught the trap and it must not be able to pass by
+   * agreeing with the first.
+   */
+  it("declares `waste_applies`, and no seeded formula applies waste itself", async () => {
     const rows = await assemblyItemRows();
+    const declaredByName = new Map(BASELINE_PRICE_BOOK_ITEMS.map((item) => [item.name, item.wasteApplies]));
 
     for (const row of rows) {
-      expect(row.wasteApplies, `${row.name} (${row.quantityFormula})`).toBe(expectedWasteApplies(row.quantityFormula));
+      // NOT `expectedWasteApplies(row.quantityFormula)` any more: the
+      // formula no longer carries the answer, which is precisely the point.
+      expect(row.wasteApplies, `${row.name} declares waste_applies`).toBe(declaredByName.get(row.name));
+      // The guard. Independent of the flag, so it cannot pass by agreement.
+      expect(expectedWasteApplies(row.quantityFormula), `${row.name} (${row.quantityFormula}) must not apply waste itself`).toBe(
+        false,
+      );
     }
 
     // Guard against a vacuous pass: the seed must contain items on BOTH
@@ -373,7 +403,29 @@ describe("a freshly provisioned company satisfies what migration 0037 backfilled
     // lengths and take none — which is exactly why a name-matched backfill
     // would have been wrong in both directions (research.md D7).
     expect(takesWaste).toContain("Architectural Shingles (bundle)");
+    expect(takesWaste).toContain("Synthetic Underlayment (roll)");
     expect(takesWaste).not.toContain("Ridge Cap Shingles");
+    expect(takesWaste).not.toContain("Drip Edge");
+  });
+
+  it("refuses to provision a seed whose formula would apply waste twice", () => {
+    // The guard inside `applyBaselineCatalog`, exercised on a deliberately
+    // RE-ARMED seed rather than only on the constant it guards. The seed is
+    // edited by hand and the failure is silent arithmetic, so the refusal
+    // has to be a thing that happens rather than a comment — and a guard
+    // whose only witness is the constant it guards is a guard nothing can
+    // prove works.
+    const rearmed = BASELINE_PRICE_BOOK_ITEMS.map((item) =>
+      item.name === "Architectural Shingles (bundle)"
+        ? { ...item, quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)" }
+        : item,
+    );
+    expect(() => assertBaselineFormulasDoNotApplyWaste(rearmed)).toThrow(/applies waste itself/);
+    expect(() => assertBaselineFormulasDoNotApplyWaste(rearmed)).toThrow(/Architectural Shingles/);
+
+    // And the seed as it actually stands passes.
+    expect(() => assertBaselineFormulasDoNotApplyWaste(BASELINE_PRICE_BOOK_ITEMS)).not.toThrow();
+    expect(formulaAppliesWasteItself("ceil(squares * (1 + waste_bps/10000) * 3)")).toBe(true);
   });
 
   it("does not set it on an item created through the settings path without asking for it", async () => {

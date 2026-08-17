@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -18,16 +18,27 @@ import {
   type EstimateLineConfidence,
   type EstimateLineReviewState,
 } from "@/db/schema/estimate";
+import { estimateLineModifier } from "@/db/schema/conditions";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, assemblyVariable, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { writeAudit } from "@/modules/audit";
-import { buildFormulaValues, evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
-import { resolveAssemblyScope, type AssemblyScope } from "@/modules/pricebook";
+import { evaluateFormula, FormulaError } from "@/modules/pricebook/formula";
+import { evaluateCondition, parseConditionPredicate, ALWAYS } from "@/modules/pricebook/conditions";
+import { itemCrewHoursPerUnit, resolveAssemblyScope, type AssemblyScope } from "@/modules/pricebook";
 import { AI_DRAFT_STALE_THRESHOLD_MS, isAiDraftStale } from "./draft-staleness";
+import {
+  lineLaborHours,
+  loadLinePricingContext,
+  measurementFormulaValues,
+  priceLine,
+  writeLineModifiersInTx,
+  type LinePricingContext,
+  type PricedLine,
+} from "./line-pricing";
 import {
   computeEstimateTotals,
   lineAmountsFromRow,
@@ -386,6 +397,17 @@ const estimateLineInputSchema = z.object({
   confidence: z.enum(["high", "medium", "low"]).nullable().optional(),
   reviewState: z.enum(["unreviewed", "accepted", "edited", "rejected"]).optional(),
   costBreakdown: z.unknown().optional(),
+  /**
+   * The catalog row this line is priced from, when there is one (T036). It
+   * is what lets a manually added line carry a real component split — and
+   * therefore what lets a condition apply to it at all, since a condition
+   * multiplies a component and an unattributed total has none.
+   *
+   * It also closes the FR-008 blind spot from the other end: with the item
+   * recorded, `getProposalReadinessInTx` can name the line rather than
+   * over-approximating across a whole assembly.
+   */
+  priceBookItemId: z.string().uuid().nullable().optional(),
 });
 export type EstimateLineInput = z.input<typeof estimateLineInputSchema>;
 
@@ -423,6 +445,23 @@ export interface AddLineResult {
   totals: RecomputeEstimateTotalsResult;
 }
 
+/**
+ * The catalog row a line names, plus the crew behind its derived labour —
+ * everything `priceLine` needs about the item. Returns nulls for a line with
+ * no catalog reference, which is the ordinary case for a typed total.
+ */
+async function loadCatalogRow(
+  tx: DatabaseTransaction,
+  priceBookItemId: string | null | undefined,
+): Promise<{ item: typeof priceBookItem.$inferSelect | null; crewRow: typeof crew.$inferSelect | null }> {
+  if (!priceBookItemId) return { item: null, crewRow: null };
+  const [item] = await tx.select().from(priceBookItem).where(eq(priceBookItem.id, priceBookItemId)).limit(1);
+  if (!item) return { item: null, crewRow: null };
+  if (!item.crewId) return { item, crewRow: null };
+  const [crewRow] = await tx.select().from(crew).where(eq(crew.id, item.crewId)).limit(1);
+  return { item, crewRow: crewRow ?? null };
+}
+
 export async function addLine(session: Session, params: AddLineParams, db?: Database): Promise<AddLineResult> {
   const parsed = estimateLineInputSchema.parse(params.line);
   return withCompany(
@@ -433,6 +472,32 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
 
       const position = await nextPosition(tx, params.estimateId);
 
+      // T036: a line priced from a catalog row inherits its component split
+      // (and therefore can carry a condition); a typed total is attributed
+      // to `other` and FLAGGED — never left as five zeros silently claiming
+      // to be a classified split.
+      const { item, crewRow } = await loadCatalogRow(tx, parsed.priceBookItemId);
+      const attribution =
+        item && item.unitCostCents === parsed.unitCostCents
+          ? lineCostFromCatalogItem(item, parsed.unitCostCents)
+          : unclassifiedLineCost(parsed.unitCostCents);
+
+      const context = await loadLinePricingContext(tx, estRow.measurementReportId);
+      const priced = priceLine(
+        {
+          item,
+          crewRow,
+          // A manually typed quantity IS the final quantity (FR-014,
+          // contracts/api.md §2): no waste on top of a number an estimator
+          // typed, and `base_quantity = quantity`.
+          baseQuantity: parsed.quantity,
+          manualQuantity: true,
+          base: attribution,
+          costUnclassified: attribution.costUnclassified,
+        },
+        context,
+      );
+
       const [row] = await tx
         .insert(estimateLine)
         .values({
@@ -440,18 +505,15 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
           estimateId: params.estimateId,
           position,
           description: parsed.description,
-          quantity: parsed.quantity,
-          // A manually typed quantity IS the pre-waste quantity
-          // (contracts/api.md §2). T038 replaces this with the real
-          // resolution order; until then `waste_bps` stays at its neutral 0
-          // and the invariant `quantity = base_quantity` holds.
-          baseQuantity: parsed.quantity,
+          quantity: priced.quantity,
+          baseQuantity: priced.baseQuantity,
+          wasteBps: priced.wasteBps,
           unit: parsed.unit,
-          unitCostCents: parsed.unitCostCents,
-          // `addLine` takes a TOTAL and no components, so the cost is
-          // attributed to `other` and FLAGGED — never left as five zeros
-          // silently claiming to be a classified split.
-          ...unclassifiedLineCost(parsed.unitCostCents),
+          unitCostCents: priced.unitCostCents,
+          ...priced.components,
+          costUnclassified: priced.costUnclassified,
+          laborHours: priced.laborHours,
+          priceBookItemId: item?.id ?? null,
           markupBps: parsed.markupBps,
           costBreakdown: parsed.costBreakdown ?? null,
           confidence: parsed.confidence ?? null,
@@ -464,13 +526,15 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
         throw new Error("addLine: insert returned no row");
       }
 
+      await writeLineModifiersInTx(tx, session.companyId, row.id, priced.applied);
+
       await writeAudit(tx, {
         companyId: session.companyId,
         entityType: "estimate_line",
         entityId: row.id,
         action: "created",
         actorUserId: session.userId,
-        newValue: parsed,
+        newValue: { ...parsed, appliedConditions: priced.applied.map((m) => m.code) },
       });
 
       const totals = await recomputeEstimateTotalsInTx(tx, params.estimateId);
@@ -590,6 +654,76 @@ export async function updateLineInTx(
     if (isChanged(existing.wasteBps, 0)) changes.wasteBps = 0;
   }
 
+  // T036/T036a — RE-PRICE, when and only when the edit moved something the
+  // price depends on.
+  //
+  // A QUANTITY EDIT INVALIDATES THE SNAPSHOT ROWS, which is not obvious and
+  // is why it is handled here rather than left to a later task.
+  // `line_delta_cents` is the change this condition made to the LINE's cost,
+  // so it is a function of the quantity: leave it alone after an edit and the
+  // "why is this number what it is" panel shows contributions that no longer
+  // sum to the line beside them — the exact dishonesty the closure invariant
+  // exists to rule out.
+  //
+  // RE-READING THE CATALOG IS THE RIGHT ANSWER HERE, even though a priced
+  // line is otherwise a snapshot (FR-009). What snapshotting protects is an
+  // APPROVED estimate — one a customer has been shown — and `assertEditable`
+  // above has already refused this call on any of those. A draft line whose
+  // quantity an estimator is actively retyping is being re-priced by a human,
+  // deliberately, right now; re-deriving it from its declared source is what
+  // `insertAssembly` does and what the line editor will do.
+  const repricedForQuantity = changes.quantity !== undefined && changes.unitCostCents === undefined;
+  const repricedForCost = changes.unitCostCents !== undefined;
+  let priced: PricedLine | null = null;
+  let clearsModifiers = false;
+
+  if (repricedForQuantity || repricedForCost) {
+    const { item, crewRow } = await loadCatalogRow(tx, existing.priceBookItemId);
+    const quantity = changes.quantity ?? existing.quantity;
+
+    if (repricedForCost) {
+      // A typed total is not attributed (handled above), and an unattributed
+      // cost carries no condition — the recorded ones described a catalog
+      // price this line no longer has, so they go rather than linger against
+      // a basis that is gone.
+      clearsModifiers = true;
+    } else if (item && !existing.costUnclassified) {
+      // The one case where a true pre-condition base is recoverable: the
+      // line still names its catalog row and still carries that row's split.
+      // Anything else — a typed total, or a line with no catalog reference —
+      // is left exactly as it is. Re-deriving THOSE from the catalog would
+      // silently restore a price a human had already replaced, and
+      // re-applying conditions to their stored components would compound,
+      // since what is stored is already post-condition.
+      const context = await loadLinePricingContext(tx, estRow.measurementReportId);
+      priced = priceLine(
+        {
+          item,
+          crewRow,
+          baseQuantity: quantity,
+          manualQuantity: true,
+          base: lineCostFromCatalogItem(item, item.unitCostCents),
+          costUnclassified: false,
+        },
+        context,
+      );
+
+      if (isChanged(existing.unitCostCents, priced.unitCostCents)) changes.unitCostCents = priced.unitCostCents;
+      if (isChanged(existing.materialCostCents, priced.components.materialCostCents)) changes.materialCostCents = priced.components.materialCostCents;
+      if (isChanged(existing.laborCostCents, priced.components.laborCostCents)) changes.laborCostCents = priced.components.laborCostCents;
+      if (isChanged(existing.equipmentCostCents, priced.components.equipmentCostCents)) changes.equipmentCostCents = priced.components.equipmentCostCents;
+      if (isChanged(existing.subCostCents, priced.components.subCostCents)) changes.subCostCents = priced.components.subCostCents;
+      if (isChanged(existing.otherCostCents, priced.components.otherCostCents)) changes.otherCostCents = priced.components.otherCostCents;
+    }
+
+    // T036a: labour hours follow the quantity whatever happened to the cost
+    // — they are a physical quantity, and per-labour-hour overhead (FR-005,
+    // FR-017) divides by them. `0` for a line with no crew behind it, which
+    // is the honest answer rather than a guess.
+    const laborHours = lineLaborHours(quantity, item ? itemCrewHoursPerUnit(item, crewRow) : 0);
+    if (isChanged(existing.laborHours, laborHours)) changes.laborHours = laborHours;
+  }
+
   if (Object.keys(changes).length > 0) {
     // Fix round 1, review finding 2: an AI-drafted line edited WITHOUT an
     // explicit reviewState (the builder form's updateLineAction sends none)
@@ -610,6 +744,14 @@ export async function updateLineInTx(
     }
     changes.updatedBy = session.userId;
     await tx.update(estimateLine).set(changes).where(eq(estimateLine.id, params.estimateLineId));
+
+    if (priced || clearsModifiers) {
+      // Delete-then-insert, so a condition that no longer matches disappears
+      // rather than lingering with a basis from the previous price. An
+      // unattributed cost produces the empty set, which correctly clears the
+      // rows.
+      await writeLineModifiersInTx(tx, session.companyId, params.estimateLineId, priced?.applied ?? []);
+    }
 
     await writeAudit(tx, {
       companyId: session.companyId,
@@ -750,8 +892,25 @@ export interface InsertAssemblyParams {
   assemblyId: string;
 }
 
+/** An assembly item that was NOT inserted, and why — known-limitation 1.13's replacement for a line at quantity zero. */
+export interface SkippedAssemblyItem {
+  priceBookItemId: string;
+  name: string;
+  reason: string;
+  /** Non-empty means the item's condition could not be EVALUATED rather than did not hold (data-model.md §7). */
+  missingVars: readonly string[];
+}
+
 export interface InsertAssemblyResult {
   insertedLineIds: string[];
+  /**
+   * T036: items whose `assembly_item.condition` did not hold on this roof.
+   * Returned rather than silently dropped, and recorded on the audit row —
+   * "the steep-slope adder is not here because this roof is 6/12" is a
+   * different thing to tell an estimator than a line at quantity zero, and a
+   * far better one than nothing at all.
+   */
+  skipped: SkippedAssemblyItem[];
   totals: RecomputeEstimateTotalsResult;
 }
 
@@ -815,37 +974,11 @@ export async function insertAssembly(
         );
       }
 
-      const formulaValues = buildFormulaValues({
-        total_area_sqft: measurementRow.totalAreaSqft,
-        squares: measurementRow.squares,
-        ridge_ft: measurementRow.ridgeFt,
-        hip_ft: measurementRow.hipFt,
-        valley_ft: measurementRow.valleyFt,
-        eave_ft: measurementRow.eaveFt,
-        rake_ft: measurementRow.rakeFt,
-        penetrations_count: measurementRow.penetrationsCount,
-        waste_suggested_bps: measurementRow.wasteSuggestedBps,
-        // T023/T025 — the measurement detail a conditional formula reads.
-        // `predominant_pitch` is passed alongside `pitch_rise` deliberately:
-        // it is the fallback `buildFormulaValues` parses a rise out of, so a
-        // report entered before migration 0040 existed still prices a
-        // pitch-conditional formula instead of failing on a missing
-        // identifier.
-        predominant_pitch: measurementRow.predominantPitch,
-        pitch_rise: measurementRow.pitchRise,
-        stories: measurementRow.stories,
-        layer_count: measurementRow.layerCount,
-        steep_sqft: measurementRow.steepSqft,
-        low_slope_sqft: measurementRow.lowSlopeSqft,
-        decking_sqft: measurementRow.deckingSqft,
-        flashing_ft: measurementRow.flashingFt,
-        step_flashing_ft: measurementRow.stepFlashingFt,
-        gutter_ft: measurementRow.gutterFt,
-        downspout_ft: measurementRow.downspoutFt,
-        skylight_count: measurementRow.skylightCount,
-        chimney_count: measurementRow.chimneyCount,
-        access_rating: measurementRow.accessRating,
-      });
+      // ONE projection of a measurement report into formula/predicate scope
+      // (line-pricing.ts), shared with the condition evaluator — so the
+      // formula's `pitch_rise` and the predicate's `pitch_rise` cannot come
+      // to mean different things on the same roof.
+      const formulaValues = measurementFormulaValues(measurementRow);
 
       // T028 — the assembly's own named variables, evaluated in `position`
       // order BEFORE any item formula, each joining the scope the rest are
@@ -878,11 +1011,63 @@ export async function insertAssembly(
         throw error;
       }
 
+      // T036: the conditions, and the measurement they are evaluated
+      // against, loaded ONCE for the whole assembly rather than per item.
+      const pricingContext: LinePricingContext = await loadLinePricingContext(tx, estRow.measurementReportId);
+      // Every crew behind a derived labour cost on this assembly's items,
+      // for `labor_hours` (T036a). Fetched per distinct crew, which for a
+      // real assembly is one or two rows.
+      const crewById = new Map<string, typeof crew.$inferSelect>();
+      for (const crewId of new Set(items.map((row) => row.priced.crewId).filter((id): id is string => id !== null))) {
+        const [crewRow] = await tx.select().from(crew).where(eq(crew.id, crewId)).limit(1);
+        if (crewRow) crewById.set(crewId, crewRow);
+      }
+
       const insertedLineIds: string[] = [];
+      const skipped: SkippedAssemblyItem[] = [];
       for (const row of items) {
-        let quantity: number;
+        // T036 — `assembly_item.condition`, which has been in the schema
+        // since migration 0041 with nothing reading it (known-limitation
+        // 1.13). A formula that evaluates to zero still produces a line at
+        // zero quantity, which is right for a charge that scales to nothing
+        // and wrong for an item that simply does not belong on this roof: a
+        // shallow roof should not carry a steep-slope line at all, rather
+        // than carry one at zero.
+        //
+        // An UNREADABLE condition is treated as "does not apply", and the
+        // reason says so. `evaluateCondition`'s contract is that
+        // `missingVars` is non-empty exactly when the verdict is unknown, so
+        // the caller can tell "this roof is 6/12" apart from "nobody
+        // recorded a pitch" — different things to tell an estimator about a
+        // charge that is not on their estimate.
+        if (row.item.condition !== null) {
+          const parsed = parseConditionPredicate(row.item.condition);
+          const evaluation = evaluateCondition(parsed.valid ? parsed.predicate : ALWAYS, formulaValues);
+          if (parsed.valid && !evaluation.matched) {
+            skipped.push({
+              priceBookItemId: row.priced.id,
+              name: row.priced.name,
+              reason: evaluation.reason,
+              missingVars: evaluation.missingVars,
+            });
+            continue;
+          }
+          if (!parsed.valid) {
+            // A malformed stored predicate must not silently DROP an item —
+            // that would remove money from an estimate on the strength of
+            // bad JSON. Include it, and say the condition could not be read.
+            skipped.push({
+              priceBookItemId: row.priced.id,
+              name: row.priced.name,
+              reason: `its condition could not be read (${parsed.error}); the item was included anyway`,
+              missingVars: [],
+            });
+          }
+        }
+
+        let baseQuantity: number;
         try {
-          quantity = evaluateFormula(row.item.quantityFormula, scope.values, { scope: scope.names });
+          baseQuantity = evaluateFormula(row.item.quantityFormula, scope.values, { scope: scope.names });
         } catch (error) {
           if (error instanceof FormulaError) {
             throw new EstimateDomainError(
@@ -892,6 +1077,21 @@ export async function insertAssembly(
           }
           throw error;
         }
+
+        // T038/T036/T036a: waste on the line, conditions against the
+        // measurement, and the crew-hours this line consumes.
+        const priced = priceLine(
+          {
+            item: row.priced,
+            crewRow: row.priced.crewId ? (crewById.get(row.priced.crewId) ?? null) : null,
+            baseQuantity,
+            base: lineCostFromCatalogItem(row.priced, row.priced.unitCostCents),
+            costUnclassified: false,
+            assemblyWasteBps: row.item.wasteBps,
+            quantityFormula: row.item.quantityFormula,
+          },
+          pricingContext,
+        );
 
         // Re-queried per item (assemblies are small — a handful of items):
         // simpler and safer than hand-rolled arithmetic, since it's exactly
@@ -904,15 +1104,21 @@ export async function insertAssembly(
             estimateId: params.estimateId,
             position,
             description: row.priced.name,
-            quantity,
-            baseQuantity: quantity,
+            // Post-waste billed quantity, and the pre-waste figure it came
+            // from, held separately so an estimator can see, defend and
+            // override the factor (research.md D7).
+            quantity: priced.quantity,
+            baseQuantity: priced.baseQuantity,
+            wasteBps: priced.wasteBps,
             unit: row.priced.unit,
-            unitCostCents: row.priced.unitCostCents,
-            // The catalog row HAS a split (its own components are
-            // CHECK-enforced to sum), and this line is charging exactly its
-            // price — so copy it rather than pretending the cost is
-            // unattributable. contracts/api.md §1 step 4.
-            ...lineCostFromCatalogItem(row.priced, row.priced.unitCostCents),
+            // Post-condition: the catalog's split (CHECK-enforced to sum)
+            // with every matching condition applied, snapshotted here so a
+            // later catalog change cannot alter this line.
+            unitCostCents: priced.unitCostCents,
+            ...priced.components,
+            costUnclassified: priced.costUnclassified,
+            laborHours: priced.laborHours,
+            lineType: row.item.lineType,
             markupBps: row.priced.defaultMarkupBps ?? 0,
             confidence: null,
             source: `assembly:${params.assemblyId}`,
@@ -928,6 +1134,7 @@ export async function insertAssembly(
         if (!inserted) {
           throw new Error("insertAssembly: insert returned no row");
         }
+        await writeLineModifiersInTx(tx, session.companyId, inserted.id, priced.applied);
         insertedLineIds.push(inserted.id);
       }
 
@@ -937,11 +1144,17 @@ export async function insertAssembly(
         entityId: params.estimateId,
         action: "assembly_inserted",
         actorUserId: session.userId,
-        newValue: { assemblyId: params.assemblyId, insertedLineIds },
+        newValue: {
+          assemblyId: params.assemblyId,
+          insertedLineIds,
+          // Recorded, not merely returned: "why is there no steep-slope
+          // line on this estimate" has to be answerable after the fact.
+          skipped: skipped.map((item) => ({ name: item.name, reason: item.reason, missingVars: item.missingVars })),
+        },
       });
 
       const totals = await recomputeEstimateTotalsInTx(tx, params.estimateId);
-      return { insertedLineIds, totals };
+      return { insertedLineIds, skipped, totals };
     },
     db,
   );
@@ -1088,40 +1301,105 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
       }
 
       if (lines.length > 0) {
-        await tx.insert(estimateLine).values(
-          lines.map((line) => ({
-            companyId: session.companyId,
-            estimateId: newRow.id,
-            position: line.position,
-            description: line.description,
-            quantity: line.quantity,
-            unit: line.unit,
-            unitCostCents: line.unitCostCents,
-            markupBps: line.markupBps,
-            costBreakdown: line.costBreakdown,
-            confidence: line.confidence,
-            source: line.source,
-            reviewState: line.reviewState,
-            aiEventId: line.aiEventId,
-            // A revision is a COPY, so every derived column comes across
-            // verbatim. Recomputing them here would let a revision quietly
-            // reclassify a cost a human had already split. (T037 adds the
-            // `estimate_line_modifier` children to this same clone.)
-            baseQuantity: line.baseQuantity,
-            wasteBps: line.wasteBps,
-            laborHours: line.laborHours,
-            lineType: line.lineType,
-            taxable: line.taxable,
-            priceBookItemId: line.priceBookItemId,
-            materialCostCents: line.materialCostCents,
-            laborCostCents: line.laborCostCents,
-            equipmentCostCents: line.equipmentCostCents,
-            subCostCents: line.subCostCents,
-            otherCostCents: line.otherCostCents,
-            costUnclassified: line.costUnclassified,
-            updatedBy: session.userId,
-          })),
-        );
+        // T037 — CLONE THE CONDITION SNAPSHOT ROWS ALONGSIDE THE LINES.
+        //
+        // The five component columns already carry the post-condition cost,
+        // so a revision that dropped these children would price IDENTICALLY
+        // and lose only the explanation — until an estimator opened the panel
+        // and found a $1,200 uplift with nothing accounting for it, or
+        // anything re-derived a line from its recorded conditions. There is
+        // no error message for that and nothing to grep for; the price is
+        // simply lower, or unexplained, with no visible cause. Which is
+        // precisely why it is the step that gets forgotten.
+        //
+        // ONE LINE AT A TIME, and its children with it. A single multi-row
+        // `values(...)` with `.returning()` would be one round trip, and
+        // pairing the returned ids back to the source lines by ARRAY POSITION
+        // works in practice on Postgres for that exact shape — but it is not
+        // a documented guarantee, and `applyBaselineCatalog` already refused
+        // to rely on it for the same reason. Here a mispairing would attach
+        // one line's reasons to another line's money, which is worse than a
+        // handful of extra inserts on a rare, user-initiated action over an
+        // estimate with a handful of lines.
+        const modifierRows = await tx
+          .select()
+          .from(estimateLineModifier)
+          .where(
+            inArray(
+              estimateLineModifier.estimateLineId,
+              lines.map((line) => line.id),
+            ),
+          )
+          .orderBy(estimateLineModifier.estimateLineId, estimateLineModifier.applyOrder, estimateLineModifier.code);
+        const modifiersByLineId = new Map<string, typeof modifierRows>();
+        for (const modifier of modifierRows) {
+          modifiersByLineId.set(modifier.estimateLineId, [...(modifiersByLineId.get(modifier.estimateLineId) ?? []), modifier]);
+        }
+
+        for (const line of lines) {
+          const [cloned] = await tx
+            .insert(estimateLine)
+            .values({
+              companyId: session.companyId,
+              estimateId: newRow.id,
+              position: line.position,
+              description: line.description,
+              quantity: line.quantity,
+              unit: line.unit,
+              unitCostCents: line.unitCostCents,
+              markupBps: line.markupBps,
+              costBreakdown: line.costBreakdown,
+              confidence: line.confidence,
+              source: line.source,
+              reviewState: line.reviewState,
+              aiEventId: line.aiEventId,
+              // A revision is a COPY, so every derived column comes across
+              // verbatim. Recomputing them here would let a revision quietly
+              // reclassify a cost a human had already split.
+              baseQuantity: line.baseQuantity,
+              wasteBps: line.wasteBps,
+              laborHours: line.laborHours,
+              lineType: line.lineType,
+              taxable: line.taxable,
+              priceBookItemId: line.priceBookItemId,
+              materialCostCents: line.materialCostCents,
+              laborCostCents: line.laborCostCents,
+              equipmentCostCents: line.equipmentCostCents,
+              subCostCents: line.subCostCents,
+              otherCostCents: line.otherCostCents,
+              costUnclassified: line.costUnclassified,
+              updatedBy: session.userId,
+            })
+            .returning({ id: estimateLine.id });
+          if (!cloned) {
+            throw new Error("newRevision: line clone returned no row");
+          }
+
+          const modifiers = modifiersByLineId.get(line.id) ?? [];
+          if (modifiers.length === 0) continue;
+
+          // Every field verbatim, `condition_modifier_id` included: a
+          // revision records the conditions that were applied to the estimate
+          // it came from, not the ones that would apply today.
+          await tx.insert(estimateLineModifier).values(
+            modifiers.map((modifier) => ({
+              companyId: session.companyId,
+              estimateLineId: cloned.id,
+              conditionModifierId: modifier.conditionModifierId,
+              code: modifier.code,
+              name: modifier.name,
+              target: modifier.target,
+              factorBps: modifier.factorBps,
+              applyOrder: modifier.applyOrder,
+              basisCents: modifier.basisCents,
+              deltaCents: modifier.deltaCents,
+              lineDeltaCents: modifier.lineDeltaCents,
+              reason: modifier.reason,
+              source: modifier.source,
+              baselineLabeled: modifier.baselineLabeled,
+            })),
+          );
+        }
       }
 
       await writeAudit(tx, {

@@ -222,9 +222,12 @@ describe("seedInto", () => {
     expect(formulaByName.get("Drip Edge")).toBe("eave_ft + rake_ft");
     expect(formulaByName.get("Ridge Cap Shingles")).toBe("ridge_ft + hip_ft");
     expect(formulaByName.get("Roofing Permit")).toBe("1");
-    expect(formulaByName.get("Architectural Shingles (bundle)")).toBe(
-      "ceil(squares * (1 + waste_bps/10000) * 3)",
-    );
+    // T038: the waste term is GONE from here. It used to read
+    // `ceil(squares * (1 + waste_bps/10000) * 3)` — the only way to express
+    // waste before it had a home on the line — and leaving it while the line
+    // also applies waste bills it twice.
+    expect(formulaByName.get("Architectural Shingles (bundle)")).toBe("ceil(squares * 3)");
+    expect(formulaByName.get("Synthetic Underlayment (roll)")).toBe("ceil(squares / 4)");
   });
 
   it("seeds one complete, manually-measured measurement report", async () => {

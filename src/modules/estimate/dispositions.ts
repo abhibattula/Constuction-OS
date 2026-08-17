@@ -7,6 +7,7 @@ import { and, eq, inArray, ne } from "drizzle-orm";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { recordDispositionInTx } from "@/modules/ai/events";
+import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions";
 import { estimateLine } from "@/db/schema/estimate";
 import { assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import type { Session } from "@/lib/auth";
@@ -268,7 +269,19 @@ export async function acceptAllHighConfidence(
 
 // --- FR-008 readiness --------------------------------------------------------------
 
-export type ProposalBlockerReason = "unreviewed" | "baseline" | "rejected_pending";
+/**
+ * `baseline_modifier` (T040, FR-010) is the CONDITION-side twin of
+ * `baseline`. A line can be priced from the contractor's own catalog row and
+ * still carry an industry-baseline steep-slope multiplier — the price came
+ * partly from us, and constitution VI does not care which half.
+ *
+ * It is its own reason rather than folded into `baseline` because the fix is
+ * different: `baseline` clears when a human types their own COST, and this
+ * clears when they type their own FACTOR. Telling an estimator "review the
+ * price" when what blocks them is a condition band would send them to the
+ * wrong settings page.
+ */
+export type ProposalBlockerReason = "unreviewed" | "baseline" | "baseline_modifier" | "rejected_pending";
 
 export interface ProposalBlocker {
   lineId: string;
@@ -393,6 +406,41 @@ export async function getProposalReadinessInTx(
     for (const row of rows) baselineAssemblyIds.add(row.assemblyId);
   }
 
+  // T040 — the condition side of the same gate (FR-010).
+  //
+  // RESOLVED THROUGH THE CATALOG ROW, exactly as the price side is. The
+  // snapshot on the line carries `baseline_labeled` frozen at pricing time,
+  // and reading only that would make the block permanent: a contractor who
+  // retuned their steep band would still be refused on every estimate priced
+  // before they did. `updateConditionModifier` clears the flag on a factor
+  // edit (its analogue of `updatePriceBookItem` clearing on a reprice), and
+  // this reads the CURRENT flag so that edit clears the block for existing
+  // lines too — the same behaviour, and the same escape hatch, a baseline
+  // price already has.
+  //
+  // FALLBACK TO THE SNAPSHOT when `condition_modifier_id` is NULL: the
+  // catalog row is gone, and a deleted band cannot be un-labelled. The
+  // snapshot is then the only surviving statement about whose number priced
+  // this line, and it still says ours.
+  const lineIds = lines.map((line) => line.id);
+  const baselineModifierLineIds = new Set<string>();
+  if (lineIds.length > 0) {
+    const rows = await tx
+      .select({
+        estimateLineId: estimateLineModifier.estimateLineId,
+        snapshotBaseline: estimateLineModifier.baselineLabeled,
+        catalogBaseline: conditionModifier.baselineLabeled,
+      })
+      .from(estimateLineModifier)
+      .leftJoin(conditionModifier, eq(conditionModifier.id, estimateLineModifier.conditionModifierId))
+      .where(inArray(estimateLineModifier.estimateLineId, lineIds));
+    for (const row of rows) {
+      if (row.catalogBaseline ?? row.snapshotBaseline) {
+        baselineModifierLineIds.add(row.estimateLineId);
+      }
+    }
+  }
+
   const blockers: ProposalBlocker[] = [];
   for (const line of lines) {
     if (line.reviewState === "unreviewed") {
@@ -400,14 +448,22 @@ export async function getProposalReadinessInTx(
       continue;
     }
     const match = SOURCE_PATTERN.exec(line.source);
-    if (!match) continue;
-    const [, prefix, id] = match;
-    const isBaseline =
-      prefix === "baseline" ||
-      (prefix === "price_book" && baselineItemIds.has(id!)) ||
-      (prefix === "assembly" && baselineAssemblyIds.has(id!));
-    if (isBaseline) {
-      blockers.push({ lineId: line.id, reason: "baseline" });
+    if (match) {
+      const [, prefix, id] = match;
+      const isBaseline =
+        prefix === "baseline" ||
+        (prefix === "price_book" && baselineItemIds.has(id!)) ||
+        (prefix === "assembly" && baselineAssemblyIds.has(id!));
+      if (isBaseline) {
+        blockers.push({ lineId: line.id, reason: "baseline" });
+      }
+    }
+    // BOTH can block the same line, and both are reported. A line priced
+    // from a baseline catalog row AND carrying a baseline band needs two
+    // different things done to it, and naming only one would send the
+    // estimator round the loop twice.
+    if (baselineModifierLineIds.has(line.id)) {
+      blockers.push({ lineId: line.id, reason: "baseline_modifier" });
     }
   }
 
