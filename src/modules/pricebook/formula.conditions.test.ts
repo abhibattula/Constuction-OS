@@ -93,8 +93,18 @@ describe("comparison operators yield 1 or 0", () => {
   });
 
   it("refuses to chain, rather than silently comparing a 1/0 against a measurement", () => {
+    // The MESSAGE is asserted, not merely the rejection. `a < b < c` is
+    // rejected by the trailing-token check even with the explicit guard
+    // deleted, so a bare `toThrow(FormulaError)` here passes either way and
+    // leaves the guard — and the only sentence that tells an author what to
+    // write instead — with no coverage at all. Proved by mutation: removing
+    // the guard leaves that weaker assertion green.
     expect(() => evaluateFormula("1 < squares < 100", values)).toThrow(FormulaError);
-    expect(validateFormula("1 < squares < 100").valid).toBe(false);
+    expect(() => evaluateFormula("1 < squares < 100", values)).toThrow(/do not chain/);
+    const invalid = validateFormula("1 < squares < 100");
+    expect(invalid.valid).toBe(false);
+    if (invalid.valid) throw new Error("unreachable");
+    expect(invalid.error).toContain("and(");
   });
 
   it("still rejects a lone `!`, which only ever appears as `!=`", () => {
