@@ -260,6 +260,46 @@ describe("the panel's arithmetic (T044)", () => {
     expect(codes).not.toContain("HEIGHT");
   });
 
+  it("keeps a band that applied OFF the not-applied list even once it stops matching", async () => {
+    // THE CASE THAT MAKES THE PREVIOUS ONE NON-VACUOUS. While the catalog and
+    // the line agree, a code cannot be in both halves anyway. The two halves
+    // answer DIFFERENT QUESTIONS — the snapshot says what happened, the
+    // unapplied list says what would apply today — so they come apart the
+    // moment the catalog moves, and that is when a missing de-duplication
+    // would tell an estimator their storey charge is both on the line and
+    // absent from it.
+    const { estimateId, lineId } = await bandedEstimate("diverged");
+    const before = (await getConditionExplanations(session, estimateId, testDb.db)).get(lineId)!;
+    expect(before.applied.map((c) => c.code)).toEqual(["HEIGHT"]);
+
+    // Retune the band so it no longer matches this roof. The line keeps its
+    // snapshot — an approved price does not move when the catalog does.
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(conditionModifier)
+          .set({ condition: { kind: "compare", var: "stories", op: "gte", value: 3 } })
+          .where(eq(conditionModifier.code, "HEIGHT")),
+      testDb.db,
+    );
+
+    const after = (await getConditionExplanations(session, estimateId, testDb.db)).get(lineId)!;
+    expect(after.applied.map((c) => c.code), "still on the line, with what it did").toEqual(["HEIGHT"]);
+    expect(after.unapplied.map((c) => c.code), "and NOT also listed as absent").not.toContain("HEIGHT");
+
+    // Put the shared fixture back for the cases that follow.
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(conditionModifier)
+          .set({ condition: { kind: "compare", var: "stories", op: "gte", value: 2 } })
+          .where(eq(conditionModifier.code, "HEIGHT")),
+      testDb.db,
+    );
+  });
+
   /**
    * T049. `evaluateCondition` returns a non-empty `missingVars` EXACTLY when
    * the verdict was unknown, so the panel can say "could not be checked"

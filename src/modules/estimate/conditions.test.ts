@@ -1664,6 +1664,43 @@ describe("editing a line's detail (T043)", () => {
     expect(await modifiersOf(lineId)).toEqual([]);
   });
 
+  it("clears the recorded conditions even when the split is rearranged at a CONSTANT total", async () => {
+    // THE CASE A TOTAL-ONLY RULE MISSES, and it is the one that matters most:
+    // the recorded conditions describe a per-COMPONENT basis, so moving $50 a
+    // square from labour to material invalidates every one of them while the
+    // line's total sits exactly where it was. A guard keyed on
+    // `unit_cost_cents` alone would leave a steep-slope band on record against
+    // a labour figure that is no longer there — and the panel would print
+    // contributions that no longer sum to the line beside them.
+    const { lineId } = await editableLine("constant-total");
+    const before = await lineById(lineId);
+    expect((await modifiersOf(lineId)).length, "the fixture priced with bands").toBeGreaterThan(0);
+
+    const total = before.unitCostCents;
+    await updateLine(
+      session,
+      {
+        estimateLineId: lineId,
+        patch: {
+          components: {
+            materialCostCents: 5000,
+            laborCostCents: total - 5000,
+            equipmentCostCents: 0,
+            subCostCents: 0,
+            otherCostCents: 0,
+          },
+        },
+      },
+      testDb.db,
+    );
+
+    const after = await lineById(lineId);
+    expect(after.unitCostCents, "the total did not move at all").toBe(total);
+    expect(after.materialCostCents).toBe(5000);
+    expect(after.laborCostCents).toBe(total - 5000);
+    expect(await modifiersOf(lineId), "and the conditions on record are gone").toEqual([]);
+  });
+
   it("refuses a split and a total that disagree, rather than choosing one", async () => {
     const { lineId } = await editableLine("disagree");
     await expect(

@@ -322,7 +322,7 @@ function scoreSeededSteepSlope(goldenCase: GoldenCase): string[] {
  * two layers must NOT fire them. Turning one on without also aiming it would
  * turn this red, which is the point.
  */
-function scoreSeededConditions(goldenCase: GoldenCase): string[] {
+export function scoreSeededConditions(goldenCase: GoldenCase): string[] {
   const values = buildFormulaValues(goldenCase.measurement);
   const fired: string[] = [];
   for (const band of BASELINE_CONDITION_MODIFIERS) {
