@@ -13,7 +13,7 @@ import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -75,11 +75,11 @@ beforeAll(async () => {
         .returning({ id: property.id });
       const [regularItem] = await tx
         .insert(priceBookItem)
-        .values({ companyId, kind: "material", name: "Company Shingle", unit: "bundle", unitCostCents: 3500, origin: "manual", baselineLabeled: false })
+        .values({ companyId, kind: "material", name: "Company Shingle", unit: "bundle", unitCostCents: 3500, ...costComponentsForKind("material", 3500), origin: "manual", baselineLabeled: false })
         .returning({ id: priceBookItem.id });
       const [baselineItem] = await tx
         .insert(priceBookItem)
-        .values({ companyId, kind: "material", name: "Baseline Shingle", unit: "bundle", unitCostCents: 3000, origin: "baseline", baselineLabeled: true })
+        .values({ companyId, kind: "material", name: "Baseline Shingle", unit: "bundle", unitCostCents: 3000, ...costComponentsForKind("material", 3000), origin: "baseline", baselineLabeled: true })
         .returning({ id: priceBookItem.id });
       const [mr] = await tx
         .insert(measurementReport)

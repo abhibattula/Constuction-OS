@@ -1,10 +1,158 @@
 import { sql } from "drizzle-orm";
-import { index, boolean, check, integer, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, boolean, check, date, integer, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 
-/** `price_book_item.kind` — what category of line this catalog entry prices. */
+/**
+ * `price_book_item.kind` — what category of line this catalog entry prices.
+ *
+ * DEMOTED BY FEATURE 002 (research.md D1) to a display/filter label. The
+ * money now lives in the five component columns below, whose sum is
+ * CHECK-enforced equal to `unit_cost_cents`; `kind` seeded that split once,
+ * at migration 0037, and no longer decides anything about cost.
+ */
 export const PRICE_BOOK_ITEM_KINDS = ["material", "labor", "equipment", "disposal", "other"] as const;
 export type PriceBookItemKind = (typeof PRICE_BOOK_ITEM_KINDS)[number];
+
+/**
+ * The five cost components (research.md D1). Every mature estimating system
+ * decomposes rather than blends — RSMeans splits bare material, bare labor
+ * and bare equipment; Verisk splits material from a retail labor rate — and
+ * a blended number cannot answer "what would this job cost if my crew got a
+ * raise", which is the whole point of a cost model.
+ *
+ * `unit_cost_cents` is RETAINED as their CHECK-enforced sum, which is what
+ * lets `computeLineAmounts` keep working unchanged through the rebuild.
+ */
+export const COST_COMPONENTS = ["material", "labor", "equipment", "sub", "other"] as const;
+export type CostComponent = (typeof COST_COMPONENTS)[number];
+
+/**
+ * `price_book_item.kind` -> which component its cost belongs to. THE ONLY
+ * place this mapping is written, read by migration 0037's backfill, by the
+ * CSV importer (src/modules/import/index.ts) and by the property test in
+ * src/modules/pricebook/index.test.ts, so the three can never disagree.
+ *
+ * `disposal` maps to `other`, NOT to `sub` and emphatically not to `labor`.
+ * A dumpster haul is neither material, labor nor equipment; calling it `sub`
+ * would assert a subcontract that may not exist, and calling it `labor`
+ * would silently inflate the per-labor-hour overhead basis two increments
+ * from now with nothing pointing back here (FR-038d's reasoning, applied to
+ * the catalog side).
+ */
+export const COST_COMPONENT_BY_KIND: Readonly<Record<PriceBookItemKind, CostComponent>> = {
+  material: "material",
+  labor: "labor",
+  equipment: "equipment",
+  disposal: "other",
+  other: "other",
+};
+
+/** The five component columns of a `price_book_item` (and, spelled the same, of an `estimate_line`). */
+export interface CostComponentCents {
+  materialCostCents: number;
+  laborCostCents: number;
+  equipmentCostCents: number;
+  subCostCents: number;
+  otherCostCents: number;
+}
+
+const ZERO_COST_COMPONENTS: Readonly<CostComponentCents> = {
+  materialCostCents: 0,
+  laborCostCents: 0,
+  equipmentCostCents: 0,
+  subCostCents: 0,
+  otherCostCents: 0,
+};
+
+/**
+ * Split a catalog row's whole `unit_cost_cents` into the one component its
+ * `kind` names, leaving the other four at zero. The sum is `unitCostCents`
+ * by construction, which is exactly what `price_book_item_components_sum_
+ * check` requires — every writer of `price_book_item` calls this rather
+ * than reinventing the mapping, because a writer that forgets does not
+ * produce a wrong number, it produces a rejected INSERT.
+ *
+ * This is the same rule migration 0037's backfill applies in SQL, so a row
+ * created before the migration and a row created after it are split
+ * identically.
+ */
+export function costComponentsForKind(kind: PriceBookItemKind, unitCostCents: number): CostComponentCents {
+  switch (COST_COMPONENT_BY_KIND[kind]) {
+    case "material":
+      return { ...ZERO_COST_COMPONENTS, materialCostCents: unitCostCents };
+    case "labor":
+      return { ...ZERO_COST_COMPONENTS, laborCostCents: unitCostCents };
+    case "equipment":
+      return { ...ZERO_COST_COMPONENTS, equipmentCostCents: unitCostCents };
+    case "sub":
+      return { ...ZERO_COST_COMPONENTS, subCostCents: unitCostCents };
+    case "other":
+      return { ...ZERO_COST_COMPONENTS, otherCostCents: unitCostCents };
+  }
+}
+
+/**
+ * `price_book_item.labor_basis` — how this item's labor cost is arrived at
+ * (data-model.md §1). `none` is the neutral default every migrated row
+ * carries: labor is whatever the contractor already typed, derived from
+ * nothing.
+ */
+export const PRICE_BOOK_LABOR_BASES = ["none", "flat", "crew_production", "crew_hours"] as const;
+export type PriceBookLaborBasis = (typeof PRICE_BOOK_LABOR_BASES)[number];
+
+/**
+ * `price_book_item.labor_cost_source` — `override` means a human typed the
+ * number and it must never be silently recomputed; `derived` means it came
+ * from a crew and is subject to the explicit, audited recompute action
+ * (research.md D2: derived labor is materialised, never computed on read).
+ * `override` is the neutral default, so no migrated row is recomputable.
+ */
+export const PRICE_BOOK_LABOR_COST_SOURCES = ["override", "derived"] as const;
+export type PriceBookLaborCostSource = (typeof PRICE_BOOK_LABOR_COST_SOURCES)[number];
+
+/** `crew.origin` — how the row entered the catalog. */
+export const CREW_ORIGINS = ["baseline", "manual"] as const;
+export type CrewOrigin = (typeof CREW_ORIGINS)[number];
+
+/**
+ * data-model.md "crew" (new in feature 002; research.md D3). A crew is an
+ * AVERAGE burdened cost and a size — not a roster of named people. Roofing
+ * crews change composition daily; a per-person model would demand data no
+ * contractor maintains and would be wrong the day after it was entered.
+ *
+ * Derived (never stored, so it cannot go stale against its own inputs):
+ *   loaded_daily_cost = size x hours_per_day x base_hourly_cents
+ *                        x (1 + burden_bps/10000)
+ *
+ * `burden_bps` carries payroll taxes, workers' compensation and general
+ * liability — the multiplier that separates a wage from what an hour of that
+ * crew actually costs, and the single most common omission in a
+ * contractor's own numbers.
+ */
+export const crew = tenantTable(
+  "crew",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    name: text("name").notNull(),
+    /** Number of people. Must be > 0 — a crew of nobody costs nothing and would divide production by zero. */
+    size: integer("size").notNull(),
+    baseHourlyCents: integer("base_hourly_cents").notNull(),
+    /** Payroll tax + workers' comp + GL, in basis points over the base wage. */
+    burdenBps: integer("burden_bps").notNull().default(0),
+    hoursPerDay: numeric("hours_per_day", { precision: 4, scale: 2, mode: "number" }).notNull().default(8),
+    origin: text("origin", { enum: CREW_ORIGINS }).notNull(),
+    baselineLabeled: boolean("baseline_labeled").notNull().default(false),
+    deletedAt: timestamp("deleted_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("crew_company_id_idx").on(t.companyId),
+    check("crew_size_check", sql`${t.size} > 0`),
+    check("crew_base_hourly_cents_check", sql`${t.baseHourlyCents} >= 0`),
+    check("crew_burden_bps_check", sql`${t.burdenBps} >= 0`),
+    check("crew_hours_per_day_check", sql`${t.hoursPerDay} > 0`),
+    check("crew_origin_check", sql`${t.origin} in ('baseline', 'manual')`),
+  ],
+);
 
 /** `price_book_item.unit` — the unit `unit_cost_cents` is priced per. */
 export const PRICE_BOOK_ITEM_UNITS = ["sq", "sqft", "lf", "ea", "hr", "bundle", "roll", "other"] as const;
@@ -28,11 +176,49 @@ export const priceBookItem = tenantTable(
     kind: text("kind", { enum: PRICE_BOOK_ITEM_KINDS }).notNull(),
     name: text("name").notNull(),
     unit: text("unit", { enum: PRICE_BOOK_ITEM_UNITS }).notNull(),
+    /** RETAINED, and now CHECK-enforced equal to the five components below (research.md D1). */
     unitCostCents: integer("unit_cost_cents").notNull(),
     defaultMarkupBps: integer("default_markup_bps"),
     sku: text("sku"),
     origin: text("origin", { enum: PRICE_BOOK_ITEM_ORIGINS }).notNull(),
     baselineLabeled: boolean("baseline_labeled").notNull().default(false),
+    // --- The five cost components (feature 002, migration 0037) ---------
+    // Every one defaults to 0 and migration 0037 seeds the split from
+    // `kind`, so a migrated row's sum is unchanged and nothing about its
+    // price moves (SC-010).
+    materialCostCents: integer("material_cost_cents").notNull().default(0),
+    laborCostCents: integer("labor_cost_cents").notNull().default(0),
+    equipmentCostCents: integer("equipment_cost_cents").notNull().default(0),
+    subCostCents: integer("sub_cost_cents").notNull().default(0),
+    otherCostCents: integer("other_cost_cents").notNull().default(0),
+    laborBasis: text("labor_basis", { enum: PRICE_BOOK_LABOR_BASES }).notNull().default("none"),
+    crewId: uuid("crew_id").references(() => crew.id),
+    /** Units of `unit` per crew-day. Required, and > 0, when `labor_basis = 'crew_production'`. */
+    productionRate: numeric("production_rate", { precision: 10, scale: 3, mode: "number" }),
+    /**
+     * CREW-hours per unit, not person-hours. Named in full precisely because
+     * that ambiguity is the classic way a labor estimate comes out N times
+     * too big or too small, where N is the crew size.
+     */
+    crewHoursPerUnit: numeric("crew_hours_per_unit", { precision: 10, scale: 4, mode: "number" }),
+    laborCostSource: text("labor_cost_source", { enum: PRICE_BOOK_LABOR_COST_SOURCES }).notNull().default("override"),
+    /** Compared against `crew.updated_at` to detect a stale derived labor cost. */
+    laborCostRecomputedAt: timestamp("labor_cost_recomputed_at", { withTimezone: true }),
+    /**
+     * FALSE IS THE IMPORTANT DEFAULT (research.md D7). Waste applies to
+     * field shingles; starter course, ridge cap, drip edge and flashing are
+     * separate quantities, which is exactly why they are the most commonly
+     * forgotten items in the trade. Migration 0037 sets this true only where
+     * an item's own assembly formula already references `waste_bps` —
+     * data-driven, never matched on the item's name.
+     */
+    wasteApplies: boolean("waste_applies").notNull().default(false),
+    defaultWasteBps: integer("default_waste_bps"),
+    /** Per-item non-taxable flag (FR-022). True keeps every migrated row taxed exactly as before. */
+    taxable: boolean("taxable").notNull().default(true),
+    vendorName: text("vendor_name"),
+    effectiveFrom: date("effective_from"),
+    effectiveTo: date("effective_to"),
     deletedAt: timestamp("deleted_at", { withTimezone: true }),
   },
   (t) => [
@@ -57,6 +243,46 @@ export const priceBookItem = tenantTable(
     check(
       "price_book_item_origin_check",
       sql`${t.origin} in ('imported', 'manual', 'baseline')`,
+    ),
+    // --- Feature 002, migration 0037 ------------------------------------
+    index("price_book_item_crew_id_idx").on(t.crewId),
+    /**
+     * THE INVARIANT THE WHOLE COST MODEL RESTS ON (research.md D1,
+     * contracts/api.md §1). A `GENERATED ALWAYS AS ... STORED` column would
+     * make drift structurally impossible, but it requires dropping and
+     * re-adding a NOT NULL column that the assembly insert, the AI pricing
+     * path, the CSV importer, the baseline seed and the export all read. A
+     * CHECK gives the same guarantee with a reversible migration.
+     *
+     * Added NOT VALID and then VALIDATEd in 0037, after the backfill — see
+     * that file.
+     */
+    check(
+      "price_book_item_components_sum_check",
+      sql`${t.materialCostCents} + ${t.laborCostCents} + ${t.equipmentCostCents} + ${t.subCostCents} + ${t.otherCostCents} = ${t.unitCostCents}`,
+    ),
+    check(
+      "price_book_item_labor_basis_check",
+      sql`${t.laborBasis} in ('none', 'flat', 'crew_production', 'crew_hours')`,
+    ),
+    check(
+      "price_book_item_labor_cost_source_check",
+      sql`${t.laborCostSource} in ('override', 'derived')`,
+    ),
+    /** data-model.md §1: "`crew_production` requires a crew and a positive production rate." */
+    check(
+      "price_book_item_crew_production_check",
+      sql`${t.laborBasis} <> 'crew_production' or (${t.crewId} is not null and ${t.productionRate} is not null and ${t.productionRate} > 0)`,
+    ),
+    /** The same guarantee for the hours-per-unit basis: crew-hours with no crew price nothing. */
+    check(
+      "price_book_item_crew_hours_check",
+      sql`${t.laborBasis} <> 'crew_hours' or (${t.crewId} is not null and ${t.crewHoursPerUnit} is not null and ${t.crewHoursPerUnit} > 0)`,
+    ),
+    /** data-model.md §1: "an effective range must not invert." */
+    check(
+      "price_book_item_effective_range_check",
+      sql`${t.effectiveFrom} is null or ${t.effectiveTo} is null or ${t.effectiveTo} >= ${t.effectiveFrom}`,
     ),
   ],
 );

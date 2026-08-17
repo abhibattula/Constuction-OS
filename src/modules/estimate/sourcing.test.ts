@@ -18,7 +18,7 @@ import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimateLine } from "@/db/schema/estimate";
-import { priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -72,6 +72,7 @@ async function insertPriceBookItem(
           name: params.name,
           unit: "ea",
           unitCostCents: 1000,
+          ...costComponentsForKind("material", 1000),
           origin: params.origin,
           baselineLabeled: params.baselineLabeled,
         })

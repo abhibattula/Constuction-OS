@@ -16,7 +16,7 @@ import { estimate } from "@/db/schema/estimate";
 import { exportJob } from "@/db/schema/export";
 import { measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
-import { priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { proposal } from "@/db/schema/proposal";
 import { appUser } from "@/db/schema/user";
@@ -69,7 +69,7 @@ beforeAll(async () => {
         .insert(property)
         .values({ companyId, customerId: cust!.id, addressLine1: "1 Export Ln", city: "Testville", state: "TX", zip: "78700" })
         .returning({ id: property.id });
-      await tx.insert(priceBookItem).values({ companyId, kind: "material", name: "Export Test Shingle", unit: "ea", unitCostCents: 500, origin: "manual", baselineLabeled: false });
+      await tx.insert(priceBookItem).values({ companyId, kind: "material", name: "Export Test Shingle", unit: "ea", unitCostCents: 500, ...costComponentsForKind("material", 500), origin: "manual", baselineLabeled: false });
 
       // One row per storage-key-bearing column in the bundle (review N3):
       // company.logo_url, measurement_report.report_document_url and

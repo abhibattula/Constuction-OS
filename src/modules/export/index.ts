@@ -10,7 +10,7 @@ import type { AnyPgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { aiEvent } from "@/db/schema/ai";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, crew, priceBookItem } from "@/db/schema/pricebook";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { contract, signatureRecord } from "@/db/schema/contract";
@@ -443,6 +443,10 @@ function exportEntities(): ExportEntitySpec[] {
     simple("leads", lead),
     simple("conversations", conversation),
     simple("messages", message),
+    // Feature 002 (T015). A crew is the contractor's own wage, burden and
+    // size — the inputs a derived labor cost is computed FROM, and useless
+    // to reconstruct from the derived number. It leaves with them.
+    simple("crews", crew),
     simple("price_book_items", priceBookItem),
     simple("assemblies", assembly),
     simple("assembly_items", assemblyItem),

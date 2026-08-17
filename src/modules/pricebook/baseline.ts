@@ -50,7 +50,7 @@
  */
 import { eq } from "drizzle-orm";
 import type { Database } from "../../db";
-import { assembly, assemblyItem, priceBookItem } from "../../db/schema/pricebook";
+import { assembly, assemblyItem, costComponentsForKind, priceBookItem } from "../../db/schema/pricebook";
 import type { AssemblyJobType, PriceBookItemKind, PriceBookItemUnit } from "../../db/schema/pricebook";
 
 /** The one starter assembly. `replacement` because FR-007 scopes AI drafting to replacement jobs. */
@@ -260,6 +260,11 @@ export async function applyBaselineCatalog(db: Database, companyId: string): Pro
         name: item.name,
         unit: item.unit,
         unitCostCents: item.unitCostCents,
+        // Feature 002: the five components must sum to `unit_cost_cents`
+        // (price_book_item_components_sum_check). Derived from `kind` by the
+        // single shared mapping, so a freshly provisioned company's catalog
+        // is split exactly as migration 0037 split an existing one's.
+        ...costComponentsForKind(item.kind, item.unitCostCents),
         defaultMarkupBps: item.defaultMarkupBps,
         // Constitution VI / FR-008 — see this module's docstring.
         origin: "baseline" as const,

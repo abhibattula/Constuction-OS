@@ -17,6 +17,7 @@ import {
   type ImportBatchType,
 } from "@/db/schema/import";
 import {
+  costComponentsForKind,
   priceBookItem,
   PRICE_BOOK_ITEM_KINDS,
   PRICE_BOOK_ITEM_UNITS,
@@ -1145,7 +1146,20 @@ export async function applyPriceBookImportRow(
     // the pre-image so the audit's `newValue` names the flag only on the
     // write that actually cleared it.
     const clearsBaselineLabel = previous?.baselineLabeled === true;
-    const patch = { kind, unitCostCents, defaultMarkupBps, sku, ...(clearsBaselineLabel ? { baselineLabeled: false } : {}) };
+    // Feature 002 (T014): the five components must sum to `unit_cost_cents`
+    // or `price_book_item_components_sum_check` rejects the write outright —
+    // a whole import batch failing on its first repriced row. Derived from
+    // the kind THIS row is importing as (which may differ from the matched
+    // row's previous kind, and the patch sets both together), by the same
+    // shared mapping the insert path and migration 0037 use.
+    const patch = {
+      kind,
+      unitCostCents,
+      ...costComponentsForKind(kind, unitCostCents),
+      defaultMarkupBps,
+      sku,
+      ...(clearsBaselineLabel ? { baselineLabeled: false } : {}),
+    };
     await tx.update(priceBookItem).set(patch).where(eq(priceBookItem.id, existingId));
     await writeAudit(tx, {
       companyId: session.companyId,
@@ -1167,6 +1181,8 @@ export async function applyPriceBookImportRow(
       name,
       unit,
       unitCostCents,
+      // Feature 002 (T014) — see the update path above.
+      ...costComponentsForKind(kind, unitCostCents),
       defaultMarkupBps,
       sku,
       origin: "imported",

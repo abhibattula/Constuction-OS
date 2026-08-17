@@ -1,8 +1,9 @@
 import { sql } from "drizzle-orm";
-import { index, check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, boolean, check, integer, jsonb, numeric, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import { aiEvent } from "./ai";
 import { lead } from "./lead";
 import { measurementReport } from "./measurement";
+import { priceBookItem } from "./pricebook";
 import { property } from "./property";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -80,6 +81,18 @@ export const estimate = tenantTable(
 export const ESTIMATE_LINE_CONFIDENCES = ["high", "medium", "low"] as const;
 export type EstimateLineConfidence = (typeof ESTIMATE_LINE_CONFIDENCES)[number];
 
+/**
+ * `estimate_line.line_type` — the scope a general contractor actually reads
+ * (research.md D8, data-model.md §1). `standard` is the neutral default
+ * every migrated line carries, and the only one that exists today.
+ *
+ * The distinction that matters: unknown-until-demolition scope — decking
+ * replacement is the canonical case — is handled in every estimating market
+ * as a `unit_price` or an `allowance`, never as a base-bid guess.
+ */
+export const ESTIMATE_LINE_TYPES = ["standard", "unit_price", "allowance", "alternate", "optional", "note"] as const;
+export type EstimateLineType = (typeof ESTIMATE_LINE_TYPES)[number];
+
 /** `estimate_line.review_state` — human disposition of an (often AI-drafted) line. */
 export const ESTIMATE_LINE_REVIEW_STATES = ["unreviewed", "accepted", "edited", "rejected"] as const;
 export type EstimateLineReviewState = (typeof ESTIMATE_LINE_REVIEW_STATES)[number];
@@ -113,12 +126,59 @@ export const estimateLine = tenantTable(
       .references(() => estimate.id),
     position: integer("position").notNull(),
     description: text("description").notNull(),
+    /** RETAINED as the billed, POST-waste quantity (research.md D7). */
     quantity: numeric("quantity", { precision: 12, scale: 3, mode: "number" }).notNull(),
     unit: text("unit").notNull(),
     unitCostCents: integer("unit_cost_cents").notNull(),
     markupBps: integer("markup_bps").notNull().default(0),
-    /** JSON: material/labor/sub/equipment/other cents breakdown (data-model.md). */
+    /**
+     * DEAD, AND ON ITS WAY OUT (research.md D1). No writer, no reader; two
+     * representations of the same money is how they diverge. Superseded by
+     * the five real columns below, and dropped by migration 0042 (T046) once
+     * an assertion query proves it is entirely NULL — its own migration,
+     * never a half of one authored in a later phase.
+     */
     costBreakdown: jsonb("cost_breakdown"),
+    // --- The five cost components (feature 002, migration 0038) ---------
+    // Snapshotted AFTER conditions are applied, so a later catalog change
+    // cannot alter a priced line.
+    materialCostCents: integer("material_cost_cents").notNull().default(0),
+    laborCostCents: integer("labor_cost_cents").notNull().default(0),
+    equipmentCostCents: integer("equipment_cost_cents").notNull().default(0),
+    subCostCents: integer("sub_cost_cents").notNull().default(0),
+    otherCostCents: integer("other_cost_cents").notNull().default(0),
+    /**
+     * FR-038d. True means this line's cost sits in `other` because it could
+     * not be ATTRIBUTED, not because it was judged to be `other`. The
+     * distinction is load-bearing: a guessed labor cost silently distorts
+     * per-labor-hour overhead, and nothing downstream would point back at
+     * the guess. The builder surfaces these for a one-click split.
+     */
+    costUnclassified: boolean("cost_unclassified").notNull().default(false),
+    /**
+     * PRE-waste quantity. Nullable for now, deliberately: migration 0038
+     * backfills every existing row to `quantity`, but the shipped line
+     * writers still only supply `quantity`, and `NOT NULL` cannot be
+     * enforced before they set this. T038 makes them set it; a later
+     * migration then enforces. Additive, then backfill, then enforce
+     * (research.md D16) — three steps, not one.
+     */
+    baseQuantity: numeric("base_quantity", { precision: 12, scale: 3, mode: "number" }),
+    /** Zero is neutral: `quantity = base_quantity` until a company opts into waste. */
+    wasteBps: integer("waste_bps").notNull().default(0),
+    /** The basis for per-labor-hour overhead (FR-005). Zero until an item derives labor from a crew. */
+    laborHours: numeric("labor_hours", { precision: 10, scale: 2, mode: "number" }).notNull().default(0),
+    lineType: text("line_type", { enum: ESTIMATE_LINE_TYPES }).notNull().default("standard"),
+    /** True keeps every migrated line taxed exactly as it was (FR-022 makes it settable). */
+    taxable: boolean("taxable").notNull().default(true),
+    /**
+     * Closes a shipped blind spot: an assembly-sourced line records
+     * `source = 'assembly:<assemblyId>'` and therefore cannot be traced to
+     * the catalog ITEM it was priced from — which is why
+     * `getProposalReadinessInTx` has to over-approximate the FR-008 gate
+     * across a whole assembly.
+     */
+    priceBookItemId: uuid("price_book_item_id").references(() => priceBookItem.id),
     confidence: text("confidence", { enum: ESTIMATE_LINE_CONFIDENCES }),
     source: text("source").notNull(),
     reviewState: text("review_state", { enum: ESTIMATE_LINE_REVIEW_STATES }).notNull().default("accepted"),
@@ -147,5 +207,23 @@ export const estimateLine = tenantTable(
       "estimate_line_source_check",
       sql`${t.source} ~ '^(measurement:.+|price_book:.+|assembly:.+|baseline:.+|ai_inference|manual)$'`,
     ),
+    // --- Feature 002, migration 0038 ------------------------------------
+    index("estimate_line_price_book_item_id_idx").on(t.priceBookItemId),
+    check("estimate_line_line_type_check", sql`${t.lineType} in ('standard', 'unit_price', 'allowance', 'alternate', 'optional', 'note')`),
+    check("estimate_line_waste_bps_check", sql`${t.wasteBps} >= 0`),
+    check("estimate_line_labor_hours_check", sql`${t.laborHours} >= 0`),
+    check("estimate_line_base_quantity_check", sql`${t.baseQuantity} is null or ${t.baseQuantity} >= 0`),
+    // NO `estimate_line_components_sum_check` HERE YET, AND THAT IS
+    // DELIBERATE. data-model.md requires it, and it arrives in its own
+    // ENFORCE migration once the line writers set components — which is
+    // T036/T036a/T038's work, not this one's. Adding it now would reject
+    // every INSERT the shipped `addLine`/`insertAssembly`/AI-draft path
+    // makes, i.e. it would break the product to enforce an invariant about
+    // data the product cannot yet produce. Migration 0038 backfills every
+    // existing row and then ASSERTS the sum before it finishes, and
+    // src/db/migration-002-invariants.test.ts checks that assertion against
+    // real rows across the migration boundary — so the invariant holds for
+    // every row that exists; what is missing is only the guarantee about
+    // rows written NEXT.
   ],
 );

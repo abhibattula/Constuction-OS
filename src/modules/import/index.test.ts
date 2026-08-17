@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
-import { priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -608,6 +608,7 @@ describe("applyPriceBookImportBatch (review -> applied) — US4-AS1: nothing app
             name,
             unit: "ea",
             unitCostCents: 1000,
+            ...costComponentsForKind("material", 1000),
             origin: "baseline",
             baselineLabeled: true,
           })

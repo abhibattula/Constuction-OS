@@ -39,7 +39,7 @@ import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -291,6 +291,7 @@ describe("applyBaselineCatalog", () => {
           name: "Our Own Shingle",
           unit: "bundle",
           unitCostCents: 3100,
+          ...costComponentsForKind("material", 3100),
           origin: "imported",
           baselineLabeled: false,
         }),
@@ -362,6 +363,7 @@ describe("the confidence cap a real tenant could never clear", () => {
             name: seeded.name,
             unit: seeded.unit,
             unitCostCents: seeded.unitCostCents,
+            ...costComponentsForKind(seeded.kind, seeded.unitCostCents),
             defaultMarkupBps: seeded.defaultMarkupBps,
             origin: "baseline",
             baselineLabeled: true,
@@ -425,7 +427,7 @@ describe("seeding formulas does NOT unlock sending (FR-008 / constitution VI)", 
       (tx) =>
         tx
           .update(priceBookItem)
-          .set({ origin: "manual", baselineLabeled: false, unitCostCents: 3300 })
+          .set({ origin: "manual", baselineLabeled: false, unitCostCents: 3300, ...costComponentsForKind("material", 3300) })
           .where(eq(priceBookItem.id, shingleId)),
       testDb.db,
     );
@@ -582,8 +584,12 @@ describe("replacing a seeded price IN THE PRODUCT clears the block (known-limita
       baselineLabeled: true,
       unitCostCents: SEEDED_SHINGLE.unitCostCents,
     });
+    // `materialCostCents` moves with the unit cost — feature 002's five
+    // components are CHECK-enforced to sum to it, and this item is `kind:
+    // material`, so the whole cost lands there.
     expect(updates[0]!.newValue).toEqual({
       unitCostCents: SEEDED_SHINGLE.unitCostCents + 100,
+      materialCostCents: SEEDED_SHINGLE.unitCostCents + 100,
       baselineLabeled: false,
     });
   });

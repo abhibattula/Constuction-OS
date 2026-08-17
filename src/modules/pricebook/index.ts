@@ -9,6 +9,7 @@ import { withCompany } from "@/db";
 import {
   assembly,
   assemblyItem,
+  costComponentsForKind,
   priceBookItem,
   type AssemblyJobType,
   type PriceBookItemKind,
@@ -68,6 +69,12 @@ export async function createPriceBookItem(
           name: params.name,
           unit: params.unit,
           unitCostCents: params.unitCostCents,
+          // Feature 002 (T014's rule, applied to every writer): the five
+          // components must sum to `unit_cost_cents`, so the split is
+          // derived from `kind` by the one shared mapping. A component
+          // editor arrives with T045; until then `kind` is the only
+          // categorical fact anyone has supplied about this row.
+          ...costComponentsForKind(params.kind, params.unitCostCents),
           defaultMarkupBps: params.defaultMarkupBps ?? null,
           sku: params.sku ?? null,
           origin: params.origin,
@@ -224,6 +231,19 @@ export async function updatePriceBookItem(
       if (isChanged(existing.unitCostCents, params.unitCostCents)) changes.unitCostCents = params.unitCostCents;
       if (isChanged(existing.defaultMarkupBps, params.defaultMarkupBps)) changes.defaultMarkupBps = params.defaultMarkupBps;
       if (isChanged(existing.sku, params.sku)) changes.sku = params.sku;
+
+      // Feature 002: a moved `unit_cost_cents` must move the components with
+      // it, or `price_book_item_components_sum_check` rejects the UPDATE.
+      // Re-split from `kind` — the same rule the insert path and migration
+      // 0037 use — and still through `isChanged`, so a re-posted identical
+      // cost writes nothing at all (the no-op-write defect this codebase
+      // shipped four times before `isChanged` existed).
+      if (changes.unitCostCents !== undefined) {
+        const components = costComponentsForKind(existing.kind, changes.unitCostCents);
+        for (const [column, value] of Object.entries(components) as [keyof typeof components, number][]) {
+          if (isChanged(existing[column], value)) changes[column] = value;
+        }
+      }
 
       // Rule 3 (see docstring). Reads off `changes`, never off `params`, so
       // it inherits `isChanged`'s verdict verbatim: a re-posted identical

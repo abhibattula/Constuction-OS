@@ -8,7 +8,12 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
-import { priceBookItem } from "@/db/schema/pricebook";
+import {
+  PRICE_BOOK_ITEM_KINDS,
+  priceBookItem,
+  type CostComponentCents,
+  type PriceBookItemKind,
+} from "@/db/schema/pricebook";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -219,9 +224,15 @@ describe("price_book_item CRUD", () => {
     );
     const updates = audits.filter((a) => a.action === "updated");
     expect(updates).toHaveLength(1);
-    // Only the field that moved is restated as new — the other three are
-    // not recorded as if they had been rewritten...
-    expect(Object.keys(updates[0]!.newValue as Record<string, unknown>)).toEqual(["unitCostCents"]);
+    // Only the fields that moved are restated as new — the others are not
+    // recorded as if they had been rewritten. `materialCostCents` moves WITH
+    // the unit cost (feature 002: the five components are CHECK-enforced to
+    // sum to it, and this item's `kind` is `material`), so the audit naming
+    // both is the trail telling the truth, not a widened patch.
+    expect(Object.keys(updates[0]!.newValue as Record<string, unknown>)).toEqual([
+      "unitCostCents",
+      "materialCostCents",
+    ]);
     // ...and the pre-image is the row as it stood BEFORE this write.
     expect((updates[0]!.previousValue as { unitCostCents: number }).unitCostCents).toBe(4200);
   });
@@ -358,5 +369,136 @@ describe("assembly / assembly_item", () => {
 
     const withPricing = await listAssemblyItemsWithPricing(session, assemblyId, testDb.db);
     expect(withPricing).toHaveLength(0);
+  });
+});
+
+/**
+ * T016 — THE SUM INVARIANT, AS A PROPERTY RATHER THAN AN EXAMPLE
+ * (research.md D1, contracts/api.md §1: "`Σ components == unit_cost_cents` |
+ * database CHECK + property test").
+ *
+ * Two halves, because either alone would be a comfortable lie:
+ *
+ *   - Over every (kind, cost) combination the catalog can express, a row
+ *     written through the domain module satisfies the invariant AND lands
+ *     its whole cost in the component its `kind` names. That is the
+ *     mapping, checked exhaustively rather than at three convenient points.
+ *   - The DATABASE rejects a split that does not add up. Without this the
+ *     first half only proves that `costComponentsForKind` agrees with
+ *     itself; the CHECK is what makes the invariant true of rows this code
+ *     did not write — a hand-run UPDATE, a future writer, a restored dump.
+ */
+describe("every price_book_item's components sum to unit_cost_cents (T016)", () => {
+  /** Deterministic PRNG (mulberry32) — same convention totals.test.ts uses, so a failure reproduces. */
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const COMPONENT_COLUMN_BY_KIND: Record<PriceBookItemKind, keyof CostComponentCents> = {
+    material: "materialCostCents",
+    labor: "laborCostCents",
+    equipment: "equipmentCostCents",
+    disposal: "otherCostCents",
+    other: "otherCostCents",
+  };
+
+  it("holds across every kind at 200 generated costs, with the whole cost in the kind's own component", async () => {
+    const random = mulberry32(0x50c0_5701);
+    const created: { id: string; kind: PriceBookItemKind; unitCostCents: number }[] = [];
+
+    for (let i = 0; i < 200; i++) {
+      const kind = PRICE_BOOK_ITEM_KINDS[i % PRICE_BOOK_ITEM_KINDS.length]!;
+      // Spans free (0) to a genuinely large single-unit cost, so a component
+      // column that silently truncated or overflowed would show up here.
+      const unitCostCents = Math.floor(random() * 20_000_000);
+      const { id } = await createPriceBookItem(
+        session,
+        { kind, name: `Property Row ${i}`, unit: "ea", unitCostCents, origin: "manual" },
+        testDb.db,
+      );
+      created.push({ id, kind, unitCostCents });
+    }
+
+    const byId = new Map((await listPriceBookItems(session, testDb.db)).map((row) => [row.id, row]));
+    for (const { id, kind, unitCostCents } of created) {
+      const row = byId.get(id);
+      expect(row, `row ${id} was written`).toBeDefined();
+      const sum =
+        row!.materialCostCents + row!.laborCostCents + row!.equipmentCostCents + row!.subCostCents + row!.otherCostCents;
+      expect(sum, `${kind} @ ${unitCostCents}: components sum to unit_cost_cents`).toBe(unitCostCents);
+      expect(row![COMPONENT_COLUMN_BY_KIND[kind]], `${kind} @ ${unitCostCents}: lands in its own component`).toBe(
+        unitCostCents,
+      );
+    }
+  });
+
+  it("holds after a reprice through the domain module (the components move with the cost)", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "labor", name: "Repriced Labor Row", unit: "hr", unitCostCents: 4200, origin: "manual" },
+      testDb.db,
+    );
+    await updatePriceBookItem(session, { priceBookItemId: id, unitCostCents: 6100 }, testDb.db);
+
+    const row = (await listPriceBookItems(session, testDb.db)).find((i) => i.id === id)!;
+    expect(row.unitCostCents).toBe(6100);
+    expect(row.laborCostCents).toBe(6100);
+    expect(
+      row.materialCostCents + row.laborCostCents + row.equipmentCostCents + row.subCostCents + row.otherCostCents,
+    ).toBe(6100);
+  });
+
+  it("the DATABASE refuses a split that does not add up — the invariant is not merely a convention", async () => {
+    const { id } = await createPriceBookItem(
+      session,
+      { kind: "material", name: "Constraint Probe", unit: "ea", unitCostCents: 1000, origin: "manual" },
+      testDb.db,
+    );
+
+    // Asserted on the driver's `constraint` field rather than the message:
+    // drizzle's wrapper message says only "Failed query", so a message match
+    // would pass for ANY rejection (a typo'd column, a missing row) and
+    // prove nothing about WHICH rule refused the write.
+    const rejectedConstraint = async (mutate: () => Promise<unknown>): Promise<string | undefined> => {
+      try {
+        await mutate();
+      } catch (error) {
+        const err = error as Error & { constraint?: string };
+        const cause = err.cause as (Error & { constraint?: string }) | undefined;
+        return err.constraint ?? cause?.constraint;
+      }
+      return undefined;
+    };
+
+    // One cent short: the smallest possible violation, which is the one a
+    // rounding bug would actually produce.
+    expect(
+      await rejectedConstraint(() =>
+        withCompany(
+          session.companyId,
+          (tx) => tx.update(priceBookItem).set({ materialCostCents: 999 }).where(eq(priceBookItem.id, id)),
+          testDb.db,
+        ),
+      ),
+    ).toBe("price_book_item_components_sum_check");
+
+    // And moving the unit cost without moving the components is refused in
+    // the same way — the direction a careless "just fix the price" UPDATE
+    // would take.
+    expect(
+      await rejectedConstraint(() =>
+        withCompany(
+          session.companyId,
+          (tx) => tx.update(priceBookItem).set({ unitCostCents: 1500 }).where(eq(priceBookItem.id, id)),
+          testDb.db,
+        ),
+      ),
+    ).toBe("price_book_item_components_sum_check");
   });
 });

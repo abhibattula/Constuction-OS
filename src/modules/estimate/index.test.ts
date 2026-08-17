@@ -12,7 +12,7 @@ import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -105,6 +105,7 @@ beforeAll(async () => {
           name: "Test Shingle Bundle",
           unit: "bundle",
           unitCostCents: 3500,
+          ...costComponentsForKind("material", 3500),
           defaultMarkupBps: 3000,
           origin: "manual",
         })
@@ -117,6 +118,7 @@ beforeAll(async () => {
           name: "Test Install Labor",
           unit: "sq",
           unitCostCents: 7500,
+          ...costComponentsForKind("labor", 7500),
           defaultMarkupBps: 2000,
           origin: "manual",
         })

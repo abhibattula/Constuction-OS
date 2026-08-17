@@ -260,6 +260,20 @@
       "when": 1786268008583,
       "tag": "0036_governance-guard-refinements",
       "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1786932101550,
+      "tag": "0037_pricebook-cost-components",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1786932683432,
+      "tag": "0038_estimate-line-components",
+      "breakpoints": true
     }
   ]
 }

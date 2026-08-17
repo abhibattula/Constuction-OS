@@ -21,7 +21,7 @@ import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
-import { assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
+import { costComponentsForKind, assembly, assemblyItem, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
@@ -133,11 +133,11 @@ beforeAll(async () => {
         .returning({ id: measurementReport.id });
       const [itemA] = await tx
         .insert(priceBookItem)
-        .values({ companyId, kind: "material", name: "Shingle Bundle", unit: "bundle", unitCostCents: 3500, defaultMarkupBps: 3000, origin: "manual" })
+        .values({ companyId, kind: "material", name: "Shingle Bundle", unit: "bundle", unitCostCents: 3500, ...costComponentsForKind("material", 3500), defaultMarkupBps: 3000, origin: "manual" })
         .returning({ id: priceBookItem.id });
       const [itemB] = await tx
         .insert(priceBookItem)
-        .values({ companyId, kind: "material", name: "Ridge Cap", unit: "bundle", unitCostCents: 1200, defaultMarkupBps: null, origin: "manual" })
+        .values({ companyId, kind: "material", name: "Ridge Cap", unit: "bundle", unitCostCents: 1200, ...costComponentsForKind("material", 1200), defaultMarkupBps: null, origin: "manual" })
         .returning({ id: priceBookItem.id });
       const [deletedItem] = await tx
         .insert(priceBookItem)
@@ -147,6 +147,7 @@ beforeAll(async () => {
           name: "Discontinued Item",
           unit: "ea",
           unitCostCents: 999,
+          ...costComponentsForKind("material", 999),
           origin: "manual",
           deletedAt: new Date(),
         })
