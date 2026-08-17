@@ -1,14 +1,20 @@
 /**
- * THREE PATHS PRICE THE SAME ESTIMATE. THEY MUST AGREE.
+ * EVERY PATH THAT PRICES THE SAME ESTIMATE MUST AGREE.
  *
- * `estimate_line` rows are turned into money in three places:
+ * `estimate_line` rows are turned into money in four places — enumerated by
+ * grepping `lineAmountsFromRow` and `computeEstimateTotals` outside the
+ * tests, never from a list somebody wrote down:
  *
  *   1. `recomputeEstimateTotalsInTx` — every mutation (add/update/delete a
  *      line, insert an assembly) returns totals from here;
  *   2. `getWithLines` — the builder page's read path, which recomputes from
  *      the rows it already has rather than re-querying;
  *   3. `priceOptions` — the server-side pricing authority that decides what
- *      a proposal option costs, i.e. the number a homeowner signs.
+ *      a proposal option costs, i.e. the number a homeowner signs;
+ *   4. `getProposalBuilderData` — the proposal builder's own line list, the
+ *      price printed beside every line in the line-by-tier matrix. It was
+ *      three until Group F; this one is the reader that would have been
+ *      missed, and the last block in this file is what covers it.
  *
  * They were three separate calls to `computeLineAmounts`, and T013 taught
  * only the first one to read cost components. The other two went on dropping
@@ -30,7 +36,7 @@
  * non-zero tax rate. Every one of those is a field a projected-down
  * `LineAmounts` would silently lose.
  */
-import { eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
@@ -371,6 +377,388 @@ describe("every path that prices an estimate produces the same numbers", () => {
     expect(builder!.options[0]!.totalPriceCents).toBe(recomputed.totalCents);
   });
 });
+
+/**
+ * THE SAME SEAM, UNDER COST-PLUS AND WITH LINE TYPES (Group F).
+ *
+ * Everything above runs on a `line_markup` estimate whose lines are all
+ * `standard`, which is every estimate that existed before this group. Two
+ * things changed underneath it, and each gives the three readers a fresh way
+ * to disagree:
+ *
+ *   1. LINE TYPE decides whether a line is in the base bid at all. A reader
+ *      that has not been told about the partition prices an `alternate` into
+ *      the base and charges the customer for a `note`.
+ *   2. UNDER `cost_plus` a line's price is no longer its own arithmetic. Its
+ *      `customerPriceCents` is bare cost; what it actually costs the customer
+ *      is its share of an allocated subtotal (contracts/api.md §1 step 18).
+ *      A reader that goes on printing `customerPriceCents` shows a number
+ *      that is not on the bid — silently, and in the customer's favour.
+ *
+ * So this block enumerates the readers FROM THE CODE — `grep
+ * lineAmountsFromRow`/`computeEstimateTotals` finds four call sites outside
+ * the tests: `recomputeEstimateTotalsInTx`, `getWithLines`, `priceOptions`
+ * and `getProposalBuilderData` — and drives every one of them over the same
+ * cost-plus estimate. "One WRITER was missed" has been the finding three
+ * times on this feature; the fourth of those readers is the one that would
+ * have been missed here.
+ */
+describe("every reader agrees about a cost-plus estimate with real line types", () => {
+  let costPlusEstimateId: string;
+  let costPlusLineIds: { standard: string; rejected: string; alternate: string; note: string; unitPrice: string };
+
+  beforeAll(async () => {
+    const setup = await withCompany(
+      session.companyId,
+      async (tx) => {
+        const [source] = await tx
+          .select({ propertyId: estimate.propertyId })
+          .from(estimate)
+          .where(eq(estimate.id, estimateId))
+          .limit(1);
+        const [est] = await tx
+          .insert(estimate)
+          .values({
+            companyId: session.companyId,
+            propertyId: source!.propertyId,
+            createdBy: session.userId,
+            jobType: "replacement",
+            revision: 1,
+            status: "approved",
+            taxRateBps: 825,
+            // Cost-plus, with all three burdens non-zero so a reader that
+            // dropped the context would produce a visibly different number
+            // rather than the same one by luck.
+            pricingMode: "cost_plus",
+            overheadMethod: "per_labor_hour",
+            overheadRateCentsPerHour: 9550,
+            contingencyBps: 500,
+            profitMethod: "margin",
+            profitBps: 1500,
+          })
+          .returning({ id: estimate.id });
+
+        const inserted = await tx
+          .insert(estimateLine)
+          .values([
+            {
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 1,
+              description: "Base install",
+              quantity: 17,
+              baseQuantity: 17,
+              unit: "sq",
+              unitCostCents: 9_133,
+              markupBps: 0,
+              materialCostCents: 4_133,
+              laborCostCents: 5_000,
+              laborHours: 21.5,
+              lineType: "standard" as const,
+              source: "manual" as const,
+              reviewState: "accepted" as const,
+              updatedBy: session.userId,
+            },
+            {
+              // REJECTED, AND DELIBERATELY NOT LAST. `getWithLines` computes
+              // the allocation over the NON-rejected lines and then has to put
+              // each share back on the right row; a rejected line sitting in
+              // the middle is what makes an index-aligned scatter visibly
+              // wrong instead of accidentally right.
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 2,
+              description: "Rejected: copper valley upgrade",
+              quantity: 3,
+              baseQuantity: 3,
+              unit: "ea",
+              unitCostCents: 77_777,
+              markupBps: 0,
+              otherCostCents: 77_777,
+              costUnclassified: true,
+              laborHours: 12,
+              lineType: "standard" as const,
+              source: "manual" as const,
+              reviewState: "rejected" as const,
+              updatedBy: session.userId,
+            },
+            {
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 3,
+              description: "Base tear-off",
+              quantity: 17,
+              baseQuantity: 17,
+              unit: "sq",
+              unitCostCents: 3_777,
+              markupBps: 0,
+              otherCostCents: 3_777,
+              costUnclassified: true,
+              laborHours: 6.25,
+              lineType: "standard" as const,
+              source: "manual" as const,
+              reviewState: "accepted" as const,
+              updatedBy: session.userId,
+            },
+            {
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 4,
+              description: "ALTERNATE: synthetic underlayment",
+              quantity: 17,
+              baseQuantity: 17,
+              unit: "sq",
+              unitCostCents: 1_111,
+              markupBps: 0,
+              otherCostCents: 1_111,
+              costUnclassified: true,
+              laborHours: 2,
+              lineType: "alternate" as const,
+              source: "manual" as const,
+              reviewState: "accepted" as const,
+              updatedBy: session.userId,
+            },
+            {
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 5,
+              description: "UNIT PRICE: decking replacement per sheet",
+              quantity: 10,
+              baseQuantity: 10,
+              unit: "sheet",
+              unitCostCents: 8_800,
+              markupBps: 0,
+              otherCostCents: 8_800,
+              costUnclassified: true,
+              laborHours: 4,
+              lineType: "unit_price" as const,
+              source: "manual" as const,
+              reviewState: "accepted" as const,
+              updatedBy: session.userId,
+            },
+            {
+              companyId: session.companyId,
+              estimateId: est!.id,
+              position: 6,
+              description: "NOTE: staging area is the north driveway",
+              quantity: 1,
+              baseQuantity: 1,
+              unit: "ea",
+              // A real unit cost on a note, deliberately: the row can carry
+              // one (a line is often retyped as a note) and it must still
+              // contribute nothing.
+              unitCostCents: 50_000,
+              markupBps: 0,
+              otherCostCents: 50_000,
+              costUnclassified: true,
+              laborHours: 9,
+              lineType: "note" as const,
+              source: "manual" as const,
+              reviewState: "accepted" as const,
+              updatedBy: session.userId,
+            },
+          ])
+          .returning({ id: estimateLine.id, position: estimateLine.position });
+
+        const byPosition = new Map(inserted.map((row) => [row.position, row.id]));
+        return {
+          estimateId: est!.id,
+          lineIds: {
+            standard: byPosition.get(1)!,
+            rejected: byPosition.get(2)!,
+            alternate: byPosition.get(4)!,
+            unitPrice: byPosition.get(5)!,
+            note: byPosition.get(6)!,
+          },
+        };
+      },
+      testDb.db,
+    );
+    costPlusEstimateId = setup.estimateId;
+    costPlusLineIds = setup.lineIds;
+  });
+
+  it("the fixture prices to the figures derived by hand, so the agreements below are not agreements about zero", () => {
+    /**
+     * Hand-derived, per contracts/api.md §1 steps 12-22. Base group only:
+     * the two `standard` lines.
+     *
+     *   cost  install   round_half_up(17 x 9133)  = 155261
+     *   cost  tear-off  round_half_up(17 x 3777)  =  64209
+     *   12 direct                                  = 219470
+     *   13 hours       21.5 + 6.25                 =  27.75
+     *   14 contingency round_half_up(219470 x 500/10000)
+     *                  = round_half_up(10973.5)    =  10974
+     *   15 overhead    2775 centi-h x 9550 / 100
+     *                  = 26501250/100 = 265012.5   = 265013
+     *   16 burdened    219470 + 10974 + 265013     = 495457
+     *   17 profit      margin 1500 bps:
+     *                  round_half_up(495457 x 1500 / 8500)
+     *                  = round_half_up(87433.588..)=  87434
+     *      subtotal    495457 + 87434              = 582891
+     *   18 allocation  155261 : 64209 of 582891
+     *                  floor(582891 x 155261/219470) = 412358 (rem  29 291)
+     *                  floor(582891 x  64209/219470) = 170532 (rem 190 179)
+     *                  floors 582890, one cent to the larger remainder
+     *                  -> 412358 / 170533
+     *   19 tax_base    582891   (both base lines taxable, full subtotal)
+     *   20 tax         round_half_up(582891 x 825/10000)
+     *                  = round_half_up(48088.5075) =  48089
+     *   21 total       582891 + 48089              = 630980
+     *   22 gross       582891 - 219470             = 363421
+     *                  = 10974 + 265013 + 87434    ok
+     */
+    return recomputeEstimateTotals(session, costPlusEstimateId, testDb.db).then((totals) => {
+      expect(totals.totalCostCents).toBe(219_470);
+      expect(totals.totalLaborHours).toBe(27.75);
+      expect(totals.contingencyCents).toBe(10_974);
+      expect(totals.overheadCents).toBe(265_013);
+      expect(totals.burdenedCostCents).toBe(495_457);
+      expect(totals.profitCents).toBe(87_434);
+      expect(totals.subtotalCents).toBe(582_891);
+      expect(totals.taxCents).toBe(48_089);
+      expect(totals.totalCents).toBe(630_980);
+      expect(totals.grossProfitCents).toBe(363_421);
+      // 22 margin_bps  round_half_up(363421 x 10000/582891)   =   6235
+      //
+      // AND NOT 1500, WHICH IS THE POINT OF STATING IT. `gross_profit` is
+      // `subtotal - direct_cost` (step 22), so on a cost-plus estimate it is
+      // the contingency plus the overhead plus the profit — a contractor's
+      // gross margin, out of which overhead is recovered. The 15% that was
+      // asked for is the PROFIT against the subtotal, and that identity is
+      // what a margin implementation satisfies and a markup one cannot:
+      // round_half_up(87434 x 10000 / 582891) = 1500.
+      expect(totals.marginBps).toBe(6235);
+      expect(Math.round((totals.profitCents * 10_000) / totals.subtotalCents)).toBe(1500);
+      // The excluded types are priced, each as its own small bid, and are
+      // part of no total above.
+      expect(totals.alternateTotalCents).toBeGreaterThan(0);
+      expect(totals.unitPriceTotalCents).toBeGreaterThan(0);
+    });
+  });
+
+  it("getWithLines' totals equal recomputeEstimateTotals', field for field — allocation included", async () => {
+    const recomputed = await recomputeEstimateTotals(session, costPlusEstimateId, testDb.db);
+    const read = await getWithLines(session, costPlusEstimateId, testDb.db);
+    expect(read!.totals).toEqual(recomputed);
+    // `linePriceCents` is an ARRAY on the totals object, so `toEqual` above
+    // already compares it — which is the point of putting it there rather
+    // than returning it beside them.
+    expect(read!.totals.linePriceCents).toEqual(recomputed.linePriceCents);
+  });
+
+  it("each line's allocated price on the read path is its share of the subtotal, not its own markup arithmetic", async () => {
+    const read = await getWithLines(session, costPlusEstimateId, testDb.db);
+    const byId = new Map(read!.lines.map((line) => [line.id, line]));
+
+    // The base install line: cost 155261, allocated 412358. Its own
+    // `customerPriceCents` is BARE COST, because a cost-plus line's markup is
+    // zero — so a reader that printed that field would under-charge by
+    // $2,570.97 on this one line.
+    expect(byId.get(costPlusLineIds.standard)).toMatchObject({
+      costCents: 155_261,
+      customerPriceCents: 155_261,
+      allocatedPriceCents: 412_358,
+    });
+    // The note carries nothing anywhere.
+    expect(byId.get(costPlusLineIds.note)).toMatchObject({
+      costCents: 0,
+      customerPriceCents: 0,
+      allocatedPriceCents: 0,
+    });
+    // The REJECTED line is still drawn (the builder strikes it through) and
+    // carries no share of the bid. It sits at position 2, between the two
+    // lines that DO carry a share, so an allocation scattered back by array
+    // index rather than by id would hand this row the tear-off's money and
+    // the tear-off nothing.
+    expect(byId.get(costPlusLineIds.rejected)).toMatchObject({ allocatedPriceCents: 0 });
+    expect(byId.get(costPlusLineIds.rejected)!.costCents).toBe(233_331);
+    // The two base lines' allocations sum to the subtotal EXACTLY.
+    const baseSum = read!.lines
+      .filter((line) => line.lineType === "standard")
+      .reduce((sum, line) => sum + line.allocatedPriceCents, 0);
+    expect(baseSum).toBe(read!.totals.subtotalCents);
+  });
+
+  it("a proposal option over the base lines matches the estimate's own total", async () => {
+    const created = await createProposal(
+      session,
+      costPlusEstimateId,
+      {
+        options: [
+          {
+            tier: "good",
+            title: "Base bid",
+            includedLineIds: await baseLineIdsFor(costPlusEstimateId),
+            upgradeLineIds: [],
+          },
+        ],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+
+    const recomputed = await recomputeEstimateTotals(session, costPlusEstimateId, testDb.db);
+    const builder = await getProposalBuilderData(session, created.id, testDb.db);
+    // `priceOptions` runs the same engine over the option's own lines with
+    // the ESTIMATE's pricing context. Handing it the default context instead
+    // would price this option at bare cost — $3,634.21 of contingency,
+    // overhead and profit missing from a number a homeowner signs.
+    expect(builder!.options[0]!.totalPriceCents).toBe(recomputed.totalCents);
+  });
+
+  it("the proposal BUILDER's own line list shows the allocated price, not the line's bare cost", async () => {
+    // THE FOURTH READER, and the one this group would have missed:
+    // `getProposalBuilderData` prints a price beside every line in the
+    // line-by-tier matrix, and it used to read `lineAmountsFromRow(line).
+    // customerPriceCents` directly.
+    const created = await createProposal(
+      session,
+      costPlusEstimateId,
+      {
+        options: [
+          { tier: "better", title: "Base bid", includedLineIds: [costPlusLineIds.standard], upgradeLineIds: [] },
+        ],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    const builder = await getProposalBuilderData(session, created.id, testDb.db);
+    const byId = new Map(builder!.lines.map((line) => [line.id, line]));
+
+    expect(byId.get(costPlusLineIds.standard)!.customerPriceCents).toBe(412_358);
+    expect(byId.get(costPlusLineIds.note)!.customerPriceCents).toBe(0);
+    // ...and it is the same figure the builder page shows for the same line.
+    const read = await getWithLines(session, costPlusEstimateId, testDb.db);
+    for (const line of builder!.lines) {
+      const onBuilder = read!.lines.find((row) => row.id === line.id)!;
+      expect(line.customerPriceCents, line.description).toBe(onBuilder.allocatedPriceCents);
+    }
+  });
+});
+
+/** The `standard` line ids on an estimate — its base bid, which is what an option is priced over here. */
+async function baseLineIdsFor(targetEstimateId: string): Promise<string[]> {
+  const rows = await withCompany(
+    session.companyId,
+    (tx) =>
+      tx
+        .select({ id: estimateLine.id })
+        .from(estimateLine)
+        .where(
+          and(
+            eq(estimateLine.estimateId, targetEstimateId),
+            eq(estimateLine.lineType, "standard"),
+            // The fixture's rejected line is `standard` too — it has to be,
+            // for the index-scatter case above to mean anything — and a
+            // rejected line is not eligible for a proposal option.
+            ne(estimateLine.reviewState, "rejected"),
+          ),
+        ),
+    testDb.db,
+  );
+  return rows.map((row) => row.id);
+}
 
 /**
  * F1 — WHAT EACH WRITER LEAVES BEHIND.

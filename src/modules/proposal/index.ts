@@ -22,7 +22,7 @@ import {
 import { property } from "@/db/schema/property";
 import { isAccessible, requireEstimate } from "@/modules/estimate";
 import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estimate/dispositions";
-import { computeEstimateTotals, lineAmountsFromRow } from "@/modules/estimate/totals";
+import { computeEstimateTotals, lineAmountsFromRow, pricingContextFromEstimate } from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { CONTRACTED_PROPOSAL_STATUSES, contractedStatusPhrase, findContractedProposal } from "./versions";
@@ -237,11 +237,11 @@ interface PricedOption extends z.infer<typeof proposalOptionInputSchema> {
   totalPriceCents: number;
 }
 
-/** Server-side pricing authority (never client-supplied): each option's `total_price_cents` is the totals engine run over ONLY its `included_line_ids` (+ the estimate's tax rate) — upgrade lines are optional add-ons, not part of the tier's base price. */
+/** Server-side pricing authority (never client-supplied): each option's `total_price_cents` is the totals engine run over ONLY its `included_line_ids` (+ the estimate's own pricing settings) — upgrade lines are optional add-ons, not part of the tier's base price. */
 function priceOptions(
   options: z.infer<typeof proposalOptionInputSchema>[],
   lineById: Map<string, typeof estimateLine.$inferSelect>,
-  taxRateBps: number,
+  estimateRow: typeof estimate.$inferSelect,
 ): PricedOption[] {
   return options.map((option) => {
     const lineAmounts = option.includedLineIds.map((id) => {
@@ -251,10 +251,20 @@ function priceOptions(
       // is drawn from. Dropping the row's components here is how a proposal
       // option would come to tax a line the estimate treats as non-taxable
       // once FR-022 makes that flag settable — in real money, on a document
-      // a homeowner signs.
+      // a homeowner signs. The row's `line_type` rides the same conversion:
+      // an option built over a `note` or an `alternate` must not charge for
+      // it, and the tier's price must not include it.
       return lineAmountsFromRow(line);
     });
-    const totals = computeEstimateTotals(lineAmounts, taxRateBps);
+    // The estimate's OWN overhead, profit, contingency, tax basis and pricing
+    // mode (`pricingContextFromEstimate`), never defaults. An option is a
+    // slice of this estimate, and pricing it under a different mode from the
+    // estimate is the divergence `call-site-agreement.test.ts` exists for.
+    const totals = computeEstimateTotals(
+      lineAmounts,
+      estimateRow.taxRateBps,
+      pricingContextFromEstimate(estimateRow),
+    );
     return { ...option, totalPriceCents: totals.totalCents };
   });
 }
@@ -327,7 +337,7 @@ async function attemptCreateProposal(
 
       const lineById = await loadEligibleLines(tx, estimateId);
       validateOptionLines(parsedOptions, new Set(lineById.keys()));
-      const pricedOptions = priceOptions(parsedOptions, lineById, estRow.taxRateBps);
+      const pricedOptions = priceOptions(parsedOptions, lineById, estRow);
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
       // Exactly one signable/live version per estimate: supersede every
@@ -567,7 +577,7 @@ export async function updateProposalOptions(
 
       const lineById = await loadEligibleLines(tx, estRow.id);
       validateOptionLines(parsedOptions, new Set(lineById.keys()));
-      const pricedOptions = priceOptions(parsedOptions, lineById, estRow.taxRateBps);
+      const pricedOptions = priceOptions(parsedOptions, lineById, estRow);
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
       // Polish audit C5(a): make the draft check THE WRITE ITSELF, and make
@@ -705,15 +715,27 @@ export async function getProposalBuilderData(
         throw err;
       }
       const lineById = await loadEligibleLines(tx, row.estimate.id);
-      const lines: ProposalBuilderLine[] = [...lineById.values()]
-        .sort((a, b) => a.position - b.position)
-        .map((line) => ({
-          id: line.id,
-          description: line.description,
-          quantity: line.quantity,
-          unit: line.unit,
-          customerPriceCents: lineAmountsFromRow(line).customerPriceCents,
-        }));
+      const ordered = [...lineById.values()].sort((a, b) => a.position - b.position);
+      // THROUGH THE TOTALS ENGINE, not through each line's own markup. This
+      // column is what the builder's line x tier checkbox matrix shows beside
+      // every line, and under `cost_plus` a line's own `customerPriceCents`
+      // is BARE COST — the margin lives on the estimate and reaches the line
+      // only as its share of the allocated subtotal (contracts/api.md §1 step
+      // 18). It also gets the line-type treatment for free: a `note` shows
+      // nothing, and an `alternate` shows its own group's price rather than a
+      // slice of the base bid.
+      const priced = computeEstimateTotals(
+        ordered.map(lineAmountsFromRow),
+        row.estimate.taxRateBps,
+        pricingContextFromEstimate(row.estimate),
+      );
+      const lines: ProposalBuilderLine[] = ordered.map((line, index) => ({
+        id: line.id,
+        description: line.description,
+        quantity: line.quantity,
+        unit: line.unit,
+        customerPriceCents: priced.linePriceCents[index]!,
+      }));
 
       const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
       const options: ProposalOptionRow[] = optionRows

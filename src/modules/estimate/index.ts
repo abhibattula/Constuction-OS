@@ -14,10 +14,15 @@ import {
   lineCostFromCatalogItem,
   unclassifiedLineCost,
   ESTIMATE_LINE_TYPES,
+  ESTIMATE_OVERHEAD_METHODS,
+  ESTIMATE_PROFIT_METHODS,
+  ESTIMATE_TAX_BASES,
   type EstimateDraftStatus,
   type EstimateJobType,
   type EstimateLineConfidence,
   type EstimateLineReviewState,
+  type EstimatePricingMode,
+  type EstimateStatus,
 } from "@/db/schema/estimate";
 import { estimateLineModifier } from "@/db/schema/conditions";
 import { measurementReport } from "@/db/schema/measurement";
@@ -44,7 +49,9 @@ import {
 import {
   computeEstimateTotals,
   lineAmountsFromRow,
+  pricingContextFromEstimate,
   recomputeEstimateTotalsInTx,
+  type EstimatePricingRow,
   type LineAmounts,
   type RecomputeEstimateTotalsResult,
 } from "./totals";
@@ -85,7 +92,19 @@ export class EstimateDomainError extends Error {
       /** The line is already soft-rejected ("deleted") — same code/idiom `softDeletePriceBookItem` uses for a replayed delete (polish audit M6). */
       | "soft_deleted"
       /** A supplied component split that disagrees with a supplied total. The components decide; saying so beats guessing. */
-      | "invalid_components",
+      | "invalid_components"
+      /**
+       * FR-021: estimate-level overhead and profit CANNOT be combined with
+       * per-line markup — they are two ways of recovering the same margin and
+       * carrying both double-counts it. The code contracts/api.md §2 names,
+       * raised in three directions: setting `cost_plus` while lines carry
+       * markup, writing a markup onto a `cost_plus` estimate, and setting a
+       * non-neutral overhead/profit on a `line_markup` one. Every one of them
+       * names what blocks it.
+       */
+      | "markup_conflict"
+      /** An action this session's role may not take (mirrors `PriceBookDomainError`'s code of the same name). */
+      | "forbidden",
   ) {
     super(message);
     this.name = "EstimateDomainError";
@@ -208,7 +227,17 @@ export async function createEstimate(
       }
 
       const [companyRow] = await tx
-        .select({ taxRateBps: company.taxRateBps })
+        .select({
+          taxRateBps: company.taxRateBps,
+          pricingMode: company.pricingMode,
+          overheadMethod: company.overheadMethod,
+          overheadRateCentsPerHour: company.overheadRateCentsPerHour,
+          overheadBps: company.overheadBps,
+          profitMethod: company.profitMethod,
+          profitBps: company.profitBps,
+          contingencyBps: company.contingencyBps,
+          taxBasis: company.taxBasis,
+        })
         .from(company)
         .where(eq(company.id, session.companyId))
         .limit(1);
@@ -226,6 +255,18 @@ export async function createEstimate(
           revision: 1,
           status: "draft",
           taxRateBps,
+          // SNAPSHOTTED, exactly as `tax_rate_bps` is (FR-021a). The
+          // estimate is the record of what was quoted, so it carries its own
+          // overhead rate, profit method and pricing mode from the moment it
+          // exists; the company row is consulted here and never again. A
+          // company that raises its overhead rate next month has not
+          // repriced the bid it sent last week.
+          //
+          // `companyRow` is only ever absent when RLS hides the row from
+          // this session, which cannot happen inside `withCompany` — but the
+          // fallback is the same neutral default the columns carry, so a
+          // missing row cannot invent a pricing mode either.
+          ...pricingColumnsFrom(companyRow ?? NEUTRAL_PRICING),
         })
         .returning({ id: estimate.id });
       if (!row) {
@@ -258,7 +299,27 @@ export async function createEstimate(
  * — the row's own `laborCostCents` is the PER-UNIT component, and the two
  * would otherwise collide in exactly this object.
  */
-export type EstimateLineWithAmounts = typeof estimateLine.$inferSelect & LineAmounts;
+export type EstimateLineWithAmounts = typeof estimateLine.$inferSelect &
+  LineAmounts & {
+    /**
+     * contracts/api.md §1 step 18 — WHAT THIS LINE COSTS THE CUSTOMER IN THE
+     * PRICED DOCUMENT, which is not always its own `customerPriceCents`.
+     *
+     * Under `line_markup` the two are the same number. Under `cost_plus`
+     * every line's markup is zero and the margin is recovered at the
+     * estimate, so a line's share of the bid is its slice of the allocated
+     * subtotal — and `customerPriceCents` there is bare cost.
+     *
+     * A SECOND FIELD RATHER THAN AN OVERWRITE, deliberately. Giving
+     * `customerPriceCents` two meanings depending on a mode is the shape that
+     * already cost this codebase a corrupted labour component
+     * (`laborCostCents` per-unit vs. per-line — see totals.ts). Both numbers
+     * are real and a surface that wants "before O&P" can still ask for it.
+     *
+     * A rejected line carries 0: it is not in the document at all.
+     */
+    allocatedPriceCents: number;
+  };
 
 export interface EstimateWithLines {
   estimate: typeof estimate.$inferSelect;
@@ -301,7 +362,6 @@ export async function getWithLines(
       // that drops the row's components on the floor — this read path and
       // that mutation path must never be able to disagree about the same
       // estimate. `call-site-agreement.test.ts` is what says so.
-      const lines = rawLines.map((line) => ({ ...line, ...lineAmountsFromRow(line) }));
       // Polish audit M3: totals come from the rows ALREADY in hand via the
       // pure math (`computeEstimateTotals`), not a recompute helper that
       // re-selects the estimate + its lines — two redundant queries on the
@@ -335,11 +395,25 @@ export async function getWithLines(
       const totals: RecomputeEstimateTotalsResult = {
         // The WHOLE `LineAmounts`, not a two-field copy of it: projecting
         // out `lineLaborCostCents`/`materialPriceCents`/`laborHours`/
-        // `taxable` here is exactly how this path came to disagree with the
-        // mutation path in the first place.
-        ...computeEstimateTotals(counted.map(lineAmountsFromRow), row.taxRateBps),
+        // `taxable`/`lineType` here is exactly how this path came to disagree
+        // with the mutation path in the first place. And the WHOLE pricing
+        // context off the estimate row (`pricingContextFromEstimate`), for
+        // the same reason: a read path that priced with a different overhead
+        // method from the writer would show the builder one number and put
+        // another on the bid.
+        ...computeEstimateTotals(counted.map(lineAmountsFromRow), row.taxRateBps, pricingContextFromEstimate(row)),
         lineCount: counted.length,
       };
+      // `linePriceCents` is index-aligned to `counted`, so the allocation is
+      // scattered back by id rather than by position — `lines` below includes
+      // the rejected rows the builder still draws, and lining two differently
+      // filtered arrays up by index is how an off-by-one becomes money.
+      const allocatedById = new Map(counted.map((line, index) => [line.id, totals.linePriceCents[index]!]));
+      const lines = rawLines.map((line) => ({
+        ...line,
+        ...lineAmountsFromRow(line),
+        allocatedPriceCents: allocatedById.get(line.id) ?? 0,
+      }));
       return { estimate: row, lines, totals };
     },
     db,
@@ -401,6 +475,453 @@ export async function listEstimatesForProperty(
         .orderBy(desc(estimate.revision)),
     db,
   );
+}
+
+// --- Estimate-level pricing: the mode, and the invariant that makes it one ---------
+
+/**
+ * The neutral pricing row — `line_markup`, no overhead, no contingency, no
+ * profit, tax on the full subtotal. Byte-for-byte the column defaults
+ * migration 0050 gives every existing `estimate` and `company`, stated once
+ * here so "neutral" has a single definition the tests can point at (FR-038b).
+ */
+export const NEUTRAL_PRICING: EstimatePricingRow = {
+  pricingMode: "line_markup",
+  overheadMethod: "none",
+  overheadRateCentsPerHour: 0,
+  overheadBps: 0,
+  profitMethod: "markup",
+  profitBps: 0,
+  contingencyBps: 0,
+  taxBasis: "full_subtotal",
+};
+
+/**
+ * The eight pricing columns lifted off whatever row carries them — `company`
+ * when an estimate is created, the previous `estimate` when it is revised.
+ *
+ * A FUNCTION RATHER THAN A SPREAD AT EACH SITE. There are two writers and
+ * both must copy all eight; a site that copies seven leaves the eighth at its
+ * column default, which is a silently DIFFERENT price rather than an error.
+ * This one returns the whole `EstimatePricingRow`, so a ninth column added
+ * later fails to compile here instead of being quietly dropped.
+ */
+function pricingColumnsFrom(row: EstimatePricingRow): EstimatePricingRow {
+  return {
+    pricingMode: row.pricingMode,
+    overheadMethod: row.overheadMethod,
+    overheadRateCentsPerHour: row.overheadRateCentsPerHour,
+    overheadBps: row.overheadBps,
+    profitMethod: row.profitMethod,
+    profitBps: row.profitBps,
+    contingencyBps: row.contingencyBps,
+    taxBasis: row.taxBasis,
+  };
+}
+
+/** A line that blocks a switch to `cost_plus`, named the way an estimator would find it. */
+export interface MarkupBearingLine {
+  id: string;
+  position: number;
+  description: string;
+  markupBps: number;
+}
+
+function describeMarkupLines(lines: MarkupBearingLine[]): string {
+  return lines
+    .map((line) => `line ${line.position} "${line.description}" (${(line.markupBps / 100).toFixed(2)}%)`)
+    .join(", ");
+}
+
+/**
+ * Every non-rejected line on this estimate that carries a markup. Rejected
+ * lines are excluded for the same reason they are excluded from every total:
+ * they are deleted, and a deleted line's margin is not a margin anyone
+ * entered deliberately.
+ */
+async function markupBearingLinesInTx(tx: DatabaseTransaction, estimateId: string): Promise<MarkupBearingLine[]> {
+  return tx
+    .select({
+      id: estimateLine.id,
+      position: estimateLine.position,
+      description: estimateLine.description,
+      markupBps: estimateLine.markupBps,
+    })
+    .from(estimateLine)
+    .where(
+      and(
+        eq(estimateLine.estimateId, estimateId),
+        ne(estimateLine.reviewState, "rejected"),
+        ne(estimateLine.markupBps, 0),
+      ),
+    )
+    .orderBy(estimateLine.position);
+}
+
+export interface SetPricingModeParams {
+  estimateId: string;
+  pricingMode: EstimatePricingMode;
+}
+
+export interface SetPricingModeResult {
+  changed: boolean;
+  totals: RecomputeEstimateTotalsResult;
+}
+
+/**
+ * T061 / FR-021 — THE MODE INVARIANT, ENFORCED RATHER THAN DOCUMENTED.
+ *
+ * Per-line markup and estimate-level overhead-and-profit are two ways of
+ * recovering the same margin. An estimate carrying both charges it twice,
+ * and nothing downstream would point at the double-count: the number is
+ * simply high, on a bid a general contractor levels against three other
+ * subs. So this is a MODE, and switching into `cost_plus` is refused while
+ * any line still carries a markup — **naming the lines**, because "some line
+ * has a markup" on a forty-line estimate is a refusal an estimator cannot
+ * act on (contracts/api.md §2's error contract: "a domain refusal names what
+ * is required").
+ *
+ * IT DOES NOT ZERO THEM ITSELF. A markup is a number a human typed, and
+ * silently clearing forty of them to make a settings toggle succeed is the
+ * exact silent money movement FR-021a rejects one level up.
+ *
+ * Owner/office only, and guarded like every other line write: the estimate is
+ * locked once approved, since changing the mode reprices the whole document.
+ */
+export async function setPricingMode(
+  session: Session,
+  params: SetPricingModeParams,
+  db?: Database,
+): Promise<SetPricingModeResult> {
+  if (session.role !== "owner_office") {
+    throw new EstimateDomainError(
+      `setPricingMode: changing how an estimate recovers margin requires the owner/office role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
+      assertEditable(estRow.status, params.estimateId);
+
+      if (params.pricingMode === "cost_plus") {
+        const blocking = await markupBearingLinesInTx(tx, params.estimateId);
+        if (blocking.length > 0) {
+          throw new EstimateDomainError(
+            `Estimate ${params.estimateId} cannot use cost-plus pricing while ${blocking.length} line(s) carry a markup: ` +
+              `${describeMarkupLines(blocking)}. Estimate-level overhead and profit would charge that margin a second time — ` +
+              `clear those markups first, deliberately, or keep per-line pricing.`,
+            "markup_conflict",
+          );
+        }
+      } else if (!isNeutralOverheadAndProfit(estRow)) {
+        // THE SAME REFUSAL POINTING THE OTHER WAY, and it is not symmetry for
+        // its own sake. Under `line_markup` the estimate-level three are zero
+        // by contract (contracts/api.md §1 step 18), so switching back while
+        // they are set would silently stop charging an overhead recovery an
+        // estimator entered — a total that drops with nothing saying why.
+        // Without this, `setEstimatePricing`'s guard is one hop from being
+        // walked around.
+        throw new EstimateDomainError(
+          `Estimate ${params.estimateId} cannot go back to per-line pricing while it carries estimate-level overhead, ` +
+            `contingency or profit (overhead ${estRow.overheadMethod}, ${estRow.overheadBps} bps / ` +
+            `${estRow.overheadRateCentsPerHour} c/h, contingency ${estRow.contingencyBps} bps, profit ${estRow.profitBps} bps). ` +
+            `Per-line pricing does not apply them, so the estimate's total would fall with nothing to point at. ` +
+            `Clear them first, deliberately.`,
+          "markup_conflict",
+        );
+      }
+
+      // The no-op-write rule this codebase paid for four times: a mode that
+      // did not move writes nothing and audits nothing.
+      if (!isChanged(estRow.pricingMode, params.pricingMode)) {
+        return { changed: false, totals: await recomputeEstimateTotalsInTx(tx, params.estimateId) };
+      }
+
+      await tx
+        .update(estimate)
+        .set({ pricingMode: params.pricingMode })
+        .where(eq(estimate.id, params.estimateId));
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "estimate",
+        entityId: params.estimateId,
+        action: "pricing_mode_changed",
+        actorUserId: session.userId,
+        previousValue: { pricingMode: estRow.pricingMode },
+        newValue: { pricingMode: params.pricingMode },
+      });
+
+      return { changed: true, totals: await recomputeEstimateTotalsInTx(tx, params.estimateId) };
+    },
+    db,
+  );
+}
+
+/**
+ * The estimate-level rates themselves (FR-017, FR-022) — overhead method and
+ * rate, profit method and rate, contingency, tax basis. Every field optional;
+ * an omitted one is left where it is.
+ *
+ * The pricing MODE is not settable here: it has its own invariant and its own
+ * function above, and folding the two together would let one call both switch
+ * the mode and set the rates, with the refusal having to describe two
+ * different problems at once.
+ */
+const estimatePricingPatchSchema = z
+  .object({
+    overheadMethod: z.enum(ESTIMATE_OVERHEAD_METHODS).optional(),
+    overheadRateCentsPerHour: z.number().int().min(0).optional(),
+    overheadBps: z.number().int().min(0).optional(),
+    profitMethod: z.enum(ESTIMATE_PROFIT_METHODS).optional(),
+    profitBps: z.number().int().min(0).optional(),
+    contingencyBps: z.number().int().min(0).optional(),
+    taxBasis: z.enum(ESTIMATE_TAX_BASES).optional(),
+  })
+  .strict();
+export type EstimatePricingPatch = z.input<typeof estimatePricingPatchSchema>;
+
+export interface SetEstimatePricingParams {
+  estimateId: string;
+  patch: EstimatePricingPatch;
+}
+
+/**
+ * FR-017 / FR-022 — the estimate's own overhead, profit, contingency and tax
+ * basis.
+ *
+ * THE OTHER HALF OF FR-021, and the reason `computeEstimateTotals` is allowed
+ * to report overhead/contingency/profit as zero under `line_markup` the way
+ * contracts/api.md §1 step 18 says it must. That parenthetical would
+ * otherwise be a trap — an estimator types a 10% contingency, the math
+ * ignores it, and nothing says so. Here the state simply cannot be reached:
+ * a non-neutral rate on a `line_markup` estimate is refused, naming the mode
+ * it needs.
+ *
+ * A margin of 100% or more is refused for its own reason: step 17's margin
+ * formula divides by `10000 - profit_bps`, so it has no answer at all rather
+ * than a very large one.
+ */
+export async function setEstimatePricing(
+  session: Session,
+  params: SetEstimatePricingParams,
+  db?: Database,
+): Promise<SetPricingModeResult> {
+  if (session.role !== "owner_office") {
+    throw new EstimateDomainError(
+      `setEstimatePricing: overhead and profit settings require the owner/office role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+  const patch = estimatePricingPatchSchema.parse(params.patch);
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
+      assertEditable(estRow.status, params.estimateId);
+
+      const changes: Partial<typeof estimate.$inferInsert> = {};
+      const previous: Record<string, unknown> = {};
+      for (const key of [
+        "overheadMethod",
+        "overheadRateCentsPerHour",
+        "overheadBps",
+        "profitMethod",
+        "profitBps",
+        "contingencyBps",
+        "taxBasis",
+      ] as const) {
+        if (isChanged(estRow[key], patch[key])) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- one assignment per key, each already narrowed by `isChanged`
+          (changes as any)[key] = patch[key];
+          previous[key] = estRow[key];
+        }
+      }
+      if (Object.keys(changes).length === 0) {
+        return { changed: false, totals: await recomputeEstimateTotalsInTx(tx, params.estimateId) };
+      }
+
+      const merged = { ...pricingColumnsFrom(estRow), ...changes } as EstimatePricingRow;
+      if (merged.profitMethod === "margin" && merged.profitBps >= 10_000) {
+        throw new EstimateDomainError(
+          `A profit MARGIN of ${(merged.profitBps / 100).toFixed(2)}% has no price — a margin is cost / (1 - margin), ` +
+            `so 100% divides by zero and anything above it goes negative. Use a markup, or a margin below 100%.`,
+          "invalid_components",
+        );
+      }
+      if (estRow.pricingMode === "line_markup" && !isNeutralOverheadAndProfit(merged)) {
+        throw new EstimateDomainError(
+          `Estimate ${params.estimateId} prices with per-line markup, so estimate-level overhead, contingency and profit ` +
+            `are not applied to it — setting them here would show a figure the total does not charge. Switch the estimate ` +
+            `to cost-plus pricing first (which requires every line markup at zero), or leave these at zero.`,
+          "markup_conflict",
+        );
+      }
+
+      await tx.update(estimate).set(changes).where(eq(estimate.id, params.estimateId));
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "estimate",
+        entityId: params.estimateId,
+        action: "pricing_changed",
+        actorUserId: session.userId,
+        previousValue: previous,
+        newValue: changes,
+      });
+
+      return { changed: true, totals: await recomputeEstimateTotalsInTx(tx, params.estimateId) };
+    },
+    db,
+  );
+}
+
+/**
+ * "Nothing here moves money on its own." The tax basis is deliberately NOT
+ * part of this test: it narrows what is taxed rather than adding a second
+ * recovery of margin, so it is legitimate under either mode (FR-022 —
+ * a contractor in a materials-only state needs it whatever their pricing mode
+ * is).
+ */
+function isNeutralOverheadAndProfit(row: EstimatePricingRow): boolean {
+  return (
+    row.overheadMethod === "none" &&
+    row.overheadRateCentsPerHour === 0 &&
+    row.overheadBps === 0 &&
+    row.profitBps === 0 &&
+    row.contingencyBps === 0
+  );
+}
+
+/** An estimate that blocks a company-level switch to `cost_plus` (FR-021a). */
+export interface MarkupBearingEstimate {
+  id: string;
+  revision: number;
+  status: EstimateStatus;
+  markupLineCount: number;
+}
+
+export interface SetCompanyPricingModeResult {
+  changed: boolean;
+  pricingMode: EstimatePricingMode;
+}
+
+/**
+ * T067c / FR-021a — SWITCHING THE COMPANY DEFAULT, and the two halves of that
+ * requirement that pull in opposite directions.
+ *
+ * "System MUST refuse the switch and name the estimates that block it, rather
+ * than silently zeroing a margin someone entered deliberately" — that is this
+ * refusal. "Existing estimates MUST retain the pricing mode they were created
+ * under" — that is NOT enforced here at all, and could not be: it is the
+ * snapshot on `estimate.pricing_mode` (`createEstimate`, `newRevision`), the
+ * same materialisation rule that governs `tax_rate_bps`, derived labour and
+ * the condition factors on a priced line. A company setting read at compute
+ * time would retroactively reprice approved work, which is the silent money
+ * movement `audit_log` exists to prevent, and no refusal on the settings page
+ * would stop it.
+ *
+ * WHICH ESTIMATES BLOCK IT, and why not all of them. The set is the estimates
+ * somebody is still working on — `draft` and `review`, not soft-deleted —
+ * that carry a per-line markup. An APPROVED estimate is locked
+ * (`assertEditable`) and keeps its own snapshotted mode forever, so the
+ * switch cannot reach it and naming it would only make the refusal
+ * unsatisfiable: a company with any history at all would never be able to
+ * change this setting, which is a product that refuses rather than a product
+ * that protects. Recorded here because it is a judgement, not a reading.
+ */
+export async function setCompanyPricingMode(
+  session: Session,
+  pricingMode: EstimatePricingMode,
+  db?: Database,
+): Promise<SetCompanyPricingModeResult> {
+  if (session.role !== "owner_office") {
+    throw new EstimateDomainError(
+      `setCompanyPricingMode: the company's pricing default requires the owner/office role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [companyRow] = await tx
+        .select({ pricingMode: company.pricingMode })
+        .from(company)
+        .where(eq(company.id, session.companyId))
+        .limit(1)
+        .for("update");
+      if (!companyRow) {
+        throw new EstimateDomainError(`Company ${session.companyId} not found`, "not_found");
+      }
+
+      if (pricingMode === "cost_plus") {
+        const blocking = await tx
+          .select({
+            id: estimate.id,
+            revision: estimate.revision,
+            status: estimate.status,
+            markupLineCount: sql<number>`count(${estimateLine.id})::int`,
+          })
+          .from(estimate)
+          .innerJoin(
+            estimateLine,
+            and(
+              eq(estimateLine.estimateId, estimate.id),
+              ne(estimateLine.reviewState, "rejected"),
+              ne(estimateLine.markupBps, 0),
+            ),
+          )
+          .where(and(isNull(estimate.deletedAt), ne(estimate.status, "approved")))
+          .groupBy(estimate.id, estimate.revision, estimate.status)
+          .orderBy(estimate.id);
+
+        if (blocking.length > 0) {
+          throw new EstimateDomainError(
+            `This company cannot switch to estimate-level pricing while ${blocking.length} open estimate(s) carry per-line markup: ` +
+              `${blocking.map((row) => `${row.id} (rev ${row.revision}, ${row.status}, ${row.markupLineCount} line(s))`).join(", ")}. ` +
+              `Clear those markups deliberately, or approve the estimates — approved work keeps the pricing mode it was created under.`,
+            "markup_conflict",
+          );
+        }
+      }
+
+      if (!isChanged(companyRow.pricingMode, pricingMode)) {
+        return { changed: false, pricingMode };
+      }
+
+      await tx.update(company).set({ pricingMode }).where(eq(company.id, session.companyId));
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "company",
+        entityId: session.companyId,
+        action: "pricing_mode_changed",
+        actorUserId: session.userId,
+        previousValue: { pricingMode: companyRow.pricingMode },
+        newValue: { pricingMode },
+      });
+      return { changed: true, pricingMode };
+    },
+    db,
+  );
+}
+
+/**
+ * FR-021 from the line's side: a `cost_plus` estimate cannot accept a line
+ * markup at all. Without it the invariant is only checked at the moment the
+ * mode is set — an estimator switches to cost-plus with clean lines and then
+ * types 20% into one, and the estimate is back to charging margin twice with
+ * nothing having refused.
+ */
+function assertMarkupAllowed(estRow: { id: string; pricingMode: EstimatePricingMode }, markupBps: number): void {
+  if (markupBps !== 0 && estRow.pricingMode === "cost_plus") {
+    throw new EstimateDomainError(
+      `Estimate ${estRow.id} prices cost-plus: overhead and profit are applied to the whole estimate, so a line markup of ` +
+        `${(markupBps / 100).toFixed(2)}% would charge that margin twice. Set the markup to zero, or switch the estimate to per-line pricing.`,
+      "markup_conflict",
+    );
+  }
 }
 
 // --- line CRUD -------------------------------------------------------------------
@@ -530,6 +1051,7 @@ export async function addLine(session: Session, params: AddLineParams, db?: Data
     async (tx) => {
       const estRow = await requireEstimate(tx, session, params.estimateId, { forUpdate: true });
       assertEditable(estRow.status, params.estimateId);
+      assertMarkupAllowed(estRow, parsed.markupBps);
 
       const position = await nextPosition(tx, params.estimateId);
 
@@ -739,7 +1261,14 @@ export async function updateLineInTx(
   if (isChanged(existing.quantity, parsedPatch.quantity)) changes.quantity = parsedPatch.quantity;
   if (isChanged(existing.unit, parsedPatch.unit)) changes.unit = parsedPatch.unit;
   if (isChanged(existing.unitCostCents, parsedPatch.unitCostCents)) changes.unitCostCents = parsedPatch.unitCostCents;
-  if (isChanged(existing.markupBps, parsedPatch.markupBps)) changes.markupBps = parsedPatch.markupBps;
+  if (isChanged(existing.markupBps, parsedPatch.markupBps)) {
+    // FR-021, from the line's side. Gated on `isChanged` like every other
+    // field here, so a form that re-posts a cost-plus line's existing zero —
+    // or its pre-existing markup, on a line that was written before the mode
+    // changed — is not turned into a refusal by the act of pressing Save.
+    assertMarkupAllowed(estRow, parsedPatch.markupBps);
+    changes.markupBps = parsedPatch.markupBps;
+  }
   if (isChanged(existing.source, parsedPatch.source)) changes.source = parsedPatch.source;
   if (isChanged(existing.confidence, parsedPatch.confidence)) changes.confidence = parsedPatch.confidence;
   if (isChanged(existing.reviewState, parsedPatch.reviewState)) changes.reviewState = parsedPatch.reviewState;
@@ -1552,6 +2081,15 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
           revision: row.revision + 1,
           status: "draft",
           taxRateBps: row.taxRateBps,
+          // FROM THE ESTIMATE IT REVISES, NOT FROM `company` — the same rule
+          // `tax_rate_bps` has always followed one line up, and FR-021a's
+          // "existing estimates MUST retain the pricing mode they were
+          // created under" said again for the case that most looks like a
+          // creation. A revision is what a contractor makes to change a
+          // quantity or a price after a walkthrough; re-reading the company's
+          // current overhead rate there would silently reprice the whole job
+          // because somebody visited Settings in between.
+          ...pricingColumnsFrom(row),
         })
         .returning({ id: estimate.id });
       if (!newRow) {

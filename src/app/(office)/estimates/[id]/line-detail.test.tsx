@@ -81,6 +81,9 @@ function line(overrides: Partial<EstimateLineWithAmounts> = {}): EstimateLineWit
     updatedBy: "user-1",
     costCents: 180_000,
     customerPriceCents: 180_000,
+    // Equal to `customerPriceCents` under `line_markup` -- see
+    // `EstimateLineWithAmounts`. The two only differ under `cost_plus`.
+    allocatedPriceCents: 180_000,
     ...overrides,
   };
 }

@@ -112,6 +112,9 @@ const LINE: EstimateLineWithAmounts = {
   updatedBy: "user-1",
   costCents: 180_000,
   customerPriceCents: 180_000,
+  // Equal to `customerPriceCents` under `line_markup` -- see
+  // `EstimateLineWithAmounts`. The two only differ under `cost_plus`.
+  allocatedPriceCents: 180_000,
 };
 
 const EXPLANATION: LineConditionExplanation = {
@@ -153,6 +156,18 @@ const WITH_LINES: EstimateWithLines = {
     taxRateBps: 0,
     draftStatus: "none",
     draftError: null,
+    // Migration 0050's neutral pricing row, spelled out because the fixture
+    // is a whole `estimate` row: `line_markup` + no overhead + no
+    // contingency + no profit is what every existing estimate carries, and
+    // it prices exactly as it did before feature 002 (FR-038b).
+    pricingMode: "line_markup",
+    overheadMethod: "none",
+    overheadRateCentsPerHour: 0,
+    overheadBps: 0,
+    profitMethod: "markup",
+    profitBps: 0,
+    contingencyBps: 0,
+    taxBasis: "full_subtotal",
     deletedAt: null,
   },
   lines: [LINE],
@@ -166,6 +181,16 @@ const WITH_LINES: EstimateWithLines = {
     totalLaborHours: 0,
     grossProfitCents: 0,
     marginBps: 0,
+    // Zero under `line_markup`, always: the margin lives on the lines and
+    // contracts/api.md §1 step 18 says the estimate-level three are 0 there.
+    contingencyCents: 0,
+    overheadCents: 0,
+    burdenedCostCents: 180_000,
+    profitCents: 0,
+    alternateTotalCents: 0,
+    optionalTotalCents: 0,
+    unitPriceTotalCents: 0,
+    linePriceCents: [180_000],
     lineCount: 1,
   },
 };

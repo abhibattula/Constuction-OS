@@ -94,6 +94,13 @@ describe("computeEstimateTotals", () => {
     // for the same reason the rest are, and all three are zero for every
     // estimate migrated by feature 002 — which is what makes the addition
     // neutral rather than a behaviour change.
+    // T059/T060 added eight more: the four intermediate figures of the
+    // cost-plus computation (contingency, overhead, burdened, profit), the
+    // three rollups for line types that are priced but are part of no total,
+    // and the per-line allocation. All of them are zero (or empty) here for
+    // the same reason the rest are, and all of them are zero for every
+    // estimate migrated by feature 002 — which is what makes the addition
+    // neutral rather than a behaviour change.
     expect(totals).toEqual({
       subtotalCents: 0,
       taxBaseCents: 0,
@@ -104,6 +111,14 @@ describe("computeEstimateTotals", () => {
       totalLaborHours: 0,
       grossProfitCents: 0,
       marginBps: 0,
+      contingencyCents: 0,
+      overheadCents: 0,
+      burdenedCostCents: 0,
+      profitCents: 0,
+      alternateTotalCents: 0,
+      optionalTotalCents: 0,
+      unitPriceTotalCents: 0,
+      linePriceCents: [],
     });
   });
 

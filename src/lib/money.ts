@@ -85,3 +85,87 @@ export function roundHalfUpDiv(numerator: bigint, denominator: bigint): bigint {
 export function quantityToMilliBigInt(quantity: number): bigint {
   return BigInt(Math.round(quantity * 1000));
 }
+
+/**
+ * Convert crew hours (up to 2 decimal places — matches `estimate_line.
+ * labor_hours`, `numeric(10,2)`) to an exact integer count of hundredths.
+ *
+ * IT EXISTS BECAUSE THE FLOAT SUM IS NOT SAFE AS A MULTIPLICAND. Per-labour-
+ * hour overhead is `total_labor_hours x overhead_rate_cents_per_hour`
+ * (contracts/api.md §1 step 15), and `total_labor_hours` is a sum of many
+ * two-decimal values: `0.1 + 0.2` is `0.30000000000000004` in IEEE-754, and
+ * at a $95/hour rate a thousand such lines can land the product on the wrong
+ * side of a half-cent. Each line's hours are converted here FIRST and summed
+ * in BigInt, so the basis the rate multiplies is exact.
+ *
+ * Same float caveat as `quantityToMilliBigInt`, and safe for the same
+ * reason: `hours * 100` stays far below `Number.MAX_SAFE_INTEGER`, so the
+ * error is orders of magnitude below the 0.5 that would flip `Math.round`.
+ */
+export function laborHoursToCentiBigInt(hours: number): bigint {
+  return BigInt(Math.round(hours * 100));
+}
+
+/**
+ * Distribute `totalCents` across `weights` so the parts sum to EXACTLY
+ * `totalCents` — the largest-remainder (Hamilton) method, and the reason a
+ * bid form's line prices add up to the number on the bid (SC-004,
+ * contracts/api.md §1 step 18).
+ *
+ * THE NAIVE SPLIT IS WRONG, AND QUIETLY. Rounding each share independently
+ * — `round(total x w_i / W)` — loses or gains cents against the total: three
+ * equal lines against a subtotal of 100 give 33 + 33 + 33 = 99, and a
+ * customer who adds up the column does not get the number at the bottom.
+ * Here every share takes its FLOOR, and the leftover cents (always fewer
+ * than there are shares) go one each to the largest fractional remainders.
+ *
+ * Ties break on the lower index, so the result depends only on the inputs
+ * and their order — never on a sort implementation's stability.
+ *
+ * A ZERO WEIGHT SUM STILL ALLOCATES. Every line can legitimately cost
+ * nothing while the estimate still has a subtotal: per-labour-hour overhead
+ * charges against crew hours, and a line can carry hours at no material or
+ * subcontract cost. Proportional-to-nothing has no answer, so the shares
+ * become equal — stated here rather than left to a division by zero, because
+ * the alternative is an exception on a real estimate.
+ *
+ * Handles a negative total (the floor is toward -Infinity, so the leftover is
+ * still in `[0, n)`), though the callers in this product never produce one.
+ */
+export function allocateLargestRemainder(totalCents: bigint, weights: bigint[]): bigint[] {
+  if (weights.some((weight) => weight < 0n)) {
+    throw new Error("allocateLargestRemainder: weights must be non-negative");
+  }
+  if (weights.length === 0) {
+    if (totalCents !== 0n) {
+      throw new Error(`allocateLargestRemainder: cannot allocate ${totalCents} cents across zero shares`);
+    }
+    return [];
+  }
+
+  const naturalSum = weights.reduce((sum, weight) => sum + weight, 0n);
+  const effective = naturalSum === 0n ? weights.map(() => 1n) : weights;
+  const weightSum = naturalSum === 0n ? BigInt(weights.length) : naturalSum;
+
+  const floors = effective.map((weight) => floorDivBigInt(totalCents * weight, weightSum));
+  const remainders = effective.map((weight, index) => totalCents * weight - floors[index]! * weightSum);
+
+  let leftover = totalCents - floors.reduce((sum, share) => sum + share, 0n);
+  const byRemainder = remainders
+    .map((remainder, index) => ({ remainder, index }))
+    .sort((a, b) => (a.remainder === b.remainder ? a.index - b.index : a.remainder > b.remainder ? -1 : 1));
+
+  const allocated = floors.slice();
+  for (const { index } of byRemainder) {
+    if (leftover <= 0n) break;
+    allocated[index]! += 1n;
+    leftover -= 1n;
+  }
+  if (leftover !== 0n) {
+    // Unreachable by construction (the fractional loss is strictly less than
+    // the number of shares), and thrown rather than returned quietly because
+    // a silent shortfall here is money missing from a bid.
+    throw new Error(`allocateLargestRemainder: ${leftover} cents left unallocated`);
+  }
+  return allocated;
+}

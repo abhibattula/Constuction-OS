@@ -2014,10 +2014,20 @@ describe("editing a line's detail (T043)", () => {
     expect(after.lineType).toBe("alternate");
     expect(after.taxable).toBe(false);
     const totals = (await getWithLines(session, estimateId, testDb.db))!.totals;
-    // The line is still in the subtotal (line-type totals treatment is T057's,
-    // not this task's) and is OUT of the tax base, which is what `taxable`
-    // decides today.
-    expect(totals.subtotalCents).toBeGreaterThan(0);
+    // CORRECTED IN GROUP F, AND THE OLD EXPECTATION WAS THE BUG, not a
+    // simplification. This case used to assert `subtotalCents > 0` on the
+    // grounds that "line-type totals treatment is T057's, not this task's" —
+    // which was true of the code at the time and never true of the product.
+    // An `alternate` is by definition an add or a deduct OUTSIDE the base
+    // bid (FR-016, contracts/api.md §1 step 12), so the moment this Save
+    // lands the line leaves the subtotal. It is still PRICED, and its price
+    // is reported where a bid form prints it.
+    //
+    // Do not "fix" this back to `toBeGreaterThan(0)` to make a red run green:
+    // that assertion passing again would mean an alternate is being charged
+    // inside the base bid.
+    expect(totals.subtotalCents).toBe(0);
+    expect(totals.alternateTotalCents).toBeGreaterThan(0);
     expect(totals.taxBaseCents).toBe(0);
   });
 
