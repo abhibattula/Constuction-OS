@@ -199,7 +199,7 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   // measurement quantities feeding off the plate into the blanks. Either way the
   // block shows real values landing rather than an empty box behind a bar.
   const printedRows = lines.length > 0
-    ? lines.slice(0, 4).map((line) => ({ label: line.description, value: money(line.customerPriceCents) }))
+    ? lines.slice(0, 4).map((line) => ({ label: line.description, value: money(line.allocatedPriceCents) }))
     : plateRowsFor(plate);
 
   // Fix round 3 (review N8): the REJECTED section — the only surface that
@@ -461,8 +461,16 @@ function ReviewLineRow({
       <td className={`px-2 py-2 text-right ${struck}`}>
         <span className={valueClass}>{money(line.unitCostCents)}</span>
       </td>
+      {/*
+       * The allocated price, not the line's own (contracts/api.md §1 step
+       * 18): under `cost_plus` a line's `customerPriceCents` is BARE COST,
+       * because the margin is recovered at the estimate and reaches the line
+       * only as its share of the subtotal. A struck line and a note both
+       * carry nothing here, which is exactly what they contribute to the
+       * document this screen is approving.
+       */}
       <td className={`px-2 py-2 text-right ${struck}`}>
-        <span className={`${valueClass} ${isRejected || inPencil ? "" : "font-bold"}`}>{money(line.customerPriceCents)}</span>
+        <span className={`${valueClass} ${isRejected || inPencil ? "" : "font-bold"}`}>{money(line.allocatedPriceCents)}</span>
       </td>
       {!isLocked && (
         <td className="px-2 py-2">

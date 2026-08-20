@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
 import { conditionModifier } from "@/db/schema/conditions";
+import type { EstimateLineType } from "@/db/schema/estimate";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
@@ -154,6 +155,15 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   const unreviewedCount = liveLines.filter((line) => line.reviewState === "unreviewed").length;
   const movedFromCents = parseMovedCents(costMovedFrom);
   const movedToCents = parseMovedCents(costMovedTo);
+  // Priced, and deliberately part of no total — each printed only when the
+  // estimate actually carries one. See the second tape below.
+  const outOfBaseRows = [
+    { label: "Alternates", value: money(totals.alternateTotalCents), cents: totals.alternateTotalCents },
+    { label: "Optional", value: money(totals.optionalTotalCents), cents: totals.optionalTotalCents },
+    { label: "Unit price", value: money(totals.unitPriceTotalCents), cents: totals.unitPriceTotalCents },
+  ]
+    .filter((row) => row.cents !== 0)
+    .map(({ label, value }) => ({ label, value }));
 
   return (
     <div className="flex flex-col gap-6">
@@ -438,6 +448,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
           )}
         </div>
 
+        <div className="flex flex-col gap-4">
         <Tape
           title="Totals"
           rows={[
@@ -455,6 +466,20 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
           asideLabel="Cost basis"
           stamp={isLocked ? <Stamp size="lg">Approved</Stamp> : null}
         />
+
+        {/*
+         * THE THREE ROLLUPS THAT ARE PART OF NO TOTAL (review M3, FR-016).
+         * An alternate, an optional item and a unit-price rate are each
+         * priced as their own small bid and added to nothing — so the moment
+         * an estimator sets a line to one of them, the Subtotal falls by that
+         * line's price. Before this block the money simply vanished from the
+         * screen: the row still printed a price, the Subtotal no longer
+         * included it, and nothing said where it went. It prints only when
+         * there is something to print, so an ordinary residential estimate
+         * looks exactly as it did.
+         */}
+        {outOfBaseRows.length > 0 && <Tape title="Not in this total" rows={outOfBaseRows} />}
+        </div>
       </div>
 
       {(canSubmitForReview || canTransitionStatus) && (
@@ -478,6 +503,27 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * WHAT KIND OF LINE THIS IS, WRITTEN ON THE ROW — and only when it is not the
+ * ordinary kind, so a residential ticket carries no new marks at all.
+ *
+ * Four of the six types are priced outside the base bid (or carry no money at
+ * all), so their Price cell is real and their contribution to the Subtotal is
+ * nothing. The word here and the "Not in this total" tape beside the Totals
+ * are the two halves of the same sentence: this line is an alternate, and
+ * here is where the alternates add up. The drawer below the table already
+ * marks the same fact the same way (`line-detail.tsx`); this is the ledger's
+ * copy of it, where the money that does not add up is being read.
+ */
+function LineTypeMark({ lineType }: { lineType: EstimateLineType }) {
+  if (lineType === "standard") return null;
+  return (
+    <Chip className="w-fit">
+      {lineType.replace("_", " ")}
+    </Chip>
   );
 }
 
@@ -531,6 +577,7 @@ function EstimateLineRow({
           <span className="flex flex-col gap-0.5">
             <span className={inPencil ? "pencil-mark" : "text-ink"}>{line.description}</span>
             {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+            <LineTypeMark lineType={line.lineType} />
           </span>
         </th>
       ) : (
@@ -558,6 +605,7 @@ function EstimateLineRow({
               className="t-field w-full min-w-[10rem]"
             />
             {inPencil && <span className="t-label text-pencil">Pencil · unverified</span>}
+            <LineTypeMark lineType={line.lineType} />
           </span>
         </td>
       )}
@@ -620,8 +668,17 @@ function EstimateLineRow({
           />
         )}
       </td>
+      {/*
+       * THE PRICE THIS LINE CARRIES IN THE DOCUMENT — its allocated share of
+       * the subtotal, not its own markup arithmetic (contracts/api.md §1 step
+       * 18). Under `line_markup` the two are the same number; under
+       * `cost_plus` every line's markup is zero and `customerPriceCents` is
+       * BARE COST, so printing it put a Price column adding to $1,500.00
+       * beside a Subtotal of $1,980.00 on this same screen. SC-004 is that
+       * the column adds up to the number on the bid.
+       */}
       <td className={`px-2 py-1 text-right ${inPencil ? "" : "font-bold"}`}>
-        <span className={valueClass}>{money(line.customerPriceCents)}</span>
+        <span className={valueClass}>{money(line.allocatedPriceCents)}</span>
       </td>
       <td className="px-2 py-1 text-xs text-ink-soft">{line.source}</td>
       <td className="t-data px-2 py-1 text-xs text-ink-soft">

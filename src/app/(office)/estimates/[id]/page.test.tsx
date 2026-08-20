@@ -71,6 +71,14 @@ vi.mock("../../proposals/actions", () => ({ createProposalFromEstimateAction: as
 
 const { default: EstimatePage } = await import("./page");
 
+/** The ledger — the page's one `<table>`, isolated from the drawers and the tape below it. */
+function linesTable(html: string): string {
+  const start = html.indexOf("<table");
+  const end = html.indexOf("</table>", start);
+  if (start < 0 || end < 0) throw new Error("the builder page rendered no lines table");
+  return html.slice(start, end);
+}
+
 function visibleText(html: string): string {
   return html
     .replace(/<[^>]*>/g, " ")
@@ -289,4 +297,143 @@ describe("the estimate builder, rendered", () => {
     expect(text).toContain("No pricing record for this line");
     expect(text).not.toContain("Two storeys or more");
   });
+
+  /**
+   * H1 — THE PRICE COLUMN ADDS UP TO THE SUBTOTAL PRINTED BESIDE IT (SC-004).
+   *
+   * Under `cost_plus` a line's own `customerPriceCents` is BARE COST: the
+   * line's markup is zero and the margin is recovered at the estimate,
+   * reaching the line only as its share of the allocated subtotal
+   * (contracts/api.md §1 step 18). Printing that field gave a Price column
+   * adding to $1,500.00 beside a Subtotal of $1,980.00 on this same screen.
+   * Both fields are on the row and either renders green, which is why this
+   * case exists.
+   */
+  it("prints each line's ALLOCATED price, so the Price column adds up to the Subtotal on a cost-plus estimate", async () => {
+    h.getWithLines.mockResolvedValue(COST_PLUS);
+    h.getConditionExplanations.mockResolvedValue(new Map());
+
+    const html = await render();
+    const ledger = visibleText(linesTable(html));
+
+    // The fixture, checked against itself first — the claim is an equality,
+    // not two strings.
+    expect(COST_PLUS.lines.reduce((sum, line) => sum + line.allocatedPriceCents, 0)).toBe(COST_PLUS.totals.subtotalCents);
+    expect(ledger).toContain("$1,320.00");
+    expect(ledger).toContain("$660.00");
+    // ...and the ledger never carries the bare-cost figures, which is what
+    // its Price column used to print. Asserted over the LINES TABLE rather
+    // than the whole page: the drawer below it prints each line's COST under
+    // its own name ($1,000.00 / $500.00 here), which is a different figure
+    // legitimately on the same screen.
+    expect(ledger).not.toContain("$1,000.00");
+    expect(ledger).not.toContain("$500.00");
+    // And the number the column adds up to is printed beside it.
+    expect(visibleText(html)).toContain("Subtotal $1,980.00");
+  });
+
+  /**
+   * M3 — WHERE THE MONEY WENT WHEN A LINE LEFT THE BASE BID.
+   *
+   * An `alternate` is priced as its own small bid and added to no total, so
+   * setting a line to one drops the Subtotal by its price. Until this block
+   * the ticket said nothing at all about that: the row kept printing a price
+   * and the Subtotal simply fell.
+   */
+  it("prints the out-of-base rollups beside the totals, and marks the line that left the base bid", async () => {
+    h.getWithLines.mockResolvedValue(WITH_AN_ALTERNATE);
+    h.getConditionExplanations.mockResolvedValue(new Map());
+
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(text).toContain("Not in this total");
+    expect(text).toContain("Alternates $500.00");
+    // The ledger row itself says which kind of line it is, so both halves of
+    // the sentence are on the same screen: this line is an alternate, and the
+    // alternates add up over there.
+    expect(visibleText(linesTable(html))).toContain("alternate");
+    // The base bid is what the Subtotal reports, and the alternate is not in
+    // it: $1,000.00 of base work, $500.00 of alternate, no total holding both.
+    expect(text).toContain("Subtotal $1,000.00");
+    expect(text).not.toContain("$1,500.00");
+  });
+
+  it("prints no such block on an ordinary estimate, which carries none of the three", async () => {
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("Not in this total");
+    expect(text).not.toContain("Alternates");
+  });
 });
+
+/**
+ * A cost-plus estimate, hand-derived (contracts/api.md §1 steps 12-18):
+ *
+ *   12 direct      100 000 + 50 000                = 150 000
+ *   14 contingency 0 bps                           =       0
+ *   15 overhead    percent_of_cost 1000 bps of 150 000
+ *                                                  =  15 000
+ *   16 burdened    150 000 + 0 + 15 000            = 165 000
+ *   17 profit      markup 2000 bps of 165 000      =  33 000
+ *      subtotal    165 000 + 33 000                = 198 000
+ *   18 allocation  198 000 x 100 000/150 000       = 132 000
+ *                  198 000 x  50 000/150 000       =  66 000
+ *   22 gross       198 000 - 150 000               =  48 000
+ *      margin_bps  round(48 000 x 10000/198 000)   =    2424
+ */
+const COST_PLUS: EstimateWithLines = {
+  estimate: {
+    ...WITH_LINES.estimate,
+    pricingMode: "cost_plus",
+    overheadMethod: "percent_of_cost",
+    overheadBps: 1000,
+    profitMethod: "markup",
+    profitBps: 2000,
+  },
+  lines: [
+    { ...LINE, id: "line-1", description: "Tear-off", quantity: 10, unitCostCents: 10_000, materialCostCents: 0, laborCostCents: 10_000, costCents: 100_000, customerPriceCents: 100_000, allocatedPriceCents: 132_000 },
+    { ...LINE, id: "line-2", position: 2, description: "Ridge cap", quantity: 5, unitCostCents: 10_000, materialCostCents: 10_000, laborCostCents: 0, costCents: 50_000, customerPriceCents: 50_000, allocatedPriceCents: 66_000 },
+  ],
+  totals: {
+    ...WITH_LINES.totals,
+    subtotalCents: 198_000,
+    taxBaseCents: 198_000,
+    taxCents: 0,
+    totalCents: 198_000,
+    totalCostCents: 150_000,
+    totalLaborCostCents: 100_000,
+    grossProfitCents: 48_000,
+    marginBps: 2424,
+    overheadCents: 15_000,
+    burdenedCostCents: 165_000,
+    profitCents: 33_000,
+    linePriceCents: [132_000, 66_000],
+    lineCount: 2,
+  },
+};
+
+/**
+ * The shipped `line_markup` mode, with one line moved out of the base bid:
+ * $1,000.00 of standard work in the Subtotal and a $500.00 alternate in no
+ * total at all.
+ */
+const WITH_AN_ALTERNATE: EstimateWithLines = {
+  estimate: WITH_LINES.estimate,
+  lines: [
+    { ...LINE, id: "line-1", description: "Tear-off", quantity: 10, unitCostCents: 10_000, materialCostCents: 0, laborCostCents: 10_000, costCents: 100_000, customerPriceCents: 100_000, allocatedPriceCents: 100_000 },
+    { ...LINE, id: "line-2", position: 2, description: "Ridge vent upgrade", lineType: "alternate", quantity: 10, unitCostCents: 5_000, materialCostCents: 5_000, laborCostCents: 0, costCents: 50_000, customerPriceCents: 50_000, allocatedPriceCents: 50_000 },
+  ],
+  totals: {
+    ...WITH_LINES.totals,
+    subtotalCents: 100_000,
+    taxBaseCents: 100_000,
+    totalCents: 100_000,
+    totalCostCents: 100_000,
+    totalLaborCostCents: 100_000,
+    burdenedCostCents: 100_000,
+    alternateTotalCents: 50_000,
+    linePriceCents: [100_000, 50_000],
+    lineCount: 2,
+  },
+};

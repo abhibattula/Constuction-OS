@@ -200,4 +200,94 @@ describe("the AI draft review screen, rendered", () => {
       );
     }
   });
+
+  /**
+   * H1 — WHICH OF THE TWO PRICES THIS SCREEN PRINTS.
+   *
+   * Under `cost_plus` a line's own `customerPriceCents` is BARE COST: every
+   * line's markup is zero and the margin is recovered at the estimate,
+   * reaching the line only as its share of the allocated subtotal
+   * (contracts/api.md §1 step 18). Both fields are on the row and either one
+   * renders green, so nothing here could tell them apart until this case.
+   */
+  it("prints each line's ALLOCATED price, not its bare cost, on a cost-plus estimate", async () => {
+    h.getWithLines.mockResolvedValue(COST_PLUS);
+
+    const text = visibleText(await render());
+
+    // The fixture, checked against itself first: the printed column adds up
+    // to the subtotal, which is the whole claim (SC-004).
+    expect(COST_PLUS.lines.reduce((sum, line) => sum + line.allocatedPriceCents, 0)).toBe(COST_PLUS.totals.subtotalCents);
+    expect(text).toContain("$1,320.00");
+    expect(text).toContain("$660.00");
+    // ...and never the bare-cost figures, which is what it used to print.
+    expect(text).not.toContain("$1,000.00");
+    expect(text).not.toContain("$500.00");
+  });
+
+  it("prints the allocated price in the printing block too, where the values land while a draft runs", async () => {
+    // The SECOND of this page's two price readers (`printedRows`), which
+    // renders only while a draft is in flight — the same swap, on the same
+    // screen, in a block the case above cannot reach.
+    h.getWithLines.mockResolvedValue({
+      ...COST_PLUS,
+      estimate: { ...COST_PLUS.estimate, draftStatus: "drafting" },
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("$1,320.00");
+    expect(text).toContain("$660.00");
+    expect(text).not.toContain("$1,000.00");
+    expect(text).not.toContain("$500.00");
+  });
 });
+
+/**
+ * A cost-plus estimate, hand-derived (contracts/api.md §1 steps 12-18):
+ *
+ *   12 direct      100 000 + 50 000                = 150 000
+ *   14 contingency 0 bps                           =       0
+ *   15 overhead    percent_of_cost 1000 bps of 150 000
+ *                                                  =  15 000
+ *   16 burdened    150 000 + 0 + 15 000            = 165 000
+ *   17 profit      markup 2000 bps of 165 000      =  33 000
+ *      subtotal    165 000 + 33 000                = 198 000
+ *   18 allocation  198 000 x 100 000/150 000       = 132 000
+ *                  198 000 x  50 000/150 000       =  66 000
+ *   22 gross       198 000 - 150 000               =  48 000
+ *      margin_bps  round(48 000 x 10000/198 000)   =    2424
+ *
+ * Each line's own `customerPriceCents` is its cost — a cost-plus line carries
+ * no markup — so the two fields differ by $3,200.00 across two lines.
+ */
+const COST_PLUS: EstimateWithLines = {
+  estimate: {
+    ...WITH_LINES.estimate,
+    pricingMode: "cost_plus",
+    overheadMethod: "percent_of_cost",
+    overheadBps: 1000,
+    profitMethod: "markup",
+    profitBps: 2000,
+  },
+  lines: [
+    { ...LINE, id: "line-1", description: "Tear-off", quantity: 10, unitCostCents: 10_000, materialCostCents: 0, laborCostCents: 10_000, costCents: 100_000, customerPriceCents: 100_000, allocatedPriceCents: 132_000 },
+    { ...LINE, id: "line-2", position: 2, description: "Ridge cap", quantity: 5, unitCostCents: 10_000, materialCostCents: 10_000, laborCostCents: 0, costCents: 50_000, customerPriceCents: 50_000, allocatedPriceCents: 66_000 },
+  ],
+  totals: {
+    ...WITH_LINES.totals,
+    subtotalCents: 198_000,
+    taxBaseCents: 198_000,
+    taxCents: 0,
+    totalCents: 198_000,
+    totalCostCents: 150_000,
+    totalLaborCostCents: 100_000,
+    grossProfitCents: 48_000,
+    marginBps: 2424,
+    overheadCents: 15_000,
+    burdenedCostCents: 165_000,
+    profitCents: 33_000,
+    linePriceCents: [132_000, 66_000],
+    lineCount: 2,
+  },
+};
