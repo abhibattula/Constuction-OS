@@ -133,16 +133,17 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
        */}
       {strandedLines.length > 0 && (
         <Notice tone="stamp" heading="A tier still lists a line a proposal cannot contain" role="alert">
-          <ul className="flex list-disc flex-col gap-1 pl-5">
+          {/* The ruled line is this system's list: one hairline between rows, no bullet glyphs. */}
+          <ul className="ruled">
             {strandedLines.map(({ tier, line }) => (
-              <li key={`${tier}-${line.id}`}>
+              <li key={`${tier}-${line.id}`} className="py-1.5 first:pt-0">
                 <span className="font-medium">{TIER_LABELS[tier]}</span> lists {line.description} ({line.lineType.replace("_", " ")}
                 ), which is on the bid form rather than in a tier. It is in the scope the homeowner would sign and in none of that
                 tier&apos;s price.
               </li>
             ))}
           </ul>
-          <p className="mt-2">
+          <p className="mt-2 border-t border-rule pt-2">
             {isDraft
               ? "Save below to drop it and re-price the tier."
               : `This proposal is already ${proposal.status.replace("_", " ")} — create a new version to correct it.`}
