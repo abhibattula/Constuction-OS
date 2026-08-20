@@ -179,8 +179,30 @@ export interface CreateProposalParams {
  * `render.ts` prints it with no price of its own — and charged NOTHING for
  * it. One tier, two lines, $1,000 + $500 in the builder's matrix and $1,000
  * on the contract. That is the state this refusal exists to make impossible:
- * a tier's total is the sum of the prices of the lines it contains, or the
- * line is refused, by name.
+ * every line a tier contains is one the tier's own pricing charges for, or
+ * it is refused, by name.
+ *
+ * WHAT THIS REFUSAL DOES NOT ESTABLISH, said here because the sentence that
+ * used to stand in its place claimed it and the code never honoured it. It
+ * said "a tier's total is the sum of the PRICES of the lines it contains".
+ * That is true under `line_markup`, where a line's price is its own
+ * `customerPriceCents` and a subset sum is a subset sum. It is FALSE under
+ * `cost_plus` for a tier holding a proper subset of the base bid — which is
+ * what Good/Better/Best is — because overhead is not proportional to line
+ * cost: `per_labor_hour` charges a group's OWN hours (totals.ts step 15), so
+ * a tier taking half the scope does not take half the overhead. On this
+ * project's own cost-plus fixture a Good tier over one line charges
+ * $4,691.04 while the whole estimate's allocation prices that line at
+ * $4,123.58. Both figures are right; they answer different questions.
+ *
+ * A LINE HAS NO SINGLE PRICE UNDER `cost_plus`. Its share of a bid depends
+ * on which lines the bid contains, and a line can be in all three tiers at
+ * once — so there is no "price of this line" to print in the builder's
+ * matrix, and `getProposalBuilderData` does not print one (see
+ * `ProposalBuilderData.lineFigure`, which prints the line's COST there
+ * instead and says so on the page). `priceOptions` stays the pricing
+ * authority: a tier is a bid for its own scope and carries the overhead the
+ * labour in it actually earns.
  *
  * REFUSED RATHER THAN PRICED, deliberately. Pricing them would mean adding
  * across groups, which the ruling forbids in the same sentence that says why
@@ -226,6 +248,36 @@ function optionLineRefusal(line: { position: number; description: string; lineTy
 }
 
 /**
+ * The one lookup-and-check every option line id goes through: it belongs to
+ * this estimate (never a cross-estimate/cross-tenant id, never a rejected
+ * one) and its type is one a tier may contain. Both refusals name what is
+ * wrong, per §2's error contract.
+ *
+ * ONE FUNCTION because `validateOptionLines` and `priceOptions`' independent
+ * re-check must not be able to drift apart — the re-check used to cover only
+ * `includedLineIds` and to reach for `lineById.get(id)!`, which turned a
+ * foreign id into a `TypeError` rather than the named refusal its docstring
+ * promised (review L-3). Two call sites, one rule.
+ */
+function requireOptionLine(
+  lineId: string,
+  lineById: Map<string, typeof estimateLine.$inferSelect>,
+): typeof estimateLine.$inferSelect {
+  const line = lineById.get(lineId);
+  if (!line) {
+    throw new ProposalDomainError(
+      `Line ${lineId} does not belong to this estimate (or is rejected) and cannot be part of a proposal option.`,
+      "invalid_options",
+    );
+  }
+  const refusal = optionLineRefusal(line);
+  if (refusal) {
+    throw new ProposalDomainError(refusal, "invalid_options");
+  }
+  return line;
+}
+
+/**
  * Validates a parsed, non-empty option list: unique tiers (from
  * `PROPOSAL_OPTION_TIERS`), every referenced line id belongs to `lineById`
  * (the estimate's own non-rejected lines) — never a cross-estimate/
@@ -247,17 +299,7 @@ function validateOptionLines(
     }
     seenTiers.add(option.tier);
     for (const lineId of [...option.includedLineIds, ...option.upgradeLineIds]) {
-      const line = lineById.get(lineId);
-      if (!line) {
-        throw new ProposalDomainError(
-          `Line ${lineId} does not belong to this estimate (or is rejected) and cannot be part of a proposal option.`,
-          "invalid_options",
-        );
-      }
-      const refusal = optionLineRefusal(line);
-      if (refusal) {
-        throw new ProposalDomainError(refusal, "invalid_options");
-      }
+      requireOptionLine(lineId, lineById);
     }
   }
 }
@@ -317,13 +359,27 @@ interface PricedOption extends z.infer<typeof proposalOptionInputSchema> {
  * `included_line_ids` (+ the estimate's own pricing settings) — upgrade lines
  * are optional add-ons, not part of the tier's base price.
  *
- * IT RE-CHECKS THE LINE TYPE ITSELF rather than trusting that
- * `validateOptionLines` ran first. `totalCents` is the BASE group's subtotal
- * plus its tax, so handing this function a line from any other group returns
- * a price that silently excludes it — the one outcome this file must make
- * impossible. Both of today's callers validate first and this throw is
- * unreachable from them; a third one that forgets gets an error naming the
- * line instead of a homeowner getting a contract that under-charges by it.
+ * IT RE-CHECKS EVERY LINE ID ITSELF, through `requireOptionLine`, rather
+ * than trusting that `validateOptionLines` ran first. `totalCents` is the
+ * BASE group's subtotal plus its tax, so handing this function a line from
+ * any other group returns a price that silently excludes it — the one
+ * outcome this file must make impossible. Both of today's callers validate
+ * first and these throws are unreachable from them; a third one that forgets
+ * gets an error naming the line instead of a homeowner getting a contract
+ * that under-charges by it.
+ *
+ * BOTH ID ARRAYS, not just the priced one (review L-3). `upgradeLineIds` is
+ * never in `totalCents` — an upgrade is an offer, not part of the tier's
+ * price — but it IS on the signed document, and a re-check narrower than the
+ * check it stands in for is a re-check with a hole in it.
+ *
+ * AND THE TIER IS PRICED FOR ITS OWN SCOPE. `computeEstimateTotals` runs
+ * over the option's own lines, so a tier that takes half the job carries the
+ * contingency, overhead and profit that half earns — under `per_labor_hour`
+ * overhead that is emphatically not half the estimate's. This is the number
+ * the homeowner signs and it is the right one; what it is NOT is the sum of
+ * any per-line price computed over the whole estimate, which is why the
+ * builder's matrix does not print one (`ProposalBuilderData.lineFigure`).
  */
 function priceOptions(
   options: z.infer<typeof proposalOptionInputSchema>[],
@@ -331,12 +387,11 @@ function priceOptions(
   estimateRow: typeof estimate.$inferSelect,
 ): PricedOption[] {
   return options.map((option) => {
+    for (const id of option.upgradeLineIds) {
+      requireOptionLine(id, lineById);
+    }
     const lineAmounts = option.includedLineIds.map((id) => {
-      const line = lineById.get(id)!;
-      const refusal = optionLineRefusal(line);
-      if (refusal) {
-        throw new ProposalDomainError(refusal, "invalid_options");
-      }
+      const line = requireOptionLine(id, lineById);
       // Through totals.ts's ONE row -> amounts conversion, so an option's
       // price cannot be computed on a different basis from the estimate it
       // is drawn from. Dropping the row's components here is how a proposal
@@ -769,9 +824,43 @@ export interface ProposalOptionRow {
   upgradeLineIds: string[];
   totalPriceCents: number;
   selected: boolean;
+  /**
+   * Line ids this STORED row still holds that a tier may not contain (review
+   * L-2). Always empty for a row written since the refusal landed — both
+   * writers go through `validateOptionLines`. It is not empty for a row
+   * written BEFORE it, and such a row is the trap this field exists to end:
+   * the matrix draws no checkbox for the line, so the tier appears to hold
+   * one fewer line than it does, while `render.ts` still lists it in the
+   * signed document's scope and `total_price_cents` still charges nothing
+   * for it. Detected on the READ rather than repaired on the read, because
+   * repairing it silently would change a stored price under a homeowner; the
+   * builder names it and the next Save drops it.
+   */
+  ineligibleLineIds: string[];
 }
 
 const TIER_ORDER: Record<ProposalOptionTier, number> = { good: 0, better: 1, best: 2 };
+
+/**
+ * Which question the money beside a line in the builder's matrix answers.
+ *
+ * `"price"` — the line's own price, which under `line_markup` is exactly
+ * `customerPriceCents`. It COMPOSES: the lines a tier contains sum to that
+ * tier's subtotal, and the tier's total is that plus its own tax, for ANY
+ * subset. That identity is what `call-site-agreement.test.ts` and
+ * `proposal/index.test.ts` pin.
+ *
+ * `"cost"` — the line's own cost, because under `cost_plus` a line has NO
+ * single price. The margin is recovered at the estimate: contingency,
+ * overhead and profit are computed over a bid's own lines, and
+ * `per_labor_hour` overhead follows that bid's own labour hours, so the same
+ * line is worth different money in Good than in Better and can be in both at
+ * once. There is no figure to print that would add up to a tier — so the
+ * matrix prints the one figure that is the same whichever tier holds it, and
+ * the page says which it is. The tier's price stays where it is computed, on
+ * the tier (`priceOptions`).
+ */
+export type ProposalLineFigure = "price" | "cost";
 
 export interface ProposalBuilderLine {
   id: string;
@@ -779,24 +868,27 @@ export interface ProposalBuilderLine {
   quantity: number;
   unit: string;
   /**
-   * contracts/api.md §1 step 18 — what this line is priced at in the document
-   * it belongs to, which under `cost_plus` is its share of the allocated
-   * subtotal and NOT its own `customerPriceCents` (bare cost there).
+   * The money the builder's matrix prints beside this line, in whichever of
+   * the two senses `ProposalBuilderData.lineFigure` names — and in both
+   * senses it is a figure that COMPOSES, so a column of them can be added up
+   * without lying about what the sum is.
    *
-   * NAMED FOR WHAT IT IS (review L5). It was called `customerPriceCents`
-   * while carrying `linePriceCents[i]`, which is the second meaning
-   * `EstimateLineWithAmounts` declines to give that name one paragraph
-   * earlier, for the reason stated there.
+   * It was `allocatedPriceCents`, the line's share of the WHOLE estimate's
+   * subtotal, printed under a "Price" heading beside three tier columns. On
+   * a cost-plus estimate that is a price for a bid the homeowner is not being
+   * offered: the Good tier's own price for the one line it contained was
+   * $4,691.04 against the $4,123.58 printed next to it. Renamed rather than
+   * re-documented because the old name is only true in one of the two modes.
    */
-  allocatedPriceCents: number;
+  figureCents: number;
   lineType: EstimateLineType;
   /**
    * Whether a tier may contain this line — `LINE_TYPE_GROUP[lineType] ===
    * "base"`, decided HERE rather than in the page, so the matrix cannot offer
    * a checkbox the domain will refuse. The line still appears in this list
-   * with its own price: it is on the estimate, it is priced, and a builder
-   * that silently dropped it would be answering "where did my line go?" with
-   * nothing.
+   * with its own figure: it is on the estimate, it is priced on the bid form,
+   * and a builder that silently dropped it would be answering "where did my
+   * line go?" with nothing.
    */
   eligibleForOption: boolean;
 }
@@ -805,8 +897,10 @@ export interface ProposalBuilderData {
   proposal: typeof proposal.$inferSelect;
   estimate: typeof estimate.$inferSelect;
   options: ProposalOptionRow[];
-  /** The estimate's non-rejected lines, in position order. The ones the builder's line x tier matrix may assign from are the `eligibleForOption` ones; the rest are drawn with their price and no checkbox, so what is on the estimate and what may go in a tier are both visible. */
+  /** The estimate's non-rejected lines, in position order. The ones the builder's line x tier matrix may assign from are the `eligibleForOption` ones; the rest are drawn with their figure and no checkbox, so what is on the estimate and what may go in a tier are both visible. */
   lines: ProposalBuilderLine[];
+  /** What `ProposalBuilderLine.figureCents` means, for every line at once — the matrix's money column header and the sentence under it. Decided by the estimate's pricing mode; see `ProposalLineFigure`. */
+  lineFigure: ProposalLineFigure;
 }
 
 /** Everything the builder UI (T041) renders in one call: the proposal, its parent estimate, its eligible lines, and its options sorted good/better/best. Returns `null` (never throws) for a nonexistent id OR one this session can't see — same indistinguishable shape `getWithLines` uses. */
@@ -827,16 +921,26 @@ export async function getProposalBuilderData(
       }
       const lineById = await loadEligibleLines(tx, row.estimate.id);
       const ordered = [...lineById.values()].sort((a, b) => a.position - b.position);
-      // THROUGH THE TOTALS ENGINE, not through each line's own markup. This
-      // column is what the builder's line x tier checkbox matrix shows beside
-      // every line, and under `cost_plus` a line's own `customerPriceCents`
-      // is BARE COST — the margin lives on the estimate and reaches the line
-      // only as its share of the allocated subtotal (contracts/api.md §1 step
-      // 18). It also gets the line-type treatment for free: a `note` shows
-      // nothing, and an `alternate` shows its own group's price rather than a
-      // slice of the base bid.
+      const amounts = ordered.map(lineAmountsFromRow);
+      // THROUGH THE TOTALS ENGINE, not through each line's own markup — and
+      // only where the answer means something per line.
+      //
+      // Under `line_markup` a line's allocated price IS its own
+      // `customerPriceCents` (totals.ts's first arm of `priceGroup`), so it
+      // is the same number in every tier that can hold it and a tier's
+      // subtotal is the exact sum over its lines. Under `cost_plus` it is a
+      // share of the WHOLE estimate's subtotal, and a tier is priced over its
+      // own lines with its own overhead — so that share is not this line's
+      // price in any tier being offered, and printing it under a "Price"
+      // heading beside three tier columns invites exactly the addition it
+      // fails. There the matrix prints the line's COST, which is the same
+      // whichever tier holds it. Either way the line-type treatment comes for
+      // free: a `note` carries no money at all in `lineAmountsFromRow`, and
+      // an `alternate` shows its own group's figure rather than a slice of
+      // the base bid.
+      const lineFigure: ProposalLineFigure = row.estimate.pricingMode === "cost_plus" ? "cost" : "price";
       const priced = computeEstimateTotals(
-        ordered.map(lineAmountsFromRow),
+        amounts,
         row.estimate.taxRateBps,
         pricingContextFromEstimate(row.estimate),
       );
@@ -845,10 +949,11 @@ export async function getProposalBuilderData(
         description: line.description,
         quantity: line.quantity,
         unit: line.unit,
-        allocatedPriceCents: priced.linePriceCents[index]!,
+        figureCents: lineFigure === "cost" ? amounts[index]!.costCents : priced.linePriceCents[index]!,
         lineType: line.lineType,
         eligibleForOption: optionLineRefusal(line) === null,
       }));
+      const ineligibleIds = new Set(lines.filter((line) => !line.eligibleForOption).map((line) => line.id));
 
       const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
       const options: ProposalOptionRow[] = optionRows
@@ -863,8 +968,9 @@ export async function getProposalBuilderData(
           upgradeLineIds: o.upgradeLineIds,
           totalPriceCents: o.totalPriceCents,
           selected: o.selected,
+          ineligibleLineIds: [...o.includedLineIds, ...o.upgradeLineIds].filter((id) => ineligibleIds.has(id)),
         }));
-      return { proposal: row.proposal, estimate: row.estimate, options, lines };
+      return { proposal: row.proposal, estimate: row.estimate, options, lines, lineFigure };
     },
     db,
   );

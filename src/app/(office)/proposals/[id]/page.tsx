@@ -8,6 +8,7 @@ import {
   getProposalBuilderData,
   listProposalEvents,
   type ProposalBuilderLine,
+  type ProposalLineFigure,
   type ProposalOptionTier,
 } from "@/modules/proposal";
 import { getLatestPaymentStatusForProposal } from "@/modules/payment/pay";
@@ -83,7 +84,16 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
   if (!data) {
     notFound();
   }
-  const { proposal, estimate, options, lines } = data;
+  const { proposal, estimate, options, lines, lineFigure } = data;
+  // Review L-2: a stored option row that still holds a line no tier may
+  // contain. Both writers refuse one today, so this is empty for anything
+  // written since the refusal landed — and NOT empty for a row written
+  // before it, which the matrix would otherwise draw as though the line were
+  // not in the tier at all while the signed document lists it as scope.
+  const strandedLines = options
+    .flatMap((option) => option.ineligibleLineIds.map((id) => ({ tier: option.tier, id })))
+    .map(({ tier, id }) => ({ tier, line: lines.find((row) => row.id === id) }))
+    .filter((entry): entry is { tier: ProposalOptionTier; line: ProposalBuilderLine } => entry.line !== undefined);
   const isDraft = proposal.status === "draft";
   // Minimal contractor visibility into homeowner activity (T046/T047, group-
   // J-brief.md binding decision 4) — a draft has never been shared, so
@@ -113,6 +123,32 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
       />
 
       {error && <ErrorNotice heading="Not saved">{error}</ErrorNotice>}
+
+      {/*
+       * Review L-2. Below, the matrix draws no checkbox for a line no tier
+       * may contain — so a tier that STILL holds one (a row written before
+       * the refusal existed) looks like a tier that does not, while the
+       * signed document lists the line as scope and the tier's price charges
+       * nothing for it. Nothing else on this page would say so.
+       */}
+      {strandedLines.length > 0 && (
+        <Notice tone="stamp" heading="A tier still lists a line a proposal cannot contain" role="alert">
+          <ul className="flex list-disc flex-col gap-1 pl-5">
+            {strandedLines.map(({ tier, line }) => (
+              <li key={`${tier}-${line.id}`}>
+                <span className="font-medium">{TIER_LABELS[tier]}</span> lists {line.description} ({line.lineType.replace("_", " ")}
+                ), which is on the bid form rather than in a tier. It is in the scope the homeowner would sign and in none of that
+                tier&apos;s price.
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2">
+            {isDraft
+              ? "Save below to drop it and re-price the tier."
+              : `This proposal is already ${proposal.status.replace("_", " ")} — create a new version to correct it.`}
+          </p>
+        </Notice>
+      )}
 
       {sent === "1" && (
         <div role="status" className="border-2 border-ink bg-canary-wash px-4 py-3">
@@ -192,7 +228,13 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
 
       {isDraft && (
         <>
-          <BuilderForm proposalId={proposal.id} lines={lines} options={options} paymentSchedule={parseStoredSchedule(proposal.paymentSchedule)} />
+          <BuilderForm
+            proposalId={proposal.id}
+            lines={lines}
+            lineFigure={lineFigure}
+            options={options}
+            paymentSchedule={parseStoredSchedule(proposal.paymentSchedule)}
+          />
           <SendConfirmation proposalId={proposal.id} confirming={confirmSend === "1"} />
         </>
       )}
@@ -203,11 +245,13 @@ export default async function ProposalPage({ params, searchParams }: ProposalPag
 function BuilderForm({
   proposalId,
   lines,
+  lineFigure,
   options,
   paymentSchedule,
 }: {
   proposalId: string;
   lines: ProposalBuilderLine[];
+  lineFigure: ProposalLineFigure;
   options: { tier: ProposalOptionTier; title: string; description: string | null; includedLineIds: string[]; upgradeLineIds: string[] }[];
   paymentSchedule: DisplayScheduleRow[];
 }) {
@@ -258,8 +302,20 @@ function BuilderForm({
                 <th scope="col" className="t-label px-2 py-2">
                   Line
                 </th>
+                {/*
+                 * PRICE OR COST, AND IT SAYS WHICH. A tier is priced over
+                 * its own lines, so under `cost_plus` — where contingency,
+                 * overhead and profit are recovered at the estimate and
+                 * per-labour-hour overhead follows the bid's own hours —
+                 * this line is worth different money in Good than in Better,
+                 * and a line can be in both. There is no per-line price to
+                 * print, so the column prints the line's cost, which is the
+                 * same figure whichever tier holds it. Under `line_markup`
+                 * the line's price IS its own and the column adds up to the
+                 * tier, which is what the sentence below the table says.
+                 */}
                 <th scope="col" className="t-label px-2 py-2 text-right">
-                  Price
+                  {lineFigure === "price" ? "Price" : "Cost"}
                 </th>
                 {PROPOSAL_OPTION_TIERS.map((tier) => (
                   <th key={tier} scope="colgroup" colSpan={2} className="t-label border-l border-rule px-2 py-2 text-center">
@@ -295,7 +351,7 @@ function BuilderForm({
                     </span>{" "}
                     {line.lineType !== "standard" && <Chip>{line.lineType.replace("_", " ")}</Chip>}
                   </th>
-                  <td className="t-data px-2 py-2 text-right text-ink">{money(line.allocatedPriceCents)}</td>
+                  <td className="t-data px-2 py-2 text-right text-ink">{money(line.figureCents)}</td>
                   {/*
                    * A LINE A TIER CANNOT CONTAIN GETS NO CHECKBOX, and says
                    * so where the checkboxes would be. The domain refuses it
@@ -348,6 +404,17 @@ function BuilderForm({
             </tbody>
           </table>
         </div>
+        {/*
+         * The column's meaning, on the same sheet as the column — the M3
+         * precedent: a figure whose basis is not obvious gets the sentence
+         * beside it rather than a row in a limitations file nobody reading
+         * this screen will open.
+         */}
+        <p className="border-t border-rule px-4 py-2 text-xs text-ink-soft">
+          {lineFigure === "price"
+            ? "A tier's price is the lines it contains, plus tax."
+            : "This estimate recovers overhead and profit at the estimate, so a line has no price of its own — what a tier is worth depends on the lines in it. Each tier is priced over its own lines; the totals above are those prices."}
+        </p>
       </TicketFrame>
 
       <PaymentScheduleEditor schedule={paymentSchedule} />

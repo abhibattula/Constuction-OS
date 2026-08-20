@@ -707,11 +707,17 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
     expect(builder!.options[0]!.totalPriceCents).toBe(recomputed.totalCents);
   });
 
-  it("the proposal BUILDER's own line list shows the allocated price, not the line's bare cost", async () => {
-    // THE FOURTH READER, and the one this group would have missed:
-    // `getProposalBuilderData` prints a price beside every line in the
-    // line-by-tier matrix, and it used to read `lineAmountsFromRow(line).
-    // customerPriceCents` directly.
+  it("the proposal BUILDER's matrix prints a figure that does not change with the tier a line is put in", async () => {
+    // THE FOURTH READER, revisited (fix round 2, H-1). It used to read
+    // `lineAmountsFromRow(line).customerPriceCents` — bare cost printed as a
+    // price. Round 1 made it `linePriceCents`, the line's share of the WHOLE
+    // estimate's subtotal. That is a real number, and it is this line's price
+    // in a bid nobody is being offered: a tier is priced over its own lines,
+    // so under `cost_plus` the same line is worth different money in Good
+    // than in Better, and a line can be in both.
+    //
+    // So the matrix prints the line's COST here, which is the same figure
+    // whichever tier holds it, and `lineFigure` says so on the page.
     const created = await createProposal(
       session,
       costPlusEstimateId,
@@ -726,28 +732,63 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
     const builder = await getProposalBuilderData(session, created.id, testDb.db);
     const byId = new Map(builder!.lines.map((line) => [line.id, line]));
 
-    expect(byId.get(costPlusLineIds.standard)!.allocatedPriceCents).toBe(412_358);
-    expect(byId.get(costPlusLineIds.note)!.allocatedPriceCents).toBe(0);
-    // ...and it is the same figure the builder page shows for the same line.
+    expect(builder!.lineFigure).toBe("cost");
+    // round_half_up(17 x 9133) = 155261, the fixture's own step-12 figure.
+    expect(byId.get(costPlusLineIds.standard)!.figureCents).toBe(155_261);
+    // NOT the whole estimate's allocation. Stated as a number rather than as
+    // a comment: 412 358 is what this matrix printed beside a Good tier that
+    // charged 469 104.
+    expect(byId.get(costPlusLineIds.standard)!.figureCents).not.toBe(412_358);
+    // A note carries no money anywhere — cost included.
+    expect(byId.get(costPlusLineIds.note)!.figureCents).toBe(0);
+    // The alternate keeps its own cost: 17 x 1111 = 18887.
+    expect(byId.get(costPlusLineIds.alternate)!.figureCents).toBe(18_887);
+    // ...and every figure is the same one the estimate's own read path holds
+    // for that line, so the two surfaces still cannot drift apart.
     const read = await getWithLines(session, costPlusEstimateId, testDb.db);
     for (const line of builder!.lines) {
-      const onBuilder = read!.lines.find((row) => row.id === line.id)!;
-      expect(line.allocatedPriceCents, line.description).toBe(onBuilder.allocatedPriceCents);
+      const onEstimate = read!.lines.find((row) => row.id === line.id)!;
+      expect(line.figureCents, line.description).toBe(onEstimate.costCents);
     }
   });
 
-  it("a tier's total is the sum of the prices the builder prints for the lines it contains, plus their tax", async () => {
-    // THE INVARIANT C1 EXISTS TO ESTABLISH. `priceOptions` runs the totals
-    // engine over the option's own lines and takes `totalCents` — the BASE
-    // group's subtotal plus its tax — so any line in the tier that is not in
-    // the base group is scope the homeowner signs for and money nobody
-    // charged. The two figures below are the fixture's own hand-derived ones
-    // (412 358 + 170 533 = 582 891 subtotal; 48 089 tax; 630 980 total).
+  it("a tier over a PROPER SUBSET of the base bid is priced for its own scope, and the matrix claims nothing that would add up to it", async () => {
+    /**
+     * H-1. Good/Better/Best is exactly a proper subset of the base bid, and
+     * under `cost_plus` a subset does not take a proportional share of the
+     * burden: `per_labor_hour` overhead follows the group's OWN hours, so
+     * the same line carries different overhead in a one-line tier than in a
+     * two-line one.
+     *
+     * GOOD — the install line alone, hand-derived per §1 steps 12-21:
+     *   12 direct       155261
+     *   13 hours        21.5
+     *   14 contingency  round_half_up(155261 x 500/10000)
+     *                   = round_half_up(7763.05)          =   7763
+     *   15 overhead     2150 centi-h x 9550 / 100         = 205325
+     *   16 burdened     155261 + 7763 + 205325            = 368349
+     *   17 profit       margin 1500 bps:
+     *                   round_half_up(368349 x 1500/8500) =  65003
+     *      subtotal     368349 + 65003                    = 433352
+     *   20 tax          round_half_up(433352 x 825/10000)
+     *                   = round_half_up(35751.54)         =  35752
+     *   21 total        433352 + 35752                    = 469104
+     *
+     * BEST — both base lines, which is the whole base bid: 630980, the
+     * estimate's own total (the fixture's derivation at the top of this
+     * block).
+     *
+     * The number that must never be printed as this line's price: the
+     * estimate-wide allocation is 412 358, and 412 358 + its own 8.25% tax
+     * (34 020) is 446 378 — $2.27 per hundred dollars of scope short of what
+     * the Good tier actually charges.
+     */
     const created = await createProposal(
       session,
       costPlusEstimateId,
       {
         options: [
+          { tier: "good", title: "Install only", includedLineIds: [costPlusLineIds.standard], upgradeLineIds: [] },
           { tier: "best", title: "Base bid", includedLineIds: await baseLineIdsFor(costPlusEstimateId), upgradeLineIds: [] },
         ],
         paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
@@ -755,13 +796,27 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
       testDb.db,
     );
     const builder = await getProposalBuilderData(session, created.id, testDb.db);
-    const tier = builder!.options.find((option) => option.tier === "best")!;
-    const printedSum = builder!.lines
-      .filter((line) => tier.includedLineIds.includes(line.id))
-      .reduce((sum, line) => sum + line.allocatedPriceCents, 0);
+    const good = builder!.options.find((option) => option.tier === "good")!;
+    const best = builder!.options.find((option) => option.tier === "best")!;
 
-    expect(printedSum).toBe(582_891);
-    expect(tier.totalPriceCents).toBe(printedSum + 48_089);
+    expect(good.totalPriceCents).toBe(469_104);
+    expect(best.totalPriceCents).toBe(630_980);
+    // The whole base bid IS the estimate, so that one reconciles; the subset
+    // is a different bid.
+    const recomputed = await recomputeEstimateTotals(session, costPlusEstimateId, testDb.db);
+    expect(best.totalPriceCents).toBe(recomputed.totalCents);
+    expect(good.totalPriceCents).not.toBe(446_378);
+
+    // And what the matrix prints for the lines in each tier adds up to that
+    // tier's DIRECT COST — a column of costs, which is what the heading says
+    // it is. 155 261 for Good; 155 261 + 64 209 = 219 470 for Best, the
+    // fixture's step-12 direct cost.
+    const figureSum = (option: { includedLineIds: string[] }): number =>
+      builder!.lines
+        .filter((line) => option.includedLineIds.includes(line.id))
+        .reduce((sum, line) => sum + line.figureCents, 0);
+    expect(figureSum(good)).toBe(155_261);
+    expect(figureSum(best)).toBe(219_470);
   });
 
   it("refuses a tier that includes an alternate, naming the line — rather than pricing it at zero", async () => {
@@ -788,7 +843,7 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
     ).rejects.toThrow(/is an alternate .* cannot be part of a proposal option/s);
 
     // And the builder does not offer it in the first place: the line is
-    // listed, with its own price, and marked as one no tier may contain.
+    // listed, with its own figure, and marked as one no tier may contain.
     const existing = await createProposal(
       session,
       costPlusEstimateId,
@@ -803,7 +858,7 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
     const builder = await getProposalBuilderData(session, existing.id, testDb.db);
     const byId = new Map(builder!.lines.map((line) => [line.id, line]));
     expect(byId.get(costPlusLineIds.alternate)).toMatchObject({ eligibleForOption: false, lineType: "alternate" });
-    expect(byId.get(costPlusLineIds.alternate)!.allocatedPriceCents).toBeGreaterThan(0);
+    expect(byId.get(costPlusLineIds.alternate)!.figureCents).toBeGreaterThan(0);
     expect(byId.get(costPlusLineIds.standard)).toMatchObject({ eligibleForOption: true });
   });
 });

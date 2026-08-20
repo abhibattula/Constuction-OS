@@ -69,7 +69,7 @@ const BASE_LINE = {
   description: "Tear-off and re-roof",
   quantity: 20,
   unit: "sq",
-  allocatedPriceCents: 100_000,
+  figureCents: 100_000,
   lineType: "standard" as const,
   eligibleForOption: true,
 };
@@ -79,7 +79,7 @@ const ALTERNATE_LINE = {
   description: "Ridge vent upgrade",
   quantity: 10,
   unit: "ea",
-  allocatedPriceCents: 50_000,
+  figureCents: 50_000,
   lineType: "alternate" as const,
   eligibleForOption: false,
 };
@@ -138,9 +138,11 @@ const DATA: ProposalBuilderData = {
       upgradeLineIds: [],
       totalPriceCents: 100_000,
       selected: false,
+      ineligibleLineIds: [],
     },
   ],
   lines: [BASE_LINE, ALTERNATE_LINE],
+  lineFigure: "price",
 };
 
 beforeEach(() => {
@@ -188,10 +190,82 @@ describe("the proposal builder's line x tier matrix, rendered", () => {
     expect(text).toContain("alternate");
   });
 
-  it("prints the ALLOCATED price beside each line, which is what the tier is priced from", async () => {
+  it("prints each line's price under a Price heading, and says the tier is the lines plus tax", async () => {
     const text = visibleText(await render());
 
     expect(text).toContain("$1,000.00");
     expect(text).toContain("$500.00");
+    expect(text).toContain("Price");
+    expect(text).toContain("A tier's price is the lines it contains, plus tax.");
+  });
+
+  /**
+   * H-1. Under `cost_plus` a line has no price of its own: a tier is priced
+   * over the lines IN it, and `per_labor_hour` overhead follows that tier's
+   * own labour hours, so the same line is worth different money in Good than
+   * in Better — and it can be in both. The domain hands the page a COST
+   * there, and the page must not go on calling it a price. On this project's
+   * own cost-plus fixture the matrix printed $4,123.58 beside the only line a
+   * Good tier held while that tier charged $4,691.04.
+   */
+  describe("when the estimate recovers its margin at the estimate rather than on the line", () => {
+    beforeEach(() => {
+      h.getProposalBuilderData.mockResolvedValue({
+        ...DATA,
+        estimate: { ...DATA.estimate, pricingMode: "cost_plus" as const },
+        lineFigure: "cost" as const,
+      });
+    });
+
+    it("heads the money column COST, not Price, and says why a tier is not the column added up", async () => {
+      const html = await render();
+      const text = visibleText(html);
+
+      expect(text).toContain("Cost");
+      expect(text).toContain("a line has no price of its own");
+      expect(text).not.toContain("A tier's price is the lines it contains, plus tax.");
+      // The header cell itself, not just the word somewhere on the page.
+      expect(html).toMatch(/<th[^>]*class="t-label px-2 py-2 text-right"[^>]*>Cost<\/th>/);
+      expect(html).not.toMatch(/<th[^>]*class="t-label px-2 py-2 text-right"[^>]*>Price<\/th>/);
+    });
+  });
+
+  /**
+   * Review L-2. A `proposal_option` row written before the refusal existed
+   * still holds a line no tier may contain. The matrix draws no checkbox for
+   * that line, so the tier looks like a tier that does not hold it, while the
+   * signed document lists it as scope. Nothing on this page said so.
+   */
+  it("names a tier that still holds a line a proposal cannot contain, and how to repair it", async () => {
+    h.getProposalBuilderData.mockResolvedValue({
+      ...DATA,
+      options: [{ ...DATA.options[0]!, ineligibleLineIds: [ALTERNATE_LINE.id] }],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("A tier still lists a line a proposal cannot contain");
+    expect(text).toContain("Good");
+    expect(text).toContain("Ridge vent upgrade");
+    expect(text).toContain("Save below to drop it and re-price the tier.");
+  });
+
+  it("says a new version is the repair once the proposal has left draft", async () => {
+    h.getProposalBuilderData.mockResolvedValue({
+      ...DATA,
+      proposal: { ...DATA.proposal, status: "sent" as const, sentAt: new Date("2026-08-02T00:00:00Z") },
+      options: [{ ...DATA.options[0]!, ineligibleLineIds: [ALTERNATE_LINE.id] }],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("A tier still lists a line a proposal cannot contain");
+    expect(text).toContain("create a new version to correct it");
+  });
+
+  it("says nothing of the kind on an ordinary proposal", async () => {
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("A tier still lists a line a proposal cannot contain");
   });
 });

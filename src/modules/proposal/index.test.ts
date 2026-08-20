@@ -19,6 +19,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db/tenancy";
 import type { Session } from "@/lib/auth";
+import { updateLine } from "@/modules/estimate";
 import { createTestDb, type TestDb } from "@/test/db";
 import { createProposal, getProposalBuilderData, listProposals, ProposalDomainError, updateProposalOptions } from "./index";
 import { approveAndSend } from "./send";
@@ -374,18 +375,218 @@ describe("createProposal", () => {
       const byId = new Map(builder!.lines.map((line) => [line.id, line]));
       // The tier: $1,000.00 of line plus $100.00 of tax.
       expect(builder!.options[0]!.totalPriceCents).toBe(110_000);
-      expect(byId.get(standardId)).toMatchObject({ allocatedPriceCents: 100_000, eligibleForOption: true, lineType: "standard" });
+      // Under `line_markup` the matrix's money column is a PRICE, and it is
+      // the line's own — which is why it composes (see the case below).
+      expect(builder!.lineFigure).toBe("price");
+      expect(byId.get(standardId)).toMatchObject({ figureCents: 100_000, eligibleForOption: true, lineType: "standard" });
       // The alternate is still listed, with its own price — it is on the
       // estimate and it is priced on the bid form — and it is marked as one
       // no tier may contain, so the matrix draws no checkbox for it.
-      expect(byId.get(alternateId)).toMatchObject({ allocatedPriceCents: 50_000, eligibleForOption: false, lineType: "alternate" });
+      expect(byId.get(alternateId)).toMatchObject({ figureCents: 50_000, eligibleForOption: false, lineType: "alternate" });
       // And the tier's price is the sum of the lines it actually contains,
       // plus their tax — never a line included at zero.
       const includedSum = builder!.lines
         .filter((line) => builder!.options[0]!.includedLineIds.includes(line.id))
-        .reduce((sum, line) => sum + line.allocatedPriceCents, 0);
+        .reduce((sum, line) => sum + line.figureCents, 0);
       expect(includedSum).toBe(100_000);
       expect(builder!.options[0]!.totalPriceCents).toBe(includedSum + 10_000);
+    });
+
+    it("and the identity holds for a PROPER SUBSET of the base bid too, which is what Good/Better/Best is", async () => {
+      /**
+       * H-1's positive half. The sentence this module used to assert — "a
+       * tier's total is the sum of the prices of the lines it contains" —
+       * was tested only over a tier holding EVERY base line, the one shape
+       * where it cannot fail. It fails under `cost_plus` on a subset, which
+       * is why the matrix prints costs there (call-site-agreement.test.ts).
+       * Under `line_markup` it holds for ANY subset, because a line's
+       * allocated price IS its own `customerPriceCents` — and that is the
+       * mode every shipped residential proposal is in, so it is worth
+       * pinning on a subset rather than on the whole.
+       *
+       * Three standard lines at 10 x $100, 10 x $50 and 10 x $25, no markup,
+       * tax 1000 bps. Good takes the first and the third: 100 000 + 25 000 =
+       * 125 000, plus 12 500 of tax = 137 500. The estimate's own base bid is
+       * 175 000, so this is emphatically a subset.
+       */
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [
+        { quantity: 10, unitCostCents: 10_000, markupBps: 0 },
+        { quantity: 10, unitCostCents: 5_000, markupBps: 0 },
+        { quantity: 10, unitCostCents: 2_500, markupBps: 0 },
+      ]);
+
+      const created = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [
+            { tier: "good", title: "Good", includedLineIds: [lineIds[0]!, lineIds[2]!], upgradeLineIds: [] },
+            { tier: "best", title: "Best", includedLineIds: lineIds, upgradeLineIds: [] },
+          ],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      const builder = await getProposalBuilderData(session, created.id, testDb.db);
+      const good = builder!.options.find((option) => option.tier === "good")!;
+      const best = builder!.options.find((option) => option.tier === "best")!;
+      const printedSum = (option: { includedLineIds: string[] }): number =>
+        builder!.lines
+          .filter((line) => option.includedLineIds.includes(line.id))
+          .reduce((sum, line) => sum + line.figureCents, 0);
+
+      expect(printedSum(good)).toBe(125_000);
+      expect(good.totalPriceCents).toBe(137_500);
+      expect(good.totalPriceCents).toBe(printedSum(good) + 12_500);
+      // The middle line is in Best and not in Good, and the two tiers differ
+      // by exactly it plus its tax — nothing else moves when the scope does.
+      expect(printedSum(best)).toBe(175_000);
+      expect(best.totalPriceCents).toBe(192_500);
+      expect(best.totalPriceCents - good.totalPriceCents).toBe(55_000);
+    });
+
+    it("admits a base-bid line as an UPGRADE — the residential idiom for an add, driven rather than only refused", async () => {
+      /**
+       * Review L-4: the only non-empty `upgradeLineIds` anywhere in `src/`
+       * asserted a REFUSAL, so "another tier, or an upgrade line" — the
+       * recovery known-limitation 1.28 names — had never been driven
+       * successfully by anything. An upgrade is an offer, so it is on the
+       * document and NOT in the tier's price.
+       */
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [
+        { quantity: 10, unitCostCents: 10_000, markupBps: 0 },
+        { quantity: 10, unitCostCents: 5_000, markupBps: 0 },
+      ]);
+
+      const created = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [lineIds[0]!], upgradeLineIds: [lineIds[1]!] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      const builder = await getProposalBuilderData(session, created.id, testDb.db);
+      const good = builder!.options[0]!;
+      expect(good.upgradeLineIds).toEqual([lineIds[1]!]);
+      // 100 000 of included line plus its 10 000 of tax. The upgrade's
+      // 50 000 is offered, not sold: it is in neither figure.
+      expect(good.totalPriceCents).toBe(110_000);
+      expect(good.ineligibleLineIds).toEqual([]);
+
+      // And the builder's Save round-trips it, so the checkbox that offers an
+      // upgrade is not a checkbox that silently drops one.
+      await updateProposalOptions(
+        session,
+        created.id,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [lineIds[0]!], upgradeLineIds: [lineIds[1]!] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+      const saved = await getProposalBuilderData(session, created.id, testDb.db);
+      expect(saved!.options[0]!.upgradeLineIds).toEqual([lineIds[1]!]);
+      expect(saved!.options[0]!.totalPriceCents).toBe(110_000);
+    });
+
+    it("a line already inside a tier cannot BECOME an alternate — and the only thing stopping it lives in another module", async () => {
+      /**
+       * Review L-1, written down as a tripwire rather than as a comment.
+       *
+       * Nothing in this module re-validates a stored option when a line's
+       * type changes underneath it. Nothing needs to TODAY, and the reason
+       * is a chain neither module states: a proposal exists only over an
+       * `approved` estimate (`createProposal`), an approved estimate's lines
+       * cannot be edited (`assertEditable` in src/modules/estimate/index.ts,
+       * `code: "locked"`), and there is no transition out of `approved`.
+       *
+       * T119 — "re-apply the company pricing defaults to this estimate" — is
+       * already on the board and is exactly a proposal to let an approved
+       * estimate move. Whoever builds it re-opens C1 unless they re-validate
+       * live proposals, and this case is what will tell them: it goes red
+       * the moment an approved estimate's `line_type` becomes editable.
+       */
+      const session = await ownerSession();
+      const { estimateId, standardId } = await estimateWithAnAlternate(session);
+      await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      await expect(
+        updateLine(session, { estimateLineId: standardId, patch: { lineType: "alternate" } }, testDb.db),
+      ).rejects.toMatchObject({ code: "locked" });
+
+      const [stored] = await withCompany(
+        companyId,
+        (tx) => tx.select({ lineType: estimateLine.lineType }).from(estimateLine).where(eq(estimateLine.id, standardId)),
+        testDb.db,
+      );
+      expect(stored!.lineType).toBe("standard");
+    });
+
+    it("names a STORED tier that already holds a line no tier may contain — the row written before the refusal existed", async () => {
+      /**
+       * Review L-2. Both writers refuse such a line now, so this row can only
+       * arrive from before the refusal landed (or from a future writer that
+       * skips the domain) — written here exactly as the old code would have.
+       *
+       * The trap it makes: the matrix draws no checkbox for an ineligible
+       * line, so the tier LOOKS like it holds one line; `render.ts` still
+       * lists both in the signed document's scope; and the stored price
+       * charges for neither more nor less than it did. Nothing detected it.
+       * `ineligibleLineIds` is that detection, and the builder page prints it
+       * by name.
+       */
+      const session = await ownerSession();
+      const { estimateId, standardId, alternateId } = await estimateWithAnAlternate(session);
+      const created = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+      await withCompany(
+        companyId,
+        (tx) =>
+          tx
+            .update(proposalOption)
+            .set({ includedLineIds: [standardId, alternateId] })
+            .where(eq(proposalOption.proposalId, created.id)),
+        testDb.db,
+      );
+
+      const builder = await getProposalBuilderData(session, created.id, testDb.db);
+      expect(builder!.options[0]!.ineligibleLineIds).toEqual([alternateId]);
+      // The stored price is untouched by the read — detecting it must not
+      // silently re-price a document a homeowner may already be looking at.
+      expect(builder!.options[0]!.totalPriceCents).toBe(110_000);
+      // A tier written through the domain reports nothing.
+      const clean = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+      const cleanBuilder = await getProposalBuilderData(session, clean.id, testDb.db);
+      expect(cleanBuilder!.options[0]!.ineligibleLineIds).toEqual([]);
     });
 
     it("the builder's Save path refuses the same tier — the refusal is in the domain, not in the page", async () => {
