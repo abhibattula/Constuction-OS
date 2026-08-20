@@ -7,12 +7,13 @@ import {
   PROPOSAL_OPTION_TIERS,
   getProposalBuilderData,
   listProposalEvents,
+  type ProposalBuilderLine,
   type ProposalOptionTier,
 } from "@/modules/proposal";
 import { getLatestPaymentStatusForProposal } from "@/modules/payment/pay";
 import { dateTimeFormatter, money, ticketNo } from "@/app/_ui/format";
 import { ErrorNotice } from "@/app/_ui/error-notice";
-import { Blanks, Field, Masthead, Notice, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { Blanks, Chip, Field, Masthead, Notice, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { approveAndSendAction, saveOptionsAction } from "./actions";
 import { ActivityFeed } from "./activity";
 import { CopyLinkButton } from "./copy-link-button";
@@ -206,7 +207,7 @@ function BuilderForm({
   paymentSchedule,
 }: {
   proposalId: string;
-  lines: { id: string; description: string; quantity: number; unit: string; customerPriceCents: number }[];
+  lines: ProposalBuilderLine[];
   options: { tier: ProposalOptionTier; title: string; description: string | null; includedLineIds: string[]; upgradeLineIds: string[] }[];
   paymentSchedule: DisplayScheduleRow[];
 }) {
@@ -291,10 +292,26 @@ function BuilderForm({
                     <span className="text-ink">{line.description}</span>{" "}
                     <span className="t-data text-xs text-ink-soft">
                       ({line.quantity} {line.unit})
-                    </span>
+                    </span>{" "}
+                    {line.lineType !== "standard" && <Chip>{line.lineType.replace("_", " ")}</Chip>}
                   </th>
-                  <td className="t-data px-2 py-2 text-right text-ink">{money(line.customerPriceCents)}</td>
-                  {PROPOSAL_OPTION_TIERS.map((tier) => {
+                  <td className="t-data px-2 py-2 text-right text-ink">{money(line.allocatedPriceCents)}</td>
+                  {/*
+                   * A LINE A TIER CANNOT CONTAIN GETS NO CHECKBOX, and says
+                   * so where the checkboxes would be. The domain refuses it
+                   * (`optionLineRefusal`), and a matrix that offered it
+                   * anyway would be an interface whose only feedback is an
+                   * error on Save. It is still drawn, with its own price:
+                   * the line is on the estimate and is priced on the bid
+                   * form, and dropping the row would answer "where did my
+                   * alternate go?" with nothing.
+                   */}
+                  {!line.eligibleForOption ? (
+                    <td colSpan={PROPOSAL_OPTION_TIERS.length * 2} className="border-l border-rule px-2 py-2 text-xs text-ink-soft">
+                      Not offered in a proposal — this line belongs to the bid form.
+                    </td>
+                  ) : (
+                  PROPOSAL_OPTION_TIERS.map((tier) => {
                     const existing = optionByTier.get(tier);
                     return (
                       <Fragment key={tier}>
@@ -324,7 +341,8 @@ function BuilderForm({
                         </td>
                       </Fragment>
                     );
-                  })}
+                  })
+                  )}
                 </tr>
               ))}
             </tbody>

@@ -4,7 +4,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { getWithLines } from "@/modules/estimate";
-import { createProposal, ProposalDomainError } from "@/modules/proposal";
+import { createProposal, eligibleForProposalOption, ProposalDomainError } from "@/modules/proposal";
 
 /**
  * Cross-cutting proposal actions not scoped to an EXISTING proposal id (that
@@ -42,9 +42,21 @@ export async function createProposalFromEstimateAction(formData: FormData): Prom
   if (!result) {
     redirect(`/estimates/${estimateId}`);
   }
-  const eligibleLineIds = result.lines.filter((line) => line.reviewState !== "rejected").map((line) => line.id);
+  // THE SAME SET THE BUILDER OFFERS, and for the same reason: a tier is one
+  // fixed price and its total is the sum of the lines it contains, so an
+  // alternate, an optional item, a unit-price rate or a note cannot be in
+  // one (`eligibleForProposalOption`). Seeding them here would hand
+  // `createProposal` a starter option it refuses by name — an error message
+  // where a working proposal should be.
+  const eligibleLineIds = result.lines
+    .filter((line) => line.reviewState !== "rejected" && eligibleForProposalOption(line.lineType))
+    .map((line) => line.id);
   if (eligibleLineIds.length === 0) {
-    redirect(`/estimates/${estimateId}?error=${encodeURIComponent("Add at least one non-rejected line before creating a proposal.")}`);
+    redirect(
+      `/estimates/${estimateId}?error=${encodeURIComponent(
+        "Add at least one standard or allowance line before creating a proposal — alternates, optional items, unit prices and notes belong to the bid form.",
+      )}`,
+    );
   }
 
   let created;

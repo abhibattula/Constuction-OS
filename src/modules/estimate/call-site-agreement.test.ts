@@ -726,14 +726,85 @@ describe("every reader agrees about a cost-plus estimate with real line types", 
     const builder = await getProposalBuilderData(session, created.id, testDb.db);
     const byId = new Map(builder!.lines.map((line) => [line.id, line]));
 
-    expect(byId.get(costPlusLineIds.standard)!.customerPriceCents).toBe(412_358);
-    expect(byId.get(costPlusLineIds.note)!.customerPriceCents).toBe(0);
+    expect(byId.get(costPlusLineIds.standard)!.allocatedPriceCents).toBe(412_358);
+    expect(byId.get(costPlusLineIds.note)!.allocatedPriceCents).toBe(0);
     // ...and it is the same figure the builder page shows for the same line.
     const read = await getWithLines(session, costPlusEstimateId, testDb.db);
     for (const line of builder!.lines) {
       const onBuilder = read!.lines.find((row) => row.id === line.id)!;
-      expect(line.customerPriceCents, line.description).toBe(onBuilder.allocatedPriceCents);
+      expect(line.allocatedPriceCents, line.description).toBe(onBuilder.allocatedPriceCents);
     }
+  });
+
+  it("a tier's total is the sum of the prices the builder prints for the lines it contains, plus their tax", async () => {
+    // THE INVARIANT C1 EXISTS TO ESTABLISH. `priceOptions` runs the totals
+    // engine over the option's own lines and takes `totalCents` — the BASE
+    // group's subtotal plus its tax — so any line in the tier that is not in
+    // the base group is scope the homeowner signs for and money nobody
+    // charged. The two figures below are the fixture's own hand-derived ones
+    // (412 358 + 170 533 = 582 891 subtotal; 48 089 tax; 630 980 total).
+    const created = await createProposal(
+      session,
+      costPlusEstimateId,
+      {
+        options: [
+          { tier: "best", title: "Base bid", includedLineIds: await baseLineIdsFor(costPlusEstimateId), upgradeLineIds: [] },
+        ],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    const builder = await getProposalBuilderData(session, created.id, testDb.db);
+    const tier = builder!.options.find((option) => option.tier === "best")!;
+    const printedSum = builder!.lines
+      .filter((line) => tier.includedLineIds.includes(line.id))
+      .reduce((sum, line) => sum + line.allocatedPriceCents, 0);
+
+    expect(printedSum).toBe(582_891);
+    expect(tier.totalPriceCents).toBe(printedSum + 48_089);
+  });
+
+  it("refuses a tier that includes an alternate, naming the line — rather than pricing it at zero", async () => {
+    // C1, on the cost-plus fixture: the alternate is priced (its own group's
+    // small bid) and is part of no total the tier reports, so a tier holding
+    // it would print its price in the matrix and charge nothing for it.
+    await expect(
+      createProposal(
+        session,
+        costPlusEstimateId,
+        {
+          options: [
+            {
+              tier: "good",
+              title: "Base bid plus the alternate",
+              includedLineIds: [costPlusLineIds.standard, costPlusLineIds.alternate],
+              upgradeLineIds: [],
+            },
+          ],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      ),
+    ).rejects.toThrow(/is an alternate .* cannot be part of a proposal option/s);
+
+    // And the builder does not offer it in the first place: the line is
+    // listed, with its own price, and marked as one no tier may contain.
+    const existing = await createProposal(
+      session,
+      costPlusEstimateId,
+      {
+        options: [
+          { tier: "good", title: "Base bid", includedLineIds: [costPlusLineIds.standard], upgradeLineIds: [] },
+        ],
+        paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+      },
+      testDb.db,
+    );
+    const builder = await getProposalBuilderData(session, existing.id, testDb.db);
+    const byId = new Map(builder!.lines.map((line) => [line.id, line]));
+    expect(byId.get(costPlusLineIds.alternate)).toMatchObject({ eligibleForOption: false, lineType: "alternate" });
+    expect(byId.get(costPlusLineIds.alternate)!.allocatedPriceCents).toBeGreaterThan(0);
+    expect(byId.get(costPlusLineIds.standard)).toMatchObject({ eligibleForOption: true });
   });
 });
 

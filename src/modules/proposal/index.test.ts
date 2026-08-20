@@ -13,7 +13,7 @@ import { and, eq, notInArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
-import { estimate, estimateLine, unclassifiedLineCost } from "@/db/schema/estimate";
+import { estimate, estimateLine, unclassifiedLineCost, type EstimateLineType } from "@/db/schema/estimate";
 import { proposal, proposalOption } from "@/db/schema/proposal";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
@@ -43,6 +43,7 @@ interface LineSpec {
   markupBps?: number;
   source?: string;
   reviewState?: "unreviewed" | "accepted" | "edited" | "rejected";
+  lineType?: EstimateLineType;
 }
 
 /** Insert an estimate with the given lines (as raw rows — bypasses the estimate domain module's own review-state defaults so FR-008 fixtures are exact), approved by default. */
@@ -77,6 +78,7 @@ async function makeEstimate(
             unitCostCents: spec.unitCostCents ?? 10_000,
             ...unclassifiedLineCost(spec.unitCostCents ?? 10_000),
             markupBps: spec.markupBps ?? 2000,
+            lineType: spec.lineType ?? "standard",
             source: spec.source ?? "manual",
             reviewState: spec.reviewState ?? "accepted",
             updatedBy: session.userId,
@@ -267,6 +269,150 @@ describe("createProposal", () => {
         testDb.db,
       ),
     ).rejects.toMatchObject({ code: "invalid_options" });
+  });
+
+  /**
+   * C1 — A TIER'S TOTAL IS THE SUM OF THE LINES IT CONTAINS, OR THE LINE IS
+   * REFUSED BY NAME.
+   *
+   * Reproduced on the SHIPPED residential path: default `line_markup` mode,
+   * no pricing settings, one tier with both lines checked into it. The
+   * builder's matrix printed $1,000.00 + $500.00 and the tier the homeowner
+   * signs read $1,000.00 — $500.00 of scope in the contract and in none of
+   * the money, because `computeEstimateTotals(...).totalCents` is the BASE
+   * group only and `alternate` is not in it.
+   *
+   * Every figure below is arithmetic on the fixture, not a captured run:
+   * the standard line is 10 x $100.00 at no markup = $1,000.00, the
+   * alternate is 10 x $50.00 = $500.00, and `makeEstimate`'s tax rate is
+   * 1000 bps, so a tier holding only the standard line is 100 000 + 10 000
+   * = 110 000 cents.
+   */
+  describe("a proposal tier may contain only base-bid lines", () => {
+    async function estimateWithAnAlternate(session: Session): Promise<{ estimateId: string; standardId: string; alternateId: string }> {
+      const { estimateId, lineIds } = await makeEstimate(session, [
+        { quantity: 10, unitCostCents: 10_000, markupBps: 0 },
+        { quantity: 10, unitCostCents: 5_000, markupBps: 0, lineType: "alternate" },
+      ]);
+      return { estimateId, standardId: lineIds[0]!, alternateId: lineIds[1]! };
+    }
+
+    it("refuses an option that includes an alternate, naming the line and what it is", async () => {
+      const session = await ownerSession();
+      const { estimateId, standardId, alternateId } = await estimateWithAnAlternate(session);
+
+      const rejection = createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Everything", includedLineIds: [standardId, alternateId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      await expect(rejection).rejects.toMatchObject({ code: "invalid_options" });
+      // The refusal names the line the way an estimator would find it —
+      // position and description — and says what it is, per §2's error
+      // contract. A bare "invalid_options" would leave them clicking.
+      await expect(rejection).rejects.toThrow(/Line 2 "Line" is an alternate/);
+      await expect(rejection).rejects.toThrow(/cannot be part of a proposal option/);
+    });
+
+    it("refuses it as an UPGRADE line too — an upgrade is offered on the same document with no price of its own", async () => {
+      const session = await ownerSession();
+      const { estimateId, standardId, alternateId } = await estimateWithAnAlternate(session);
+
+      await expect(
+        createProposal(
+          session,
+          estimateId,
+          {
+            options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [alternateId] }],
+            paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+          },
+          testDb.db,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_options" });
+    });
+
+    it("refuses a note as well — it carries no cost, no price and no tax, so a tier holding it would charge nothing for it", async () => {
+      const session = await ownerSession();
+      const { estimateId, lineIds } = await makeEstimate(session, [
+        { quantity: 10, unitCostCents: 10_000, markupBps: 0 },
+        { quantity: 1, unitCostCents: 0, markupBps: 0, lineType: "note" },
+      ]);
+
+      await expect(
+        createProposal(
+          session,
+          estimateId,
+          {
+            options: [{ tier: "good", title: "Good", includedLineIds: lineIds, upgradeLineIds: [] }],
+            paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+          },
+          testDb.db,
+        ),
+      ).rejects.toThrow(/is a note/);
+    });
+
+    it("prices a tier over the base line at the sum of the lines it contains, and the builder offers no checkbox for the alternate", async () => {
+      const session = await ownerSession();
+      const { estimateId, standardId, alternateId } = await estimateWithAnAlternate(session);
+
+      const created = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      const builder = await getProposalBuilderData(session, created.id, testDb.db);
+      const byId = new Map(builder!.lines.map((line) => [line.id, line]));
+      // The tier: $1,000.00 of line plus $100.00 of tax.
+      expect(builder!.options[0]!.totalPriceCents).toBe(110_000);
+      expect(byId.get(standardId)).toMatchObject({ allocatedPriceCents: 100_000, eligibleForOption: true, lineType: "standard" });
+      // The alternate is still listed, with its own price — it is on the
+      // estimate and it is priced on the bid form — and it is marked as one
+      // no tier may contain, so the matrix draws no checkbox for it.
+      expect(byId.get(alternateId)).toMatchObject({ allocatedPriceCents: 50_000, eligibleForOption: false, lineType: "alternate" });
+      // And the tier's price is the sum of the lines it actually contains,
+      // plus their tax — never a line included at zero.
+      const includedSum = builder!.lines
+        .filter((line) => builder!.options[0]!.includedLineIds.includes(line.id))
+        .reduce((sum, line) => sum + line.allocatedPriceCents, 0);
+      expect(includedSum).toBe(100_000);
+      expect(builder!.options[0]!.totalPriceCents).toBe(includedSum + 10_000);
+    });
+
+    it("the builder's Save path refuses the same tier — the refusal is in the domain, not in the page", async () => {
+      const session = await ownerSession();
+      const { estimateId, standardId, alternateId } = await estimateWithAnAlternate(session);
+      const created = await createProposal(
+        session,
+        estimateId,
+        {
+          options: [{ tier: "good", title: "Good", includedLineIds: [standardId], upgradeLineIds: [] }],
+          paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+        },
+        testDb.db,
+      );
+
+      await expect(
+        updateProposalOptions(
+          session,
+          created.id,
+          {
+            options: [{ tier: "good", title: "Good", includedLineIds: [standardId, alternateId], upgradeLineIds: [] }],
+            paymentSchedule: [{ label: "Due", percentBps: 10_000 }],
+          },
+          testDb.db,
+        ),
+      ).rejects.toMatchObject({ code: "invalid_options" });
+    });
   });
 
   it("rejects a payment schedule whose percentages don't total 100%", async () => {

@@ -9,7 +9,7 @@ import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
 import { company } from "@/db/schema/company";
-import { estimate, estimateLine } from "@/db/schema/estimate";
+import { estimate, estimateLine, type EstimateLineType } from "@/db/schema/estimate";
 import {
   proposal,
   proposalEvent,
@@ -22,7 +22,13 @@ import {
 import { property } from "@/db/schema/property";
 import { isAccessible, requireEstimate } from "@/modules/estimate";
 import { getProposalReadinessInTx, type ProposalBlocker } from "@/modules/estimate/dispositions";
-import { computeEstimateTotals, lineAmountsFromRow, pricingContextFromEstimate } from "@/modules/estimate/totals";
+import {
+  computeEstimateTotals,
+  lineAmountsFromRow,
+  LINE_TYPE_GROUP,
+  pricingContextFromEstimate,
+  type LineTypeGroup,
+} from "@/modules/estimate/totals";
 import { scopedToAssignments, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { CONTRACTED_PROPOSAL_STATUSES, contractedStatusPhrase, findContractedProposal } from "./versions";
@@ -158,15 +164,78 @@ export interface CreateProposalParams {
 }
 
 /**
+ * WHAT A PROPOSAL TIER MAY CONTAIN: THE BASE BID, AND NOTHING ELSE.
+ *
+ * A tier is ONE fixed price on a document a homeowner signs, and its total is
+ * `computeEstimateTotals(...).totalCents` over the lines it contains — which
+ * after the line-type partition is the BASE group's subtotal plus its tax
+ * (contracts/api.md §1 steps 12-21). The other four line types are priced,
+ * deliberately, into totals of their own that are "REPORTED, NEVER ADDED":
+ * `Σ linePriceCents` reconciles WITHIN each group and never across them
+ * (§1's out-of-base ruling, 2026-08-17).
+ *
+ * So an option built over an `alternate` carried that line into
+ * `included_line_ids` — onto the signed document's scope list, where
+ * `render.ts` prints it with no price of its own — and charged NOTHING for
+ * it. One tier, two lines, $1,000 + $500 in the builder's matrix and $1,000
+ * on the contract. That is the state this refusal exists to make impossible:
+ * a tier's total is the sum of the prices of the lines it contains, or the
+ * line is refused, by name.
+ *
+ * REFUSED RATHER THAN PRICED, deliberately. Pricing them would mean adding
+ * across groups, which the ruling forbids in the same sentence that says why
+ * — a unit price bills at actual against the GC's own measured quantity, so
+ * its extended figure "is not money anyone owes" and cannot be part of a
+ * fixed price. And the residential document already has the idiom for an add
+ * a customer may take: another TIER, or an upgrade line. `alternate`,
+ * `optional` and `unit_price` are the commercial bid form's presentation of
+ * the same idea (FR-016, T069), and a `note` is a sentence. None of the four
+ * belongs in a homeowner's signable price.
+ *
+ * UPGRADE LINES TOO, for one rule rather than two. An upgrade prints on the
+ * share page under "Available upgrades" with no price anywhere, so an
+ * `optional` line offered there would be a second unpriced offer of the same
+ * unpriced thing, told apart by nothing.
+ */
+const OPTION_REFUSAL_BY_GROUP: Record<Exclude<LineTypeGroup, "base">, string> = {
+  alternate: "an alternate — an add or a deduct the customer may take, priced outside the base bid",
+  optional: "an optional item — offered, not sold, and priced outside the base bid",
+  unit_price: "a unit-price line — a rate that bills at actual against measured quantity, not a fixed amount",
+  unpriced: "a note — a sentence on the bid, carrying no cost, no price and no tax",
+};
+
+/**
+ * Whether a proposal tier may contain a line of this type — the base bid
+ * (`standard`, `allowance`) and nothing else, per the docstring above.
+ * Exported because the "Create proposal" button seeds its starter option from
+ * the estimate's own lines and must seed the same set the builder offers.
+ */
+export function eligibleForProposalOption(lineType: EstimateLineType): boolean {
+  return LINE_TYPE_GROUP[lineType] === "base";
+}
+
+/** The refusal a line earns for being in a proposal option, or `null` if it belongs in one. */
+function optionLineRefusal(line: { position: number; description: string; lineType: EstimateLineType }): string | null {
+  const group = LINE_TYPE_GROUP[line.lineType];
+  if (group === "base") return null;
+  return (
+    `Line ${line.position} "${line.description}" is ${OPTION_REFUSAL_BY_GROUP[group]}, so it cannot be part of a ` +
+    `proposal option: a tier is one fixed price, and its total is the sum of the lines it contains. Leave it off ` +
+    `the proposal, or change its type to standard.`
+  );
+}
+
+/**
  * Validates a parsed, non-empty option list: unique tiers (from
- * `PROPOSAL_OPTION_TIERS`), and every referenced line id belongs to
- * `eligibleLineIds` (the estimate's own non-rejected lines) — never a
- * cross-estimate/cross-tenant id. Throws `ProposalDomainError("invalid_
- * options")` on any violation.
+ * `PROPOSAL_OPTION_TIERS`), every referenced line id belongs to `lineById`
+ * (the estimate's own non-rejected lines) — never a cross-estimate/
+ * cross-tenant id — and every referenced line is one a tier may contain (see
+ * `optionLineRefusal` above). Throws `ProposalDomainError("invalid_options")`
+ * on any violation.
  */
 function validateOptionLines(
   options: z.infer<typeof proposalOptionInputSchema>[],
-  eligibleLineIds: Set<string>,
+  lineById: Map<string, typeof estimateLine.$inferSelect>,
 ): void {
   if (options.length === 0) {
     throw new ProposalDomainError("At least one option (Good/Better/Best) is required.", "invalid_options");
@@ -178,11 +247,16 @@ function validateOptionLines(
     }
     seenTiers.add(option.tier);
     for (const lineId of [...option.includedLineIds, ...option.upgradeLineIds]) {
-      if (!eligibleLineIds.has(lineId)) {
+      const line = lineById.get(lineId);
+      if (!line) {
         throw new ProposalDomainError(
           `Line ${lineId} does not belong to this estimate (or is rejected) and cannot be part of a proposal option.`,
           "invalid_options",
         );
+      }
+      const refusal = optionLineRefusal(line);
+      if (refusal) {
+        throw new ProposalDomainError(refusal, "invalid_options");
       }
     }
   }
@@ -237,7 +311,20 @@ interface PricedOption extends z.infer<typeof proposalOptionInputSchema> {
   totalPriceCents: number;
 }
 
-/** Server-side pricing authority (never client-supplied): each option's `total_price_cents` is the totals engine run over ONLY its `included_line_ids` (+ the estimate's own pricing settings) — upgrade lines are optional add-ons, not part of the tier's base price. */
+/**
+ * Server-side pricing authority (never client-supplied): each option's
+ * `total_price_cents` is the totals engine run over ONLY its
+ * `included_line_ids` (+ the estimate's own pricing settings) — upgrade lines
+ * are optional add-ons, not part of the tier's base price.
+ *
+ * IT RE-CHECKS THE LINE TYPE ITSELF rather than trusting that
+ * `validateOptionLines` ran first. `totalCents` is the BASE group's subtotal
+ * plus its tax, so handing this function a line from any other group returns
+ * a price that silently excludes it — the one outcome this file must make
+ * impossible. Both of today's callers validate first and this throw is
+ * unreachable from them; a third one that forgets gets an error naming the
+ * line instead of a homeowner getting a contract that under-charges by it.
+ */
 function priceOptions(
   options: z.infer<typeof proposalOptionInputSchema>[],
   lineById: Map<string, typeof estimateLine.$inferSelect>,
@@ -246,6 +333,10 @@ function priceOptions(
   return options.map((option) => {
     const lineAmounts = option.includedLineIds.map((id) => {
       const line = lineById.get(id)!;
+      const refusal = optionLineRefusal(line);
+      if (refusal) {
+        throw new ProposalDomainError(refusal, "invalid_options");
+      }
       // Through totals.ts's ONE row -> amounts conversion, so an option's
       // price cannot be computed on a different basis from the estimate it
       // is drawn from. Dropping the row's components here is how a proposal
@@ -336,7 +427,7 @@ async function attemptCreateProposal(
       }
 
       const lineById = await loadEligibleLines(tx, estimateId);
-      validateOptionLines(parsedOptions, new Set(lineById.keys()));
+      validateOptionLines(parsedOptions, lineById);
       const pricedOptions = priceOptions(parsedOptions, lineById, estRow);
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
@@ -576,7 +667,7 @@ export async function updateProposalOptions(
       }
 
       const lineById = await loadEligibleLines(tx, estRow.id);
-      validateOptionLines(parsedOptions, new Set(lineById.keys()));
+      validateOptionLines(parsedOptions, lineById);
       const pricedOptions = priceOptions(parsedOptions, lineById, estRow);
       const paymentSchedule = validatePaymentSchedule(parsedPaymentSchedule, pricedOptions[0]!.totalPriceCents);
 
@@ -687,14 +778,34 @@ export interface ProposalBuilderLine {
   description: string;
   quantity: number;
   unit: string;
-  customerPriceCents: number;
+  /**
+   * contracts/api.md §1 step 18 — what this line is priced at in the document
+   * it belongs to, which under `cost_plus` is its share of the allocated
+   * subtotal and NOT its own `customerPriceCents` (bare cost there).
+   *
+   * NAMED FOR WHAT IT IS (review L5). It was called `customerPriceCents`
+   * while carrying `linePriceCents[i]`, which is the second meaning
+   * `EstimateLineWithAmounts` declines to give that name one paragraph
+   * earlier, for the reason stated there.
+   */
+  allocatedPriceCents: number;
+  lineType: EstimateLineType;
+  /**
+   * Whether a tier may contain this line — `LINE_TYPE_GROUP[lineType] ===
+   * "base"`, decided HERE rather than in the page, so the matrix cannot offer
+   * a checkbox the domain will refuse. The line still appears in this list
+   * with its own price: it is on the estimate, it is priced, and a builder
+   * that silently dropped it would be answering "where did my line go?" with
+   * nothing.
+   */
+  eligibleForOption: boolean;
 }
 
 export interface ProposalBuilderData {
   proposal: typeof proposal.$inferSelect;
   estimate: typeof estimate.$inferSelect;
   options: ProposalOptionRow[];
-  /** The estimate's eligible (non-rejected) lines — the universe the builder's line x tier checkbox matrix assigns from. */
+  /** The estimate's non-rejected lines, in position order. The ones the builder's line x tier matrix may assign from are the `eligibleForOption` ones; the rest are drawn with their price and no checkbox, so what is on the estimate and what may go in a tier are both visible. */
   lines: ProposalBuilderLine[];
 }
 
@@ -734,7 +845,9 @@ export async function getProposalBuilderData(
         description: line.description,
         quantity: line.quantity,
         unit: line.unit,
-        customerPriceCents: priced.linePriceCents[index]!,
+        allocatedPriceCents: priced.linePriceCents[index]!,
+        lineType: line.lineType,
+        eligibleForOption: optionLineRefusal(line) === null,
       }));
 
       const optionRows = await tx.select().from(proposalOption).where(eq(proposalOption.proposalId, proposalId));
