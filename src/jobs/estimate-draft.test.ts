@@ -27,7 +27,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import { AiUnavailableError } from "@/modules/ai/client";
-import { createEstimate, insertAssembly } from "@/modules/estimate";
+import { createEstimate, insertAssembly, setPricingMode } from "@/modules/estimate";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { inngest } from "./client";
@@ -207,6 +207,37 @@ describe("runEstimateDraft — happy path", () => {
 
     const notifications = await getNotifications(ownerId);
     expect(notifications.some((n) => n.kind === "estimate_draft_ready")).toBe(true);
+  });
+
+  it("writes NO line markup on a cost-plus estimate — the catalog default is a margin nobody typed (FR-021)", async () => {
+    // Review M1: `addLine` refuses a markup on a cost-plus estimate and this
+    // path wrote `price_book_item.default_markup_bps` (3000 here, or the
+    // company's 2500) straight onto the row. Under `cost_plus` the margin is
+    // recovered at the estimate, so the stored 3000 was the state FR-021
+    // declares impossible — `setPricingMode` would refuse the estimate it is
+    // already on, and a switch back to `line_markup` would charge a margin
+    // nobody typed. Zero moves no money here: the allocation ignores line
+    // markup under `cost_plus` (contracts/api.md §1 step 18).
+    const estimateId = await createDraftableEstimate();
+    await setPricingMode(await ownerSession(), { estimateId, pricingMode: "cost_plus" }, testDb.db);
+    await mockDraftResolvesWith([
+      { price_book_item_id: itemAId, quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
+      { price_book_item_id: itemBId, quantity: 5, rationale: "one per hip/ridge run", confidence: "medium" },
+    ]);
+
+    const result = await runEstimateDraft(
+      { companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } },
+      testDb.db,
+    );
+
+    expect(result.status).toBe("ready");
+    const lines = await getLines(estimateId);
+    expect(lines).toHaveLength(2);
+    // The catalog figures the line_markup case above asserts — 3000 and 2500
+    // — are exactly what this must NOT write.
+    expect(lines.map((line) => line.markupBps)).toEqual([0, 0]);
+    // ...and the cost itself is untouched: this zeroes a margin, not a price.
+    expect(lines.find((l) => l.source === `price_book:${itemAId}`)!.unitCostCents).toBe(3500);
   });
 
   it("attributes each drafted line's cost to the catalog row's own components, and records the item (review N1)", async () => {

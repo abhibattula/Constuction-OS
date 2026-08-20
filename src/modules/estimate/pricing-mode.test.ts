@@ -42,6 +42,8 @@ import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
+import { measurementReport } from "@/db/schema/measurement";
+import { assembly, assemblyItem, costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
@@ -51,6 +53,7 @@ import {
   approve,
   createEstimate,
   EstimateDomainError,
+  insertAssembly,
   newRevision,
   setCompanyPricingMode,
   setEstimatePricing,
@@ -380,6 +383,20 @@ describe("a line_markup estimate refuses estimate-level overhead and profit", ()
     expect((error as EstimateDomainError).message).toContain("cost-plus");
   });
 
+  it("refuses a CONTINGENCY on its own, with no overhead and no profit beside it", async () => {
+    // M2/RM18: `isNeutralOverheadAndProfit` checks five fields and the case
+    // above drives it with an overhead method and a rate, so dropping
+    // `contingencyBps === 0` from the guard survived the whole domain suite.
+    // Contingency is money — step 14 takes it on the direct cost — and under
+    // `line_markup` step 18 discards it silently, which is precisely the trap
+    // this refusal exists to make unreachable.
+    const estimateId = await makeEstimate(tenant, [{ description: "Labor", markupBps: 2000 }]);
+
+    await expect(
+      setEstimatePricing(tenant.session, { estimateId, patch: { contingencyBps: 1000 } }, testDb.db),
+    ).rejects.toMatchObject({ code: "markup_conflict" });
+  });
+
   it("allows the TAX BASIS under either mode — it narrows what is taxed, it does not recover margin", async () => {
     // FR-022 is not part of FR-021's exclusion: a contractor in a
     // materials-only state needs the basis whatever their pricing mode is.
@@ -588,5 +605,199 @@ describe("once the switch is allowed, it reaches new estimates and NOT existing 
     expect(row.pricingMode).toBe("line_markup");
     const { id: revisionId } = await newRevision(tenant.session, legacyId, testDb.db);
     expect((await estimateRow(tenant, revisionId)).pricingMode).toBe("line_markup");
+  });
+});
+
+/**
+ * FR-021 ON THE PATHS NOBODY TYPES A NUMBER INTO (review M1).
+ *
+ * `assertMarkupAllowed` guarded two of the writers of `estimate_line.
+ * markup_bps`. "Insert assembly" wrote `price_book_item.default_markup_bps`
+ * straight onto the row, so on one cost-plus estimate `addLine` refused a 35%
+ * markup and `insertAssembly` wrote one — and the seed company's default IS
+ * 3500 bps, so this was the ordinary path through the demo tenant rather than
+ * a corner.
+ *
+ * Both directions are asserted, because a guard that simply zeroes everything
+ * would satisfy the first half and quietly destroy the catalog's own figure
+ * on every ordinary estimate.
+ */
+describe("a catalog markup follows the estimate's mode (insertAssembly)", () => {
+  let tenant: Tenant;
+  let assemblyId: string;
+  let measurementReportId: string;
+
+  beforeAll(async () => {
+    tenant = await makeTenant("mode-assembly-co");
+    const fixture = await withCompany(
+      tenant.companyId,
+      async (tx) => {
+        const [report] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: tenant.companyId,
+            propertyId: tenant.propertyId,
+            provenance: "manual",
+            status: "complete",
+            squares: 20,
+            enteredBy: tenant.session.userId,
+          })
+          .returning({ id: measurementReport.id });
+        const [item] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: tenant.companyId,
+            kind: "material",
+            name: "Marked-up Bundle",
+            unit: "bundle",
+            unitCostCents: 3500,
+            ...costComponentsForKind("material", 3500),
+            // The seed company's own figure, which is what makes this the
+            // ordinary path rather than a corner (src/db/seed.ts).
+            defaultMarkupBps: 3500,
+            origin: "manual",
+          })
+          .returning({ id: priceBookItem.id });
+        const [asm] = await tx
+          .insert(assembly)
+          .values({ companyId: tenant.companyId, name: "Marked-up assembly", jobType: "replacement" })
+          .returning({ id: assembly.id });
+        await tx
+          .insert(assemblyItem)
+          .values({ companyId: tenant.companyId, assemblyId: asm!.id, priceBookItemId: item!.id, quantityFormula: "squares", position: 1 });
+        return { reportId: report!.id, assemblyId: asm!.id };
+      },
+      testDb.db,
+    );
+    assemblyId = fixture.assemblyId;
+    measurementReportId = fixture.reportId;
+  });
+
+  async function estimateWithMeasurement(): Promise<string> {
+    const { id } = await createEstimate(
+      tenant.session,
+      { propertyId: tenant.propertyId, jobType: "replacement", measurementReportId },
+      testDb.db,
+    );
+    return id;
+  }
+
+  it("writes the catalog's markup on a line_markup estimate", async () => {
+    const estimateId = await estimateWithMeasurement();
+    await insertAssembly(tenant.session, { estimateId, assemblyId }, testDb.db);
+
+    const lines = await withCompany(
+      tenant.companyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId)),
+      testDb.db,
+    );
+    expect(lines.map((line) => line.markupBps)).toEqual([3500]);
+  });
+
+  it("writes NONE of it on a cost_plus estimate, where addLine refuses the same number", async () => {
+    const estimateId = await estimateWithMeasurement();
+    await setPricingMode(tenant.session, { estimateId, pricingMode: "cost_plus" }, testDb.db);
+
+    // The refusal this path used to walk around, in the same test, on the
+    // same estimate.
+    await expect(
+      addLine(
+        tenant.session,
+        { estimateId, line: { description: "Typed", quantity: 1, unit: "ea", unitCostCents: 3500, markupBps: 3500, source: "manual" } },
+        testDb.db,
+      ),
+    ).rejects.toMatchObject({ code: "markup_conflict" });
+
+    await insertAssembly(tenant.session, { estimateId, assemblyId }, testDb.db);
+
+    const lines = await withCompany(
+      tenant.companyId,
+      (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId)),
+      testDb.db,
+    );
+    expect(lines.map((line) => line.markupBps)).toEqual([0]);
+    // The cost is untouched: this zeroes a margin, not a price.
+    expect(lines[0]!.unitCostCents).toBe(3500);
+    // ...and the estimate is one `setPricingMode('cost_plus')` would still
+    // accept, which is the invariant the stored 3500 broke.
+    expect(await setPricingMode(tenant.session, { estimateId, pricingMode: "cost_plus" }, testDb.db)).toMatchObject({
+      changed: false,
+    });
+  });
+});
+
+/**
+ * ALL EIGHT COLUMNS, IN BOTH DIRECTIONS (review H3 / RM16).
+ *
+ * `pricingColumnsFrom` is the one copy from `company` to a new estimate and
+ * from an estimate to its revision, and its docstring says a site that copies
+ * seven "leaves the eighth at its column default, which is a silently
+ * DIFFERENT price rather than an error". Nothing asserted that: hardcoding
+ * `taxBasis: "full_subtotal"` there compiles and priced 145 tests green,
+ * while FR-022's `material_only` basis went quietly dead down every path.
+ *
+ * The fixture is non-neutral in EVERY field on purpose — a copy that
+ * substitutes a default lands on a different value rather than the same one.
+ */
+describe("every pricing column survives company -> estimate -> revision", () => {
+  const PRICING = {
+    pricingMode: "cost_plus",
+    overheadMethod: "per_labor_hour",
+    overheadRateCentsPerHour: 9550,
+    overheadBps: 1337,
+    profitMethod: "margin",
+    profitBps: 1500,
+    contingencyBps: 500,
+    taxBasis: "material_only",
+  } as const;
+
+  let tenant: Tenant;
+  beforeAll(async () => {
+    tenant = await makeTenant("mode-snapshot-co");
+    await withoutTenant((tx) => tx.update(company).set(PRICING).where(eq(company.id, tenant.companyId)), testDb.db);
+  });
+
+  function pricingOf(row: typeof estimate.$inferSelect): Record<string, unknown> {
+    return {
+      pricingMode: row.pricingMode,
+      overheadMethod: row.overheadMethod,
+      overheadRateCentsPerHour: row.overheadRateCentsPerHour,
+      overheadBps: row.overheadBps,
+      profitMethod: row.profitMethod,
+      profitBps: row.profitBps,
+      contingencyBps: row.contingencyBps,
+      taxBasis: row.taxBasis,
+    };
+  }
+
+  it("a new estimate carries the company's eight, field for field", async () => {
+    const { id } = await createEstimate(tenant.session, { propertyId: tenant.propertyId, jobType: "replacement" }, testDb.db);
+    expect(pricingOf(await estimateRow(tenant, id))).toEqual(PRICING);
+  });
+
+  it("a revision carries the ESTIMATE's eight, field for field — including the ones the company no longer has", async () => {
+    const { id } = await createEstimate(tenant.session, { propertyId: tenant.propertyId, jobType: "replacement" }, testDb.db);
+    await setEstimatePricing(
+      tenant.session,
+      { estimateId: id, patch: { overheadMethod: "percent_of_cost", overheadBps: 700, contingencyBps: 300, taxBasis: "none" } },
+      testDb.db,
+    );
+    await addLine(
+      tenant.session,
+      { estimateId: id, line: { description: "Labor", quantity: 1, unit: "ea", unitCostCents: 1000, markupBps: 0, source: "manual" } },
+      testDb.db,
+    );
+    await approve(tenant.session, id, testDb.db);
+    const { id: revisionId } = await newRevision(tenant.session, id, testDb.db);
+
+    // The company still says per_labor_hour/9550/1337/material_only; this
+    // estimate says otherwise, and the revision is the estimate's.
+    expect(pricingOf(await estimateRow(tenant, revisionId))).toEqual({
+      ...PRICING,
+      overheadMethod: "percent_of_cost",
+      overheadBps: 700,
+      contingencyBps: 300,
+      taxBasis: "none",
+    });
   });
 });

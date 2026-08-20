@@ -914,6 +914,35 @@ export async function setCompanyPricingMode(
  * types 20% into one, and the estimate is back to charging margin twice with
  * nothing having refused.
  */
+/**
+ * FR-021 FOR A MARKUP NOBODY TYPED: the markup a CATALOG-SOURCED line carries
+ * on this estimate. Zero under `cost_plus`, the catalog's own figure
+ * otherwise.
+ *
+ * `addLine`/`updateLine` REFUSE a markup on a cost-plus estimate, because a
+ * human typed that number and being told is better than being corrected.
+ * "Insert assembly" and the AI draft are not that: the figure comes off
+ * `price_book_item.default_markup_bps` (or the company default) with nobody
+ * asked, and refusing would mean a cost-plus estimate cannot take a catalog
+ * item at all — the seed company's default is 3500 bps, so that is EVERY
+ * item, on the two highest-volume paths into an estimate.
+ *
+ * SO IT WRITES ZERO, AND THAT MOVES NO MONEY. Under `cost_plus` the
+ * allocation ignores line markup entirely (contracts/api.md §1 step 18), so
+ * this changes no total on the estimate it is written to. What it changes is
+ * the STORED state: before this, `insertAssembly` wrote 3500 bps onto an
+ * estimate `addLine` had just refused it on — the state the invariant
+ * declares impossible, where `setPricingMode('cost_plus')` would refuse the
+ * estimate it is already on and a switch back to `line_markup` would charge a
+ * margin nobody typed.
+ *
+ * Every writer of `estimate_line.markup_bps` is enumerated in
+ * `markup-writers.test.ts`, which fails when a new one appears.
+ */
+export function catalogMarkupFor(estRow: { pricingMode: EstimatePricingMode }, defaultMarkupBps: number): number {
+  return estRow.pricingMode === "cost_plus" ? 0 : defaultMarkupBps;
+}
+
 function assertMarkupAllowed(estRow: { id: string; pricingMode: EstimatePricingMode }, markupBps: number): void {
   if (markupBps !== 0 && estRow.pricingMode === "cost_plus") {
     throw new EstimateDomainError(
@@ -1901,7 +1930,11 @@ export async function insertAssembly(
             // the step that gets the fact from the catalog onto the line.
             // Inert on existing data, where every item is `true`.
             taxable: row.priced.taxable,
-            markupBps: row.priced.defaultMarkupBps ?? 0,
+            // FR-021 (review M1): the catalog's default markup, or ZERO on a
+            // cost-plus estimate — `catalogMarkupFor` carries the reasoning.
+            // This path used to write 3500 bps onto an estimate `addLine`
+            // had just refused it on.
+            markupBps: catalogMarkupFor(estRow, row.priced.defaultMarkupBps ?? 0),
             confidence: null,
             source: `assembly:${params.assemblyId}`,
             // `source` records the ASSEMBLY, which cannot say WHICH of its
@@ -2143,6 +2176,15 @@ export async function newRevision(session: Session, estimateId: string, db?: Dat
               quantity: line.quantity,
               unit: line.unit,
               unitCostCents: line.unitCostCents,
+              // NOT guarded, and that is the correct answer here (review M1).
+              // A revision copies the previous estimate's markups AND its
+              // `pricing_mode` (`pricingColumnsFrom` above) in the same
+              // insert, so the pair travels together and the invariant that
+              // held on the source holds on the copy. Running this figure
+              // through `catalogMarkupFor` would be a no-op on every
+              // reachable row — a cost-plus estimate's lines carry zero —
+              // and on an unreachable one it would silently destroy a number
+              // a human typed rather than surfacing that something is wrong.
               markupBps: line.markupBps,
               confidence: line.confidence,
               source: line.source,

@@ -35,7 +35,7 @@ import { recordDispositionInTx } from "@/modules/ai/events";
 import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/draft-estimate";
 import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
-import { assertAccessible, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
+import { assertAccessible, catalogMarkupFor, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { loadLinePricingContext, priceLine, writeLineModifiersInTx } from "@/modules/estimate/line-pricing";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
@@ -591,7 +591,11 @@ async function applyPricedLines(
       // and that is exactly right: the authority for anything that moves
       // money is a human-entered or verified measurement.
       const [estimateRow] = await tx
-        .select({ measurementReportId: estimate.measurementReportId })
+        // `pricing_mode` rides along for FR-021 (review M1): the markup on
+        // each line below comes off the price book or the company default —
+        // nobody typed it — and a cost-plus estimate recovers its margin at
+        // the estimate. See `catalogMarkupFor`.
+        .select({ measurementReportId: estimate.measurementReportId, pricingMode: estimate.pricingMode })
         .from(estimate)
         .where(eq(estimate.id, estimateId))
         .limit(1);
@@ -641,7 +645,7 @@ async function applyPricedLines(
             ...pricedLine.components,
             costUnclassified: pricedLine.costUnclassified,
             laborHours: pricedLine.laborHours,
-            markupBps: line.markupBps,
+            markupBps: catalogMarkupFor({ pricingMode: estimateRow?.pricingMode ?? "line_markup" }, line.markupBps),
             confidence: line.confidence,
             source: `price_book:${line.priceBookItemId}`,
             priceBookItemId: line.priceBookItemId,
