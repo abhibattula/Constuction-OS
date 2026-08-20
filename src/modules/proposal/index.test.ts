@@ -404,16 +404,19 @@ describe("createProposal", () => {
        * mode every shipped residential proposal is in, so it is worth
        * pinning on a subset rather than on the whole.
        *
-       * Three standard lines at 10 x $100, 10 x $50 and 10 x $25, no markup,
-       * tax 1000 bps. Good takes the first and the third: 100 000 + 25 000 =
-       * 125 000, plus 12 500 of tax = 137 500. The estimate's own base bid is
-       * 175 000, so this is emphatically a subset.
+       * Three standard lines at 10 x $100, 10 x $50 and 10 x $25, each at the
+       * fixture's 2000 bps markup, tax 1000 bps. The markup is what makes
+       * this case able to fail on the price/cost distinction at all: prices
+       * are 120 000 / 60 000 / 30 000 against costs of 100 000 / 50 000 /
+       * 25 000. Good takes the first and the third — 120 000 + 30 000 =
+       * 150 000, plus 15 000 of tax = 165 000. The estimate's own base bid is
+       * 210 000, so this is emphatically a subset.
        */
       const session = await ownerSession();
       const { estimateId, lineIds } = await makeEstimate(session, [
-        { quantity: 10, unitCostCents: 10_000, markupBps: 0 },
-        { quantity: 10, unitCostCents: 5_000, markupBps: 0 },
-        { quantity: 10, unitCostCents: 2_500, markupBps: 0 },
+        { quantity: 10, unitCostCents: 10_000 },
+        { quantity: 10, unitCostCents: 5_000 },
+        { quantity: 10, unitCostCents: 2_500 },
       ]);
 
       const created = await createProposal(
@@ -437,14 +440,17 @@ describe("createProposal", () => {
           .filter((line) => option.includedLineIds.includes(line.id))
           .reduce((sum, line) => sum + line.figureCents, 0);
 
-      expect(printedSum(good)).toBe(125_000);
-      expect(good.totalPriceCents).toBe(137_500);
-      expect(good.totalPriceCents).toBe(printedSum(good) + 12_500);
+      expect(printedSum(good)).toBe(150_000);
+      // ...and NOT the cost of those two lines, which is what the matrix
+      // prints under `cost_plus` and must not print here.
+      expect(printedSum(good)).not.toBe(125_000);
+      expect(good.totalPriceCents).toBe(165_000);
+      expect(good.totalPriceCents).toBe(printedSum(good) + 15_000);
       // The middle line is in Best and not in Good, and the two tiers differ
       // by exactly it plus its tax — nothing else moves when the scope does.
-      expect(printedSum(best)).toBe(175_000);
-      expect(best.totalPriceCents).toBe(192_500);
-      expect(best.totalPriceCents - good.totalPriceCents).toBe(55_000);
+      expect(printedSum(best)).toBe(210_000);
+      expect(best.totalPriceCents).toBe(231_000);
+      expect(best.totalPriceCents - good.totalPriceCents).toBe(66_000);
     });
 
     it("admits a base-bid line as an UPGRADE — the residential idiom for an add, driven rather than only refused", async () => {
@@ -507,10 +513,11 @@ describe("createProposal", () => {
        * `code: "locked"`), and there is no transition out of `approved`.
        *
        * T119 — "re-apply the company pricing defaults to this estimate" — is
-       * already on the board and is exactly a proposal to let an approved
-       * estimate move. Whoever builds it re-opens C1 unless they re-validate
-       * live proposals, and this case is what will tell them: it goes red
-       * the moment an approved estimate's `line_type` becomes editable.
+       * the nearest thing on the board to letting an approved estimate move,
+       * and its own task text already says it must REFUSE on an approved
+       * one. This case is what holds if that ever relaxes: it goes red the
+       * moment an approved estimate's `line_type` becomes editable, which is
+       * the first thing that would silently re-open C1.
        */
       const session = await ownerSession();
       const { estimateId, standardId } = await estimateWithAnAlternate(session);

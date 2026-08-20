@@ -191,11 +191,15 @@ describe("the proposal builder's line x tier matrix, rendered", () => {
   });
 
   it("prints each line's price under a Price heading, and says the tier is the lines plus tax", async () => {
-    const text = visibleText(await render());
+    const html = await render();
+    const text = visibleText(html);
 
     expect(text).toContain("$1,000.00");
     expect(text).toContain("$500.00");
-    expect(text).toContain("Price");
+    // The header cell itself, so a column that quietly became a cost column
+    // cannot pass on the word "Price" appearing in the sentence below it.
+    expect(html).toMatch(/<th[^>]*class="t-label px-2 py-2 text-right"[^>]*>Price<\/th>/);
+    expect(html).not.toMatch(/<th[^>]*class="t-label px-2 py-2 text-right"[^>]*>Cost<\/th>/);
     expect(text).toContain("A tier's price is the lines it contains, plus tax.");
   });
 
