@@ -465,12 +465,25 @@ function ReviewLineRow({
        * The allocated price, not the line's own (contracts/api.md §1 step
        * 18): under `cost_plus` a line's `customerPriceCents` is BARE COST,
        * because the margin is recovered at the estimate and reaches the line
-       * only as its share of the subtotal. A struck line and a note both
-       * carry nothing here, which is exactly what they contribute to the
-       * document this screen is approving.
+       * only as its share of the subtotal. A note carries nothing here, which
+       * is exactly what it contributes to the document this screen is
+       * approving.
+       *
+       * A STRUCK LINE PRINTS A DASH, NOT $0.00 (review L-5). A rejected line
+       * is excluded from the allocation, so the field really is 0 — but
+       * "$0.00" in a Price column reads as a line worth nothing rather than a
+       * line that is not in this bid, and it sat in a struck row that offers
+       * "Put back" beside it. The dash is the same idiom the confidence cell
+       * two columns over already uses for "no figure here".
        */}
       <td className={`px-2 py-2 text-right ${struck}`}>
-        <span className={`${valueClass} ${isRejected || inPencil ? "" : "font-bold"}`}>{money(line.allocatedPriceCents)}</span>
+        {isRejected ? (
+          <span className={valueClass}>
+            &mdash;<span className="sr-only">struck — not in this estimate&apos;s total</span>
+          </span>
+        ) : (
+          <span className={`${valueClass} ${inPencil ? "" : "font-bold"}`}>{money(line.allocatedPriceCents)}</span>
+        )}
       </td>
       {!isLocked && (
         <td className="px-2 py-2">

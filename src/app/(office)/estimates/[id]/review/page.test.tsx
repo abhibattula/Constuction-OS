@@ -241,6 +241,46 @@ describe("the AI draft review screen, rendered", () => {
     expect(text).not.toContain("$1,000.00");
     expect(text).not.toContain("$500.00");
   });
+
+  /**
+   * L-5 — WHAT A STRUCK LINE PRINTS IN THE PRICE COLUMN.
+   *
+   * `getWithLines` excludes a rejected line from the allocation, so its
+   * `allocatedPriceCents` is 0 and this column printed "$0.00". That is the
+   * right arithmetic and the wrong sentence: in a Price column, on a row that
+   * offers "Put back" beside it, $0.00 reads as a line worth nothing rather
+   * than a line that is not in this bid. It prints a dash instead — the idiom
+   * the confidence cell on the same row already uses for "no figure here" —
+   * and the reason is in the accessible name rather than in a legend.
+   */
+  it("prints a dash, not $0.00, for a struck line", async () => {
+    h.getWithLines.mockResolvedValue({
+      ...WITH_LINES,
+      lines: [
+        LINE,
+        {
+          ...LINE,
+          id: "line-struck",
+          position: 2,
+          description: "Struck line",
+          reviewState: "rejected" as const,
+          confidence: "high" as const,
+          allocatedPriceCents: 0,
+        },
+      ],
+    });
+
+    const html = await render();
+    const struckRow = html.split("<tr").find((row) => row.includes("Struck line"))!;
+
+    expect(struckRow).toContain("Put back");
+    expect(struckRow).not.toContain("$0.00");
+    expect(struckRow).toContain("—");
+    expect(visibleText(html)).toContain("struck — not in this estimate's total");
+    // The live line beside it still prints its price, so this is the struck
+    // row's treatment and not the column going blank.
+    expect(visibleText(html)).toContain("$1,800.00");
+  });
 });
 
 /**
