@@ -1,0 +1,1631 @@
+// SERVER-ONLY MODULE: writes to the database via withCompany. Under plain
+// Vitest/Node the `server-only` specifier is aliased to an empty stub —
+// see vitest.config.ts.
+import "server-only";
+
+import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { z } from "zod";
+import type { Database, DatabaseTransaction } from "@/db";
+import { withCompany } from "@/db";
+import {
+  bidAddendum,
+  bidDelivery,
+  bidPackage,
+  scopeStatement,
+  BID_DELIVERY_METHODS,
+  BID_DELIVERY_STATUSES,
+  BID_OUTCOMES,
+  SCOPE_STATEMENT_KINDS,
+  type BidDeliveryMethod,
+  type BidDeliveryStatus,
+  type BidOutcome,
+  type BidPackage,
+  type BidPackageStatus,
+  type ScopeStatement,
+  type ScopeStatementKind,
+} from "@/db/schema/bidding";
+import { estimate } from "@/db/schema/estimate";
+import { appUser } from "@/db/schema/user";
+import type { Session } from "@/lib/auth";
+import { isChanged } from "@/lib/patch";
+import { writeAudit } from "@/modules/audit";
+import { requireEstimate } from "@/modules/estimate";
+import { getProposalReadinessInTx } from "@/modules/estimate/dispositions";
+import {
+  complianceKindLabel,
+  noComplianceStoreYet,
+  requiredDocumentKindsFor,
+  type ComplianceGate,
+} from "./compliance";
+
+/**
+ * Commercial bidding domain (T064-T067b). Everything before this group made a
+ * NUMBER; this makes a DOCUMENT a general contractor will accept and a
+ * subcontractor is bound by, and the difference is what most of this file is
+ * about.
+ *
+ * TWO DISCIPLINES, BOTH INHERITED RATHER THAN INVENTED HERE:
+ *
+ *   1. GUARDED TRANSITIONS WITH ROWCOUNT CHECKS (the shape
+ *      src/modules/proposal/send.ts and src/modules/payment/* already use).
+ *      Every status change puts the EXPECTED status in the UPDATE's own
+ *      predicate and checks the returned rowcount. The plain status read
+ *      before it is a fast path for a friendly error, never the arbiter:
+ *      under READ COMMITTED a concurrent transition can commit between the
+ *      read and the write, and a double-clicked "Submit" that re-applies
+ *      itself would write a second `bid_delivery` row claiming a second
+ *      submission. A replayed transition is REFUSED, naming what already
+ *      happened and when.
+ *
+ *   2. THE SUBMIT GATE IS THE STRONGER GATE, NOT THE WEAKER ONE (FR-010).
+ *      `getProposalReadinessInTx` blocks a homeowner proposal while a
+ *      baseline-labelled price or condition is still in the number.
+ *      `submitBid` calls THAT SAME FUNCTION and adds two more grounds of its
+ *      own (unacknowledged addenda, designated-required compliance
+ *      documents), because a bid binds the subcontractor the moment a GC
+ *      relies on it. A homeowner can decline a proposal; a GC carries the
+ *      number into a bid tab and holds the sub to it.
+ *
+ * A BID IS NOT A PROPOSAL (FR-029a). Nothing in this module mints a share
+ * token, requests a signature or takes a payment, and the structural test in
+ * ./no-proposal-affordance.test.ts derives its subjects from this module's
+ * exports and from the Postgres catalog rather than from a list, so a surface
+ * nobody mentions is covered on the day it exists.
+ */
+export class BidDomainError extends Error {
+  constructor(
+    message: string,
+    readonly code:
+      | "not_found"
+      /** An action this session's role may not take. The message always names the role required (contracts/api.md section 2's error contract, FR-029g). */
+      | "forbidden"
+      /** The package is not in a status this action can act on — including a replayed transition. */
+      | "wrong_status"
+      | "estimate_not_approved"
+      | "duplicate_addendum_number"
+      | "already_acknowledged"
+      | "invalid_input"
+      /** The submission gate refused; `blockers` says why, one entry per reason. */
+      | "not_ready"
+      | "position_conflict",
+    readonly blockers?: BidSubmissionBlocker[],
+  ) {
+    super(message);
+    this.name = "BidDomainError";
+  }
+}
+
+// --- roles ------------------------------------------------------------------------
+
+/**
+ * Who may assemble a bid package: owner/office and estimator (FR-029f,
+ * data-model.md section 8). `sales` may not — a bid package is not a
+ * homeowner deal, and the capability table marks it with a cross rather than
+ * with "assigned only".
+ */
+export const BID_ASSEMBLY_ROLES = ["owner_office", "estimator"] as const;
+
+function assertCanAssemble(session: Session, action: string): void {
+  if (!(BID_ASSEMBLY_ROLES as readonly string[]).includes(session.role)) {
+    throw new BidDomainError(
+      `${action}: assembling a bid package requires the owner/office or estimator role (this session is "${session.role}").`,
+      "forbidden",
+    );
+  }
+}
+
+/**
+ * Who may SUBMIT: owner/office, and nobody else (FR-029g, contracts/api.md
+ * section 3 — the one row of that table whose role column is bolded).
+ *
+ * An estimator prices the job and assembles the document; the act of putting
+ * a number in front of a general contractor is the owner's, because that
+ * number binds the company. The refusal names the role required rather than
+ * returning a bare 403, so the estimator knows who to ask rather than
+ * guessing what they did wrong.
+ */
+function assertCanSubmit(session: Session, action: string): void {
+  if (session.role !== "owner_office") {
+    throw new BidDomainError(
+      `${action}: submitting a bid requires the owner/office role (this session is "${session.role}") — an estimator can price and assemble the package, but a submitted bid binds the company to its number.`,
+      "forbidden",
+    );
+  }
+}
+
+// --- access -----------------------------------------------------------------------
+
+export interface RequireBidPackageOptions {
+  /** Take a `FOR UPDATE` row lock. Every mutation path passes true, so the package row serialises this transaction against a concurrent transition on the same package. */
+  forUpdate?: boolean;
+}
+
+/**
+ * The single access gate every per-id bid package lookup routes through
+ * (mirrors `requireEstimate`/`requireProposalWithEstimate`).
+ *
+ * There is no per-user scope here on purpose: a bid package belongs to the
+ * company, not to whoever opened it, and both roles that may touch one see
+ * the whole company's work anyway (`seesWholeCompany` in src/lib/auth.ts).
+ * RLS is what scopes it to the tenant.
+ */
+export async function requireBidPackage(
+  tx: DatabaseTransaction,
+  bidPackageId: string,
+  options: RequireBidPackageOptions = {},
+): Promise<BidPackage> {
+  const query = tx.select().from(bidPackage).where(eq(bidPackage.id, bidPackageId)).limit(1);
+  const [row] = options.forUpdate ? await query.for("update") : await query;
+  if (!row) {
+    throw new BidDomainError(`Bid package ${bidPackageId} not found`, "not_found");
+  }
+  return row;
+}
+
+/**
+ * EVERY STATUS TRANSITION IN THIS MODULE GOES THROUGH HERE, and this is the
+ * arbiter — not the plain status read in front of it.
+ *
+ * The read is a fast path for a friendly error. Under READ COMMITTED a
+ * concurrent transition can commit between that read and this write, so the
+ * expected status lives in the UPDATE's own predicate and the rowcount decides
+ * (the discipline src/modules/proposal/send.ts and src/modules/payment/* set).
+ *
+ * EXPORTED FOR DIRECT TESTING OF THE ROWCOUNT GUARD — the same reason
+ * src/modules/estimate/dispositions.ts exports `setLineReviewState`, and it is
+ * not tidiness. With one connection a test cannot produce the race this guard
+ * exists for, so a test that goes through the public function is always caught
+ * by the read and can never fail on the predicate. Mutation testing found
+ * exactly that: deleting `status` from `submitBid`'s WHERE clause survived a
+ * green suite (G1 report, M5). Driving this function directly with a status it
+ * does not expect is what makes the guard testable at all.
+ */
+export async function transitionBidPackageInTx(
+  tx: DatabaseTransaction,
+  bidPackageId: string,
+  from: readonly BidPackageStatus[],
+  patch: Partial<typeof bidPackage.$inferInsert>,
+): Promise<boolean> {
+  const updated = await tx
+    .update(bidPackage)
+    .set(patch)
+    .where(and(eq(bidPackage.id, bidPackageId), inArray(bidPackage.status, [...from])))
+    .returning({ id: bidPackage.id });
+  return updated.length === 1;
+}
+
+/** Statuses in which an estimate is attached and priced — what FR-026's `requires_reprice` and the addenda rules key off. */
+const PRICED_OR_LATER: readonly BidPackageStatus[] = [
+  "priced",
+  "submitted",
+  "missed",
+  "awarded",
+  "lost",
+  "no_decision",
+];
+
+/** Statuses that mean a bid has gone to the general contractor and its content is now a permanent record (FR-029). */
+const SUBMITTED_OR_LATER: readonly BidPackageStatus[] = ["submitted", "awarded", "lost", "no_decision"];
+
+// --- create and lifecycle ---------------------------------------------------------
+
+const createBidPackageSchema = z.object({
+  generalContractorName: z.string().trim().min(1, "A bid package needs the general contractor's name."),
+  projectName: z.string().trim().min(1, "A bid package needs the project's name."),
+  /** FR-028: the date AND time. A commercial bid is due at 2pm, and a deadline the product does not know is one the sweep cannot act on. */
+  dueAt: z.date(),
+  leadId: z.string().uuid().nullish(),
+  officialUrl: z.string().trim().min(1).nullish(),
+});
+export type CreateBidPackageParams = z.input<typeof createBidPackageSchema>;
+
+/**
+ * `createBidPackage` (contracts/api.md section 3) — from scratch, from a
+ * lead, or (once group H lands `opportunity`) from an accepted public
+ * opportunity carrying its `official_url` and `due_at`.
+ *
+ * Starts at `invited`: the invitation is recorded and no decision has been
+ * made. No estimate is attached here — `attachEstimate` requires an APPROVED
+ * one, and a package exists long before there is a number on it.
+ */
+export async function createBidPackage(
+  session: Session,
+  params: CreateBidPackageParams,
+  db?: Database,
+): Promise<{ bidPackageId: string }> {
+  assertCanAssemble(session, "createBidPackage");
+  const parsed = createBidPackageSchema.parse(params);
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .insert(bidPackage)
+        .values({
+          companyId: session.companyId,
+          generalContractorName: parsed.generalContractorName,
+          projectName: parsed.projectName,
+          dueAt: parsed.dueAt,
+          leadId: parsed.leadId ?? null,
+          officialUrl: parsed.officialUrl ?? null,
+          status: "invited",
+          createdBy: session.userId,
+        })
+        .returning({ id: bidPackage.id });
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: row!.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: {
+          generalContractorName: parsed.generalContractorName,
+          projectName: parsed.projectName,
+          dueAt: parsed.dueAt.toISOString(),
+          status: "invited",
+        },
+      });
+
+      return { bidPackageId: row!.id };
+    },
+    db,
+  );
+}
+
+/**
+ * `invited` -> `bidding`: the positive half of the bid/no-bid decision
+ * (FR-027 requires that decision to be a tracked state, not an implication of
+ * something else happening later).
+ *
+ * contracts/api.md's table names `recordBidNoBid` and not this, because the
+ * table lists the surfaces with a control on them and "we are bidding this"
+ * is what opening the pricing screen means. The state still has to exist, and
+ * a transition nothing can perform is not a state.
+ */
+export async function beginBidding(
+  session: Session,
+  params: { bidPackageId: string },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "beginBidding");
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["invited"], { status: "bidding" });
+      if (!moved) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — only an invited package can be moved to bidding.`,
+          "wrong_status",
+        );
+      }
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "bidding_started",
+        actorUserId: session.userId,
+        previousValue: { status: pkg.status },
+        newValue: { status: "bidding" },
+      });
+    },
+    db,
+  );
+}
+
+const recordBidNoBidSchema = z.object({
+  bidPackageId: z.string().uuid(),
+  reason: z.string().trim().min(1, "A no-bid decision needs a reason — it is what the company reads back next quarter."),
+});
+export type RecordBidNoBidParams = z.input<typeof recordBidNoBidSchema>;
+
+/**
+ * `recordBidNoBid` (contracts/api.md section 3) — reason required, terminal.
+ *
+ * REACHABLE FROM `invited`, `bidding` AND `priced`, which is wider than the
+ * arrow list in data-model.md (`invited -> bidding | no_bid`) and is FR-028's
+ * requirement rather than a liberty: "System MUST record the bid due date and
+ * time, and MUST distinguish a missed deadline from a declined opportunity."
+ * A company that starts pricing, finds the job is wrong for them and walks
+ * away has DECLINED. If the decision were only available before pricing
+ * began, every late decline would sit in `bidding` until the deadline swept
+ * it to `missed`, and the two facts FR-028 requires be distinguishable would
+ * be the same row.
+ *
+ * Not reachable once submitted: a bid in a GC's hands is not un-bid.
+ */
+export async function recordBidNoBid(
+  session: Session,
+  params: RecordBidNoBidParams,
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "recordBidNoBid");
+  const parsed = recordBidNoBidSchema.parse(params);
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, parsed.bidPackageId, { forUpdate: true });
+      const moved = await transitionBidPackageInTx(tx, parsed.bidPackageId, ["invited", "bidding", "priced"], {
+        status: "no_bid",
+        bidNoBidReason: parsed.reason,
+      });
+      if (!moved) {
+        throw new BidDomainError(
+          `Bid package ${parsed.bidPackageId} is ${pkg.status} — a no-bid decision can only be recorded before the bid is submitted.`,
+          "wrong_status",
+        );
+      }
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: parsed.bidPackageId,
+        action: "no_bid_recorded",
+        actorUserId: session.userId,
+        previousValue: { status: pkg.status, bidNoBidReason: pkg.bidNoBidReason },
+        newValue: { status: "no_bid", bidNoBidReason: parsed.reason },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * `attachEstimate` (contracts/api.md section 3): "Estimate must be approved."
+ *
+ * Attaching the approved estimate IS what makes a package `priced` — there is
+ * no separate "mark priced" step, because there is no moment between the two
+ * that means anything. Re-attaching a newer approved revision after an
+ * addendum is the same call, from `priced`.
+ *
+ * Not permitted once submitted: FR-029 makes what was submitted a permanent
+ * record, and swapping the estimate underneath a submitted bid would rewrite
+ * what the GC was told.
+ */
+export async function attachEstimate(
+  session: Session,
+  params: { bidPackageId: string; estimateId: string },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "attachEstimate");
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      if (!(["bidding", "priced"] as readonly BidPackageStatus[]).includes(pkg.status)) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — an estimate can only be attached while the package is being bid.`,
+          "wrong_status",
+        );
+      }
+
+      // `requireEstimate` applies the estimate module's own access gate, so a
+      // bid package can never be used to reach an estimate its session could
+      // not open directly.
+      const estimateRow = await requireEstimate(tx, session, params.estimateId);
+      if (estimateRow.status !== "approved") {
+        throw new BidDomainError(
+          `Estimate ${params.estimateId} is ${estimateRow.status} — a bid package can only carry an approved estimate.`,
+          "estimate_not_approved",
+        );
+      }
+
+      // Nothing changed: same estimate, already priced. No UPDATE, no audit
+      // row (src/lib/patch.ts — an audit row whose previous value equals its
+      // new value is noise in a trail that exists to show what changed).
+      if (!isChanged(pkg.estimateId, params.estimateId) && pkg.status === "priced") {
+        return;
+      }
+
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["bidding", "priced"], {
+        estimateId: params.estimateId,
+        status: "priced",
+      });
+      if (!moved) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is no longer being bid — an estimate can only be attached while it is.`,
+          "wrong_status",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "estimate_attached",
+        actorUserId: session.userId,
+        previousValue: { estimateId: pkg.estimateId, status: pkg.status },
+        newValue: { estimateId: params.estimateId, status: "priced" },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * FR-028's automatic `missed`: "A package still unsubmitted once its due time
+ * passes MUST be marked missed automatically, without waiting for a person to
+ * notice."
+ *
+ * NO SESSION, because there is no person: the sweep job (T075) runs this and
+ * the audit row is attributed to `system`. STILL UNSUBMITTED means any of
+ * `invited`/`bidding`/`priced` — data-model.md's arrow list names only
+ * `priced -> missed`, but an invitation nobody ever priced is just as missed,
+ * and FR-028's own words are "still unsubmitted", not "priced".
+ *
+ * `due_at <= now` is in the UPDATE's predicate as well as in the query that
+ * found the row, so a package submitted between the two is not swept.
+ * Terminal statuses (`no_bid`, an outcome) are untouched: a declined
+ * invitation is not a missed deadline, which is the distinction FR-028 exists
+ * to preserve.
+ */
+export async function markOverdueBidPackagesMissed(
+  companyId: string,
+  now: Date = new Date(),
+  db?: Database,
+): Promise<string[]> {
+  return withCompany(
+    companyId,
+    async (tx) => {
+      // Read the pre-image first, under a row lock. `RETURNING` gives back
+      // the NEW row, so an UPDATE alone could not tell the audit trail which
+      // of the three statuses this package was actually in when the deadline
+      // passed — and "priced but never sent" and "never even opened" are
+      // different problems for the contractor reading it back.
+      const candidates = await tx
+        .select({ id: bidPackage.id, status: bidPackage.status, dueAt: bidPackage.dueAt })
+        .from(bidPackage)
+        .where(and(inArray(bidPackage.status, ["invited", "bidding", "priced"]), sql`${bidPackage.dueAt} <= ${now}`))
+        .for("update");
+
+      const swept: string[] = [];
+      for (const candidate of candidates) {
+        const moved = await transitionBidPackageInTx(tx, candidate.id, [candidate.status], { status: "missed" });
+        if (!moved) continue;
+        swept.push(candidate.id);
+        await writeAudit(tx, {
+          companyId,
+          entityType: "bid_package",
+          entityId: candidate.id,
+          action: "missed",
+          actor: "system",
+          previousValue: { status: candidate.status },
+          newValue: { status: "missed", dueAt: candidate.dueAt.toISOString(), sweptAt: now.toISOString() },
+        });
+      }
+      return swept;
+    },
+    db,
+  );
+}
+
+// --- scope statements (T065) ------------------------------------------------------
+
+const scopeBodySchema = z.string().trim().min(1, "A scope statement cannot be empty.");
+
+/** Scope is part of what was submitted (FR-029), so it stops being editable when the bid does. */
+function assertScopeEditable(pkg: BidPackage): void {
+  if (SUBMITTED_OR_LATER.includes(pkg.status)) {
+    throw new BidDomainError(
+      `Bid package ${pkg.id} was submitted on ${pkg.submittedAt?.toISOString()} — its scope statement is part of the permanent record of what the general contractor was sent and cannot be edited.`,
+      "wrong_status",
+    );
+  }
+  if (pkg.status === "no_bid") {
+    throw new BidDomainError(
+      `Bid package ${pkg.id} was declined — there is no bid to write a scope statement for.`,
+      "wrong_status",
+    );
+  }
+}
+
+/**
+ * True when `error` is a unique violation (SQLSTATE 23505) against `index`
+ * specifically — the same driver-shape check
+ * src/modules/proposal/index.ts uses, and for the same reason: pglite exposes
+ * the code on the error, postgres-js sometimes wraps it in `cause`, and only
+ * one of the two is present at a time.
+ *
+ * When the driver names the constraint it must match exactly, so an unrelated
+ * unique violation is never mishandled as this one.
+ */
+function isUniqueViolation(error: unknown, index: string): boolean {
+  if (!(error instanceof Error)) return false;
+  const direct = error as { code?: unknown; constraint?: unknown };
+  const cause = error.cause instanceof Error ? (error.cause as { code?: unknown; constraint?: unknown }) : undefined;
+  if (direct.code !== "23505" && cause?.code !== "23505") return false;
+  const constraint = direct.constraint ?? cause?.constraint;
+  if (typeof constraint === "string") return constraint === index;
+  return true;
+}
+
+/**
+ * Append one statement to the end of its collection.
+ *
+ * `position` is `max(position) + 1` WITHIN (package, kind), and
+ * `scope_statement_package_kind_position_unique` is what makes that a
+ * guarantee rather than a hope: two concurrent appends both read the same max
+ * and the second one's INSERT fails on the index. That is the failure this
+ * design wants — a silent duplicate position renders two statements in an
+ * order that changes between page loads, on a document whose exclusions are
+ * the most-read paragraph a GC will look at.
+ */
+export async function addScopeStatement(
+  session: Session,
+  params: { bidPackageId: string; kind: ScopeStatementKind; body: string },
+  db?: Database,
+): Promise<{ scopeStatementId: string; position: number }> {
+  assertCanAssemble(session, "addScopeStatement");
+  const body = scopeBodySchema.parse(params.body);
+  if (!SCOPE_STATEMENT_KINDS.includes(params.kind)) {
+    throw new BidDomainError(`Unknown scope statement kind "${params.kind}".`, "invalid_input");
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      assertScopeEditable(pkg);
+
+      const [maxRow] = await tx
+        .select({ maxPosition: sql<number | null>`max(${scopeStatement.position})` })
+        .from(scopeStatement)
+        .where(
+          and(eq(scopeStatement.bidPackageId, params.bidPackageId), eq(scopeStatement.kind, params.kind)),
+        );
+      const position = (maxRow?.maxPosition ?? 0) + 1;
+
+      let inserted;
+      try {
+        [inserted] = await tx
+          .insert(scopeStatement)
+          .values({
+            companyId: session.companyId,
+            bidPackageId: params.bidPackageId,
+            kind: params.kind,
+            position,
+            body,
+          })
+          .returning({ id: scopeStatement.id });
+      } catch (error) {
+        if (isUniqueViolation(error, "scope_statement_package_kind_position_unique")) {
+          throw new BidDomainError(
+            `Another ${params.kind} was added to bid package ${params.bidPackageId} at the same moment — try again.`,
+            "position_conflict",
+          );
+        }
+        throw error;
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "scope_statement",
+        entityId: inserted!.id,
+        action: "created",
+        actorUserId: session.userId,
+        newValue: { bidPackageId: params.bidPackageId, kind: params.kind, position, body },
+      });
+
+      return { scopeStatementId: inserted!.id, position };
+    },
+    db,
+  );
+}
+
+async function requireScopeStatement(
+  tx: DatabaseTransaction,
+  scopeStatementId: string,
+): Promise<{ statement: ScopeStatement; pkg: BidPackage }> {
+  const [row] = await tx
+    .select({ statement: scopeStatement, pkg: bidPackage })
+    .from(scopeStatement)
+    .innerJoin(bidPackage, eq(bidPackage.id, scopeStatement.bidPackageId))
+    .where(eq(scopeStatement.id, scopeStatementId))
+    .limit(1);
+  if (!row) {
+    throw new BidDomainError(`Scope statement ${scopeStatementId} not found`, "not_found");
+  }
+  return row;
+}
+
+/** Edit one statement's text. A save that changes nothing writes nothing — no UPDATE, no audit row (src/lib/patch.ts). */
+export async function updateScopeStatement(
+  session: Session,
+  params: { scopeStatementId: string; body: string },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "updateScopeStatement");
+  const body = scopeBodySchema.parse(params.body);
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const { statement, pkg } = await requireScopeStatement(tx, params.scopeStatementId);
+      assertScopeEditable(pkg);
+      if (!isChanged(statement.body, body)) {
+        return;
+      }
+      const updated = await tx
+        .update(scopeStatement)
+        .set({ body })
+        .where(eq(scopeStatement.id, params.scopeStatementId))
+        .returning({ id: scopeStatement.id });
+      if (updated.length === 0) {
+        throw new BidDomainError(`Scope statement ${params.scopeStatementId} not found`, "not_found");
+      }
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "scope_statement",
+        entityId: params.scopeStatementId,
+        action: "updated",
+        actorUserId: session.userId,
+        previousValue: { body: statement.body },
+        newValue: { body },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * Remove one statement.
+ *
+ * The gap it leaves in `position` is deliberate and harmless: 1, 2, 4 order
+ * exactly as 1, 2, 3 do, and renumbering the survivors would mean rewriting
+ * rows nobody touched (migration 0044 records the same reasoning for
+ * `assembly_item`). Density was never the invariant; ORDER is.
+ */
+export async function removeScopeStatement(
+  session: Session,
+  params: { scopeStatementId: string },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "removeScopeStatement");
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const { statement, pkg } = await requireScopeStatement(tx, params.scopeStatementId);
+      assertScopeEditable(pkg);
+      const deleted = await tx
+        .delete(scopeStatement)
+        .where(eq(scopeStatement.id, params.scopeStatementId))
+        .returning({ id: scopeStatement.id });
+      if (deleted.length === 0) {
+        throw new BidDomainError(`Scope statement ${params.scopeStatementId} not found`, "not_found");
+      }
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "scope_statement",
+        entityId: params.scopeStatementId,
+        action: "deleted",
+        actorUserId: session.userId,
+        previousValue: { kind: statement.kind, position: statement.position, body: statement.body },
+      });
+    },
+    db,
+  );
+}
+
+/**
+ * Reorder one collection, PARK-THEN-ASSIGN.
+ *
+ * `scope_statement_package_kind_position_unique` is a plain unique index, so
+ * a straight renumber collides with itself the moment two rows swap: setting
+ * row A to position 2 while row B still holds 2 is a unique violation, and it
+ * happens on the FIRST statement of the loop, not the last. The transaction
+ * therefore parks every affected row at a negative position first — a range
+ * the index shares with nothing — and only then assigns 1..n. Both halves are
+ * rowcount-checked.
+ *
+ * (The alternative, a deferrable unique CONSTRAINT, would let a naive
+ * renumber work. It is not what this codebase uses: `assembly_item` set the
+ * pattern with a plain unique index precisely because an index catches a
+ * writer nobody told it about, and one ordering mechanism is better than two.)
+ *
+ * `orderedIds` must be EXACTLY the collection, and the refusal says which ids
+ * are missing or unexpected. A partial reorder is not a smaller reorder; it
+ * is one that leaves the rows it omits sitting on positions the assignment is
+ * about to claim.
+ */
+export async function reorderScopeStatements(
+  session: Session,
+  params: { bidPackageId: string; kind: ScopeStatementKind; orderedIds: string[] },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "reorderScopeStatements");
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      assertScopeEditable(pkg);
+
+      const current = await tx
+        .select({ id: scopeStatement.id, position: scopeStatement.position })
+        .from(scopeStatement)
+        .where(
+          and(eq(scopeStatement.bidPackageId, params.bidPackageId), eq(scopeStatement.kind, params.kind)),
+        )
+        .orderBy(asc(scopeStatement.position));
+
+      const currentIds = new Set(current.map((row) => row.id));
+      const requested = new Set(params.orderedIds);
+      if (requested.size !== params.orderedIds.length) {
+        throw new BidDomainError(
+          `reorderScopeStatements: the same scope statement appears twice in the requested order.`,
+          "invalid_input",
+        );
+      }
+      const missing = [...currentIds].filter((id) => !requested.has(id));
+      const unexpected = params.orderedIds.filter((id) => !currentIds.has(id));
+      if (missing.length > 0 || unexpected.length > 0) {
+        throw new BidDomainError(
+          `reorderScopeStatements: the requested order must list every ${params.kind} on bid package ${params.bidPackageId} exactly once` +
+            (missing.length > 0 ? `; missing ${missing.join(", ")}` : "") +
+            (unexpected.length > 0 ? `; not part of this collection: ${unexpected.join(", ")}` : ""),
+          "invalid_input",
+        );
+      }
+
+      // Park. Negative positions exist nowhere else, so nothing collides
+      // with them, and the CHECK that would have forbidden them was
+      // deliberately not written (src/db/schema/bidding.ts).
+      for (const [index, id] of params.orderedIds.entries()) {
+        const parked = await tx
+          .update(scopeStatement)
+          .set({ position: -(index + 1) })
+          .where(and(eq(scopeStatement.id, id), eq(scopeStatement.bidPackageId, params.bidPackageId)))
+          .returning({ id: scopeStatement.id });
+        if (parked.length === 0) {
+          throw new BidDomainError(`Scope statement ${id} not found`, "not_found");
+        }
+      }
+      // Assign.
+      for (const [index, id] of params.orderedIds.entries()) {
+        const assigned = await tx
+          .update(scopeStatement)
+          .set({ position: index + 1 })
+          .where(and(eq(scopeStatement.id, id), eq(scopeStatement.bidPackageId, params.bidPackageId)))
+          .returning({ id: scopeStatement.id });
+        if (assigned.length === 0) {
+          throw new BidDomainError(`Scope statement ${id} not found`, "not_found");
+        }
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "scope_reordered",
+        actorUserId: session.userId,
+        previousValue: { kind: params.kind, order: current.map((row) => row.id) },
+        newValue: { kind: params.kind, order: params.orderedIds },
+      });
+    },
+    db,
+  );
+}
+
+/** The four collections of one package, each in its stored order — the shape the bid document renderer (T069) prints. */
+export async function listScopeStatements(
+  session: Session,
+  bidPackageId: string,
+  db?: Database,
+): Promise<Record<ScopeStatementKind, ScopeStatement[]>> {
+  assertCanAssemble(session, "listScopeStatements");
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      await requireBidPackage(tx, bidPackageId);
+      const rows = await tx
+        .select()
+        .from(scopeStatement)
+        .where(eq(scopeStatement.bidPackageId, bidPackageId))
+        .orderBy(asc(scopeStatement.kind), asc(scopeStatement.position));
+      const grouped = Object.fromEntries(SCOPE_STATEMENT_KINDS.map((kind) => [kind, [] as ScopeStatement[]])) as Record<
+        ScopeStatementKind,
+        ScopeStatement[]
+      >;
+      for (const row of rows) grouped[row.kind].push(row);
+      return grouped;
+    },
+    db,
+  );
+}
+
+// --- addenda (T066) ---------------------------------------------------------------
+
+const recordAddendumSchema = z.object({
+  bidPackageId: z.string().uuid(),
+  number: z.string().trim().min(1, "An addendum needs the number the general contractor put on it."),
+  summary: z.string().trim().min(1, "An addendum needs a summary of what changed."),
+  issuedOn: z.string().trim().min(1).nullish(),
+  documentStorageKey: z.string().trim().min(1).nullish(),
+  receivedAt: z.date().optional(),
+});
+export type RecordAddendumParams = z.input<typeof recordAddendumSchema>;
+
+/**
+ * `recordAddendum` (contracts/api.md section 3, FR-025/FR-026/FR-028a).
+ *
+ * THREE THINGS HAPPEN HERE, and the third is the one people get wrong:
+ *
+ *   1. The number is unique per package. `bid_addendum_package_number_unique`
+ *      enforces it; this catches the violation and names the number, because
+ *      "Addendum 3 is already recorded" is actionable and a 23505 is not.
+ *   2. `requires_reprice` is set when the package is already `priced` or
+ *      beyond (FR-026) — the number on the bid predates the change, and
+ *      somebody has to decide whether it still holds.
+ *   3. AN ADDENDUM RECORDED AFTER SUBMISSION DOES NOT INVALIDATE THE
+ *      SUBMISSION (FR-028a). A general contractor issuing a late addendum is
+ *      the normal case, not an error. The row is recorded, flagged
+ *      `recorded_after_submission`, and the package's status is left exactly
+ *      where it was — the sub decides whether to submit a revised bid, and
+ *      nothing here decides it for them.
+ */
+export async function recordAddendum(
+  session: Session,
+  params: RecordAddendumParams,
+  db?: Database,
+): Promise<{ addendumId: string; requiresReprice: boolean; recordedAfterSubmission: boolean }> {
+  assertCanAssemble(session, "recordAddendum");
+  const parsed = recordAddendumSchema.parse(params);
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, parsed.bidPackageId, { forUpdate: true });
+      if (pkg.status === "no_bid") {
+        throw new BidDomainError(
+          `Bid package ${parsed.bidPackageId} was declined — an addendum to a bid nobody is submitting changes nothing.`,
+          "wrong_status",
+        );
+      }
+
+      const requiresReprice = PRICED_OR_LATER.includes(pkg.status);
+      const recordedAfterSubmission = pkg.submittedAt !== null;
+
+      let inserted;
+      try {
+        [inserted] = await tx
+          .insert(bidAddendum)
+          .values({
+            companyId: session.companyId,
+            bidPackageId: parsed.bidPackageId,
+            number: parsed.number,
+            summary: parsed.summary,
+            issuedOn: parsed.issuedOn ?? null,
+            documentStorageKey: parsed.documentStorageKey ?? null,
+            ...(parsed.receivedAt ? { receivedAt: parsed.receivedAt } : {}),
+            requiresReprice,
+            recordedAfterSubmission,
+          })
+          .returning({ id: bidAddendum.id });
+      } catch (error) {
+        if (isUniqueViolation(error, "bid_addendum_package_number_unique")) {
+          throw new BidDomainError(
+            `Addendum ${parsed.number} is already recorded against bid package ${parsed.bidPackageId}.`,
+            "duplicate_addendum_number",
+          );
+        }
+        throw error;
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_addendum",
+        entityId: inserted!.id,
+        action: "recorded",
+        actorUserId: session.userId,
+        newValue: {
+          bidPackageId: parsed.bidPackageId,
+          number: parsed.number,
+          summary: parsed.summary,
+          requiresReprice,
+          recordedAfterSubmission,
+          packageStatus: pkg.status,
+        },
+      });
+
+      return { addendumId: inserted!.id, requiresReprice, recordedAfterSubmission };
+    },
+    db,
+  );
+}
+
+/**
+ * `acknowledgeAddendum` — a person saying they have read what changed.
+ *
+ * `acknowledged_at IS NULL` is in the UPDATE's own predicate, so a second
+ * acknowledgement is REFUSED rather than silently re-stamped with a new time
+ * and a new name. The record of who took responsibility for reading an
+ * addendum is not something a double-click may overwrite.
+ */
+export async function acknowledgeAddendum(
+  session: Session,
+  params: { addendumId: string },
+  db?: Database,
+): Promise<void> {
+  assertCanAssemble(session, "acknowledgeAddendum");
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const [row] = await tx
+        .select({ addendum: bidAddendum })
+        .from(bidAddendum)
+        .where(eq(bidAddendum.id, params.addendumId))
+        .limit(1);
+      if (!row) {
+        throw new BidDomainError(`Addendum ${params.addendumId} not found`, "not_found");
+      }
+
+      const now = new Date();
+      const updated = await tx
+        .update(bidAddendum)
+        .set({ acknowledgedAt: now, acknowledgedBy: session.userId })
+        .where(and(eq(bidAddendum.id, params.addendumId), isNull(bidAddendum.acknowledgedAt)))
+        .returning({ id: bidAddendum.id });
+      if (updated.length === 0) {
+        throw new BidDomainError(
+          `Addendum ${row.addendum.number} was already acknowledged on ${row.addendum.acknowledgedAt?.toISOString() ?? "an earlier date"}.`,
+          "already_acknowledged",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_addendum",
+        entityId: params.addendumId,
+        action: "acknowledged",
+        actorUserId: session.userId,
+        previousValue: { acknowledgedAt: null, acknowledgedBy: null },
+        newValue: { acknowledgedAt: now.toISOString(), acknowledgedBy: session.userId },
+      });
+    },
+    db,
+  );
+}
+
+/** Every addendum on a package, oldest first — the order the bid document acknowledges them in. */
+export async function listAddenda(session: Session, bidPackageId: string, db?: Database) {
+  assertCanAssemble(session, "listAddenda");
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      await requireBidPackage(tx, bidPackageId);
+      return tx
+        .select()
+        .from(bidAddendum)
+        .where(eq(bidAddendum.bidPackageId, bidPackageId))
+        .orderBy(asc(bidAddendum.issuedOn), asc(bidAddendum.receivedAt), asc(bidAddendum.number), asc(bidAddendum.id));
+    },
+    db,
+  );
+}
+
+// --- the submission gate (T067) ---------------------------------------------------
+
+/**
+ * Why a bid may not be submitted. The first three are the FR-010 gate,
+ * REUSED from `getProposalReadinessInTx` rather than re-derived, so the bid
+ * path can never drift into being the weaker one; the last three are this
+ * gate's own.
+ */
+export type BidSubmissionBlockerReason =
+  /** No estimate is attached, so there is no number to submit. */
+  | "no_estimate"
+  | "estimate_not_approved"
+  /** FR-025/SC-006: an addendum this company has not said it has read. */
+  | "unacknowledged_addendum"
+  /** FR-008: a line still priced from industry-baseline catalog data. */
+  | "baseline"
+  /** FR-010: a line carrying an industry-baseline CONDITION band. */
+  | "baseline_modifier"
+  /** An AI-drafted line no human has reviewed. */
+  | "unreviewed"
+  /** FR-032: a designated-required compliance document has expired. */
+  | "compliance_expired"
+  /** FR-032a: a designated-required compliance document is not on file. */
+  | "compliance_missing"
+  /** There is no compliance document store to consult (group I) — see ./compliance.ts on why this refuses rather than passes. */
+  | "compliance_unverifiable";
+
+export interface BidSubmissionBlocker {
+  reason: BidSubmissionBlockerReason;
+  /** What is wrong, by name: an addendum number, an estimate line id, a document kind. */
+  subject: string;
+  /** A sentence a person can act on. Concatenated into the refusal. */
+  detail: string;
+}
+
+export interface BidSubmissionReadiness {
+  ready: boolean;
+  blockers: BidSubmissionBlocker[];
+}
+
+/**
+ * EVERY REASON AT ONCE, never the first one found.
+ *
+ * A submission gate that short-circuits sends an estimator round the loop:
+ * fix the addendum, resubmit, learn about the baseline line, fix that,
+ * resubmit, learn about the certificate. Against a 2pm deadline that is not a
+ * usability complaint, it is the mechanism by which a bid is late. So this
+ * collects everything and the refusal names all of it.
+ */
+export async function getBidSubmissionReadinessInTx(
+  tx: DatabaseTransaction,
+  session: Session,
+  bidPackageId: string,
+  options: { complianceGate?: ComplianceGate; asOf?: Date } = {},
+): Promise<BidSubmissionReadiness> {
+  const gate = options.complianceGate ?? noComplianceStoreYet;
+  const asOf = options.asOf ?? new Date();
+  const pkg = await requireBidPackage(tx, bidPackageId);
+  const blockers: BidSubmissionBlocker[] = [];
+
+  // --- the estimate, and FR-010's gate over it ---
+  if (!pkg.estimateId) {
+    blockers.push({
+      reason: "no_estimate",
+      subject: bidPackageId,
+      detail: "No approved estimate is attached to this bid package, so there is no priced scope to submit.",
+    });
+  } else {
+    const [estimateRow] = await tx
+      .select({ id: estimate.id, status: estimate.status })
+      .from(estimate)
+      .where(eq(estimate.id, pkg.estimateId))
+      .limit(1);
+    if (!estimateRow || estimateRow.status !== "approved") {
+      blockers.push({
+        reason: "estimate_not_approved",
+        subject: pkg.estimateId,
+        detail: `The attached estimate is ${estimateRow?.status ?? "missing"} — a bid can only carry an approved estimate.`,
+      });
+    } else {
+      // THE SAME FUNCTION THE PROPOSAL PATH CALLS (FR-010). Not a
+      // reimplementation of it, not a subset of it: a bid binds the
+      // subcontractor the moment a GC relies on it, so it must not be the
+      // weaker gate, and the cheapest way to guarantee "not weaker" is
+      // "identical, plus more".
+      const readiness = await getProposalReadinessInTx(tx, session, pkg.estimateId);
+      for (const blocker of readiness.blockers) {
+        blockers.push({
+          reason: blocker.reason === "rejected_pending" ? "unreviewed" : blocker.reason,
+          subject: blocker.lineId,
+          detail:
+            blocker.reason === "baseline"
+              ? `Estimate line ${blocker.lineId} is still priced from industry-baseline catalog data — a bid submitted on it commits this company to somebody else's number (FR-010).`
+              : blocker.reason === "baseline_modifier"
+                ? `Estimate line ${blocker.lineId} carries an industry-baseline condition band — the factor that moved this price is not this company's own (FR-010).`
+                : `Estimate line ${blocker.lineId} is an AI draft nobody has reviewed.`,
+        });
+      }
+    }
+  }
+
+  // --- FR-025/SC-006: unacknowledged addenda ---
+  const unacknowledged = await tx
+    .select({ id: bidAddendum.id, number: bidAddendum.number, summary: bidAddendum.summary })
+    .from(bidAddendum)
+    .where(and(eq(bidAddendum.bidPackageId, bidPackageId), isNull(bidAddendum.acknowledgedAt)))
+    .orderBy(asc(bidAddendum.number));
+  for (const addendum of unacknowledged) {
+    blockers.push({
+      reason: "unacknowledged_addendum",
+      subject: addendum.number,
+      detail: `Addendum ${addendum.number} has not been acknowledged (${addendum.summary}).`,
+    });
+  }
+
+  // --- FR-032/FR-032a: designated-required compliance documents ---
+  const requiredKinds = await requiredDocumentKindsFor(tx, pkg.companyId);
+  if (requiredKinds.length > 0) {
+    const verdict = await gate(tx, pkg.companyId, requiredKinds, asOf);
+    if (!verdict.available) {
+      blockers.push({
+        reason: "compliance_unverifiable",
+        subject: requiredKinds.join(", "),
+        detail:
+          `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and there is no compliance document record to check them against. ` +
+          "Refusing rather than recording a submission that claims a check nobody performed.",
+      });
+    } else {
+      for (const document of verdict.expired) {
+        blockers.push({
+          reason: "compliance_expired",
+          subject: document.kind,
+          detail: `The ${document.label} (${document.kind}) expired on ${document.expiresOn} and is required to submit a bid.`,
+        });
+      }
+      for (const kind of verdict.missing) {
+        blockers.push({
+          reason: "compliance_missing",
+          subject: kind,
+          detail: `No ${complianceKindLabel(kind)} is on file, and it is required to submit a bid.`,
+        });
+      }
+    }
+  }
+
+  return { ready: blockers.length === 0, blockers };
+}
+
+/** `getBidSubmissionReadinessInTx`, opening its own tenant transaction — what the bid detail page shows before anyone presses Submit. */
+export async function getBidSubmissionReadiness(
+  session: Session,
+  bidPackageId: string,
+  options: { complianceGate?: ComplianceGate; asOf?: Date } = {},
+  db?: Database,
+): Promise<BidSubmissionReadiness> {
+  assertCanAssemble(session, "getBidSubmissionReadiness");
+  return withCompany(
+    session.companyId,
+    (tx) => getBidSubmissionReadinessInTx(tx, session, bidPackageId, options),
+    db,
+  );
+}
+
+export interface SubmitBidParams {
+  bidPackageId: string;
+  /** How the document reached the general contractor. A download is recorded as fully as an email (FR-029d/FR-029e). */
+  method: BidDeliveryMethod;
+  /** Required for `email`, enforced by CHECK as well as here. */
+  recipient?: string | null;
+  /** Hash of the exact document that went, so FR-029's permanent record pins WHICH document rather than asserting one. */
+  documentHash: string;
+  deliveryStatus?: BidDeliveryStatus;
+  failureReason?: string | null;
+}
+
+export interface SubmitBidOptions {
+  /**
+   * THE COMPLIANCE SEAM. Defaults to `noComplianceStoreYet`, which reports
+   * "no store to consult" and therefore REFUSES (see ./compliance.ts). Group
+   * I passes its reader here and nothing else about this function changes.
+   */
+  complianceGate?: ComplianceGate;
+  /** The instant the submission is stamped with, and the instant expiry is evaluated against. Injectable so a certificate can be placed a day either side of the line. */
+  now?: Date;
+}
+
+export interface SubmitBidResult {
+  submittedAt: Date;
+  bidDeliveryId: string;
+}
+
+/**
+ * `submitBid` (contracts/api.md section 3) — OWNER/OFFICE ONLY, and the
+ * strongest gate in this feature.
+ *
+ * ORDER MATTERS AND IS DELIBERATE. The role check runs FIRST, outside the
+ * transaction: an estimator who may not submit does not get told which of the
+ * company's compliance documents have lapsed as a consolation prize. Then,
+ * inside ONE transaction holding the package row lock: the status check, the
+ * full blocker sweep, the guarded UPDATE, the `bid_delivery` row and the
+ * audit row. The readiness sweep runs in the SAME transaction as the write it
+ * guards (the shape `createProposal` uses for its FR-008 gate), so an
+ * addendum recorded a millisecond after the check cannot slip past it.
+ *
+ * WHAT IT REFUSES ON, all named in one message:
+ *   - any unacknowledged addendum, by number (FR-025, SC-006);
+ *   - any baseline-labelled price or condition on the attached estimate
+ *     (FR-010) — the identical check the proposal path makes;
+ *   - any designated-required compliance document that has expired or is
+ *     missing (FR-032/FR-032a), and, until group I ships the store, the fact
+ *     that it cannot be checked at all.
+ */
+export async function submitBid(
+  session: Session,
+  params: SubmitBidParams,
+  db?: Database,
+  options: SubmitBidOptions = {},
+): Promise<SubmitBidResult> {
+  assertCanSubmit(session, "submitBid");
+  if (!BID_DELIVERY_METHODS.includes(params.method)) {
+    throw new BidDomainError(`Unknown delivery method "${params.method}".`, "invalid_input");
+  }
+  if (!params.documentHash?.trim()) {
+    throw new BidDomainError(
+      "submitBid: a submission records the hash of the document that went, so what was sent can be checked later rather than asserted (FR-029).",
+      "invalid_input",
+    );
+  }
+  const now = options.now ?? new Date();
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      if (pkg.status !== "priced") {
+        throw new BidDomainError(
+          pkg.submittedAt
+            ? `Bid package ${params.bidPackageId} was already submitted on ${pkg.submittedAt.toISOString()} — it cannot be submitted again.`
+            : `Bid package ${params.bidPackageId} is ${pkg.status} — only a priced package can be submitted.`,
+          "wrong_status",
+        );
+      }
+
+      const readiness = await getBidSubmissionReadinessInTx(tx, session, params.bidPackageId, {
+        complianceGate: options.complianceGate,
+        asOf: now,
+      });
+      if (!readiness.ready) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} cannot be submitted:\n` +
+            readiness.blockers.map((blocker) => `  - ${blocker.detail}`).join("\n"),
+          "not_ready",
+          readiness.blockers,
+        );
+      }
+
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["priced"], {
+        status: "submitted",
+        submittedAt: now,
+        submittedBy: session.userId,
+      });
+      if (!moved) {
+        const [current] = await tx
+          .select({ status: bidPackage.status })
+          .from(bidPackage)
+          .where(eq(bidPackage.id, params.bidPackageId))
+          .limit(1);
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${current?.status ?? "resolved"} — it cannot be submitted again.`,
+          "wrong_status",
+        );
+      }
+
+      const [delivery] = await tx
+        .insert(bidDelivery)
+        .values({
+          companyId: session.companyId,
+          bidPackageId: params.bidPackageId,
+          method: params.method,
+          recipient: params.recipient ?? null,
+          sentAt: now,
+          documentHash: params.documentHash.trim(),
+          deliveryStatus: params.deliveryStatus ?? (params.method === "email" ? "sent" : "recorded"),
+          failureReason: params.failureReason ?? null,
+          sentBy: session.userId,
+        })
+        .returning({ id: bidDelivery.id });
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "submitted",
+        actorUserId: session.userId,
+        previousValue: { status: pkg.status },
+        newValue: {
+          status: "submitted",
+          submittedAt: now.toISOString(),
+          submittedBy: session.userId,
+          method: params.method,
+          documentHash: params.documentHash.trim(),
+        },
+      });
+
+      return { submittedAt: now, bidDeliveryId: delivery!.id };
+    },
+    db,
+  );
+}
+
+/**
+ * A FURTHER delivery of an already-submitted bid: a re-download for the
+ * sub's own file, a second email because the first bounced (FR-029d/FR-029e).
+ *
+ * Append-only at the database (migration 0051's trigger): a delivery that
+ * later fails is a NEW row, never an edit of the one that said it left. A
+ * record that can be rewritten cannot tell "believed sent" from "actually
+ * received", which is the exact pair FR-029e says must stay distinguishable.
+ *
+ * Owner/office only, like the submission it delivers: this is the act of
+ * putting the company's number in front of a general contractor.
+ */
+export async function recordBidDelivery(
+  session: Session,
+  params: SubmitBidParams,
+  db?: Database,
+  options: { now?: Date } = {},
+): Promise<{ bidDeliveryId: string }> {
+  assertCanSubmit(session, "recordBidDelivery");
+  const now = options.now ?? new Date();
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId);
+      if (!SUBMITTED_OR_LATER.includes(pkg.status)) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — a delivery records the bid going to the general contractor, and this one has not been submitted.`,
+          "wrong_status",
+        );
+      }
+      const [delivery] = await tx
+        .insert(bidDelivery)
+        .values({
+          companyId: session.companyId,
+          bidPackageId: params.bidPackageId,
+          method: params.method,
+          recipient: params.recipient ?? null,
+          sentAt: now,
+          documentHash: params.documentHash.trim(),
+          deliveryStatus: params.deliveryStatus ?? (params.method === "email" ? "sent" : "recorded"),
+          failureReason: params.failureReason ?? null,
+          sentBy: session.userId,
+        })
+        .returning({ id: bidDelivery.id });
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_delivery",
+        entityId: delivery!.id,
+        action: "recorded",
+        actorUserId: session.userId,
+        newValue: {
+          bidPackageId: params.bidPackageId,
+          method: params.method,
+          recipient: params.recipient ?? null,
+          deliveryStatus: params.deliveryStatus ?? (params.method === "email" ? "sent" : "recorded"),
+        },
+      });
+
+      return { bidDeliveryId: delivery!.id };
+    },
+    db,
+  );
+}
+
+// --- outcome and subcontract (T067b) ----------------------------------------------
+
+export interface RecordOutcomeParams {
+  bidPackageId: string;
+  outcome: BidOutcome;
+  /** Only meaningful for `awarded`; the CHECK on `bid_package` refuses it anywhere else whoever writes it. */
+  subcontractValueCents?: number | null;
+  /** ISO date (`YYYY-MM-DD`) from the executed subcontract. */
+  subcontractExecutedOn?: string | null;
+}
+
+/**
+ * `recordOutcome` (contracts/api.md section 3) — `awarded` | `lost` |
+ * `no_decision`, owner/office, from `submitted` only.
+ *
+ * The outcome is written to BOTH `status` and `outcome`, which data-model.md
+ * names separately; `bid_package_outcome_check` is what keeps the two from
+ * ever disagreeing, so nothing here has to be careful about it.
+ */
+export async function recordOutcome(
+  session: Session,
+  params: RecordOutcomeParams,
+  db?: Database,
+  options: { now?: Date } = {},
+): Promise<void> {
+  assertCanSubmit(session, "recordOutcome");
+  if (!BID_OUTCOMES.includes(params.outcome)) {
+    throw new BidDomainError(`Unknown bid outcome "${params.outcome}".`, "invalid_input");
+  }
+  if (
+    params.outcome !== "awarded" &&
+    (params.subcontractValueCents != null || params.subcontractExecutedOn != null)
+  ) {
+    throw new BidDomainError(
+      `A subcontract can only be recorded against an awarded bid, and this one is being recorded as ${params.outcome}.`,
+      "invalid_input",
+    );
+  }
+  const now = options.now ?? new Date();
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["submitted"], {
+        status: params.outcome,
+        outcome: params.outcome,
+        outcomeRecordedAt: now,
+        ...(params.subcontractValueCents != null ? { subcontractValueCents: params.subcontractValueCents } : {}),
+        ...(params.subcontractExecutedOn != null ? { subcontractExecutedOn: params.subcontractExecutedOn } : {}),
+      });
+      if (!moved) {
+        throw new BidDomainError(
+          pkg.outcome
+            ? `Bid package ${params.bidPackageId} was already recorded as ${pkg.outcome} on ${pkg.outcomeRecordedAt?.toISOString()}.`
+            : `Bid package ${params.bidPackageId} is ${pkg.status} — an outcome can only be recorded against a submitted bid.`,
+          "wrong_status",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "outcome_recorded",
+        actorUserId: session.userId,
+        previousValue: { status: pkg.status, outcome: pkg.outcome },
+        newValue: {
+          status: params.outcome,
+          outcome: params.outcome,
+          outcomeRecordedAt: now.toISOString(),
+          subcontractValueCents: params.subcontractValueCents ?? null,
+          subcontractExecutedOn: params.subcontractExecutedOn ?? null,
+        },
+      });
+    },
+    db,
+  );
+}
+
+export interface RecordSubcontractParams {
+  bidPackageId: string;
+  /** Cents, from the document the general contractor sent. `bigint` on the column: a commercial subcontract passes int4's $21.4m ceiling. */
+  valueCents: number;
+  /** ISO date (`YYYY-MM-DD`) the subcontract was executed. */
+  executedOn: string;
+}
+
+/**
+ * `recordSubcontract` (T067b, FR-029b) — RECORDED, AND NEVER GENERATED.
+ *
+ * The general contractor writes the subcontract. This product transcribes its
+ * value and its execution date against the bid that won, and does not draft,
+ * template, redline or send one: constitution V puts contract documents with
+ * the commodities, and the legal guardrails put drafting one squarely in
+ * unauthorized practice of law. What lives here is a number and a date a
+ * human read off a signed document.
+ *
+ * Only against an `awarded` package, enforced by the UPDATE's own predicate
+ * as well as by `bid_package_subcontract_check`. A save that changes neither
+ * field writes nothing (src/lib/patch.ts).
+ */
+export async function recordSubcontract(
+  session: Session,
+  params: RecordSubcontractParams,
+  db?: Database,
+): Promise<void> {
+  assertCanSubmit(session, "recordSubcontract");
+  if (!Number.isSafeInteger(params.valueCents) || params.valueCents < 0) {
+    throw new BidDomainError(
+      `A subcontract value must be a whole, non-negative number of cents (received ${params.valueCents}).`,
+      "invalid_input",
+    );
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.executedOn)) {
+    throw new BidDomainError(
+      `A subcontract execution date must be an ISO date (YYYY-MM-DD); received "${params.executedOn}".`,
+      "invalid_input",
+    );
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      if (pkg.status !== "awarded") {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — a subcontract is recorded against a bid that was awarded.`,
+          "wrong_status",
+        );
+      }
+      const valueChanged = isChanged(pkg.subcontractValueCents, params.valueCents);
+      const dateChanged = isChanged(pkg.subcontractExecutedOn, params.executedOn);
+      if (!valueChanged && !dateChanged) {
+        return;
+      }
+
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["awarded"], {
+        subcontractValueCents: params.valueCents,
+        subcontractExecutedOn: params.executedOn,
+      });
+      if (!moved) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is no longer awarded — a subcontract is recorded against a bid that was.`,
+          "wrong_status",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "subcontract_recorded",
+        actorUserId: session.userId,
+        previousValue: {
+          subcontractValueCents: pkg.subcontractValueCents,
+          subcontractExecutedOn: pkg.subcontractExecutedOn,
+        },
+        newValue: { subcontractValueCents: params.valueCents, subcontractExecutedOn: params.executedOn },
+      });
+    },
+    db,
+  );
+}
+
+// --- reads ------------------------------------------------------------------------
+
+export interface BidPackageDetail {
+  package: BidPackage;
+  estimate: typeof estimate.$inferSelect | null;
+  scope: Record<ScopeStatementKind, ScopeStatement[]>;
+  addenda: (typeof bidAddendum.$inferSelect)[];
+  deliveries: (typeof bidDelivery.$inferSelect)[];
+  submittedByName: string | null;
+}
+
+/** Everything the bid detail page (T071) and the document renderer (T069) need, in one tenant transaction so it is a consistent snapshot. */
+export async function getBidPackageDetail(
+  session: Session,
+  bidPackageId: string,
+  db?: Database,
+): Promise<BidPackageDetail> {
+  assertCanAssemble(session, "getBidPackageDetail");
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, bidPackageId);
+      const [estimateRow] = pkg.estimateId
+        ? await tx.select().from(estimate).where(eq(estimate.id, pkg.estimateId)).limit(1)
+        : [];
+      const scopeRows = await tx
+        .select()
+        .from(scopeStatement)
+        .where(eq(scopeStatement.bidPackageId, bidPackageId))
+        .orderBy(asc(scopeStatement.kind), asc(scopeStatement.position));
+      const scope = Object.fromEntries(SCOPE_STATEMENT_KINDS.map((kind) => [kind, [] as ScopeStatement[]])) as Record<
+        ScopeStatementKind,
+        ScopeStatement[]
+      >;
+      for (const row of scopeRows) scope[row.kind].push(row);
+
+      const addenda = await tx
+        .select()
+        .from(bidAddendum)
+        .where(eq(bidAddendum.bidPackageId, bidPackageId))
+        .orderBy(asc(bidAddendum.issuedOn), asc(bidAddendum.receivedAt), asc(bidAddendum.number), asc(bidAddendum.id));
+      const deliveries = await tx
+        .select()
+        .from(bidDelivery)
+        .where(eq(bidDelivery.bidPackageId, bidPackageId))
+        .orderBy(desc(bidDelivery.sentAt));
+
+      let submittedByName: string | null = null;
+      if (pkg.submittedBy) {
+        const [user] = await tx
+          .select({ name: appUser.name })
+          .from(appUser)
+          .where(eq(appUser.id, pkg.submittedBy))
+          .limit(1);
+        submittedByName = user?.name ?? null;
+      }
+
+      return { package: pkg, estimate: estimateRow ?? null, scope, addenda, deliveries, submittedByName };
+    },
+    db,
+  );
+}
+
+/** The company's bid packages, soonest deadline first — the list page's query (T070). */
+export async function listBidPackages(session: Session, db?: Database): Promise<BidPackage[]> {
+  assertCanAssemble(session, "listBidPackages");
+  return withCompany(
+    session.companyId,
+    (tx) => tx.select().from(bidPackage).orderBy(asc(bidPackage.dueAt), asc(bidPackage.id)),
+    db,
+  );
+}
+
+export {
+  DEFAULT_BID_REQUIRED_DOCUMENT_KINDS,
+  complianceKindLabel,
+  noComplianceStoreYet,
+  requiredDocumentKindsFor,
+  type ComplianceGate,
+  type ComplianceVerdict,
+} from "./compliance";
+export { BID_DELIVERY_METHODS, BID_DELIVERY_STATUSES, BID_OUTCOMES, SCOPE_STATEMENT_KINDS };

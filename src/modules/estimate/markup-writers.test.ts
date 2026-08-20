@@ -54,6 +54,13 @@ const WRITERS: Record<string, { statements: number; markup: string }> = {
     statements: 1,
     markup: "development seed data, written onto its own freshly created line_markup estimate",
   },
+  "test/bidding-fixtures.ts": {
+    statements: 1,
+    markup:
+      "group G1 test support, never reachable from the product. It writes raw rows on purpose so the " +
+      "FR-008/FR-010 submission-gate fixtures are exactly what they say, and only ever onto an estimate " +
+      "it just created at the `line_markup` default — so the two-mode invariant is not in question",
+  },
 };
 
 /** Every `.ts`/`.tsx` under `src/`, excluding tests. */
