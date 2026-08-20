@@ -424,9 +424,18 @@ export async function requireSession(source: Env = processEnv): Promise<Session>
 /**
  * Role guard: resolve the session and require an exact role match, e.g.
  * `await requireRole("owner_office")` before owner/office-only actions.
- * (Two roles exist and `owner_office` is the superset persona — a role
- * hierarchy can be layered on later if ever needed; guards for owner-only
- * surfaces should always be `requireRole("owner_office")`.)
+ * (`owner_office` is the superset persona — a role hierarchy can be layered
+ * on later if ever needed; guards for owner-only surfaces should always be
+ * `requireRole("owner_office")`.)
+ *
+ * THE EXACT MATCH IS WHY FR-029h HOLDS FOR FREE. Adding `estimator` to
+ * `APP_USER_ROLES` cannot change the answer this function gives any existing
+ * session: `session.role !== role` compares two values and knows nothing
+ * about how many exist. Every owner-only surface in the product
+ * (settings/*, price book, crews, conditions, export, import apply, the AI
+ * rollup) is guarded this way, so the new role arrives with none of them and
+ * `sales` keeps exactly what it had. Enumerated from the code, guard by
+ * guard, in src/lib/auth.roles.test.ts.
  */
 export async function requireRole(role: Role, source: Env = processEnv): Promise<Session> {
   const session = await requireSession(source);
@@ -447,11 +456,38 @@ export interface AssignmentScopedTable {
 }
 
 /**
+ * Which roles see the whole company's work rather than only their own
+ * (data-model.md section 8's capability table).
+ *
+ * `owner_office` always has. `estimator` joins it because an estimator's job
+ * IS the company's pricing: they price the estimate a rep started, which an
+ * assignment-scoped role cannot see at all. That is the table's explicit
+ * contrast — estimator is a tick where `sales` reads "assigned only".
+ *
+ * `sales` is NOT here and its behaviour is unchanged in both directions
+ * (FR-029h). A new member of this set widens only itself.
+ *
+ * ONE CONSEQUENCE, RECORDED RATHER THAN LEFT TO BE DISCOVERED: proposal
+ * access in this codebase is DEFINED as access to the underlying estimate
+ * (`requireProposalWithEstimate` -> `isAccessible`), so an estimator can also
+ * open and approve/send a residential proposal for any estimate. The spec
+ * restricts an estimator from exactly two things (FR-029g: submitting a bid,
+ * and writing compliance documents) and is silent on the residential path.
+ * This code does what the capability table says and does not invent a third
+ * restriction; the consequence is written down here so it is a decision
+ * rather than an accident.
+ */
+export function seesWholeCompany(role: Role): boolean {
+  return role === "owner_office" || role === "estimator";
+}
+
+/**
  * Assignment-scoped visibility (FR-021), as a reusable where-clause
  * fragment:
  *
- * - `owner_office` -> `undefined` (no extra filter; drizzle's
- *   `.where(undefined)` and `and(undefined, ...)` both ignore it);
+ * - `owner_office`/`estimator` -> `undefined` (no extra filter; drizzle's
+ *   `.where(undefined)` and `and(undefined, ...)` both ignore it) — see
+ *   `seesWholeCompany`;
  * - `sales` -> rows assigned to the user (`assigned_user_id = userId`),
  *   OR-ed with `created_by = userId` when the table has that column.
  *
@@ -466,7 +502,7 @@ export interface AssignmentScopedTable {
  * programming error and throws rather than silently returning everything.
  */
 export function scopedToAssignments(session: Session, table: AssignmentScopedTable): SQL | undefined {
-  if (session.role === "owner_office") {
+  if (seesWholeCompany(session.role)) {
     return undefined;
   }
   const conditions: SQL[] = [];

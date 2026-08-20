@@ -49,7 +49,17 @@ vi.mock("@/lib/auth", () => ({
   requireSession: h.requireSession,
 }));
 vi.mock("@/lib/env", () => ({ hasIntegration: () => true }));
-vi.mock("@/modules/estimate", () => ({ getWithLines: h.getWithLines, isAiDraftStale: () => false }));
+// `isAccessible` is the domain's own visibility predicate, which the page now
+// CALLS rather than restating (T068: the hand-written copy said it "matches
+// isAccessible" and stopped being true the day the estimator role was added).
+// Stubbed to true here because these cases are about what the page DRAWS; the
+// predicate itself is driven for real, with all three roles, in
+// src/lib/auth.roles.test.ts.
+vi.mock("@/modules/estimate", () => ({
+  getWithLines: h.getWithLines,
+  isAiDraftStale: () => false,
+  isAccessible: () => true,
+}));
 vi.mock("@/modules/estimate/dispositions", () => ({ getProposalReadiness: h.getProposalReadiness }));
 vi.mock("@/modules/estimate/explain", () => ({ getConditionExplanations: h.getConditionExplanations }));
 vi.mock("@/modules/pricebook", () => ({ listAssemblies: h.listAssemblies }));

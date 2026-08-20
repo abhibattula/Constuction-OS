@@ -140,7 +140,12 @@ export const envSchema = z.object({
   // "owner_office" in auth.ts.
   DEV_COMPANY_ID: z.string().uuid().optional(),
   DEV_USER_EMAIL: z.string().optional(),
-  DEV_USER_ROLE: z.enum(["owner_office", "sales"]).optional(),
+  // Spelled out rather than imported from src/db/schema/user.ts: this module
+  // must stay parseable with zero database dependencies (it is what decides
+  // whether a database is configured at all). src/lib/auth.roles.test.ts
+  // asserts this list against APP_USER_ROLES so the two cannot drift — a role
+  // a developer cannot select in dev is a role nobody exercises.
+  DEV_USER_ROLE: z.enum(["owner_office", "sales", "estimator"]).optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

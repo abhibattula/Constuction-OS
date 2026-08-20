@@ -14,6 +14,7 @@ import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions"
 import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@/db/schema/pricebook";
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
+import { bidAddendum, bidDelivery, bidPackage, scopeStatement } from "@/db/schema/bidding";
 import { contract, signatureRecord } from "@/db/schema/contract";
 import { customer } from "@/db/schema/customer";
 import { EXPORT_JOB_LIVE_UNIQUE_INDEX, EXPORT_JOB_STATUSES, exportJob, type ExportJobStatus } from "@/db/schema/export";
@@ -493,6 +494,18 @@ function exportEntities(): ExportEntitySpec[] {
       redact: (row) => redactStorageKeyColumn(row, "documentUrl"),
     },
     simple("signature_records", signatureRecord),
+    // Feature 002 (T062). A bid package IS the record of what this company
+    // told a general contractor and when — FR-029 calls it permanent, and a
+    // portability guarantee (constitution VII) that shipped the residential
+    // deals and dropped the commercial ones would be a narrower promise than
+    // the one made. The scope statement travels because it is the half of a
+    // bid that is not a number; the addenda because an acknowledgement is a
+    // commitment; the deliveries because "what did we send them, and when"
+    // must keep having one answer after the export.
+    simple("bid_packages", bidPackage),
+    simple("scope_statements", scopeStatement),
+    simple("bid_addenda", bidAddendum),
+    simple("bid_deliveries", bidDelivery),
     simple("payments", payment),
     simple("notifications", notification),
     simple("audit_log", auditLog),

@@ -10,7 +10,7 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { getWithLines, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getWithLines, isAccessible, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { getProposalReadiness } from "@/modules/estimate/dispositions";
 import { getConditionExplanations } from "@/modules/estimate/explain";
 import { listAssemblies } from "@/modules/pricebook";
@@ -129,11 +129,14 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   const liveLines = lines.filter((line) => line.reviewState !== "rejected");
   const voidedLines = lines.filter((line) => line.reviewState === "rejected");
   const isLocked = estimate.status === "approved";
-  // Same predicate as the domain layer's access gate (owner_office, or the
-  // estimate's creator) — matches src/modules/estimate/index.ts's
-  // `isAccessible`/`assertAccessible`, which is what actually enforces this;
-  // this is only the UI's "should I show the button" mirror of that rule.
-  const canTransitionStatus = !isLocked && (session.role === "owner_office" || estimate.createdBy === session.userId);
+  // THE DOMAIN GATE ITSELF, not a copy of it. This line used to restate the
+  // predicate ("owner_office, or the estimate's creator") in a comment that
+  // claimed to match `isAccessible` — and the day T068 added the `estimator`
+  // role to `isAccessible`, the comment was still true and the code was not:
+  // an estimator could open every estimate in the company and see no button on
+  // any of them. Calling the exported predicate is the only version of this
+  // that cannot drift.
+  const canTransitionStatus = !isLocked && isAccessible(session, estimate);
   const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
   const taxNotConfigured = companyRow?.taxRateBps == null;
 

@@ -28,7 +28,7 @@ import { estimateLineModifier } from "@/db/schema/conditions";
 import { measurementReport } from "@/db/schema/measurement";
 import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem, type CostComponentCents } from "@/db/schema/pricebook";
 import { property } from "@/db/schema/property";
-import { scopedToAssignments, type Session } from "@/lib/auth";
+import { scopedToAssignments, seesWholeCompany, type Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { writeAudit } from "@/modules/audit";
@@ -123,8 +123,11 @@ export function assertEditable(status: string, estimateId: string): void {
 
 /**
  * Visibility/ownership scope (FR-021, same rule `scopedToAssignments`
- * applies to the list queries): `owner_office` can see/touch every estimate
- * in the company; `sales` can see/touch only estimates they created. This
+ * applies to the list queries): `owner_office` and `estimator` can see/touch
+ * every estimate in the company (`seesWholeCompany` — an estimator's job IS
+ * the company's pricing, and data-model.md section 8 ticks them where it says
+ * "assigned only" for sales); `sales` can see/touch only estimates they
+ * created, unchanged (FR-029h). This
  * is the single access gate for every per-id estimate lookup in this
  * module — `requireEstimate` below applies it uniformly, so there is no
  * entry point (read or mutation) that resolves an estimate by id without
@@ -135,7 +138,7 @@ export function assertEditable(status: string, estimateId: string): void {
  * ONLY thing standing between a sales session and another rep's estimate).
  */
 export function isAccessible(session: Session, estimateRow: { createdBy: string }): boolean {
-  return session.role === "owner_office" || estimateRow.createdBy === session.userId;
+  return seesWholeCompany(session.role) || estimateRow.createdBy === session.userId;
 }
 
 export function assertAccessible(session: Session, estimateRow: typeof estimate.$inferSelect): void {

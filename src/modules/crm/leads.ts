@@ -13,7 +13,7 @@ import { LEAD_SOURCES, LEAD_STAGES, lead, type LeadSource, type LeadStage } from
 import { conversation, message, type MessageDirection, type MessageStatus } from "@/db/schema/messaging";
 import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
-import { scopedToAssignments, type Session } from "@/lib/auth";
+import { scopedToAssignments, seesWholeCompany, type Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
 import { computeDedupeFingerprint, isCheckablePhone, normalizePhoneDigits, UNCHECKABLE_PHONE_MESSAGE } from "./dedupe";
 import { isPhoneOptedOut } from "./optout";
@@ -333,7 +333,7 @@ export async function autoAdvanceLeadStage(tx: DatabaseTransaction, companyId: s
 // --- access + reads (T062 board, T063 messages, T064 merge) ----------------------------
 
 /**
- * Same "owner sees all, sales sees only their own" rule as every other
+ * The same "sees the whole company vs sees only their own" rule as every
  * domain module — `assigned_user_id` OR `created_by` (code review fix
  * round 1, IMPORTANT 6: without `created_by`, a sales rep who manually
  * created a lead lost access to it the moment round-robin assignment
@@ -342,8 +342,16 @@ export async function autoAdvanceLeadStage(tx: DatabaseTransaction, companyId: s
  * both columns — this function is the per-id equivalent for
  * `requireLead`/`getLeadDetail`.
  */
+/**
+ * `seesWholeCompany` RATHER THAN a bare `owner_office` comparison (T068).
+ * `listLeads` above scopes with `scopedToAssignments`, which asks the same
+ * predicate: when the `estimator` role arrived, leaving this one spelled out
+ * by hand would have given a board that lists every lead in the company and a
+ * detail page that refuses each of them. `sales` is unchanged either way
+ * (FR-029h).
+ */
 export function isLeadAccessible(session: Session, leadRow: { assignedUserId: string | null; createdBy: string | null }): boolean {
-  return session.role === "owner_office" || leadRow.assignedUserId === session.userId || leadRow.createdBy === session.userId;
+  return seesWholeCompany(session.role) || leadRow.assignedUserId === session.userId || leadRow.createdBy === session.userId;
 }
 
 export async function requireLead(tx: DatabaseTransaction, session: Session, leadId: string): Promise<typeof lead.$inferSelect> {

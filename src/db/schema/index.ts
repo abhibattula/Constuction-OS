@@ -19,6 +19,7 @@ export * from "./estimate";
 export * from "./conditions";
 export * from "./proposal";
 export * from "./contract";
+export * from "./bidding";
 export * from "./payment";
 export * from "./otp";
 export * from "./ai";

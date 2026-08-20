@@ -79,6 +79,7 @@ const FEATURE_002_TAGS = [
   "0048_estimate-line-enforce",
   "0049_drop-dead-cost-breakdown",
   "0050_estimate-overhead-profit",
+  "0051_bidding",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1477,5 +1478,42 @@ describe("feature 002's migrations, applied to a database that already has data"
     ]);
 
     expect(await sentDocumentFingerprint()).toBe(beforeDrop);
+  });
+
+  // --- 0050 and 0051, the two purely additive migrations -----------------
+
+  it("0050 and 0051 apply onto the populated database, change nothing anyone has been sent, and land as real tenant tables", async () => {
+    const beforeAdditive = await sentDocumentFingerprint();
+    await applyMigrations(client, FEATURE_002_TAGS.slice(13));
+    // FR-038c/FR-029c on the two migrations that carry no backfill at all:
+    // "purely additive" is a claim about rows, and this is where it is one.
+    expect(await sentDocumentFingerprint()).toBe(beforeAdditive);
+
+    const { rows } = await client.query<{ relname: string; relrowsecurity: boolean; has_policy: boolean }>(
+      `select cls.relname, cls.relrowsecurity,
+              exists (select 1 from pg_policy pol
+                      where pol.polrelid = cls.oid and pol.polname = cls.relname || '_tenant_isolation') as has_policy
+       from pg_class cls join pg_namespace ns on ns.oid = cls.relnamespace
+       where ns.nspname = 'public' and cls.relkind = 'r'
+         and cls.relname in ('bid_package','scope_statement','bid_addendum','bid_delivery')
+       order by cls.relname`,
+    );
+    expect(rows.map((r) => r.relname)).toEqual(["bid_addendum", "bid_delivery", "bid_package", "scope_statement"]);
+    for (const row of rows) {
+      expect(row.relrowsecurity, `${row.relname} has RLS enabled`).toBe(true);
+      expect(row.has_policy, `${row.relname} has its tenant-isolation policy`).toBe(true);
+    }
+
+    // 0051 also drops and re-adds `app_user_role_check` on a table that
+    // already holds rows. Widening two values to three cannot reject a row
+    // that already satisfied it, and the new value is now accepted.
+    await client.exec(
+      `insert into "app_user" ("id","company_id","email","name","role")
+       values ('b0000000-0000-4000-8000-0000000000ee','${IDS.company}','estimator@halfway.test','Estimator','estimator');`,
+    );
+    const { rows: roles } = await client.query<{ role: string }>(
+      `select distinct "role" from "app_user" where "company_id" = '${IDS.company}' order by "role"`,
+    );
+    expect(roles.map((r) => r.role)).toEqual(["estimator", "owner_office"]);
   });
 });

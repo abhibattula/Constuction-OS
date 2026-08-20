@@ -2,8 +2,25 @@ import { sql } from "drizzle-orm";
 import { check, text, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { tenantTable } from "./tenant";
 
-/** Application roles. `owner_office` = owner/office admin; `sales` = sales rep. */
-export const APP_USER_ROLES = ["owner_office", "sales"] as const;
+/**
+ * Application roles. `owner_office` = owner/office admin; `sales` = sales rep;
+ * `estimator` = the person who prices work and assembles bid packages
+ * (FR-029f).
+ *
+ * WHAT `estimator` IS FOR, precisely (data-model.md section 8's capability
+ * table): create and price estimates across the company, and assemble a bid
+ * package. NOT submit a bid (FR-029g — a submission binds the company to a
+ * number in front of a general contractor, and that is the owner's signature
+ * whoever typed the estimate), NOT touch compliance documents beyond reading
+ * them, NOT the price book, crews or condition bands.
+ *
+ * ADDING IT MUST NOT WIDEN `sales` (FR-029h). Nothing here does: every
+ * existing guard is either `requireRole("owner_office")` — an exact match, so
+ * a third role changes none of its answers — or `scopedToAssignments`/
+ * `isAccessible`, whose `sales` branch is untouched. That is asserted from
+ * the code rather than claimed here, in src/lib/auth.roles.test.ts.
+ */
+export const APP_USER_ROLES = ["owner_office", "sales", "estimator"] as const;
 export type AppUserRole = (typeof APP_USER_ROLES)[number];
 
 /**
@@ -33,6 +50,6 @@ export const appUser = tenantTable(
   },
   (t) => [
     uniqueIndex("app_user_company_email_unique").on(t.companyId, t.email),
-    check("app_user_role_check", sql`${t.role} in ('owner_office', 'sales')`),
+    check("app_user_role_check", sql`${t.role} in ('owner_office', 'sales', 'estimator')`),
   ],
 );
