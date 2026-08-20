@@ -2031,6 +2031,32 @@ describe("editing a line's detail (T043)", () => {
     expect(totals.taxBaseCents).toBe(0);
   });
 
+  it("saves the tax flag, and the tax base follows THAT", async () => {
+    // REVIEW L4. The case above is named for the tax flag and stopped being
+    // able to fail on it: once the line is an `alternate` it is out of the
+    // base group, so `taxBaseCents` is 0 whatever `taxable` says — the same
+    // assertion passes with `taxable: true`. Coverage of the flag was not
+    // lost (removing the `taxable` filter from the engine still turns this
+    // file red elsewhere), but a case that cannot fail on the thing it is
+    // named for is the exact category this project keeps paying for.
+    //
+    // So the flag gets its own case, on a line that STAYS in the base bid:
+    // the subtotal is unchanged and the tax base drops to zero, which is
+    // what "non-taxable" means and what an `alternate` cannot demonstrate.
+    const { estimateId, lineId } = await editableLine("tax-flag");
+
+    const before = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    expect(before.taxBaseCents).toBe(before.subtotalCents);
+    expect(before.subtotalCents).toBeGreaterThan(0);
+
+    await updateLine(session, { estimateLineId: lineId, patch: { taxable: false } }, testDb.db);
+
+    const after = (await getWithLines(session, estimateId, testDb.db))!.totals;
+    expect((await lineById(lineId)).taxable).toBe(false);
+    expect(after.subtotalCents).toBe(before.subtotalCents);
+    expect(after.taxBaseCents).toBe(0);
+  });
+
   it("re-posting the same detail writes nothing at all", async () => {
     const { lineId } = await editableLine("no-op");
     const before = await lineById(lineId);
