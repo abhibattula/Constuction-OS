@@ -54,6 +54,15 @@ PER ESTIMATE  (standard + allowance lines only; rejected, unit_price, alternate,
 22  gross_profit         subtotal − direct_cost;  margin_bps as today
 ```
 
+**Out-of-base groups — RULING, 2026-08-17.** Steps 12-18 describe the base bid and were silent on
+`alternate`, `optional` and `unit_price` lines. Group F priced each excluded group as its own small
+bid — the same steps 12-18 over its own lines — and that reading is CONFIRMED and now normative. An
+alternate is an add the GC may accept; a sub who prices adds at bare cost loses money on every one
+they win, on a document levelled against three competitors. So each group carries the same overhead
+and profit as base work, and `Sigma linePriceCents` reconciles exactly WITHIN each group, never
+across them. Tax (step 19) is charged on the BASE lines only — an alternate the GC did not take is
+not part of the bid.
+
 **Invariants that are tests, not comments**
 
 | Invariant | Where |
