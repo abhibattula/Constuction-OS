@@ -24,7 +24,13 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
-import { computeEstimateTotals, computeLineAmounts, recomputeEstimateTotals, type LineAmounts } from "./totals";
+import {
+  computeEstimateTotals,
+  computeLineAmounts,
+  pricingContextFromEstimate,
+  recomputeEstimateTotals,
+  type LineAmounts,
+} from "./totals";
 
 describe("computeLineAmounts", () => {
   it("computes cost and customer price for a simple whole-unit line", () => {
@@ -446,6 +452,79 @@ describe("recomputeEstimateTotals (pglite integration)", () => {
  * OPTIONAL, and the first test is the one that matters most: omitting it all
  * has to leave the shipped behaviour not merely equal but identical.
  */
+/**
+ * H3 — THE EIGHT COLUMNS, AND THE ONE THAT WENT MISSING WITHOUT A TEST.
+ *
+ * `pricingContextFromEstimate` is the one conversion from an `estimate` row
+ * to the math's inputs, and its return type now forbids DROPPING a field
+ * (`Required<EstimatePricingContext>`). A wrong VALUE still compiles — a
+ * hardcoded `taxBasis: "full_subtotal"` reads identically to the compiler —
+ * and that is what this case is for. It costs FR-022: an estimate stored
+ * `material_only` taxed on the full subtotal by the writer, the builder's
+ * read, the proposal's pricing authority and the proposal builder alike.
+ *
+ * The row is deliberately non-neutral in EVERY field, so a copy that silently
+ * substitutes a default is a different value rather than the same one.
+ */
+describe("pricingContextFromEstimate copies all eight pricing columns off the row", () => {
+  const ROW = {
+    pricingMode: "cost_plus",
+    overheadMethod: "per_labor_hour",
+    overheadRateCentsPerHour: 9550,
+    overheadBps: 1337,
+    profitMethod: "margin",
+    profitBps: 1500,
+    contingencyBps: 500,
+    taxBasis: "material_only",
+  } as const;
+
+  it("returns the row's own values, field for field", () => {
+    expect(pricingContextFromEstimate(ROW)).toEqual(ROW);
+  });
+
+  it("returns every field the math reads — a context missing one falls back to a neutral default silently", () => {
+    expect(Object.keys(pricingContextFromEstimate(ROW)).sort()).toEqual(
+      [
+        "contingencyBps",
+        "overheadBps",
+        "overheadMethod",
+        "overheadRateCentsPerHour",
+        "pricingMode",
+        "profitBps",
+        "profitMethod",
+        "taxBasis",
+      ].sort(),
+    );
+  });
+
+  it("the tax basis it carries is the one that decides the tax base — not the default", () => {
+    // Two lines, one all material, one all labour, at a 1000 bps rate. Under
+    // `material_only` the base is the material share alone.
+    //   material line  10 x 1000 = 10 000 cost, price 10 000, all material
+    //   labour line    10 x 1000 = 10 000 cost, price 10 000, no material
+    //   full_subtotal  tax base 20 000, tax 2 000
+    //   material_only  tax base 10 000, tax 1 000
+    const lines = [
+      computeLineAmounts({
+        quantity: 10,
+        unitCostCents: 1000,
+        markupBps: 0,
+        components: { materialCents: 1000, laborCents: 0, equipmentCents: 0, subCents: 0, otherCents: 0 },
+      }),
+      computeLineAmounts({
+        quantity: 10,
+        unitCostCents: 1000,
+        markupBps: 0,
+        components: { materialCents: 0, laborCents: 1000, equipmentCents: 0, subCents: 0, otherCents: 0 },
+      }),
+    ];
+    const materialOnly = { ...ROW, pricingMode: "line_markup" as const, overheadMethod: "none" as const, contingencyBps: 0, profitBps: 0 };
+
+    expect(computeEstimateTotals(lines, 1000, pricingContextFromEstimate(materialOnly)).taxCents).toBe(1000);
+    expect(computeEstimateTotals(lines, 1000, pricingContextFromEstimate({ ...materialOnly, taxBasis: "full_subtotal" })).taxCents).toBe(2000);
+  });
+});
+
 describe("optional cost components and pricing context (T013)", () => {
   const COMPONENTS = { materialCents: 6000, laborCents: 3500, equipmentCents: 500, subCents: 0, otherCents: 0 };
 

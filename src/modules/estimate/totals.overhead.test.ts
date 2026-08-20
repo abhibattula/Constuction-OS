@@ -19,8 +19,16 @@
  *      the other are different money — $20 against $25 on a $100 burdened
  *      cost — and nothing about the number 20 says which. The margin case
  *      here asserts the property that makes it checkable without arithmetic:
- *      under `margin`, the estimate's resulting `marginBps` comes back EQUAL
- *      to the `profitBps` that was asked for.
+ *      with overhead and contingency at zero, a `margin` of N bps produces an
+ *      estimate whose own `marginBps` is exactly N.
+ *
+ *      THE ZEROES ARE THE WHOLE CONDITION (review L2). Step 22 defines gross
+ *      profit as `subtotal − DIRECT cost`, so it carries the overhead and
+ *      contingency recovery too: on `call-site-agreement.test.ts`'s cost-plus
+ *      fixture a 1500 bps margin comes back as `marginBps` 6235. The identity
+ *      that holds whatever the overhead is, and the one a markup
+ *      implementation cannot satisfy, is `profitCents / subtotalCents ==
+ *      profitBps`.
  *   3. THE EXACT ALLOCATION (SC-004), over a thousand generated estimates.
  *      This is the sibling of Group D's closure invariant and it carries the
  *      same weight: it is what makes a bid form's line prices add up to the
@@ -272,10 +280,13 @@ describe("markup and margin are different money (step 17)", () => {
     expect(totals.profitCents).toBe(2500);
     expect(totals.subtotalCents).toBe(12_500);
     // The property that makes the whole distinction checkable without doing
-    // any arithmetic: a 20% margin produces an estimate whose margin is 20%.
-    // A markup implementation cannot satisfy this and a margin one cannot
-    // fail it.
+    // any arithmetic: with NO overhead and NO contingency, a 20% margin
+    // produces an estimate whose margin is 20%. A markup implementation
+    // cannot satisfy this and a margin one cannot fail it. (Add an overhead
+    // and it stops holding — see the file docstring; `profitCents /
+    // subtotalCents` is the identity that survives.)
     expect(totals.marginBps).toBe(2000);
+    expect(Math.round((totals.profitCents * 10_000) / totals.subtotalCents)).toBe(2000);
   });
 
   it("refuses a margin of 100% or more rather than dividing by zero", () => {
@@ -293,6 +304,113 @@ describe("markup and margin are different money (step 17)", () => {
       profitBps: 12_000,
     });
     expect(markup.profitCents).toBe(12_000);
+  });
+});
+
+/**
+ * THE OUT-OF-BASE RULING, TO THE CENT (contracts/api.md §1, "Out-of-base
+ * groups — RULING, 2026-08-17"; review H2).
+ *
+ * The ruling is normative and was pinned by nothing: every exact assertion on
+ * `alternateTotalCents` was made under `line_markup`, where pricing the group
+ * as its own small bid and pricing it at bare cost are the SAME number and
+ * the ruling says nothing. Under `cost_plus` they are $693.00 against
+ * $500.00 on the fixture below — the difference between quoting an add at a
+ * profit and quoting it at a loss, which is the entire argument the ruling
+ * makes — and 145 tests could not tell them apart.
+ */
+describe("an out-of-base group is priced as its own small bid, not at bare cost (the 2026-08-17 ruling)", () => {
+  /**
+   * One base line and one alternate, hand-derived twice — once for each
+   * group, because that is exactly what the ruling says happens.
+   *
+   *   BASE            20 x 10 000                     = 200 000
+   *     14 contingency 500 bps of 200 000             =  10 000
+   *     15 overhead    1000 bps of (200 000 + 10 000) =  21 000
+   *     16 burdened    200 000 + 10 000 + 21 000      = 231 000
+   *     17 profit      markup 2000 bps of 231 000     =  46 200
+   *        subtotal    231 000 + 46 200               = 277 200
+   *
+   *   ALTERNATE        5 x 10 000                     =  50 000
+   *     14 contingency 500 bps of 50 000              =   2 500
+   *     15 overhead    1000 bps of (50 000 + 2 500)   =   5 250
+   *     16 burdened    50 000 + 2 500 + 5 250         =  57 750
+   *     17 profit      markup 2000 bps of 57 750      =  11 550
+   *        alternate   57 750 + 11 550                =  69 300
+   *
+   *   19 tax_base      277 200  (BASE only — an alternate the customer did
+   *                              not take is not part of the bid)
+   *   20 tax           1000 bps of 277 200            =  27 720
+   *   21 total         277 200 + 27 720               = 304 920
+   */
+  const CONTEXT: EstimatePricingContext = {
+    pricingMode: "cost_plus",
+    overheadMethod: "percent_of_cost",
+    overheadBps: 1000,
+    contingencyBps: 500,
+    profitMethod: "markup",
+    profitBps: 2000,
+    taxBasis: "full_subtotal",
+  };
+  const LINES: LineAmounts[] = [
+    computeLineAmounts({ quantity: 20, unitCostCents: 10_000, markupBps: 0 }),
+    computeLineAmounts({ quantity: 5, unitCostCents: 10_000, markupBps: 0, lineType: "alternate" }),
+  ];
+
+  it("carries the same contingency, overhead and profit as base work", () => {
+    const totals = computeEstimateTotals(LINES, 1000, CONTEXT);
+
+    expect(totals.subtotalCents).toBe(277_200);
+    expect(totals.alternateTotalCents).toBe(69_300);
+    // AND NOT 50 000, WHICH IS THE POINT OF STATING IT. Pricing the group at
+    // bare cost — the reading the ruling rejects — is the mutation that
+    // survived 145 tests, and a sub who quotes adds at cost loses money on
+    // every one they win.
+    expect(totals.alternateTotalCents).not.toBe(50_000);
+  });
+
+  it("taxes the base bid only, and the alternate reconciles within its own group", () => {
+    const totals = computeEstimateTotals(LINES, 1000, CONTEXT);
+
+    expect(totals.taxBaseCents).toBe(277_200);
+    expect(totals.taxCents).toBe(27_720);
+    expect(totals.totalCents).toBe(304_920);
+    // Step 18 within the group: one alternate line, so its allocation is the
+    // group's whole subtotal — and it is added to no total above.
+    expect(totals.linePriceCents).toEqual([277_200, 69_300]);
+    expect(totals.subtotalCents + totals.taxCents).toBe(totals.totalCents);
+  });
+
+  it("charges per-labour-hour overhead against each GROUP's own hours, not the estimate's", () => {
+    /**
+     * The one place the code goes beyond the contract's letter, so it is
+     * stated as arithmetic rather than left to a reading. $100.00/hour:
+     *
+     *   BASE       cost 100 000, 10.00 h -> overhead 100 000 -> subtotal 200 000
+     *   ALTERNATE  cost  40 000,  4.00 h -> overhead  40 000 -> alternate  80 000
+     *
+     * Charging the ESTIMATE's 14.00 hours to each group instead would give
+     * 240 000 and 180 000 — the alternate carrying the base bid's overhead
+     * and the base bid carrying the alternate's.
+     */
+    const lines: LineAmounts[] = [
+      computeLineAmounts({ quantity: 10, unitCostCents: 10_000, markupBps: 0, laborHours: 10 }),
+      computeLineAmounts({ quantity: 4, unitCostCents: 10_000, markupBps: 0, laborHours: 4, lineType: "alternate" }),
+    ];
+    const totals = computeEstimateTotals(lines, 0, {
+      pricingMode: "cost_plus",
+      overheadMethod: "per_labor_hour",
+      overheadRateCentsPerHour: 10_000,
+      profitBps: 0,
+    });
+
+    expect(totals.overheadCents).toBe(100_000);
+    expect(totals.subtotalCents).toBe(200_000);
+    expect(totals.alternateTotalCents).toBe(80_000);
+    expect(totals.alternateTotalCents).not.toBe(180_000);
+    // The estimate's own labour-hour total is the BASE group's, for the same
+    // reason its subtotal is: the figures beside the bid describe the bid.
+    expect(totals.totalLaborHours).toBe(10);
   });
 });
 
@@ -535,6 +653,7 @@ describe("Σ allocated line price == subtotal, EXACTLY (SC-004)", () => {
     const random = mulberry32(0x5f3759df);
     let naiveMismatches = 0;
     let worstDriftCents = 0;
+    let couldMismatch = 0;
 
     for (let iteration = 0; iteration < ITERATIONS; iteration += 1) {
       const { lines, context, taxRateBps } = generateEstimate(random);
@@ -543,6 +662,16 @@ describe("Σ allocated line price == subtotal, EXACTLY (SC-004)", () => {
       const baseCosts = lines
         .filter((line) => LINE_TYPE_GROUP[line.lineType ?? "standard"] === "base")
         .map((line) => line.costCents);
+      // THE DENOMINATOR IS THE SUBSET THAT CAN FAIL AT ALL (review L3). With
+      // one base line the naive split returns the whole subtotal and matches
+      // by construction; with none, both sides are zero. Measured against the
+      // whole corpus the observed rate reads 137/1200 = 11.4% against a 10%
+      // threshold — seventeen iterations of margin, close enough that a
+      // benign change to the generator (a seventh line type, a different
+      // quantity range) would turn this red with a message about the CONTROL
+      // rather than about the code. Against the ~725 estimates that have two
+      // or more base lines it is ~19%, and the margin is wide.
+      if (baseCosts.length > 1) couldMismatch += 1;
       const naive = naiveProportionalAllocation(totals.subtotalCents, baseCosts);
       const naiveSum = naive.reduce((sum, share) => sum + share, 0);
       if (naiveSum !== totals.subtotalCents) {
@@ -554,8 +683,9 @@ describe("Σ allocated line price == subtotal, EXACTLY (SC-004)", () => {
     // If this ever reads zero, the corpus stopped containing estimates whose
     // shares do not divide evenly — and the exact-allocation test above
     // stopped proving anything at the same moment.
+    expect(couldMismatch, "the corpus must contain estimates a naive split COULD break on").toBeGreaterThan(ITERATIONS / 4);
     expect(naiveMismatches, "a naive split must break on this corpus, or the corpus is not testing the invariant").toBeGreaterThan(
-      ITERATIONS / 10,
+      couldMismatch / 10,
     );
     expect(worstDriftCents).toBeGreaterThan(0);
   });

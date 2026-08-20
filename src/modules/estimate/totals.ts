@@ -832,15 +832,33 @@ export function lineAmountsFromRow(row: EstimateLineMoneyRow): LineAmounts {
  * because `recomputeEstimateTotalsInTx`, `getWithLines` and `priceOptions`
  * each hold an `estimate` row and each has to hand the same eight fields to
  * the same math — and "one reader was missed" is this feature's recurring
- * finding. A call site that selects the row and forgets a column here fails
- * to compile.
+ * finding.
+ *
+ * WHAT THE COMPILER ACTUALLY GIVES, STATED EXACTLY (review H3). Two things,
+ * and neither used to be true of the sentence that stood here:
+ *
+ *   * a call site that selects the row and forgets a column cannot call this
+ *     at all — `EstimatePricingRow`'s eight fields are all required;
+ *   * this function cannot RETURN seven of eight, because its return type is
+ *     `Required<EstimatePricingContext>`. Every field of
+ *     `EstimatePricingContext` is optional (that is what makes
+ *     `computeEstimateTotals(lines, taxRateBps)` the neutral case), so
+ *     returning an object missing `taxBasis` typechecked cleanly and every
+ *     reader silently fell back to `full_subtotal` — FR-022's
+ *     `material_only` basis quietly dead in all four of them, on a
+ *     contractor in a materials-only state over-charging every customer.
+ *
+ * What the compiler does NOT give is a wrong VALUE: `taxBasis: "full_subtotal"`
+ * hardcoded here still compiles. `totals.test.ts`'s "copies all eight columns"
+ * case is what stands guard over that, and it is a test because it can only
+ * be one.
  *
  * READ FROM `estimate`, NEVER FROM `company` (FR-021a). The company's values
  * seed a new estimate at creation and are not consulted again; a settings
  * change that reached back into approved work would be exactly the silent
  * money movement `audit_log` exists to prevent.
  */
-export function pricingContextFromEstimate(row: EstimatePricingRow): EstimatePricingContext {
+export function pricingContextFromEstimate(row: EstimatePricingRow): Required<EstimatePricingContext> {
   return {
     pricingMode: row.pricingMode,
     overheadMethod: row.overheadMethod,
@@ -932,7 +950,11 @@ export async function recomputeEstimateTotalsInTx(
   // builder UI can still render it struck-through and the audit trail is
   // preserved), but contributes zero to every total below, same as if it
   // did not exist. `lineCount` therefore also reflects only the
-  // NON-rejected lines actually priced into this estimate.
+  // NON-rejected lines — which is a count of the rows the builder DRAWS, and
+  // deliberately not a count of the lines in the bid (review, report concern
+  // 3). Four of the six line types are non-rejected and priced into no total
+  // above; `line-types.test.ts` states that distinction explicitly. A surface
+  // that prints "N lines · $X" side by side is mixing two populations.
   const lineRows = await tx
     .select({
       quantity: estimateLine.quantity,
