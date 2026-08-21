@@ -400,6 +400,15 @@ describe("the estimate builder, rendered", () => {
     expect(text).toContain("Overhead (10.00% of cost) $150.00");
     expect(text).toContain("Burdened cost $1,650.00");
     expect(text).toContain("Profit (markup on cost, 20.00%) $330.00");
+    // The buildup's rows pinned as ONE ORDERED RUN, ending at the Subtotal.
+    // Review mutation RV10 deleted the Subtotal row — the number the rows
+    // above it exist to arrive at — and stayed green, because the tape
+    // elsewhere on the page prints the same figure and a bare toContain
+    // cannot tell the two apart (G2 review, L7). A deleted or reordered row
+    // breaks the run.
+    expect(text).toMatch(
+      /Direct cost \$1,500\.00 Contingency \(0\.00%\) \$0\.00 Overhead \(10\.00% of cost\) \$150\.00 Burdened cost \$1,650\.00 Profit \(markup on cost, 20\.00%\) \$330\.00 Subtotal \$1,980\.00 Tax basis full subtotal/,
+    );
     // The tape's decomposition is labelled GROSS margin (2424 bps), with the
     // warning sentence on the sheet.
     expect(text).toContain("Gross margin 24.2%");

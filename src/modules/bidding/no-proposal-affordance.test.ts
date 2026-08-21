@@ -79,11 +79,28 @@ function offendingAffordances(name: string): string[] {
 
 const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
 
-/** Every source file of this module, READ FROM THE DIRECTORY so a file nobody told this test about is still inspected. */
+/**
+ * Every source file of this module, READ FROM THE DIRECTORY so a file nobody
+ * told this test about is still inspected — RECURSIVELY, because a walk that
+ * stops at depth one goes blind the day someone tidies the module into
+ * folders: `src/modules/bidding/lib/share.ts` exporting the forbidden name
+ * survived this whole suite while both derivations agreed on being blind the
+ * same way (G2 review, L2 / mutation RV05 — H2's failure shape, recurring
+ * inside the fix for H2).
+ */
 function moduleSourceFiles(): string[] {
-  return readdirSync(MODULE_DIR)
-    .filter((name) => /\.(ts|tsx)$/.test(name) && !name.endsWith(".test.ts") && !name.endsWith(".test.tsx"))
-    .sort();
+  const walk = (dir: string, prefix: string, acc: string[]): string[] => {
+    for (const entry of readdirSync(dir)) {
+      const full = `${dir}${entry}`;
+      if (statSync(full).isDirectory()) {
+        walk(`${full}/`, `${prefix}${entry}/`, acc);
+        continue;
+      }
+      if (/\.(ts|tsx)$/.test(entry) && !/\.test\.tsx?$/.test(entry)) acc.push(`${prefix}${entry}`);
+    }
+    return acc;
+  };
+  return walk(MODULE_DIR, "", []).sort();
 }
 
 /**
@@ -107,7 +124,7 @@ declare global {
  * glob silently stopped matching a file, the import loop would go quiet and
  * the case that compares the two lists is what goes red.
  */
-const MODULE_NAMESPACES = import.meta.glob("./*.{ts,tsx}");
+const MODULE_NAMESPACES = import.meta.glob("./**/*.{ts,tsx}");
 
 function globbedSourceFiles(): string[] {
   return Object.keys(MODULE_NAMESPACES)
