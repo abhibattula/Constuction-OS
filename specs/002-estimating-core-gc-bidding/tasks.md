@@ -183,7 +183,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 3
 
-- [ ] T083 [US3] Migration `0052_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns, **plus `bid_package.opportunity_id` and its FK** — Group G1 deliberately left that column out because it points at a table that did not exist yet, and it belongs in the migration that creates `opportunity` rather than as a dangling reference (G1 concern 5) (FR-033d)
+- [ ] T083 [US3] Migration `0053_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns, **plus `bid_package.opportunity_id` and its FK** — Group G1 deliberately left that column out because it points at a table that did not exist yet, and it belongs in the migration that creates `opportunity` rather than as a dangling reference (G1 concern 5) (FR-033d)
 - [ ] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
 - [ ] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
 - [ ] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
@@ -210,7 +210,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0053_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T093 [US4] Migration `0054_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
 - [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
 - [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
 - [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
