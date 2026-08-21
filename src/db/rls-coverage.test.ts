@@ -32,7 +32,31 @@ interface CatalogRow {
   relname: string;
   relrowsecurity: boolean;
   has_policy: boolean;
+  policy_using: string | null;
+  policy_check: string | null;
+  policy_cmd: string | null;
 }
+
+/**
+ * THE POLICY'S BODY, READ BACK FROM THE CATALOG — because the guarantee is
+ * tenant isolation and, until this constant existed, what was checked was a
+ * LABEL.
+ *
+ * `polname = relname || '_tenant_isolation'` says a policy of that NAME
+ * exists. It says nothing about what the policy does, so weakening
+ * `bid_package`'s predicate to `USING (true)` — company B reading company A's
+ * commercial pricing — passed the whole suite (G1 review, M4, mutation RG06).
+ * Removing the policy took 65 tests down, which proves RLS is load-bearing for
+ * WRITES and not that the predicate is right.
+ *
+ * The text below is `src/db/schema/tenant.ts`'s `tenantIsolationExpr` as
+ * Postgres normalises it. Every tenant table's USING and WITH CHECK must be
+ * exactly this: same predicate, same shape, one place it comes from. A table
+ * whose migration was hand-edited, or that was defined outside
+ * `tenantTable(...)`, is what this catches.
+ */
+const TENANT_ISOLATION_EXPR =
+  "(company_id = (NULLIF(current_setting('app.company_id'::text, true), ''::text))::uuid)";
 
 describe("every table with a company_id column has RLS + a tenant-isolation policy", () => {
   it("passes for the full migrated schema (catalog-derived, not a hand-picked table list)", async () => {
@@ -44,7 +68,19 @@ describe("every table with a company_id column has RLS + a tenant-isolation poli
           select 1 from pg_policy pol
           where pol.polrelid = cls.oid
             and pol.polname = cls.relname || '_tenant_isolation'
-        ) as has_policy
+        ) as has_policy,
+        (
+          select pg_get_expr(pol.polqual, pol.polrelid) from pg_policy pol
+          where pol.polrelid = cls.oid and pol.polname = cls.relname || '_tenant_isolation'
+        ) as policy_using,
+        (
+          select pg_get_expr(pol.polwithcheck, pol.polrelid) from pg_policy pol
+          where pol.polrelid = cls.oid and pol.polname = cls.relname || '_tenant_isolation'
+        ) as policy_check,
+        (
+          select pol.polcmd::text from pg_policy pol
+          where pol.polrelid = cls.oid and pol.polname = cls.relname || '_tenant_isolation'
+        ) as policy_cmd
       from pg_attribute attr
       join pg_class cls on cls.oid = attr.attrelid
       join pg_namespace ns on ns.oid = cls.relnamespace
@@ -67,6 +103,18 @@ describe("every table with a company_id column has RLS + a tenant-isolation poli
     for (const row of rows) {
       expect(row.relrowsecurity, `${row.relname}.relrowsecurity`).toBe(true);
       expect(row.has_policy, `${row.relname} has a ${row.relname}_tenant_isolation policy`).toBe(true);
+    }
+
+    // ...AND THAT POLICY ACTUALLY ISOLATES. The loop above checks a name; this
+    // one checks what the policy DOES, on both sides — a permissive `USING`
+    // leaks reads, a permissive `WITH CHECK` lets a row be written into
+    // another tenant.
+    for (const row of rows) {
+      expect(row.policy_using, `${row.relname}_tenant_isolation USING`).toBe(TENANT_ISOLATION_EXPR);
+      expect(row.policy_check, `${row.relname}_tenant_isolation WITH CHECK`).toBe(TENANT_ISOLATION_EXPR);
+      // '*' is FOR ALL. A policy narrowed to SELECT would leave writes
+      // unpoliced while still carrying the right name and the right predicate.
+      expect(row.policy_cmd, `${row.relname}_tenant_isolation applies to every command`).toBe("*");
     }
 
     // webhook_events deliberately has NO company_id (see

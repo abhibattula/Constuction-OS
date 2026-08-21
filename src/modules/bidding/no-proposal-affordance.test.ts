@@ -6,10 +6,20 @@
  * STRUCTURAL, NOT A STRING SEARCH ON ONE FILE. Every subject in this file is
  * DERIVED rather than listed:
  *
- *   - the module's public surface comes from the namespace object, so an
- *     export added tomorrow is inspected tomorrow;
+ *   - the module's public surface comes from the namespace of EVERY FILE IN
+ *     THE DIRECTORY, so an export added tomorrow is inspected tomorrow
+ *     wherever it is added. It used to come from two hard-coded namespace
+ *     imports, `index.ts` and `compliance.ts`, which is not the same
+ *     property: a new `src/modules/bidding/share.ts` exporting
+ *     `generateBidShareToken` passed this whole suite (G1 review, H2 /
+ *     mutation RG02). The sentence above was true of the file walk and false
+ *     of the detectors that mattered;
  *   - the module's files come from the directory, so a file nobody mentions
- *     is inspected the day it is written;
+ *     is inspected the day it is written — and the same walk now covers the
+ *     `src/app/**\/bids/**` surface where a "Share this bid" link or a
+ *     "Collect deposit" button would actually appear, so the guard exists
+ *     BEFORE group G2 writes those pages rather than after (SC-012's words
+ *     are "every bid package surface");
  *   - the tables come from `pg_catalog` by foreign-key reachability from
  *     `bid_package`, so a fifth bidding table is inspected without anyone
  *     adding it to a list. That is the same reasoning `rls-coverage.test.ts`
@@ -31,13 +41,11 @@
  * deposit request is a money-transmission surface on a document nobody agreed
  * to pay against.
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createTestDb, type TestDb } from "@/test/db";
-import * as bidding from "./index";
-import * as biddingCompliance from "./compliance";
 
 let testDb: TestDb;
 
@@ -67,17 +75,76 @@ function offendingAffordances(name: string): string[] {
   return FORBIDDEN_AFFORDANCES.filter(({ pattern }) => pattern.test(name)).map((entry) => entry.affordance);
 }
 
-// --- 1. the module's public surface -------------------------------------------------
+// --- 1. the module's files, enumerated from disk -------------------------------------
+
+const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
+
+/** Every source file of this module, READ FROM THE DIRECTORY so a file nobody told this test about is still inspected. */
+function moduleSourceFiles(): string[] {
+  return readdirSync(MODULE_DIR)
+    .filter((name) => /\.(ts|tsx)$/.test(name) && !name.endsWith(".test.ts") && !name.endsWith(".test.tsx"))
+    .sort();
+}
+
+/**
+ * `import.meta.glob` is Vite's, and `vite` is not hoisted to the root
+ * `node_modules` here, so `/// <reference types="vite/client" />` does not
+ * resolve. Declaring the one member this file uses keeps the CALL SITE
+ * syntactically `import.meta.glob(...)`, which is what Vite's transform looks
+ * for — a cast would have satisfied tsc and silently stopped the glob from
+ * being rewritten at all.
+ */
+declare global {
+  interface ImportMeta {
+    glob(pattern: string): Record<string, () => Promise<Record<string, unknown>>>;
+  }
+}
+
+/**
+ * The same directory, derived a SECOND way — by Vite, at transform time, from
+ * the glob rather than from `readdirSync`. Two independent derivations that
+ * must agree is what makes "every file is imported below" checkable: if the
+ * glob silently stopped matching a file, the import loop would go quiet and
+ * the case that compares the two lists is what goes red.
+ */
+const MODULE_NAMESPACES = import.meta.glob("./*.{ts,tsx}");
+
+function globbedSourceFiles(): string[] {
+  return Object.keys(MODULE_NAMESPACES)
+    .map((key) => key.replace(/^\.\//, ""))
+    .filter((name) => !name.endsWith(".test.ts") && !name.endsWith(".test.tsx"))
+    .sort();
+}
+
+/** Every exported name of every file in this module — the module's whole public surface, from the directory. */
+async function moduleExportNames(): Promise<{ file: string; name: string }[]> {
+  const names: { file: string; name: string }[] = [];
+  for (const file of globbedSourceFiles()) {
+    const namespace = await MODULE_NAMESPACES[`./${file}`]!();
+    for (const name of Object.keys(namespace)) names.push({ file, name });
+  }
+  return names;
+}
+
+// --- 2. the module's public surface, derived from those files ------------------------
 
 describe("no bid package MODULE export names a proposal affordance", () => {
-  it("inspects every export of the bidding module, derived from the namespace object", () => {
-    const exportNames = [...Object.keys(bidding), ...Object.keys(biddingCompliance)];
+  it("inspects every file in the directory, not a list of namespaces somebody remembered to import", () => {
+    // If these two ever disagree, the import loop below is inspecting fewer
+    // files than the walk claims and every green after it means less.
+    expect(globbedSourceFiles()).toEqual(moduleSourceFiles());
+    expect(globbedSourceFiles()).toContain("index.ts");
+  });
+
+  it("inspects every export of every bidding module file, derived from the directory", async () => {
+    const exports = await moduleExportNames();
     // A surface with nothing on it would pass this trivially and prove
     // nothing. The bidding module is a domain module; it has a surface.
-    expect(exportNames.length).toBeGreaterThan(15);
+    expect(exports.length).toBeGreaterThan(15);
+    expect(new Set(exports.map((entry) => entry.file)).size).toBe(globbedSourceFiles().length);
 
-    const offences = exportNames.flatMap((name) =>
-      offendingAffordances(name).map((affordance) => `${name} -> ${affordance}`),
+    const offences = exports.flatMap((entry) =>
+      offendingAffordances(entry.name).map((affordance) => `${entry.file}:${entry.name} -> ${affordance}`),
     );
     expect(
       offences,
@@ -91,17 +158,6 @@ describe("no bid package MODULE export names a proposal affordance", () => {
     expect(proposalOffences).toContain("public share link / share token");
   });
 });
-
-// --- 2. the module's files, enumerated from disk -------------------------------------
-
-const MODULE_DIR = fileURLToPath(new URL(".", import.meta.url));
-
-/** Every source file of this module, READ FROM THE DIRECTORY so a file nobody told this test about is still inspected. */
-function moduleSourceFiles(): string[] {
-  return readdirSync(MODULE_DIR)
-    .filter((name) => /\.(ts|tsx)$/.test(name) && !name.endsWith(".test.ts") && !name.endsWith(".test.tsx"))
-    .sort();
-}
 
 /**
  * Modules that ARE the three forbidden affordances. Importing one from the
@@ -120,24 +176,123 @@ const FORBIDDEN_IMPORTS = [
   "@/integrations/wisetack",
 ];
 
-describe("no bid package module FILE reaches for a proposal affordance", () => {
+const APP_DIR = fileURLToPath(new URL("../../app", import.meta.url));
+
+/** Every `.ts`/`.tsx` file under `dir`, recursively. */
+function filesUnder(dir: string, acc: string[] = []): string[] {
+  if (!existsSync(dir)) return acc;
+  for (const entry of readdirSync(dir)) {
+    const full = `${dir}/${entry}`;
+    if (statSync(full).isDirectory()) {
+      filesUnder(full, acc);
+      continue;
+    }
+    if (/\.(ts|tsx)$/.test(entry)) acc.push(full);
+  }
+  return acc;
+}
+
+/**
+ * THE BID PACKAGE SURFACE UNDER `src/app`, found by walking rather than by a
+ * route list: any file whose path contains a `bids` segment. Empty today —
+ * T070/T071/T072/T073 are group G2's — and that is exactly why it is here now.
+ * The pages are where a "Share this bid" link or a "Collect deposit" button
+ * would actually appear, and a guard written after them is a guard written to
+ * fit them.
+ */
+function appBidSurfaceFiles(): string[] {
+  return filesUnder(APP_DIR)
+    .filter((full) => full.replaceAll("\\", "/").includes("/bids/"))
+    .filter((full) => !/\.test\.tsx?$/.test(full))
+    .sort();
+}
+
+/**
+ * Exported SYMBOL names from a source file — `export function x`,
+ * `export const x`, `export class x`, `export default function x`.
+ *
+ * Symbols, and deliberately not the file's prose: contracts/api.md section 3
+ * requires the printed bid to carry a "signature block for the
+ * subcontractor", so a bare text search for `signature` over a bid document
+ * page would fire on the one thing the feature MUST produce. A detector that
+ * cries wolf gets deleted. What FR-029a forbids is the affordance — a request
+ * for an electronic signature — and an affordance is code with a name.
+ */
+function exportedSymbolNames(source: string): string[] {
+  const names: string[] = [];
+  const pattern =
+    /export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|var|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)/g;
+  for (const match of source.matchAll(pattern)) names.push(match[1]!);
+  return names;
+}
+
+describe("no bid package FILE, module or page, reaches for a proposal affordance", () => {
   it("finds the module's files from the directory rather than from a list", () => {
     const files = moduleSourceFiles();
     expect(files.length).toBeGreaterThanOrEqual(2);
     expect(files).toContain("index.ts");
   });
 
-  it("imports none of the share, signature or payment machinery", () => {
+  it("imports none of the share, signature or payment machinery — module files AND bid pages", () => {
     const offences: string[] = [];
-    for (const file of moduleSourceFiles()) {
-      const source = readFileSync(`${MODULE_DIR}${file}`, "utf8");
+    const subjects = [
+      ...moduleSourceFiles().map((file) => ({ label: file, path: `${MODULE_DIR}${file}` })),
+      ...appBidSurfaceFiles().map((full) => ({ label: full.slice(APP_DIR.length + 1), path: full })),
+    ];
+    for (const subject of subjects) {
+      const source = readFileSync(subject.path, "utf8");
       for (const specifier of FORBIDDEN_IMPORTS) {
         if (source.includes(`"${specifier}"`) || source.includes(`'${specifier}'`)) {
-          offences.push(`${file} imports ${specifier}`);
+          offences.push(`${subject.label} imports ${specifier}`);
         }
       }
     }
     expect(offences, "FR-029a: the bidding domain does not build on the homeowner document's machinery.").toEqual([]);
+  });
+
+  it("names no share token, signature request or payment affordance on any bid page", () => {
+    const offences = appBidSurfaceFiles().flatMap((full) => {
+      const label = full.slice(APP_DIR.length + 1);
+      return exportedSymbolNames(readFileSync(full, "utf8")).flatMap((name) =>
+        offendingAffordances(name).map((affordance) => `${label}:${name} -> ${affordance}`),
+      );
+    });
+    expect(
+      offences,
+      "FR-029a / SC-012: verified by inspection of EVERY bid package surface, which includes the pages.",
+    ).toEqual([]);
+  });
+
+  it("the walker and the symbol reader both work, proved on the residential proposal pages", () => {
+    // The bid pages do not exist yet (T070-T073), so the two cases above are
+    // currently vacuous ON THE BID SIDE. They are not vacuous as MECHANISM:
+    // the same walk over the residential proposal surface finds files, and
+    // the same reader finds exported symbols in them. If either stops
+    // working, this is what goes red — rather than the bid cases quietly
+    // passing on an empty list the day the pages land.
+    const proposalPages = filesUnder(APP_DIR).filter((full) =>
+      full.replaceAll("\\", "/").includes("/proposals/"),
+    );
+    expect(proposalPages.length).toBeGreaterThan(3);
+    const symbols = proposalPages.flatMap((full) => exportedSymbolNames(readFileSync(full, "utf8")));
+    expect(symbols.length).toBeGreaterThan(5);
+    expect(symbols).toContain("ProposalPage");
+
+    // And the reader FEEDS the detectors: the exact two shapes a bid page
+    // would carry if somebody built the forbidden thing, read out of source
+    // and flagged. Proving this against a planted snippet rather than against
+    // a real page is deliberate — the residential PAGES happen to name their
+    // share control `CopyLinkButton`, so a green there would be luck rather
+    // than evidence, and luck is what this whole file exists to remove.
+    const planted = exportedSymbolNames(
+      'export function generateBidShareToken() {}\nexport const BID_DEPOSIT_URL = "";\nexport type SignatureRequest = never;',
+    );
+    expect(planted).toEqual(["generateBidShareToken", "BID_DEPOSIT_URL", "SignatureRequest"]);
+    expect(planted.flatMap((name) => offendingAffordances(name)).sort()).toEqual([
+      "electronic signature request",
+      "payment or deposit collection",
+      "public share link / share token",
+    ]);
   });
 });
 
