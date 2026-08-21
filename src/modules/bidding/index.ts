@@ -576,14 +576,19 @@ export async function attachEstimate(
  * `priced -> missed`, but an invitation nobody ever priced is just as missed,
  * and FR-028's own words are "still unsubmitted", not "priced".
  *
- * `due_at <= now` is in the UPDATE's predicate as well as in the query that
- * found the row, so a package whose deadline moved between the two is not
- * swept. That sentence was written before the predicate was (G1 review, L1):
- * the guard was the status alone, and it happened to hold because a package
- * that moved has a different status. It genuinely stops holding the day
- * T075's `reopenMissedBidPackage` exists — a reopen sets a NEW `due_at`
- * without changing the status this pass selected on — so the predicate is now
- * where the sentence always said it was.
+ * THE REOPEN RACE, and which clause closes it: a reopen sets a NEW `due_at`
+ * without changing the status this pass selects on, so a package moved
+ * between scan and write must not be swept (G1 review, L1). What closes the
+ * window is the candidates SELECT below — it carries `due_at <= now` itself
+ * and takes each row's lock with `FOR UPDATE`, re-evaluating that predicate
+ * against the newest row version as it locks; and once the lock is held,
+ * nothing concurrent can move `due_at` before the UPDATE runs. The
+ * `due_at <= now` handed to the UPDATE's own predicate (the guard argument
+ * below) RESTATES the same condition as defence in depth: behind the held
+ * lock it is unreachable on every interleaving the G2 review could
+ * construct (L5 — an earlier version of this paragraph credited the UPDATE
+ * guard with the protection the SELECT provides). Both layers state the
+ * predicate; the SELECT is the one doing the work. Keep both.
  *
  * Terminal statuses (`no_bid`, an outcome) are untouched: a declined
  * invitation is not a missed deadline, which is the distinction FR-028 exists

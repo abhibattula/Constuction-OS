@@ -53,9 +53,14 @@ import { DOMAIN_EVENTS } from "./events";
  *    still unsubmitted past `due_at` is marked `missed` without waiting for
  *    a person to notice. Cross-tenant scan via `withoutTenant` (a sanctioned
  *    use, like proposal-expiry's), then the guarded per-company write in
- *    `markOverdueBidPackagesMissed`, which holds `due_at <= now` in the
- *    UPDATE's own predicate so a package whose deadline was moved by T075's
- *    reopen between scan and write is not swept.
+ *    `markOverdueBidPackagesMissed`. A package whose deadline was moved by
+ *    T075's reopen between scan and write is not swept — and what protects
+ *    it is the write side's own candidates SELECT, which carries
+ *    `due_at <= now` and re-evaluates it under `FOR UPDATE` as it takes
+ *    each row lock, so the reopened package is simply never a candidate.
+ *    (An earlier version of this sentence credited the `due_at <= now` in
+ *    the UPDATE's predicate; behind the held lock that clause cannot fire —
+ *    it is kept as defence in depth. G2 review, L5.)
  */
 
 // --- email delivery ---------------------------------------------------------------

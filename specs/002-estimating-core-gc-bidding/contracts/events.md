@@ -13,7 +13,7 @@ on-demand opportunity retrieval, so there is no ingestion schedule.
 | Event | Trigger | Contract |
 |---|---|---|
 | `bid/package.due-soon` | Cron, daily | For packages in `bidding` or `priced` whose `due_at` is within the warning window, notify the owner. **Only for accepted packages** — an opportunity the contractor has not accepted is not tracked (FR-033c) |
-| `bid/package.deadline-passed` | Cron, hourly | Moves `priced` packages past `due_at` to `missed`. Guarded UPDATE with a rowcount check; `missed` is distinct from `no_bid` |
+| `bid/package.deadline-passed` | Cron, hourly | Moves still-unsubmitted packages (`invited`, `bidding` or `priced`) past `due_at` to `missed` — FR-028's own words are "still unsubmitted", not "priced", and an invitation nobody ever priced is just as missed; this row originally said `priced` only, following data-model.md's arrow list, and the shipped sweep is argued from the FR (G2 review, L8). Guarded UPDATE with a rowcount check; `missed` is distinct from `no_bid` |
 | `compliance/document.expiring` | Cron, daily | Surfaces documents at 60, 30 and 7 days. Idempotent per document per threshold — a re-run must not re-notify |
 | `bid/package.deliver` | On submit, when the method is email | Three-phase: persist the delivery record, send outside the transaction, then guarded-attach the result. Failure sets `delivery_status = failed` with a reason **and surfaces it** — a bid believed sent and never received is indistinguishable from a missed deadline |
 | `pricebook/labor.recompute` | User action only | Never scheduled. Recomputes derived labor for the named items, writing an audit row per item with a true pre-image |

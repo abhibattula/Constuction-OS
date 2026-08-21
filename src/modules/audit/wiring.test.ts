@@ -177,7 +177,7 @@ const ids = {
   // G1 review, M5 — the bidding domain's fifteen audited mutations:
   bidPackageId: "",
   noBidPackageId: "",
-  missedBidPackageId: "",
+  sweptThenReopenedBidPackageId: "",
   bidAddendumId: "",
   bidDeliveryId: "",
   systemBidDeliveryId: "",
@@ -728,7 +728,7 @@ beforeAll(async () => {
     ).bidPackageId;
     await recordBidNoBid(session, { bidPackageId: ids.noBidPackageId, reason: "Outside our trade" }, testDb.db);
 
-    ids.missedBidPackageId = (
+    ids.sweptThenReopenedBidPackageId = (
       await createBidPackage(
         session,
         {
@@ -744,18 +744,29 @@ beforeAll(async () => {
       new Date("2026-06-01T00:00:00.000Z"),
       testDb.db,
     );
-    if (!sweptBids.includes(ids.missedBidPackageId)) {
+    if (!sweptBids.includes(ids.sweptThenReopenedBidPackageId)) {
       throw new Error("wiring drive: the deadline sweep did not mark the overdue bid package missed");
     }
 
     // The GC extended the date (T075): the reopen reverses the sweep's
     // automatic decision, so it is audited with the true pre-image and lands
     // in the same drive as the sweep that made it necessary.
+    //
+    // TWO WARNINGS FOR THE NEXT WRITER (G2 review, L4 / the report's
+    // concern 6). First: after this drive the row's status is `invited`,
+    // NOT `missed` — the reopen restored it — so a future case asserting
+    // this package's terminal state must read the audit rows, never the
+    // row's status. Second: the reopened deadline below is deliberately
+    // FAR future (2030). It used to be 2026-07-01, already in the real
+    // past — valid only against this drive's injected clock — so the first
+    // future writer to add a real-clock sweep to this drive would silently
+    // have flipped the package back to `missed` while every "reopened"
+    // assertion kept passing.
     await reopenMissedBidPackage(
       session,
       {
-        bidPackageId: ids.missedBidPackageId,
-        dueAt: new Date("2026-07-01T14:00:00.000Z"),
+        bidPackageId: ids.sweptThenReopenedBidPackageId,
+        dueAt: new Date("2030-07-01T14:00:00.000Z"),
         reason: "GC extended the bid date",
       },
       testDb.db,
@@ -1149,7 +1160,7 @@ describe("the commercial bid package: every audited mutation of the bidding doma
     const noBid = expectAudit(declined, { entityType: "bid_package", action: "no_bid_recorded", actor: USER_ACTOR, previousValueNonNull: true });
     expect(noBid.newValue).toMatchObject({ status: "no_bid", bidNoBidReason: "Outside our trade" });
 
-    const missed = await rowsFor(ids.missedBidPackageId);
+    const missed = await rowsFor(ids.sweptThenReopenedBidPackageId);
     // `system`, because no person did this — FR-028's "without waiting for a
     // person to notice" is exactly what the actor column has to say.
     const swept = expectAudit(missed, { entityType: "bid_package", action: "missed", actor: "system", previousValueNonNull: true });
@@ -1161,7 +1172,7 @@ describe("the commercial bid package: every audited mutation of the bidding doma
     expect(reopened.previousValue).toMatchObject({ status: "missed", dueAt: "2026-01-05T14:00:00.000Z" });
     expect(reopened.newValue).toMatchObject({
       status: "invited",
-      dueAt: "2026-07-01T14:00:00.000Z",
+      dueAt: "2030-07-01T14:00:00.000Z",
       reason: "GC extended the bid date",
     });
   });
