@@ -157,8 +157,17 @@ and submission requires the owner/office role (FR-029g).
 ### `scope_statement` (new)
 
 `bid_package_id`, and four ordered text collections: `inclusions`, `exclusions`, `clarifications`,
-`assumptions`. Modelled as rows rather than free text so each can be reordered, reused across
-packages, and rendered as a list on the bid document.
+`assumptions`. Modelled as rows rather than free text so each can be reordered and rendered as a
+list on the bid document.
+
+**Correction (G1 review, M9).** This sentence used to say "reused across packages" as well, and the
+schema cannot express it: `scope_statement.bid_package_id` is `NOT NULL` with no library table, so a
+statement belongs to exactly one package for ever. That is the right call for this slice — FR-029
+makes a submitted bid permanent, so a shared row an editor could change under ten submitted bids
+would rewrite what ten general contractors were sent — but it is a call, and the document described a
+capability the code does not have. **Reuse means COPY**: a template library plus a copy-on-add
+action is T071a, and whoever builds the scope editor should build it that way rather than pointing
+several packages at one row.
 
 ### `bid_addendum` (new)
 
