@@ -120,6 +120,37 @@ function detailFixture(overrides: {
   };
 }
 
+const DELIVERY_ROW = {
+  companyId: "company-1",
+  createdAt: new Date("2026-09-20T15:00:00Z"),
+  updatedAt: new Date("2026-09-20T15:00:00Z"),
+  bidPackageId: PACKAGE_ID,
+  recipient: "bids@turner.example" as string | null,
+  sentAt: new Date("2026-09-20T15:00:00Z"),
+  documentHash: "sha256:doc",
+  failureReason: null as string | null,
+  providerRef: null as string | null,
+};
+
+/** The attempt row `submitBid` writes: a PERSON recorded it, the system will send it, no provider outcome yet. */
+const DELIVERY_QUEUED = {
+  ...DELIVERY_ROW,
+  id: "delivery-1",
+  method: "email" as const,
+  deliveryStatus: "sent" as const,
+  sentBy: "user-1" as string | null,
+};
+
+/** A download row: a person genuinely took a copy by hand — no provider is ever involved. */
+const DELIVERY_DOWNLOAD = {
+  ...DELIVERY_ROW,
+  id: "delivery-3",
+  method: "download" as const,
+  recipient: null,
+  deliveryStatus: "recorded" as const,
+  sentBy: "user-1" as string | null,
+};
+
 /** The shipped default until T093: no compliance store to consult, and the gate says so rather than passing. */
 const UNVERIFIABLE: BidSubmissionReadiness = {
   ready: false,
@@ -192,35 +223,18 @@ describe("the bid package detail page", () => {
         submittedAt: new Date("2026-09-20T15:00:00Z"),
         deliveries: [
           {
+            ...DELIVERY_ROW,
             id: "delivery-2",
-            companyId: "company-1",
             createdAt: new Date("2026-09-20T15:00:10Z"),
             updatedAt: new Date("2026-09-20T15:00:10Z"),
-            bidPackageId: PACKAGE_ID,
             method: "email",
-            recipient: "bids@turner.example",
             sentAt: new Date("2026-09-20T15:00:10Z"),
-            documentHash: "sha256:doc",
             deliveryStatus: "failed",
             failureReason: "550 mailbox unavailable",
             sentBy: null,
-            providerRef: null,
           },
-          {
-            id: "delivery-1",
-            companyId: "company-1",
-            createdAt: new Date("2026-09-20T15:00:00Z"),
-            updatedAt: new Date("2026-09-20T15:00:00Z"),
-            bidPackageId: PACKAGE_ID,
-            method: "email",
-            recipient: "bids@turner.example",
-            sentAt: new Date("2026-09-20T15:00:00Z"),
-            documentHash: "sha256:doc",
-            deliveryStatus: "sent",
-            failureReason: null,
-            sentBy: "user-1",
-            providerRef: null,
-          },
+          DELIVERY_QUEUED,
+          DELIVERY_DOWNLOAD,
         ],
       }),
     );
@@ -233,10 +247,41 @@ describe("the bid package detail page", () => {
     expect(text).toContain("bids@turner.example");
     expect(text).toContain("failed");
     expect(text).toContain("550 mailbox unavailable");
+    // The Detail cell labels by what the row IS (G2 review, L6): an email
+    // attempt a person recorded is QUEUED — the system is about to send it,
+    // and "recorded by hand" would claim the send already happened by hand.
+    // A download genuinely is a copy a person took.
+    expect(text).toContain("queued for sending");
+    expect(text).toContain("recorded by hand");
     // The route back FR-029e leaves open: the download link that records a
     // delivery, and the owner's re-send.
     expect(html).toContain(`/api/bids/${PACKAGE_ID}/document`);
     expect(text).toContain("Re-send by email");
+  });
+
+  it("draws no share link, signature request or payment affordance ON THE RENDERED PAGE — the FR-029a check as artifacts, not export names (G2 review, L1)", async () => {
+    // The structural net (no-proposal-affordance.test.ts) reads EXPORTED
+    // symbol names on the pages, by documented design — so a share link
+    // rendered anonymously in the returned JSX passed every detector
+    // (review mutation RV04) while the exported form died (RV13). These are
+    // the print test's rendered-artifact assertions, on the page a sub
+    // actually works from, across the two states with the most controls.
+    const states = [
+      detailFixture(),
+      detailFixture({
+        status: "submitted",
+        submittedAt: new Date("2026-09-20T15:00:00Z"),
+        deliveries: [DELIVERY_QUEUED],
+      }),
+    ];
+    for (const state of states) {
+      h.getBidPackageDetail.mockResolvedValue(state);
+      const html = await render();
+      const text = visibleText(html);
+      expect(html).not.toMatch(/share[_-]?token|\/share\//i);
+      expect(text).not.toMatch(/\b(deposit|payment|pay now|checkout)\b/i);
+      expect(html).not.toContain("docusign");
+    }
   });
 
   it("prompts the FR-028a decision when an addendum arrived after submission, and says honestly that a revised bid cannot be produced yet", async () => {

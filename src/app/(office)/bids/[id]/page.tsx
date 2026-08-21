@@ -437,7 +437,14 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
                         : delivery.providerRef
                           ? `provider ${delivery.providerRef}`
                           : delivery.sentBy
-                            ? "recorded by hand"
+                            ? // A person wrote the row; what they recorded differs by
+                              // method (G2 review, L6): an email attempt is handed to
+                              // the delivery job — calling it "recorded by hand" claims
+                              // a send that has not happened. A download really is a
+                              // copy a person took themselves.
+                              delivery.method === "email"
+                              ? "queued for sending"
+                              : "recorded by hand"
                             : "—"}
                     </td>
                   </tr>
