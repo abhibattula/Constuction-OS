@@ -64,6 +64,17 @@ const ROLE_LITERAL = /["'](owner_office|sales|estimator)["']/;
 interface RoleSite {
   /** Path relative to src/. */
   file: string;
+  /**
+   * HOW MANY LINES in that file name a role literal, and the count is the
+   * point. The register used to hold file paths only, so a role check added to
+   * any of the thirty-six files already listed changed nothing — a
+   * `salesMaySeeEverything` dropped into `modules/estimate/index.ts` passed the
+   * whole suite (G1 review, M3a, mutation RG04), while the report's own probe
+   * chose `src/lib/patch.ts`, a file the register did NOT list, which is the
+   * case that always worked. The count is the shape `markup-writers.test.ts`
+   * already uses for the same reason.
+   */
+  lines: number;
   /** What this site does, and why a third role does not change its answer. */
   reason: string;
 }
@@ -78,74 +89,141 @@ interface RoleSite {
  * bottom of this file check the ones that are not answerable by inspection.
  */
 const ROLE_SITES: RoleSite[] = [
-  { file: "app/(office)/layout.tsx", reason: "isOwner drives nav visibility; exact match on owner_office, so a third role is simply not an owner." },
-  { file: "app/(office)/settings/ai/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/ai/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/company/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/company/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/conditions/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/conditions/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/crews/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/crews/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/export/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/export/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/layout.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/messaging/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/messaging/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/payments/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/payments/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/price-book/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/price-book/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/price-book/import/actions.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/(office)/settings/price-book/import/page.tsx", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/api/export/route.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "app/api/export/[id]/route.ts", reason: "requireRole('owner_office') — exact match." },
-  { file: "db/schema/user.ts", reason: "The role enum and its CHECK constraint — where estimator was ADDED (T068)." },
-  { file: "db/seed.ts", reason: "Seeds one owner_office and one sales user; names the literals, decides nothing." },
-  { file: "lib/auth.ts", reason: "requireRole (exact match) and seesWholeCompany — where estimator was ADDED (T068). sales falls to the assignment-scoped branch, unchanged." },
-  { file: "lib/env.ts", reason: "DEV_USER_ROLE's enum — widened for estimator so the role is selectable in dev; decides no permission." },
-  { file: "modules/ai/rollup.ts", reason: "session.role !== 'owner_office' — exact match." },
-  { file: "modules/bidding/index.ts", reason: "BID_ASSEMBLY_ROLES (owner_office, estimator) and the owner-only submit guard — this feature's own surface, which sales could never reach because it did not exist." },
-  { file: "modules/company/index.ts", reason: "A docstring quoting the requireRole('owner_office') guard that lives in settings/company/actions.ts; no check of its own." },
-  { file: "modules/crm/assignment.ts", reason: "Round-robin selects app_user rows WHERE role = 'sales'. An estimator is not a sales rep and must not enter the rotation; driven below." },
-  { file: "modules/crm/dedupe.ts", reason: "session.role !== 'owner_office' for a cross-owner merge — exact match." },
-  { file: "modules/estimate/index.ts", reason: "Three owner-only pricing guards (exact match). isAccessible now delegates to seesWholeCompany and names no literal; the sales branch is untouched." },
-  { file: "modules/export/index.ts", reason: "session.role !== 'owner_office' — exact match." },
-  { file: "modules/import/index.ts", reason: "session.role !== 'owner_office' — exact match." },
-  { file: "modules/pricebook/index.ts", reason: "Two owner-only catalog guards — exact match." },
+  { file: "app/(office)/layout.tsx", lines: 2, reason: "isOwner drives nav visibility; exact match on owner_office, so a third role is simply not an owner." },
+  { file: "app/(office)/settings/ai/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/ai/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/company/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/company/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/conditions/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/conditions/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/crews/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/crews/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/export/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/export/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/layout.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/messaging/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/messaging/page.tsx", lines: 2, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/payments/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/payments/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/price-book/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/price-book/import/actions.ts", lines: 2, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/price-book/import/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/price-book/page.tsx", lines: 2, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/api/export/[id]/route.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/api/export/route.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "db/schema/user.ts", lines: 3, reason: "The role enum and its CHECK constraint — where estimator was ADDED (T068)." },
+  { file: "db/seed.ts", lines: 2, reason: "Seeds one owner_office and one sales user; names the literals, decides nothing." },
+  { file: "lib/auth.ts", lines: 5, reason: "requireRole (exact match) and seesWholeCompany — where estimator was ADDED (T068). sales falls to the assignment-scoped branch, unchanged." },
+  { file: "lib/env.ts", lines: 2, reason: "DEV_USER_ROLE's enum — widened for estimator so the role is selectable in dev; decides no permission." },
+  { file: "modules/ai/rollup.ts", lines: 1, reason: "session.role !== 'owner_office' — exact match." },
+  { file: "modules/bidding/index.ts", lines: 2, reason: "BID_ASSEMBLY_ROLES (owner_office, estimator) and the owner-only submit guard — this feature's own surface, which sales could never reach because it did not exist." },
+  { file: "modules/company/index.ts", lines: 1, reason: "A docstring quoting the requireRole('owner_office') guard that lives in settings/company/actions.ts; no check of its own." },
+  { file: "modules/crm/assignment.ts", lines: 2, reason: "Round-robin selects app_user rows WHERE role = 'sales'. An estimator is not a sales rep and must not enter the rotation; driven below." },
+  { file: "modules/crm/dedupe.ts", lines: 1, reason: "session.role !== 'owner_office' for a cross-owner merge — exact match." },
+  { file: "modules/crm/leads.ts", lines: 1, reason: "isLeadMutable's owner_office branch — the narrower WRITE gate (G1 review, M7). Reads still go through seesWholeCompany; sales is unchanged in both." },
+  { file: "modules/estimate/index.ts", lines: 3, reason: "Three owner-only pricing guards (exact match). isAccessible now delegates to seesWholeCompany and names no literal; the sales branch is untouched." },
+  { file: "modules/export/index.ts", lines: 1, reason: "session.role !== 'owner_office' — exact match." },
+  { file: "modules/import/index.ts", lines: 2, reason: "session.role !== 'owner_office' — exact match." },
+  { file: "modules/pricebook/index.ts", lines: 2, reason: "Two owner-only catalog guards — exact match." },
 ];
 
-function filesNamingARole(): string[] {
-  return sourceFiles(SRC_DIR)
-    .filter((full) => {
-      const source = readFileSync(full, "utf8");
-      return source.split("\n").some((line) => ROLE_LITERAL.test(line));
-    })
-    .map((full) => full.slice(SRC_DIR.length + 1).replace(/\\/g, "/"))
-    .sort();
+/** Every file naming a role, and HOW MANY of its lines do — file granularity was not enough (see `RoleSite.lines`). */
+function filesNamingARole(): Record<string, number> {
+  const found: Record<string, number> = {};
+  for (const full of sourceFiles(SRC_DIR)) {
+    const matching = readFileSync(full, "utf8")
+      .split("\n")
+      .filter((line) => ROLE_LITERAL.test(line)).length;
+    if (matching > 0) {
+      found[full.slice(SRC_DIR.length + 1).replace(/\\/g, "/")] = matching;
+    }
+  }
+  return found;
+}
+
+/**
+ * Role literals read out of the shapes that DECIDE a permission, with an OPEN
+ * capture — `[a-z_]+`, not the three known roles.
+ *
+ * The closed alternative is what used to be here, and it was a case incapable
+ * of failing on the thing it was named for: a regex that can only match
+ * `owner_office|sales|estimator` cannot see a fourth, so
+ * `session.role === ("estimater" as never)` survived it (G1 review, M3b,
+ * mutation RG05). The assertion below is therefore a SUBSET check against
+ * `APP_USER_ROLES` — anything captured that is not a real role is a typo, and
+ * a typo in a role comparison is a guard that silently never fires.
+ *
+ * Value assignments (`role: "…"`) are deliberately NOT captured: the AI
+ * gateway writes `{ role: "user", content }` on every message it sends, and a
+ * detector that flags the Anthropic message role is a detector somebody
+ * deletes. A typo'd role in an INSERT is caught by `app_user_role_check`,
+ * driven at the bottom of this file.
+ */
+const ROLE_DECISION_NAME_PATTERNS: RegExp[] = [
+  // session.role === "x" / role !== ("x" as never)
+  /\brole\s*(?:===|!==)\s*\(?\s*["']([a-z_]+)["']/g,
+  // requireRole("x")
+  /requireRole\(\s*["']([a-z_]+)["']/g,
+  // eq(appUser.role, "x") — the one query that SELECTS users by role
+  /eq\(\s*[\w.]*\brole\s*,\s*["']([a-z_]+)["']/g,
+];
+
+const ROLE_DECISION_LIST_PATTERNS: RegExp[] = [
+  // `${t.role} in ('x', 'y')` — the database CHECK
+  /\brole[^\n]{0,20}\bin\s*\(\s*(["'][^)]*)\)/g,
+  // APP_USER_ROLES = [...], BID_ASSEMBLY_ROLES = [...], DEV_USER_ROLE: z.enum([...]).
+  // The list must OPEN with a quote, so `(typeof APP_USER_ROLES)[number]` is
+  // an index access rather than a role list.
+  /\b\w*ROLES?\b[^[\n]{0,40}\[\s*(["'][^\]]*)\]/g,
+];
+
+function roleDecisionLiterals(): { literals: string[]; sites: number } {
+  const literals: string[] = [];
+  let sites = 0;
+  for (const full of sourceFiles(SRC_DIR)) {
+    const source = readFileSync(full, "utf8");
+    for (const pattern of ROLE_DECISION_NAME_PATTERNS) {
+      for (const match of source.matchAll(pattern)) {
+        sites += 1;
+        literals.push(match[1]!);
+      }
+    }
+    for (const pattern of ROLE_DECISION_LIST_PATTERNS) {
+      for (const match of source.matchAll(pattern)) {
+        sites += 1;
+        for (const quoted of match[1]!.matchAll(/["']([a-z_]+)["']/g)) literals.push(quoted[1]!);
+      }
+    }
+  }
+  return { literals, sites };
 }
 
 describe("every role check in the product is accounted for", () => {
   it("walks src/ and finds a plausible number of files, so an empty walk cannot pass everything below", () => {
     expect(sourceFiles(SRC_DIR).length).toBeGreaterThan(150);
-    expect(filesNamingARole().length).toBeGreaterThan(20);
+    expect(Object.keys(filesNamingARole()).length).toBeGreaterThan(20);
   });
 
-  it("is exactly the checked-in set — a new role check anywhere in src/ fails HERE, with a diff a reviewer reads", () => {
-    expect(filesNamingARole()).toEqual(ROLE_SITES.map((site) => site.file).sort());
+  it("is exactly the checked-in set, file AND line count — a new role check fails HERE even inside a file already listed", () => {
+    expect(filesNamingARole()).toEqual(Object.fromEntries(ROLE_SITES.map((site) => [site.file, site.lines])));
   });
 
-  it("every role literal in the tree is a real role, so a typo cannot create a fourth", () => {
-    const literals = new Set<string>();
-    for (const full of sourceFiles(SRC_DIR)) {
-      for (const match of readFileSync(full, "utf8").matchAll(/["'](owner_office|sales|estimator)["']/g)) {
-        literals.add(match[1]!);
-      }
-    }
-    expect([...literals].sort()).toEqual([...APP_USER_ROLES].sort());
+  it("every role literal in a role DECISION is a real role, so a typo cannot create a fourth", () => {
+    const { literals, sites } = roleDecisionLiterals();
+    // Non-vacuity, both ways: the scan must find a lot of decision sites, and
+    // it must find all three real roles. A scanner that quietly matched
+    // nothing would make the subset assertion below pass on an empty set.
+    expect(sites).toBeGreaterThan(30);
+    expect([...new Set(literals)].sort()).toEqual([...APP_USER_ROLES].sort());
+
+    const strangers = [...new Set(literals)].filter((literal) => !(APP_USER_ROLES as readonly string[]).includes(literal));
+    expect(
+      strangers,
+      "a role comparison names something that is not a role — a guard spelled with a typo never fires, and nothing else in the tree would say so.",
+    ).toEqual([]);
   });
 
-  it("names `estimator` in exactly the four places T068 was allowed to touch, plus this feature's own bidding module", () => {
+  it("names `estimator` in exactly the four places T068 was allowed to touch", () => {
     const mentioning = sourceFiles(SRC_DIR)
       .filter((full) => /["']estimator["']/.test(readFileSync(full, "utf8")))
       .map((full) => full.slice(SRC_DIR.length + 1).replace(/\\/g, "/"))

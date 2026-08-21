@@ -343,20 +343,63 @@ export async function autoAdvanceLeadStage(tx: DatabaseTransaction, companyId: s
  * `requireLead`/`getLeadDetail`.
  */
 /**
- * `seesWholeCompany` RATHER THAN a bare `owner_office` comparison (T068).
- * `listLeads` above scopes with `scopedToAssignments`, which asks the same
- * predicate: when the `estimator` role arrived, leaving this one spelled out
- * by hand would have given a board that lists every lead in the company and a
- * detail page that refuses each of them. `sales` is unchanged either way
- * (FR-029h).
+ * READ access. `seesWholeCompany` RATHER THAN a bare `owner_office`
+ * comparison (T068): `listLeads` above scopes with `scopedToAssignments`,
+ * which asks the same predicate, so leaving this one spelled out by hand when
+ * the `estimator` role arrived would have given a board that lists every lead
+ * in the company and a detail page that refuses each of them. `sales` is
+ * unchanged either way (FR-029h).
  */
 export function isLeadAccessible(session: Session, leadRow: { assignedUserId: string | null; createdBy: string | null }): boolean {
   return seesWholeCompany(session.role) || leadRow.assignedUserId === session.userId || leadRow.createdBy === session.userId;
 }
 
-export async function requireLead(tx: DatabaseTransaction, session: Session, leadId: string): Promise<typeof lead.$inferSelect> {
+/**
+ * WRITE access, and it is DELIBERATELY NARROWER THAN THE READ.
+ *
+ * `isLeadAccessible` is a visibility predicate and widening it to
+ * `seesWholeCompany` was right for the board. But it was also the gate inside
+ * `requireLead`, which `updateLeadStage` and `recordVerbalConsent` both pass
+ * through — so the same widening quietly handed an estimator the power to move
+ * any lead's stage and, far worse, to ATTEST VERBAL SMS CONSENT for any
+ * contact in the company (G1 review, M7).
+ *
+ * That is not a convenience question. `recordVerbalConsent` writes the row a
+ * TCPA complaint would be answered with, and the constitution's legal
+ * guardrails name TCPA/A2P 10DLC compliance as a release blocker.
+ * data-model.md section 8's capability table grants an estimator estimates and
+ * bid packages and is SILENT on leads, so the permission was inherited from a
+ * predicate rather than chosen — and a permission nobody chose is not a
+ * permission this product hands to a compliance attestation.
+ *
+ * So mutations keep the rule they had before the estimator role existed:
+ * owner/office, or the person the lead is assigned to, or the person who
+ * created it. `sales` is untouched in both directions (FR-029h), and an
+ * estimator who genuinely owns a lead — assigned or creator — can still work
+ * it.
+ */
+export function isLeadMutable(session: Session, leadRow: { assignedUserId: string | null; createdBy: string | null }): boolean {
+  return (
+    session.role === "owner_office" ||
+    leadRow.assignedUserId === session.userId ||
+    leadRow.createdBy === session.userId
+  );
+}
+
+export interface RequireLeadOptions {
+  /** `read` (default) uses `isLeadAccessible`; `mutate` uses the narrower `isLeadMutable`. */
+  access?: "read" | "mutate";
+}
+
+export async function requireLead(
+  tx: DatabaseTransaction,
+  session: Session,
+  leadId: string,
+  options: RequireLeadOptions = {},
+): Promise<typeof lead.$inferSelect> {
   const [row] = await tx.select().from(lead).where(and(eq(lead.id, leadId), isNull(lead.deletedAt))).limit(1);
-  if (!row || !isLeadAccessible(session, row)) {
+  const permitted = row && (options.access === "mutate" ? isLeadMutable(session, row) : isLeadAccessible(session, row));
+  if (!permitted) {
     throw new LeadDomainError(`Lead ${leadId} not found`, "not_found");
   }
   return row;
@@ -570,7 +613,7 @@ export async function updateLeadStage(session: Session, leadId: string, targetSt
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireLead(tx, session, leadId);
+      const row = await requireLead(tx, session, leadId, { access: "mutate" });
       if (row.stage === targetStage) return;
 
       const changes: Partial<typeof lead.$inferInsert> = { stage: targetStage };
@@ -617,7 +660,7 @@ export async function recordVerbalConsent(session: Session, leadId: string, atte
   await withCompany(
     session.companyId,
     async (tx) => {
-      const row = await requireLead(tx, session, leadId);
+      const row = await requireLead(tx, session, leadId, { access: "mutate" });
       const [customerRow] = await tx.select().from(customer).where(eq(customer.id, row.customerId)).limit(1);
       if (!customerRow) {
         throw new LeadDomainError(`Lead ${leadId} has no customer record`, "not_found");

@@ -36,7 +36,10 @@ async function makeCompany(): Promise<string> {
   }, testDb.db);
 }
 
-async function makeUser(companyId: string, role: "owner_office" | "sales" = "sales"): Promise<string> {
+async function makeUser(
+  companyId: string,
+  role: "owner_office" | "sales" | "estimator" = "sales",
+): Promise<string> {
   return withCompany(
     companyId,
     async (tx) => {
@@ -431,5 +434,150 @@ describe("listLeadsBoard (polish audit C7 — stage filter + LIMIT pushed into t
     const salesNew = (await listLeadsBoard(salesSession, {}, testDb.db)).find((c) => c.stage === "new")!;
     expect(salesNew.totalCount).toBe(1);
     expect(salesNew.leads.map((l) => l.customerName)).toEqual(["Sales Created"]);
+  });
+});
+
+describe("the estimator role SEES the company's leads and cannot ACT on the ones that are not theirs (G1 review, M7)", () => {
+  /**
+   * T068 widened `isLeadAccessible` to `seesWholeCompany` so the board and the
+   * detail page would agree — without it an estimator got a board listing
+   * every lead and a detail page refusing each of them. But
+   * `isLeadAccessible` was also the gate inside `requireLead`, which
+   * `updateLeadStage` and `recordVerbalConsent` both pass through, so the same
+   * widening quietly handed an estimator the power to move any lead's stage
+   * and to ATTEST VERBAL SMS CONSENT for any contact in the company.
+   *
+   * `recordVerbalConsent`'s own comment names the stake: "an audit row saying
+   * a human swore this opted-out number consented. That is the row a TCPA
+   * complaint would be answered with." TCPA/A2P 10DLC compliance is a named
+   * release blocker in the constitution's legal guardrails, and
+   * data-model.md section 8's capability table grants an estimator estimates
+   * and bid packages and is SILENT on leads — so this was a permission
+   * inherited from a predicate rather than one anybody chose.
+   */
+  it("reads someone else's lead, and is refused when it tries to move its stage or attest consent", async () => {
+    const companyId = await makeCompany();
+    const salesId = await makeUser(companyId, "sales");
+    const estimatorId = await makeUser(companyId, "estimator");
+    const estimator: Session = { userId: estimatorId, companyId, role: "estimator" };
+
+    const someoneElses = await createLead(
+      companyId,
+      {
+        source: "manual",
+        customer: { primaryName: "Not The Estimator's", phone: "+15125550188", smsConsentBasis: "none" },
+        property: VALID_PROPERTY,
+      },
+      { actorUserId: salesId },
+      testDb.db,
+    );
+
+    // READ: still the whole company, which is what the board needs.
+    const detail = await getLeadDetail(estimator, someoneElses.leadId, testDb.db);
+    expect(detail?.id).toBe(someoneElses.leadId);
+    expect((await listLeads(estimator, testDb.db)).map((row) => row.id)).toContain(someoneElses.leadId);
+
+    // WRITE: refused, on both paths that go through `requireLead`.
+    await expect(
+      updateLeadStage(estimator, someoneElses.leadId, "contacted", null, testDb.db),
+    ).rejects.toMatchObject({ code: "not_found" });
+    await expect(recordVerbalConsent(estimator, someoneElses.leadId, true, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+
+    // Nothing moved, and no consent basis was written.
+    const [row] = await withCompany(
+      companyId,
+      (tx) => tx.select().from(lead).where(eq(lead.id, someoneElses.leadId)),
+      testDb.db,
+    );
+    expect(row!.stage).toBe("new");
+    const [contact] = await withCompany(
+      companyId,
+      (tx) => tx.select().from(customer).where(eq(customer.id, someoneElses.customerId)),
+      testDb.db,
+    );
+    expect(contact!.smsConsentBasis).toBe("none");
+  });
+
+  it("acts freely on a lead it created — the rule is ownership, not a blanket refusal", async () => {
+    const companyId = await makeCompany();
+    const estimatorId = await makeUser(companyId, "estimator");
+    const estimator: Session = { userId: estimatorId, companyId, role: "estimator" };
+
+    const theirs = await createLead(
+      companyId,
+      {
+        source: "manual",
+        customer: { primaryName: "The Estimator's Own", phone: "+15125550199", smsConsentBasis: "none" },
+        property: VALID_PROPERTY,
+      },
+      { actorUserId: estimatorId },
+      testDb.db,
+    );
+
+    await updateLeadStage(estimator, theirs.leadId, "contacted", null, testDb.db);
+    await recordVerbalConsent(estimator, theirs.leadId, true, testDb.db);
+
+    const [contact] = await withCompany(
+      companyId,
+      (tx) => tx.select().from(customer).where(eq(customer.id, theirs.customerId)),
+      testDb.db,
+    );
+    expect(contact!.smsConsentBasis).toBe("verbal");
+  });
+
+  it("owner/office is unchanged: it still moves and attests on anyone's lead", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const salesId = await makeUser(companyId, "sales");
+    const owner: Session = { userId: ownerId, companyId, role: "owner_office" };
+
+    const salesLead = await createLead(
+      companyId,
+      {
+        source: "manual",
+        customer: { primaryName: "Sales Rep's Lead", phone: "+15125550177", smsConsentBasis: "none" },
+        property: VALID_PROPERTY,
+      },
+      { actorUserId: salesId },
+      testDb.db,
+    );
+
+    await updateLeadStage(owner, salesLead.leadId, "contacted", null, testDb.db);
+    await recordVerbalConsent(owner, salesLead.leadId, true, testDb.db);
+
+    const [contact] = await withCompany(
+      companyId,
+      (tx) => tx.select().from(customer).where(eq(customer.id, salesLead.customerId)),
+      testDb.db,
+    );
+    expect(contact!.smsConsentBasis).toBe("verbal");
+  });
+
+  it("sales is unchanged in BOTH directions: it neither sees nor moves another rep's lead (FR-029h)", async () => {
+    const companyId = await makeCompany();
+    const ownerId = await makeUser(companyId, "owner_office");
+    const salesId = await makeUser(companyId, "sales");
+    const sales: Session = { userId: salesId, companyId, role: "sales" };
+
+    const ownersLead = await createLead(
+      companyId,
+      {
+        source: "manual",
+        customer: { primaryName: "Owner's Lead", phone: "+15125550166", smsConsentBasis: "none" },
+        property: VALID_PROPERTY,
+      },
+      { actorUserId: ownerId },
+      testDb.db,
+    );
+
+    expect(await getLeadDetail(sales, ownersLead.leadId, testDb.db)).toBeNull();
+    await expect(updateLeadStage(sales, ownersLead.leadId, "contacted", null, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
+    await expect(recordVerbalConsent(sales, ownersLead.leadId, true, testDb.db)).rejects.toMatchObject({
+      code: "not_found",
+    });
   });
 });
