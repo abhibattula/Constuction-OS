@@ -11,6 +11,7 @@ import {
   type BidPackageDetail,
   type BidSubmissionReadiness,
 } from "@/modules/bidding";
+import { formatBidDeadline } from "@/modules/bidding/document-html";
 import { listEstimates, type EstimateListItem } from "@/modules/estimate";
 import { dateTimeFormatter, money, ticketNo } from "@/app/_ui/format";
 import { ErrorNotice } from "@/app/_ui/error-notice";
@@ -108,7 +109,7 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
           <span className="flex flex-wrap items-center gap-x-3">
             <span>{ticketNo(pkg.id)}</span>
             <span aria-hidden="true">·</span>
-            <span>DUE {dateTimeFormatter.format(pkg.dueAt)}</span>
+            <span>DUE {formatBidDeadline(pkg.dueAt)}</span>
           </span>
         }
         chips={

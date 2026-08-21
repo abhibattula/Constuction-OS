@@ -35,10 +35,35 @@ function money(cents: number): string {
   return usd.format(cents / 100);
 }
 
-function dueAtLabel(iso: string): string {
-  return new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" }).format(
-    new Date(iso),
-  ) + " UTC";
+/**
+ * THE one formatter for a bid deadline, used by every surface that prints
+ * it: this artifact (downloaded AND emailed), the print view, the detail
+ * page and the bids ledger. It existed twice before — the pages rendered
+ * server-local with no zone label while this file rendered UTC-labelled,
+ * so one package's deadline read as two different clock times on two
+ * surfaces sharing one hash (G2 review, M1).
+ *
+ * Server-local, because that is what the deadline MEANS here: the
+ * `datetime-local` input that recorded it parses in the server's timezone
+ * (the create action's decision 6 — no company timezone exists until group
+ * I), so rendering the same zone back is the only reading that round-trips
+ * what the estimator typed. Zone-LABELLED, because FR-028 is exact about
+ * the time ("commercial bids are due at 2pm") and an unlabelled clock time
+ * on a document that leaves the app is a guess about where the reader is.
+ *
+ * Constructed per call, not at module scope, so the zone is read at render
+ * time — which is also what lets the print-page test pin the two surfaces
+ * to one string under an explicit non-UTC TZ.
+ */
+export function formatBidDeadline(dueAt: string | Date): string {
+  return new Intl.DateTimeFormat("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(new Date(dueAt));
 }
 
 const RULE = "border-bottom:1px solid #999;";
@@ -131,7 +156,7 @@ export function bidDocumentHtml(document: BidDocument): string {
     <tr><td style="${LABEL}font-size:10px;padding:3px 8px 3px 0;width:11em;">Project</td><td style="${DATA}padding:3px 0;">${esc(document.identification.projectName)}</td></tr>
     <tr><td style="${LABEL}font-size:10px;padding:3px 8px 3px 0;">General contractor</td><td style="${DATA}padding:3px 0;">${esc(document.identification.generalContractorName)}</td></tr>
     ${document.identification.officialUrl ? `<tr><td style="${LABEL}font-size:10px;padding:3px 8px 3px 0;">Solicitation</td><td style="${DATA}padding:3px 0;">${esc(document.identification.officialUrl)}</td></tr>` : ""}
-    <tr><td style="${LABEL}font-size:10px;padding:3px 8px 3px 0;">Bids due</td><td style="${DATA}padding:3px 0;">${esc(dueAtLabel(document.identification.dueAt))}</td></tr>
+    <tr><td style="${LABEL}font-size:10px;padding:3px 8px 3px 0;">Bids due</td><td style="${DATA}padding:3px 0;">${esc(formatBidDeadline(document.identification.dueAt))}</td></tr>
   </table>
 
   ${sectionHeading("Base bid")}

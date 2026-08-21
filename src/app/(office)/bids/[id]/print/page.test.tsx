@@ -38,6 +38,7 @@ vi.mock("@/modules/bidding/render", async () => {
 
 const { default: BidPrintPage } = await import("./page");
 const { BidDomainError } = await import("@/modules/bidding");
+const { bidDocumentHtml, formatBidDeadline } = await import("@/modules/bidding/document-html");
 
 /** A document exercising every section — the same shape render.test.ts derives from the contract. */
 export const PRINT_DOCUMENT: BidDocument = {
@@ -160,6 +161,41 @@ describe("the print-ready bid document", () => {
     expect(html).not.toMatch(/share[_-]?token|\/share\//i);
     expect(text).not.toMatch(/\b(deposit|payment|pay now|checkout)\b/i);
     expect(html).not.toContain("docusign");
+  });
+
+  it("prints the deadline as the SAME zone-labelled string the downloaded/emailed artifact carries — one formatter, one clock (G2 review, M1)", async () => {
+    // Forced to the review's repro zone: on a UTC machine the print view's
+    // old server-local render and the artifact's old UTC render COINCIDED
+    // by accident, which is exactly the coincidence this test exists to
+    // remove. `formatBidDeadline` constructs its formatter per call, so the
+    // flip is honoured; restored in `finally` so nothing leaks to the next
+    // test. 2026-10-01T14:00Z in America/Chicago is 9:00 AM CDT — the
+    // review's reproduction had the page saying 9:00 AM while the artifact
+    // in the GC's inbox said 2:00 PM UTC, same package, same hash.
+    const originalTz = process.env.TZ;
+    try {
+      process.env.TZ = "America/Chicago";
+      const pageText = visibleText(await render());
+      const artifactText = visibleText(bidDocumentHtml(PRINT_DOCUMENT));
+
+      // "Bids due <date>, <time> <zone>" — the zone token is part of the
+      // match, so an unlabelled clock time fails here, not just a diverging
+      // one.
+      const dueRow = /Bids due (.*?[AP]M \S+)/;
+      const onPage = dueRow.exec(pageText)?.[1];
+      const onArtifact = dueRow.exec(artifactText)?.[1];
+      expect(onPage, "the print view must label the deadline's zone").toBeTruthy();
+      expect(onArtifact, "the artifact must label the deadline's zone").toBeTruthy();
+      expect(onPage).toBe(onArtifact);
+      expect(onPage).toBe(visibleText(formatBidDeadline(PRINT_DOCUMENT.identification.dueAt)));
+      expect(onPage).toBe("Oct 1, 2026, 9:00 AM CDT");
+    } finally {
+      if (originalTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = originalTz;
+      }
+    }
   });
 
   it("says plainly when there is nothing to print yet, instead of a bare 404", async () => {

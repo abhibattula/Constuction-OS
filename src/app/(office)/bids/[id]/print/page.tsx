@@ -2,8 +2,9 @@ import { notFound } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { BidDomainError } from "@/modules/bidding";
+import { formatBidDeadline } from "@/modules/bidding/document-html";
 import { renderBidDocument, type BidDocument } from "@/modules/bidding/render";
-import { dateTimeFormatter, money } from "@/app/_ui/format";
+import { money } from "@/app/_ui/format";
 import { Notice } from "@/app/_ui/ticket";
 
 interface BidPrintPageProps {
@@ -14,7 +15,14 @@ interface BidPrintPageProps {
  * Print-ready bid document view (T072) — the office-side rendering of
  * T069's document, section for section in contracts/api.md section 3's
  * order, driven off the SAME assembled object the download and the email
- * carry, so the three can never say different things. `@media print` in
+ * carry. The hash pins the CONTENT — the three cannot carry different
+ * figures — and the deadline is printed through the same
+ * `formatBidDeadline` the artifact uses, so the one field a renderer could
+ * still read differently reads the same everywhere. (An earlier version of
+ * this sentence claimed the shared object alone meant the three "can never
+ * say different things"; it said more than the object guarantees — this
+ * page and the artifact rendered the same `dueAt` as two different clock
+ * times. G2 review, M1.) `@media print` in
  * globals.css swaps the palette to true black on white, and the browser's
  * own "Print / Save as PDF" is the output path (the same decision the
  * proposal print view records).
@@ -68,7 +76,7 @@ export default async function BidPrintPage({ params }: BidPrintPageProps) {
           <span className="t-label font-normal text-ink-soft">Subcontractor bid</span>
         </h1>
         <div className="t-data shrink-0 text-right text-xs text-ink-soft">
-          <p>Bids due {dateTimeFormatter.format(new Date(document.identification.dueAt))}</p>
+          <p>Bids due {formatBidDeadline(document.identification.dueAt)}</p>
         </div>
       </header>
 

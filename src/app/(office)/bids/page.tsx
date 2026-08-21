@@ -3,7 +3,8 @@ import { notFound } from "next/navigation";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { BidDomainError, listBidPackages } from "@/modules/bidding";
-import { dateTimeFormatter, money, relativeTime, ticketNo } from "@/app/_ui/format";
+import { formatBidDeadline } from "@/modules/bidding/document-html";
+import { money, relativeTime, ticketNo } from "@/app/_ui/format";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Blanks, Chip, Field, Masthead, Stamp, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { createBidPackageAction } from "./actions";
@@ -99,7 +100,7 @@ export default async function BidsPage({ searchParams }: BidsPageProps) {
                     </td>
                     <td className="t-data px-3 py-1.5 text-right text-xs">
                       <span className="flex flex-col items-end">
-                        <span>{dateTimeFormatter.format(pkg.dueAt)}</span>
+                        <span>{formatBidDeadline(pkg.dueAt)}</span>
                         {["invited", "bidding", "priced"].includes(pkg.status) && (
                           <span className="text-ink-soft">{relativeTime(pkg.dueAt)}</span>
                         )}
