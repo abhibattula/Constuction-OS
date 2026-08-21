@@ -8,8 +8,9 @@
  * addendum is the normal case, not an error, and a product that voided the
  * bid every time one arrived would be unusable in the week bids are due.
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { auditLog } from "@/db/schema/audit";
 import { bidAddendum, bidPackage } from "@/db/schema/bidding";
 import { withCompany } from "@/db/tenancy";
 import { createBiddingFixture, makeEstimate, type BiddingFixture } from "@/test/bidding-fixtures";
@@ -122,6 +123,117 @@ describe("FR-026 — requires_reprice depends on whether the estimate was alread
       fx.testDb.db,
     );
     expect(row!.requiresReprice).toBe(true);
+  });
+
+  /**
+   * ...AND THE FLAG COMES DOWN WHEN THE RE-PRICING HAPPENS.
+   *
+   * `recordAddendum` was the only writer of `requires_reprice` anywhere in the
+   * tree and nothing cleared it, so an estimator who did exactly the right
+   * thing — took the addendum, re-priced, attached the new approved revision —
+   * still had a package that said it needed re-pricing, on every screen T071
+   * will render, for ever (G1 review, M1, probe P4). FR-026 asks for a flag;
+   * a flag that cannot come down is a warning nobody reads.
+   */
+  it("is cleared when a NEW approved estimate is attached, and audited with the pre-image", async () => {
+    const bidPackageId = await pricedPackage("Repriced after an addendum");
+    const { addendumId } = await recordAddendum(
+      fx.owner,
+      { bidPackageId, number: "1", summary: "Insulation R-value raised" },
+      fx.testDb.db,
+    );
+
+    const stillFlagged = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidAddendum).where(eq(bidAddendum.id, addendumId)),
+      fx.testDb.db,
+    );
+    expect(stillFlagged[0]!.requiresReprice).toBe(true);
+
+    // A SECOND package, also flagged. Nothing about re-pricing this bid says
+    // anything about that one, and a clear that forgot its package filter
+    // would quietly answer for both.
+    const neighbourId = await pricedPackage("A different package, also flagged");
+    const neighbourAddendum = await recordAddendum(
+      fx.owner,
+      { bidPackageId: neighbourId, number: "1", summary: "Their addendum, not ours" },
+      fx.testDb.db,
+    );
+    expect(neighbourAddendum.requiresReprice).toBe(true);
+
+    // The estimator re-prices: a DIFFERENT approved estimate, attached to the
+    // same package.
+    const { estimateId: repriced } = await makeEstimate(fx, fx.ownerId, [{ quantity: 9 }]);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId: repriced }, fx.testDb.db);
+
+    const [neighbourRow] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidAddendum).where(eq(bidAddendum.id, neighbourAddendum.addendumId)),
+      fx.testDb.db,
+    );
+    expect(neighbourRow!.requiresReprice).toBe(true);
+
+    const [cleared] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidAddendum).where(eq(bidAddendum.id, addendumId)),
+      fx.testDb.db,
+    );
+    expect(cleared!.requiresReprice).toBe(false);
+
+    // Constitution VII: who, what, when, previous value. The historical fact
+    // this column used to carry for ever lives here now.
+    const [audit] = await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx
+          .select()
+          .from(auditLog)
+          .where(and(eq(auditLog.entityId, addendumId), eq(auditLog.action, "reprice_cleared"))),
+      fx.testDb.db,
+    );
+    expect(audit!.entityType).toBe("bid_addendum");
+    expect(audit!.previousValue).toMatchObject({ requiresReprice: true });
+    expect(audit!.newValue).toMatchObject({ requiresReprice: false, number: "1", estimateId: repriced });
+
+    // An addendum arriving AFTER the re-pricing is flagged again — the flag
+    // tracks the live question, not a one-way latch.
+    const next = await recordAddendum(fx.owner, { bidPackageId, number: "2", summary: "And again" }, fx.testDb.db);
+    expect(next.requiresReprice).toBe(true);
+  });
+
+  it("clears nothing, and writes no audit row, when the attach is a no-op", async () => {
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 6 }]);
+    const bidPackageId = await newPackage("Re-attaching the same estimate");
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+    const { addendumId } = await recordAddendum(
+      fx.owner,
+      { bidPackageId, number: "1", summary: "Arrived after pricing" },
+      fx.testDb.db,
+    );
+
+    // The SAME estimate: `attachEstimate` returns early, so nothing about the
+    // pricing changed and the flag must stay up (src/lib/patch.ts's rule, and
+    // the reason it is not simply cleared on every call).
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+
+    const [row] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidAddendum).where(eq(bidAddendum.id, addendumId)),
+      fx.testDb.db,
+    );
+    expect(row!.requiresReprice).toBe(true);
+
+    const cleared = await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx
+          .select()
+          .from(auditLog)
+          .where(and(eq(auditLog.entityId, addendumId), eq(auditLog.action, "reprice_cleared"))),
+      fx.testDb.db,
+    );
+    expect(cleared).toEqual([]);
   });
 });
 

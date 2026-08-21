@@ -23,6 +23,7 @@ import {
   BidDomainError,
   createBidPackage,
   listScopeStatements,
+  recordBidNoBid,
   removeScopeStatement,
   reorderScopeStatements,
   submitBid,
@@ -321,5 +322,36 @@ describe("a submitted bid's scope is part of the permanent record", () => {
 
     const scope = await listScopeStatements(fx.owner, bidPackageId, fx.testDb.db);
     expect(scope.exclusion.map((row) => row.body)).toEqual(["Deck repair excluded"]);
+  });
+
+  /**
+   * ...AND SO IS A DECLINED ONE'S, for a different reason. `assertScopeEditable`
+   * refuses a `no_bid` package too — "there is no bid to write a scope
+   * statement for" — and nothing held it to that: making a declined package's
+   * scope editable again passed the review's whole subset (G1 review, L8,
+   * mutation RG14).
+   */
+  it("refuses every scope edit on a package the company declined", async () => {
+    const bidPackageId = await newPackage("Declined scope");
+    const { scopeStatementId } = await addScopeStatement(
+      fx.owner,
+      { bidPackageId, kind: "clarification", body: "Written before we walked away" },
+      fx.testDb.db,
+    );
+    await recordBidNoBid(fx.owner, { bidPackageId, reason: "Wrong market for us" }, fx.testDb.db);
+
+    for (const call of [
+      () => addScopeStatement(fx.owner, { bidPackageId, kind: "clarification", body: "After the decision" }, fx.testDb.db),
+      () => updateScopeStatement(fx.owner, { scopeStatementId, body: "Rewritten after the decision" }, fx.testDb.db),
+      () => removeScopeStatement(fx.owner, { scopeStatementId }, fx.testDb.db),
+      () => reorderScopeStatements(fx.owner, { bidPackageId, kind: "clarification", orderedIds: [scopeStatementId] }, fx.testDb.db),
+    ]) {
+      const error = await refusal(call);
+      expect(error.code).toBe("wrong_status");
+      expect(error.message).toContain("declined");
+    }
+
+    const scope = await listScopeStatements(fx.owner, bidPackageId, fx.testDb.db);
+    expect(scope.clarification.map((row) => row.body)).toEqual(["Written before we walked away"]);
   });
 });

@@ -196,6 +196,15 @@ export type BidPackage = typeof bidPackage.$inferSelect;
  * The unique index itself is the point: a writer that appends without
  * consulting the rows already there fails on its second row, whoever wrote it
  * and whenever they added it. A test catches the writers it was told about.
+ *
+ * A STATEMENT BELONGS TO ONE PACKAGE, FOR EVER, and that is a decision rather
+ * than an oversight. `bid_package_id` is `NOT NULL` and there is no library
+ * table, so a subcontractor's standard exclusions are copied onto each package
+ * rather than shared by it. The alternative — one row several packages point
+ * at — collides with FR-029: editing that row would rewrite what every
+ * submitted bid holding it says was sent. data-model.md said "reused across
+ * packages" and has been corrected to say copy (G1 review, M9); the template
+ * library and its copy-on-add action are tasks.md T071a.
  */
 export const scopeStatement = tenantTable(
   "scope_statement",
@@ -252,7 +261,21 @@ export const bidAddendum = tenantTable(
     documentStorageKey: text("document_storage_key"),
     acknowledgedAt: timestamp("acknowledged_at", { withTimezone: true }),
     acknowledgedBy: uuid("acknowledged_by").references(() => appUser.id),
-    /** FR-026: set when the addendum arrived after the estimate had already been priced, so the number on the bid predates the change. */
+    /**
+     * FR-026, and it is a LIVE flag rather than a historical note. Set when the
+     * addendum arrived after the estimate had already been priced — the number
+     * on the bid predates the change, so somebody has to decide whether it
+     * still holds — and CLEARED by `attachEstimate` when a new approved
+     * estimate lands, because that is the moment the re-pricing happened.
+     *
+     * The docstring used to describe the column in the other sense ("arrived
+     * after pricing", a fact that never stops being true) while FR-026 asked
+     * for the first, and nothing anywhere cleared it: an estimator who took the
+     * addendum, re-priced and re-attached still had a package that said it
+     * needed re-pricing, for ever (G1 review, M1). The historical fact lives in
+     * the `bid_addendum/recorded` and `bid_addendum/reprice_cleared` audit
+     * rows, which is where a fact that was true once belongs.
+     */
     requiresReprice: boolean("requires_reprice").notNull().default(false),
     /** FR-028a: set when the addendum arrived after the bid was submitted. Records; never invalidates. */
     recordedAfterSubmission: boolean("recorded_after_submission").notNull().default(false),

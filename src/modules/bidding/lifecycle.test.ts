@@ -20,7 +20,10 @@ import { getTableColumns, getTableName, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { auditLog } from "@/db/schema/audit";
 import { bidAddendum, bidDelivery, bidPackage, scopeStatement } from "@/db/schema/bidding";
+import { company } from "@/db/schema/company";
+import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db/tenancy";
+import type { Session } from "@/lib/auth";
 import { createBiddingFixture, makeEstimate, type BiddingFixture } from "@/test/bidding-fixtures";
 import {
   attachEstimate,
@@ -30,6 +33,7 @@ import {
   getBidPackageDetail,
   listBidPackages,
   markOverdueBidPackagesMissed,
+  recordBidDelivery,
   recordBidNoBid,
   recordOutcome,
   recordSubcontract,
@@ -373,6 +377,75 @@ describe("T067b / FR-029b — a subcontract is RECORDED, never generated", () =>
       recordSubcontract(fx.owner, { bidPackageId, valueCents: 100, executedOn: "02/11/2026" }, fx.testDb.db),
     ).rejects.toThrow(/ISO date/);
   });
+
+  /**
+   * THE OTHER WRITER OF THE SAME TWO COLUMNS, and it used to disagree about
+   * what is valid.
+   *
+   * contracts/api.md section 3 says an `awarded` outcome "may carry
+   * subcontract value and execution date", so `recordOutcome` writes
+   * `subcontract_value_cents` and `subcontract_executed_on` exactly as
+   * `recordSubcontract` does. It validated neither, and nothing in the suite
+   * ever called it with either field: `"02/11/2026"` was ACCEPTED and Postgres
+   * stored **2026-02-11** under its default MDY DateStyle, so a contractor
+   * outside the US who typed 2 November got 11 February on a legal record,
+   * silently (G1 review, H1, probe P3b).
+   *
+   * Two writers of the same columns disagreeing about what is valid is the
+   * shape that has produced every Critical on this feature. One validator now,
+   * and this case is the one that would have caught it.
+   */
+  it("recordOutcome refuses the same value and the same date recordSubcontract refuses, and stores neither", async () => {
+    async function submittedPackage(projectName: string): Promise<string> {
+      const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+      const bidPackageId = await newPackage(projectName);
+      await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+      await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+      await submitBid(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:outcome" }, fx.testDb.db, {
+        complianceGate: cleanCompliance,
+      });
+      return bidPackageId;
+    }
+
+    const dayMonthYear = await submittedPackage("Outcome with a UK date");
+    const bad = await refusal(() =>
+      recordOutcome(
+        fx.owner,
+        { bidPackageId: dayMonthYear, outcome: "awarded", subcontractValueCents: 100, subcontractExecutedOn: "02/11/2026" },
+        fx.testDb.db,
+      ),
+    );
+    expect(bad.code).toBe("invalid_input");
+    expect(bad.message).toMatch(/ISO date/);
+    // And it did not half-happen: the outcome is not recorded either.
+    expect(await statusOf(dayMonthYear)).toBe("submitted");
+
+    const fractional = await submittedPackage("Outcome with fractional cents");
+    const cents = await refusal(() =>
+      recordOutcome(
+        fx.owner,
+        { bidPackageId: fractional, outcome: "awarded", subcontractValueCents: 12.5, subcontractExecutedOn: "2026-11-02" },
+        fx.testDb.db,
+      ),
+    );
+    // A DOMAIN refusal, not a raw driver error — contracts/api.md section 2's
+    // error contract, which the fractional value used to fall straight past.
+    expect(cents.code).toBe("invalid_input");
+    expect(cents.message).toMatch(/whole, non-negative/);
+    expect(await statusOf(fractional)).toBe("submitted");
+
+    // ...and the good case really does go through this path, so the refusals
+    // above are about the values and not about the parameters being ignored.
+    const good = await submittedPackage("Outcome carrying a subcontract");
+    await recordOutcome(
+      fx.owner,
+      { bidPackageId: good, outcome: "awarded", subcontractValueCents: 4_250_000, subcontractExecutedOn: "2026-11-02" },
+      fx.testDb.db,
+    );
+    const detail = await getBidPackageDetail(fx.owner, good, fx.testDb.db);
+    expect(detail.package.subcontractValueCents).toBe(4_250_000);
+    expect(detail.package.subcontractExecutedOn).toBe("2026-11-02");
+  });
 });
 
 describe("the guarded write itself, driven directly", () => {
@@ -482,6 +555,163 @@ describe("every writer of bid_package.status, enumerated from the source", () =>
         "`transitionBidPackageInTx`, which puts the expected status in the UPDATE's own predicate " +
         "and checks the rowcount — otherwise a replayed transition re-applies itself silently.",
     ).toEqual({ "modules/bidding/index.ts": 1 });
+  });
+
+  /**
+   * ...AND EVERY CALLER OF THE GUARDED HELPER, for the reason the walker above
+   * cannot cover on its own.
+   *
+   * The walker counts the string `.update(bidPackage)`. But
+   * `transitionBidPackageInTx` is EXPORTED (it has to be — that is what makes
+   * the rowcount guard testable) and it takes an arbitrary patch, so the
+   * second writer the design fears no longer has to write an UPDATE. It can
+   * call the helper: one call, inside `withCompany`, moved a package to
+   * `submitted` attributed to a SALES user, with zero `bid_delivery` rows and
+   * no `submitted` audit row, satisfying every CHECK in migration 0051 because
+   * the caller supplied both halves of each pair (G1 review, M2, probe P1).
+   *
+   * Nothing outside this module calls it today and group G2 is the group that
+   * will be tempted, because the helper is the tidiest thing here. So the door
+   * is watched: a caller anywhere else in `src/` is a red test and a visible
+   * diff, which is the same answer this codebase gave for `.update(...)`.
+   */
+  it("holds: nothing outside the bidding module calls the guarded transition helper", () => {
+    const SRC = fileURLToPath(new URL("../../", import.meta.url));
+    const walk = (dir: string, acc: string[] = []): string[] => {
+      for (const entry of readdirSync(dir)) {
+        const full = `${dir}/${entry}`;
+        if (statSync(full).isDirectory()) {
+          walk(full, acc);
+          continue;
+        }
+        if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
+        acc.push(full);
+      }
+      return acc;
+    };
+
+    const callers: Record<string, number> = {};
+    for (const file of walk(SRC)) {
+      const matches = readFileSync(file, "utf8").match(/transitionBidPackageInTx/g);
+      if (!matches) continue;
+      callers[file.slice(SRC.length).replaceAll("\\", "/").replace(/^\/+/, "")] = matches.length;
+    }
+
+    expect(
+      callers,
+      "`transitionBidPackageInTx` is reachable from a new call site. It takes an arbitrary patch, so a " +
+        "caller outside this module can write `status: \"submitted\"` past the role check, the readiness " +
+        "sweep, the delivery row and the audit row. Submit through `submitBid`, or make the new path " +
+        "enforce what `submitBid` enforces.",
+    ).toEqual({ "modules/bidding/index.ts": 8 });
+  });
+});
+
+describe("tenant isolation on the four bidding tables, driven rather than read off a policy name", () => {
+  /**
+   * THE GUARANTEE IS ISOLATION AND THE TEST USED TO CHECK A LABEL.
+   *
+   * `rls-coverage.test.ts` asserts a `<table>_tenant_isolation` policy exists,
+   * and now asserts its BODY too — but every fixture in this module creates
+   * exactly ONE company, so nothing anywhere drove a second tenant at a bid
+   * package. Weakening `bid_package`'s policy to `USING (true)` passed the
+   * whole subset (G1 review, M4, mutation RG06); removing it took 65 tests
+   * down, which proves RLS is load-bearing for writes and not that the
+   * predicate is right.
+   *
+   * This is the `ai_event` proof (`rls-coverage.test.ts`) applied where the
+   * PRICING is: two companies, a package under each, each session seeing
+   * exactly its own — and the same for the three tables that hang off it,
+   * because a leak through `scope_statement` is a leak of the same bid.
+   */
+  it("a second company reads none of the first company's bid packages, scope, addenda or deliveries", async () => {
+    const otherCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "Rival Mechanical", slug: "rival-mechanical" })
+        .returning({ id: company.id });
+      return row!.id;
+    }, fx.testDb.db);
+    const otherOwnerId = await withCompany(
+      otherCompanyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(appUser)
+          .values({ companyId: otherCompanyId, email: "owner@rival.test", name: "Rival Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        return row!.id;
+      },
+      fx.testDb.db,
+    );
+    const otherOwner: Session = { userId: otherOwnerId, companyId: otherCompanyId, role: "owner_office" };
+
+    // A fully-populated package under the FIRST company: priced, submitted,
+    // with scope and an addendum, so every one of the four tables holds a row.
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 4 }]);
+    const mine = await newPackage("Ours alone");
+    await beginBidding(fx.owner, { bidPackageId: mine }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId: mine, estimateId }, fx.testDb.db);
+    await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx.insert(scopeStatement).values({
+          companyId: fx.companyId,
+          bidPackageId: mine,
+          kind: "exclusion",
+          position: 1,
+          body: "Ours",
+        }),
+      fx.testDb.db,
+    );
+    await submitBid(fx.owner, { bidPackageId: mine, method: "download", documentHash: "sha256:tenant" }, fx.testDb.db, {
+      complianceGate: cleanCompliance,
+    });
+    // After the submission, so the unacknowledged-addendum gate does not
+    // refuse it — FR-028a's late addendum, which is the ordinary case anyway.
+    await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx.insert(bidAddendum).values({ companyId: fx.companyId, bidPackageId: mine, number: "T1", summary: "Ours" }),
+      fx.testDb.db,
+    );
+
+    // The rival's own package, so its zero-rows below is a scoped read and not
+    // an empty database.
+    const theirs = await createBidPackage(
+      otherOwner,
+      { generalContractorName: "Someone Else", projectName: "Theirs alone", dueAt: DUE_AT },
+      fx.testDb.db,
+    );
+
+    const seen = await withCompany(
+      otherCompanyId,
+      async (tx) => ({
+        packages: await tx.select({ id: bidPackage.id }).from(bidPackage),
+        scope: await tx.select({ id: scopeStatement.id }).from(scopeStatement),
+        addenda: await tx.select({ id: bidAddendum.id }).from(bidAddendum),
+        deliveries: await tx.select({ id: bidDelivery.id }).from(bidDelivery),
+      }),
+      fx.testDb.db,
+    );
+
+    expect(seen.packages.map((row) => row.id)).toEqual([theirs.bidPackageId]);
+    expect(seen.scope).toEqual([]);
+    expect(seen.addenda).toEqual([]);
+    expect(seen.deliveries).toEqual([]);
+
+    // And the module's own read surface refuses by id, rather than returning
+    // a row the RLS predicate happened to hide from a `select *`.
+    const denied = await refusal(() => getBidPackageDetail(otherOwner, mine, fx.testDb.db));
+    expect(denied.code).toBe("not_found");
+
+    // The first company still sees its own — so the zero above is isolation
+    // and not a broken fixture.
+    const stillMine = await withCompany(
+      fx.companyId,
+      (tx) => tx.select({ id: bidPackage.id }).from(bidPackage).where(eq(bidPackage.id, mine)),
+      fx.testDb.db,
+    );
+    expect(stillMine).toHaveLength(1);
   });
 });
 
@@ -661,5 +891,261 @@ describe("the database is the last word, past the domain module entirely", () =>
     );
     const remaining = await listBidPackages(fx.owner, fx.testDb.db);
     expect(remaining.map((row) => row.id)).not.toContain(bidPackageId);
+  });
+
+  /**
+   * The two of migration 0051's eighteen CHECKs that survived removal with the
+   * suite green (G1 review, L7, mutations RG07 and RG08). Three of their
+   * siblings were already driven raw above, which is what made the omission a
+   * gap rather than a policy.
+   */
+  it("refuses a raw emailed delivery with nobody to email", async () => {
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+    const bidPackageId = await newPackage("Raw email with no recipient");
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+    await submitBid(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:rec" }, fx.testDb.db, {
+      complianceGate: cleanCompliance,
+    });
+
+    expect(
+      await caught(() =>
+        withCompany(
+          fx.companyId,
+          (tx) =>
+            tx.execute(sql`
+              insert into bid_delivery (company_id, bid_package_id, method, document_hash, delivery_status)
+              values (${fx.companyId}, ${bidPackageId}, 'email', 'sha256:rec', 'sent')
+            `),
+          fx.testDb.db,
+        ),
+      ),
+    ).toMatch(/bid_delivery_recipient_check/);
+
+    // And the module says the same thing in words, rather than letting a
+    // 23514 out (G1 review, L4).
+    const refused = await refusal(() =>
+      recordBidDelivery(fx.owner, { bidPackageId, method: "email", documentHash: "sha256:rec" }, fx.testDb.db),
+    );
+    expect(refused.code).toBe("invalid_input");
+    expect(refused.message).toMatch(/who it went to/);
+  });
+
+  it("refuses a raw submission that names no submitter", async () => {
+    const bidPackageId = await newPackage("Raw submission without a person");
+    expect(
+      await caught(() =>
+        withCompany(
+          fx.companyId,
+          (tx) =>
+            tx.execute(
+              sql`update bid_package set status = 'submitted', submitted_at = now() where id = ${bidPackageId}`,
+            ),
+          fx.testDb.db,
+        ),
+      ),
+    ).toMatch(/bid_package_submitted_by_check/);
+  });
+});
+
+describe("the refusals this module makes that nothing held it to", () => {
+  /**
+   * Five mutations survived the review's subset because the behaviour they
+   * removed was asserted nowhere (G1 review, L8). Each is a refusal the module
+   * genuinely makes, and each is now driven.
+   */
+  it("refuses to record a delivery of a bid nobody has submitted (RG09)", async () => {
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+    const bidPackageId = await newPackage("Delivery before submission");
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+
+    const error = await refusal(() =>
+      recordBidDelivery(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:early" }, fx.testDb.db),
+    );
+    expect(error.code).toBe("wrong_status");
+    expect(error.message).toContain("has not been submitted");
+
+    const deliveries = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidDelivery).where(eq(bidDelivery.bidPackageId, bidPackageId)),
+      fx.testDb.db,
+    );
+    expect(deliveries).toEqual([]);
+  });
+
+  it("refuses a re-delivery claiming a DIFFERENT document from the one submitted (L5)", async () => {
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+    const bidPackageId = await newPackage("Substituted document");
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+    await submitBid(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:sent" }, fx.testDb.db, {
+      complianceGate: cleanCompliance,
+    });
+
+    const error = await refusal(() =>
+      recordBidDelivery(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:other" }, fx.testDb.db),
+    );
+    expect(error.code).toBe("invalid_input");
+    // Both hashes named, because "these do not match" without them is not
+    // something a person can act on.
+    expect(error.message).toContain("sha256:sent");
+    expect(error.message).toContain("sha256:other");
+
+    // The SAME document re-delivered is fine — that is the whole point of
+    // FR-029d's re-download and FR-029e's second attempt.
+    await recordBidDelivery(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:sent" }, fx.testDb.db);
+    const deliveries = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(bidDelivery).where(eq(bidDelivery.bidPackageId, bidPackageId)),
+      fx.testDb.db,
+    );
+    expect(deliveries).toHaveLength(2);
+  });
+
+  it("refuses to submit a package the deadline sweep already marked missed (RG10)", async () => {
+    const past = new Date("2026-01-01T14:00:00.000Z");
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+    const bidPackageId = await newPackage("Swept then submitted", past);
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+    await markOverdueBidPackagesMissed(fx.companyId, new Date("2026-06-01T00:00:00.000Z"), fx.testDb.db);
+    expect(await statusOf(bidPackageId)).toBe("missed");
+
+    const error = await refusal(() =>
+      submitBid(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:late" }, fx.testDb.db, {
+        complianceGate: cleanCompliance,
+      }),
+    );
+    expect(error.code).toBe("wrong_status");
+    expect(error.message).toContain("missed");
+    expect(await statusOf(bidPackageId)).toBe("missed");
+  });
+
+  it("sweeps a package due EXACTLY at the sweep's instant — FR-028's 'once its due time passes' (RG15)", async () => {
+    const dueAt = new Date("2026-03-01T14:00:00.000Z");
+    const onTheLine = await newPackage("Due exactly now", dueAt);
+    const aSecondLater = await newPackage("Due one second later", new Date(dueAt.getTime() + 1000));
+
+    const swept = await markOverdueBidPackagesMissed(fx.companyId, dueAt, fx.testDb.db);
+    expect(swept).toContain(onTheLine);
+    expect(swept).not.toContain(aSecondLater);
+    expect(await statusOf(aSecondLater)).toBe("invited");
+  });
+
+  /**
+   * L3 — "the latest delivery" must be an ANSWER, not whatever the heap
+   * returned. `sent_at` is caller-supplied (`submitBid` passes `options.now`,
+   * and T074's job will pass the provider's timestamp), so two attempts can
+   * genuinely share an instant.
+   *
+   * THE IDS ARE CHOSEN, and that is the whole point of this case. The first
+   * version of it let the module mint random uuids and asserted the returned
+   * order equalled those ids sorted descending — which passes about half the
+   * time whatever the query does, and it survived its own mutation on the
+   * first pass of this round's table (FX11). The rows below are written raw
+   * with ids picked so that the one inserted FIRST is the one that must come
+   * LAST: without the `id` tiebreaker the sort has nothing to separate them
+   * and returns them in the order they were written, which is the order this
+   * case refuses.
+   */
+  it("orders deliveries deterministically when two attempts share an instant (L3)", async () => {
+    const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 3 }]);
+    const bidPackageId = await newPackage("Two attempts, one instant");
+    await beginBidding(fx.owner, { bidPackageId }, fx.testDb.db);
+    await attachEstimate(fx.owner, { bidPackageId, estimateId }, fx.testDb.db);
+
+    const submittedAt = new Date("2026-09-20T11:00:00.000Z");
+    const submission = await submitBid(
+      fx.owner,
+      { bidPackageId, method: "download", documentHash: "sha256:tie" },
+      fx.testDb.db,
+      { complianceGate: cleanCompliance, now: submittedAt },
+    );
+
+    const sameInstant = new Date("2026-09-20T12:00:00.000Z");
+    const writtenFirst = "11111111-1111-4111-8111-111111111111";
+    const writtenSecond = "99999999-9999-4999-8999-999999999999";
+    for (const id of [writtenFirst, writtenSecond]) {
+      await withCompany(
+        fx.companyId,
+        (tx) =>
+          tx.insert(bidDelivery).values({
+            id,
+            companyId: fx.companyId,
+            bidPackageId,
+            method: "download",
+            sentAt: sameInstant,
+            documentHash: "sha256:tie",
+            deliveryStatus: "recorded",
+            sentBy: fx.ownerId,
+          }),
+        fx.testDb.db,
+      );
+    }
+
+    const detail = await getBidPackageDetail(fx.owner, bidPackageId, fx.testDb.db);
+    expect(detail.deliveries.map((row) => row.sentAt)).toEqual([sameInstant, sameInstant, submittedAt]);
+    expect(detail.deliveries.map((row) => row.id)).toEqual([writtenSecond, writtenFirst, submission.bidDeliveryId]);
+  });
+
+  /**
+   * The sweep's OWN predicate, driven directly — the same reason the rowcount
+   * guard is driven directly above. With one connection a test always trips
+   * the SELECT first, so `due_at <= now` in the UPDATE can only be exercised
+   * by calling the helper with the guard the sweep passes it (G1 review, L1,
+   * and item 4 of the T075 ruling).
+   */
+  it("the guarded write honours an extra predicate, so a package whose deadline moved is not swept", async () => {
+    const bidPackageId = await newPackage("Deadline moved under the sweep", new Date("2027-05-01T14:00:00.000Z"));
+    const now = new Date("2026-06-01T00:00:00.000Z");
+
+    const moved = await withCompany(
+      fx.companyId,
+      (tx) =>
+        transitionBidPackageInTx(
+          tx,
+          bidPackageId,
+          ["invited"],
+          { status: "missed" },
+          sql`${bidPackage.dueAt} <= ${now}`,
+        ),
+      fx.testDb.db,
+    );
+
+    expect(moved).toBe(false);
+    expect(await statusOf(bidPackageId)).toBe("invited");
+  });
+
+  /**
+   * ...AND THE SWEEP ACTUALLY PASSES IT. The case above proves the HELPER
+   * honours a guard; it says nothing about whether `markOverdueBidPackagesMissed`
+   * hands one over, and with a single connection nothing behavioural can — the
+   * SELECT and the UPDATE share the same `now`, so no test can make them
+   * disagree. That is exactly how the docstring came to describe a predicate
+   * that was not there (G1 review, L1).
+   *
+   * So the call site is read from the source, the shape `markup-writers.test.ts`
+   * uses for the writers it cannot otherwise reach. Weaker than a behavioural
+   * proof and honest about being the only one available; between them the two
+   * halves cover both the helper and its caller.
+   */
+  it("the sweep hands the guarded write its due_at predicate, read from the source", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("./index.ts", import.meta.url)),
+      "utf8",
+    );
+    // Non-vacuity: the file is real and the sweep is in it.
+    expect(source.length).toBeGreaterThan(10_000);
+    expect(source).toContain("export async function markOverdueBidPackagesMissed");
+
+    const sweepCall = source.match(
+      /transitionBidPackageInTx\(\s*tx,\s*candidate\.id,[\s\S]{0,400}?\);/,
+    );
+    expect(sweepCall, "the sweep no longer calls the guarded write in a shape this test recognises").not.toBeNull();
+    expect(
+      sweepCall![0],
+      "FR-028's sweep must put `due_at <= now` in the UPDATE's own predicate, not only in the query that found the row.",
+    ).toContain("dueAt} <= ${now}");
   });
 });

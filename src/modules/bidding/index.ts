@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -179,17 +179,33 @@ export async function requireBidPackage(
  * exactly that: deleting `status` from `submitBid`'s WHERE clause survived a
  * green suite (G1 report, M5). Driving this function directly with a status it
  * does not expect is what makes the guard testable at all.
+ *
+ * BEING EXPORTED MAKES IT A SECOND DOOR, and the door is watched rather than
+ * locked: it takes an arbitrary patch, so a caller outside this module could
+ * write `status: "submitted"` past the role check, the readiness sweep, the
+ * delivery row and the audit row (G1 review, M2 — proved with probe P1). The
+ * walker in ./lifecycle.test.ts therefore enumerates every non-test mention of
+ * this function in `src/` and fails when one appears anywhere but here, which
+ * is the same shape, and the same reasoning, as the single-writer invariant
+ * beside it (the one that counts raw updates of this table — and which counts
+ * a literal string, so this sentence deliberately does not spell it).
+ *
+ * `guard` is an EXTRA predicate ANDed into the UPDATE's own WHERE clause, for
+ * a transition whose precondition is not only a status — the deadline sweep
+ * passes `due_at <= now` so a package submitted between the SELECT and this
+ * write is not swept (G1 review, L1).
  */
 export async function transitionBidPackageInTx(
   tx: DatabaseTransaction,
   bidPackageId: string,
   from: readonly BidPackageStatus[],
   patch: Partial<typeof bidPackage.$inferInsert>,
+  guard?: SQL,
 ): Promise<boolean> {
   const updated = await tx
     .update(bidPackage)
     .set(patch)
-    .where(and(eq(bidPackage.id, bidPackageId), inArray(bidPackage.status, [...from])))
+    .where(and(eq(bidPackage.id, bidPackageId), inArray(bidPackage.status, [...from]), guard))
     .returning({ id: bidPackage.id });
   return updated.length === 1;
 }
@@ -206,6 +222,72 @@ const PRICED_OR_LATER: readonly BidPackageStatus[] = [
 
 /** Statuses that mean a bid has gone to the general contractor and its content is now a permanent record (FR-029). */
 const SUBMITTED_OR_LATER: readonly BidPackageStatus[] = ["submitted", "awarded", "lost", "no_decision"];
+
+/**
+ * THE ONE VALIDATOR FOR THE TWO SUBCONTRACT COLUMNS, because there are two
+ * writers of them and they used to disagree about what is valid.
+ *
+ * `recordSubcontract` refused `"02/11/2026"` by name, with a test.
+ * `recordOutcome` writes the SAME two columns (contracts/api.md section 3:
+ * "`awarded` may carry subcontract value and execution date") and validated
+ * neither, so Postgres parsed the string under its MDY `DateStyle` and stored
+ * **2026-02-11**: a contractor outside the US who typed 2 November got 11
+ * February on a legal record, silently (G1 review, H1, probe P3b). A
+ * fractional value came back as a raw driver error rather than the domain
+ * refusal contracts/api.md section 2 requires.
+ *
+ * Two implementations that agree today are two implementations that will
+ * disagree eventually. One function, both callers.
+ */
+function assertSubcontractFields(
+  action: string,
+  valueCents: number | null | undefined,
+  executedOn: string | null | undefined,
+): void {
+  if (valueCents != null && (!Number.isSafeInteger(valueCents) || valueCents < 0)) {
+    throw new BidDomainError(
+      `${action}: a subcontract value must be a whole, non-negative number of cents (received ${valueCents}).`,
+      "invalid_input",
+    );
+  }
+  if (executedOn != null && !/^\d{4}-\d{2}-\d{2}$/.test(executedOn)) {
+    throw new BidDomainError(
+      `${action}: a subcontract execution date must be an ISO date (YYYY-MM-DD); received "${executedOn}".`,
+      "invalid_input",
+    );
+  }
+}
+
+/**
+ * THE ONE VALIDATOR FOR A `bid_delivery` ROW, for the same reason: `submitBid`
+ * and `recordBidDelivery` take the SAME parameter type and wrote the same
+ * columns, and only the first checked anything (G1 review, L4). A bad method,
+ * an unknown delivery status, an emailed delivery with nobody to email or an
+ * absent hash reached Postgres as a raw CHECK violation — or, for the hash, as
+ * a `TypeError` out of `.trim()` — rather than as a refusal a person can read.
+ */
+function assertDeliveryInput(action: string, params: SubmitBidParams): void {
+  if (!BID_DELIVERY_METHODS.includes(params.method)) {
+    throw new BidDomainError(`${action}: unknown delivery method "${params.method}".`, "invalid_input");
+  }
+  if (!params.documentHash?.trim()) {
+    throw new BidDomainError(
+      `${action}: a delivery records the hash of the document that went, so what was sent can be checked later rather than asserted (FR-029).`,
+      "invalid_input",
+    );
+  }
+  if (params.deliveryStatus != null && !BID_DELIVERY_STATUSES.includes(params.deliveryStatus)) {
+    throw new BidDomainError(`${action}: unknown delivery status "${params.deliveryStatus}".`, "invalid_input");
+  }
+  // `bid_delivery_recipient_check` says the same thing at the database. Saying
+  // it here too is what turns "23514" into "who was it emailed to?".
+  if (params.method === "email" && !params.recipient?.trim()) {
+    throw new BidDomainError(
+      `${action}: an emailed bid records who it went to — FR-029e's record of "what was sent, to whom, and when" has no answer without it.`,
+      "invalid_input",
+    );
+  }
+}
 
 // --- create and lifecycle ---------------------------------------------------------
 
@@ -439,6 +521,43 @@ export async function attachEstimate(
         previousValue: { estimateId: pkg.estimateId, status: pkg.status },
         newValue: { estimateId: params.estimateId, status: "priced" },
       });
+
+      // FR-026'S FLAG IS CLEARED HERE, BECAUSE THIS IS THE RE-PRICING.
+      // `recordAddendum` was the only writer of `requires_reprice` and nothing
+      // cleared it, so an estimator who did exactly the right thing — took the
+      // addendum, re-priced, attached the new approved revision — still had a
+      // package that said it needed re-pricing, for ever (G1 review, M1,
+      // probe P4). FR-026's words are "flag a bid package as requiring
+      // re-pricing"; a flag that cannot come down is not a flag.
+      //
+      // Every row still true predates this attachment: the package row is held
+      // `FOR UPDATE` for the whole transaction, so no addendum can arrive
+      // between the clear and the commit, and one recorded afterwards is
+      // flagged again by `recordAddendum` because the package is `priced`.
+      // The historical fact — that this addendum arrived after the previous
+      // pricing — survives in the audit rows below, which is where a fact that
+      // was true once and is not true now belongs.
+      const repriced = await tx
+        .update(bidAddendum)
+        .set({ requiresReprice: false })
+        .where(and(eq(bidAddendum.bidPackageId, params.bidPackageId), eq(bidAddendum.requiresReprice, true)))
+        .returning({ id: bidAddendum.id, number: bidAddendum.number });
+      for (const addendum of repriced) {
+        await writeAudit(tx, {
+          companyId: session.companyId,
+          entityType: "bid_addendum",
+          entityId: addendum.id,
+          action: "reprice_cleared",
+          actorUserId: session.userId,
+          previousValue: { requiresReprice: true },
+          newValue: {
+            requiresReprice: false,
+            number: addendum.number,
+            estimateId: params.estimateId,
+            bidPackageId: params.bidPackageId,
+          },
+        });
+      }
     },
     db,
   );
@@ -456,7 +575,14 @@ export async function attachEstimate(
  * and FR-028's own words are "still unsubmitted", not "priced".
  *
  * `due_at <= now` is in the UPDATE's predicate as well as in the query that
- * found the row, so a package submitted between the two is not swept.
+ * found the row, so a package whose deadline moved between the two is not
+ * swept. That sentence was written before the predicate was (G1 review, L1):
+ * the guard was the status alone, and it happened to hold because a package
+ * that moved has a different status. It genuinely stops holding the day
+ * T075's `reopenMissedBidPackage` exists — a reopen sets a NEW `due_at`
+ * without changing the status this pass selected on — so the predicate is now
+ * where the sentence always said it was.
+ *
  * Terminal statuses (`no_bid`, an outcome) are untouched: a declined
  * invitation is not a missed deadline, which is the distinction FR-028 exists
  * to preserve.
@@ -482,7 +608,13 @@ export async function markOverdueBidPackagesMissed(
 
       const swept: string[] = [];
       for (const candidate of candidates) {
-        const moved = await transitionBidPackageInTx(tx, candidate.id, [candidate.status], { status: "missed" });
+        const moved = await transitionBidPackageInTx(
+          tx,
+          candidate.id,
+          [candidate.status],
+          { status: "missed" },
+          sql`${bidPackage.dueAt} <= ${now}`,
+        );
         if (!moved) continue;
         swept.push(candidate.id);
         await writeAudit(tx, {
@@ -1225,15 +1357,7 @@ export async function submitBid(
   options: SubmitBidOptions = {},
 ): Promise<SubmitBidResult> {
   assertCanSubmit(session, "submitBid");
-  if (!BID_DELIVERY_METHODS.includes(params.method)) {
-    throw new BidDomainError(`Unknown delivery method "${params.method}".`, "invalid_input");
-  }
-  if (!params.documentHash?.trim()) {
-    throw new BidDomainError(
-      "submitBid: a submission records the hash of the document that went, so what was sent can be checked later rather than asserted (FR-029).",
-      "invalid_input",
-    );
-  }
+  assertDeliveryInput("submitBid", params);
   const now = options.now ?? new Date();
 
   return withCompany(
@@ -1325,8 +1449,21 @@ export async function submitBid(
  * record that can be rewritten cannot tell "believed sent" from "actually
  * received", which is the exact pair FR-029e says must stay distinguishable.
  *
- * Owner/office only, like the submission it delivers: this is the act of
- * putting the company's number in front of a general contractor.
+ * THE ROLE DEPENDS ON THE METHOD, because the two methods are different acts
+ * (G1 review, concern 3's ruling). A `download` hands the subcontractor the
+ * document THEY assembled, so they can attach it to their own reply or upload
+ * it to the general contractor's portal — FR-029d exists for exactly that,
+ * the number is already in the GC's hands, and `document_hash` pins that it is
+ * the same document (a differing one is refused below). Refusing the estimator
+ * the document they built is refusing them their job with no offsetting risk.
+ *
+ * An `email` is different in kind, because `recipient` is a free-text
+ * parameter: it is a fresh disclosure of the company's pricing to a party the
+ * owner did not choose. That is the same class of decision as submitting, and
+ * FR-029g's reasoning — the act that puts the company's number in front of
+ * someone — covers it exactly. So: `download` to the assembly roles, `email`
+ * to owner/office. FR-029g restricts an estimator from two things and is
+ * silent here, so this is a decision recorded rather than one inherited.
  */
 export async function recordBidDelivery(
   session: Session,
@@ -1334,7 +1471,15 @@ export async function recordBidDelivery(
   db?: Database,
   options: { now?: Date } = {},
 ): Promise<{ bidDeliveryId: string }> {
-  assertCanSubmit(session, "recordBidDelivery");
+  // Input first, because the METHOD decides which role gate applies and an
+  // unrecognised method has no gate to route to. It validates the caller's own
+  // parameters and discloses nothing about the company.
+  assertDeliveryInput("recordBidDelivery", params);
+  if (params.method === "email") {
+    assertCanSubmit(session, "recordBidDelivery");
+  } else {
+    assertCanAssemble(session, "recordBidDelivery");
+  }
   const now = options.now ?? new Date();
 
   return withCompany(
@@ -1347,6 +1492,29 @@ export async function recordBidDelivery(
           "wrong_status",
         );
       }
+
+      // A RE-DELIVERY IS THE SAME DOCUMENT, OR IT IS NOT A RE-DELIVERY.
+      // `document_hash` exists so that "which document went" is checkable
+      // rather than asserted; accepting a different hash here would let a
+      // second, unreviewed document go out under the submitted bid's record
+      // with nothing linking the two (G1 review, L5). There is no revised-bid
+      // path yet (FR-028a's third clause, tasks.md T069a), so a differing hash
+      // today is either a bug or a silent substitution — and when the revision
+      // path arrives, THIS is the refusal that sends it there.
+      const [first] = await tx
+        .select({ documentHash: bidDelivery.documentHash })
+        .from(bidDelivery)
+        .where(eq(bidDelivery.bidPackageId, params.bidPackageId))
+        .orderBy(asc(bidDelivery.sentAt), asc(bidDelivery.id))
+        .limit(1);
+      const documentHash = params.documentHash.trim();
+      if (first && first.documentHash !== documentHash) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} was submitted as document ${first.documentHash} and this delivery claims ${documentHash} — a re-delivery sends the document that was submitted, not a different one.`,
+          "invalid_input",
+        );
+      }
+
       const [delivery] = await tx
         .insert(bidDelivery)
         .values({
@@ -1355,7 +1523,7 @@ export async function recordBidDelivery(
           method: params.method,
           recipient: params.recipient ?? null,
           sentAt: now,
-          documentHash: params.documentHash.trim(),
+          documentHash,
           deliveryStatus: params.deliveryStatus ?? (params.method === "email" ? "sent" : "recorded"),
           failureReason: params.failureReason ?? null,
           sentBy: session.userId,
@@ -1420,6 +1588,8 @@ export async function recordOutcome(
       "invalid_input",
     );
   }
+  // The same validator `recordSubcontract` uses, on the same two columns.
+  assertSubcontractFields("recordOutcome", params.subcontractValueCents, params.subcontractExecutedOn);
   const now = options.now ?? new Date();
 
   return withCompany(
@@ -1490,18 +1660,13 @@ export async function recordSubcontract(
   db?: Database,
 ): Promise<void> {
   assertCanSubmit(session, "recordSubcontract");
-  if (!Number.isSafeInteger(params.valueCents) || params.valueCents < 0) {
+  if (params.valueCents == null || params.executedOn == null) {
     throw new BidDomainError(
-      `A subcontract value must be a whole, non-negative number of cents (received ${params.valueCents}).`,
+      "recordSubcontract: a subcontract is recorded as a value AND an execution date, both read off the document the general contractor sent.",
       "invalid_input",
     );
   }
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(params.executedOn)) {
-    throw new BidDomainError(
-      `A subcontract execution date must be an ISO date (YYYY-MM-DD); received "${params.executedOn}".`,
-      "invalid_input",
-    );
-  }
+  assertSubcontractFields("recordSubcontract", params.valueCents, params.executedOn);
 
   return withCompany(
     session.companyId,
@@ -1592,7 +1757,11 @@ export async function getBidPackageDetail(
         .select()
         .from(bidDelivery)
         .where(eq(bidDelivery.bidPackageId, bidPackageId))
-        .orderBy(desc(bidDelivery.sentAt));
+        // `sent_at` is caller-supplied (`submitBid` passes `options.now`), so
+        // two attempts can share an instant and "the latest delivery" would be
+        // whatever the heap returned. T074's job and T071's history both read
+        // back the newest row (G1 review, L3).
+        .orderBy(desc(bidDelivery.sentAt), desc(bidDelivery.id));
 
       let submittedByName: string | null = null;
       if (pkg.submittedBy) {
