@@ -324,11 +324,25 @@ export const bidDelivery = tenantTable(
     failureReason: text("failure_reason"),
     /** Null for a system-initiated retry; set for anything a person did. */
     sentBy: uuid("sent_by").references(() => appUser.id),
+    /**
+     * The email provider's own message identifier (migration 0052, T074).
+     * Append-only plus at-least-once delivery of provider outcomes means a
+     * replayed outcome would append a SECOND row for the SAME message and the
+     * history would double-count; this is what there is to dedupe against,
+     * and `bid_delivery_package_provider_ref_unique` is the dedupe. Null
+     * wherever there is no provider message: every download, every
+     * human-recorded email, and a provider call that failed before it was
+     * assigned an id.
+     */
+    providerRef: text("provider_ref"),
   },
   (t) => [
     index("bid_delivery_company_id_idx").on(t.companyId),
     index("bid_delivery_bid_package_id_idx").on(t.bidPackageId),
     index("bid_delivery_sent_by_idx").on(t.sentBy),
+    uniqueIndex("bid_delivery_package_provider_ref_unique")
+      .on(t.bidPackageId, t.providerRef)
+      .where(sql`${t.providerRef} is not null`),
     check("bid_delivery_method_check", sql`${t.method} in ('download', 'email')`),
     check("bid_delivery_status_check", sql`${t.deliveryStatus} in ('recorded', 'sent', 'failed')`),
     check(

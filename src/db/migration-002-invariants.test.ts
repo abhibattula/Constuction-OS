@@ -80,6 +80,7 @@ const FEATURE_002_TAGS = [
   "0049_drop-dead-cost-breakdown",
   "0050_estimate-overhead-profit",
   "0051_bidding",
+  "0052_bid-delivery-provider-ref",
 ];
 
 function migrationStatements(tag: string): string[] {

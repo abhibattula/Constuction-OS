@@ -26,6 +26,7 @@ import {
 } from "@/db/schema/bidding";
 import { estimate } from "@/db/schema/estimate";
 import { appUser } from "@/db/schema/user";
+import { auditLog } from "@/db/schema/audit";
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
@@ -105,7 +106,8 @@ export class BidDomainError extends Error {
  */
 export const BID_ASSEMBLY_ROLES = ["owner_office", "estimator"] as const;
 
-function assertCanAssemble(session: Session, action: string): void {
+/** Exported for ./render.ts, which gates the document read the same way every other bid read is gated. */
+export function assertCanAssemble(session: Session, action: string): void {
   if (!(BID_ASSEMBLY_ROLES as readonly string[]).includes(session.role)) {
     throw new BidDomainError(
       `${action}: assembling a bid package requires the owner/office or estimator role (this session is "${session.role}").`,
@@ -628,6 +630,117 @@ export async function markOverdueBidPackagesMissed(
         });
       }
       return swept;
+    },
+    db,
+  );
+}
+
+export interface ReopenMissedBidPackageParams {
+  bidPackageId: string;
+  /** The new deadline THE GC NAMED. Required — `due_at` is NOT NULL, and a reopen that leaves the old date in place is re-taken by the very next sweep pass. */
+  dueAt: Date;
+  reason: string;
+}
+
+/**
+ * T075's reopen — general contractors extend bid dates, and a swept package
+ * had no way back (G1 review, concern 4's ruling, all four halves):
+ *
+ *   1. OWNER/OFFICE ONLY, because it reverses an automatic decision about a
+ *      commitment — the same reasoning that makes submission owner-only.
+ *   2. `due_at` MOVES IN THE SAME UPDATE as the status. Without that, the
+ *      sweep's next pass re-takes the package and the audit trail fills with
+ *      missed/reopened churn. A new date not after `now` is refused for the
+ *      same reason: it would be swept again before anyone touched it.
+ *   3. THE PACKAGE RETURNS TO THE STATUS IT WAS SWEPT FROM, read back from
+ *      the sweep's own audit row — the sweep writes `previousValue.status`
+ *      precisely so this is recoverable. Returning an `invited` package to
+ *      `priced` would claim a pricing that never happened. No sweep audit
+ *      row means the pre-image is unknowable, and the reopen REFUSES rather
+ *      than guessing.
+ *   4. `status = 'missed'` is in the UPDATE's own predicate (the guarded
+ *      transition), because a reopen genuinely races the sweep the moment
+ *      both exist.
+ */
+export async function reopenMissedBidPackage(
+  session: Session,
+  params: ReopenMissedBidPackageParams,
+  db?: Database,
+  options: { now?: Date } = {},
+): Promise<{ restoredStatus: BidPackageStatus }> {
+  assertCanSubmit(session, "reopenMissedBidPackage");
+  const now = options.now ?? new Date();
+  const reason = params.reason?.trim();
+  if (!reason) {
+    throw new BidDomainError(
+      "reopenMissedBidPackage: reopening a missed package needs a reason — it reverses an automatic decision, and the trail must say why.",
+      "invalid_input",
+    );
+  }
+  if (!(params.dueAt instanceof Date) || Number.isNaN(params.dueAt.getTime()) || params.dueAt <= now) {
+    throw new BidDomainError(
+      "reopenMissedBidPackage: the new deadline must be a date after now — what actually happened is that the general contractor named a new date, and a date already past would be swept back to missed on the next pass.",
+      "invalid_input",
+    );
+  }
+
+  return withCompany(
+    session.companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId, { forUpdate: true });
+      if (pkg.status !== "missed") {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — only a package the deadline sweep marked missed can be reopened.`,
+          "wrong_status",
+        );
+      }
+
+      // The status this package was swept FROM. The sweep's audit row is the
+      // one record that holds it.
+      const [sweptRow] = await tx
+        .select({ previousValue: auditLog.previousValue })
+        .from(auditLog)
+        .where(
+          and(
+            eq(auditLog.entityType, "bid_package"),
+            eq(auditLog.entityId, params.bidPackageId),
+            eq(auditLog.action, "missed"),
+          ),
+        )
+        .orderBy(desc(auditLog.createdAt), desc(auditLog.id))
+        .limit(1);
+      const sweptFrom = (sweptRow?.previousValue as { status?: string } | null)?.status;
+      const restorable: readonly BidPackageStatus[] = ["invited", "bidding", "priced"];
+      if (!sweptFrom || !(restorable as readonly string[]).includes(sweptFrom)) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} has no sweep record naming the status it was missed from — reopening would have to guess between invited, bidding and priced, and a guessed status claims work that may never have happened.`,
+          "invalid_input",
+        );
+      }
+      const restoredStatus = sweptFrom as BidPackageStatus;
+
+      const moved = await transitionBidPackageInTx(tx, params.bidPackageId, ["missed"], {
+        status: restoredStatus,
+        dueAt: params.dueAt,
+      });
+      if (!moved) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is no longer missed — nothing to reopen.`,
+          "wrong_status",
+        );
+      }
+
+      await writeAudit(tx, {
+        companyId: session.companyId,
+        entityType: "bid_package",
+        entityId: params.bidPackageId,
+        action: "reopened",
+        actorUserId: session.userId,
+        previousValue: { status: "missed", dueAt: pkg.dueAt.toISOString() },
+        newValue: { status: restoredStatus, dueAt: params.dueAt.toISOString(), reason },
+      });
+
+      return { restoredStatus };
     },
     db,
   );
@@ -1441,6 +1554,40 @@ export async function submitBid(
 }
 
 /**
+ * A RE-DELIVERY IS THE SAME DOCUMENT, OR IT IS NOT A RE-DELIVERY.
+ * `document_hash` exists so that "which document went" is checkable rather
+ * than asserted; accepting a different hash would let a second, unreviewed
+ * document go out under the submitted bid's record with nothing linking the
+ * two (G1 review, L5). There is no revised-bid path yet (FR-028a's third
+ * clause, tasks.md T069a), so a differing hash today is either a bug or a
+ * silent substitution — and when the revision path arrives, THIS is the
+ * refusal that sends it there.
+ *
+ * ONE FUNCTION FOR BOTH WRITERS of a further `bid_delivery` row (the
+ * human-initiated re-delivery and the email job's system outcome), for the
+ * reason this module already states twice: two implementations that agree
+ * today are two implementations that will disagree eventually.
+ */
+async function assertSameSubmittedDocumentInTx(
+  tx: DatabaseTransaction,
+  bidPackageId: string,
+  documentHash: string,
+): Promise<void> {
+  const [first] = await tx
+    .select({ documentHash: bidDelivery.documentHash })
+    .from(bidDelivery)
+    .where(eq(bidDelivery.bidPackageId, bidPackageId))
+    .orderBy(asc(bidDelivery.sentAt), asc(bidDelivery.id))
+    .limit(1);
+  if (first && first.documentHash !== documentHash) {
+    throw new BidDomainError(
+      `Bid package ${bidPackageId} was submitted as document ${first.documentHash} and this delivery claims ${documentHash} — a re-delivery sends the document that was submitted, not a different one.`,
+      "invalid_input",
+    );
+  }
+}
+
+/**
  * A FURTHER delivery of an already-submitted bid: a re-download for the
  * sub's own file, a second email because the first bounced (FR-029d/FR-029e).
  *
@@ -1493,27 +1640,8 @@ export async function recordBidDelivery(
         );
       }
 
-      // A RE-DELIVERY IS THE SAME DOCUMENT, OR IT IS NOT A RE-DELIVERY.
-      // `document_hash` exists so that "which document went" is checkable
-      // rather than asserted; accepting a different hash here would let a
-      // second, unreviewed document go out under the submitted bid's record
-      // with nothing linking the two (G1 review, L5). There is no revised-bid
-      // path yet (FR-028a's third clause, tasks.md T069a), so a differing hash
-      // today is either a bug or a silent substitution — and when the revision
-      // path arrives, THIS is the refusal that sends it there.
-      const [first] = await tx
-        .select({ documentHash: bidDelivery.documentHash })
-        .from(bidDelivery)
-        .where(eq(bidDelivery.bidPackageId, params.bidPackageId))
-        .orderBy(asc(bidDelivery.sentAt), asc(bidDelivery.id))
-        .limit(1);
       const documentHash = params.documentHash.trim();
-      if (first && first.documentHash !== documentHash) {
-        throw new BidDomainError(
-          `Bid package ${params.bidPackageId} was submitted as document ${first.documentHash} and this delivery claims ${documentHash} — a re-delivery sends the document that was submitted, not a different one.`,
-          "invalid_input",
-        );
-      }
+      await assertSameSubmittedDocumentInTx(tx, params.bidPackageId, documentHash);
 
       const [delivery] = await tx
         .insert(bidDelivery)
@@ -1545,6 +1673,125 @@ export async function recordBidDelivery(
       });
 
       return { bidDeliveryId: delivery!.id };
+    },
+    db,
+  );
+}
+
+export interface SystemBidDeliveryOutcomeParams {
+  bidPackageId: string;
+  /** Who the provider was asked to deliver to — copied off the attempt row the job is reporting on. */
+  recipient: string;
+  documentHash: string;
+  /** What actually happened at the provider: it accepted the message, or it did not. */
+  deliveryStatus: "sent" | "failed";
+  failureReason?: string | null;
+  /** The provider's own message id. `bid_delivery_package_provider_ref_unique` dedupes a replayed outcome on it. */
+  providerRef?: string | null;
+}
+
+export type SystemBidDeliveryOutcomeResult =
+  | { status: "recorded"; bidDeliveryId: string }
+  | { status: "duplicate" };
+
+/**
+ * THE EMAIL JOB'S WRITER (T074) — the provider's outcome, recorded by the
+ * system rather than by a person, which is why it takes a `companyId` and no
+ * session: there is no role to check because no person acted, and the audit
+ * row says `system` for the same reason the deadline sweep's does.
+ *
+ * `bid_delivery` is append-only, so an outcome is a NEW row beside the
+ * attempt row the human wrote, never an edit of it: the attempt row keeps
+ * saying what was believed when the email was sent, and this row says what
+ * the provider actually did — the exact pair FR-029e requires to stay
+ * distinguishable. A replayed outcome carrying a `providerRef` this package
+ * has already recorded is answered `duplicate` and writes nothing, which is
+ * what migration 0052's partial unique index exists for.
+ */
+export async function recordSystemBidDeliveryOutcome(
+  companyId: string,
+  params: SystemBidDeliveryOutcomeParams,
+  db?: Database,
+  options: { now?: Date } = {},
+): Promise<SystemBidDeliveryOutcomeResult> {
+  const now = options.now ?? new Date();
+  assertDeliveryInput("recordSystemBidDeliveryOutcome", {
+    bidPackageId: params.bidPackageId,
+    method: "email",
+    recipient: params.recipient,
+    documentHash: params.documentHash,
+    deliveryStatus: params.deliveryStatus,
+    failureReason: params.failureReason,
+  });
+  if (!(["sent", "failed"] as const).includes(params.deliveryStatus)) {
+    throw new BidDomainError(
+      `recordSystemBidDeliveryOutcome: a provider outcome is "sent" or "failed" (received "${params.deliveryStatus}").`,
+      "invalid_input",
+    );
+  }
+  // `bid_delivery_failure_reason_check` says the same at the database; saying
+  // it here turns "23514" into a sentence.
+  if ((params.deliveryStatus === "failed") !== (params.failureReason != null && params.failureReason.trim() !== "")) {
+    throw new BidDomainError(
+      "recordSystemBidDeliveryOutcome: a failed outcome names its reason, and a successful one carries none — an unexplained failure is the state FR-029e exists to prevent.",
+      "invalid_input",
+    );
+  }
+
+  return withCompany(
+    companyId,
+    async (tx) => {
+      const pkg = await requireBidPackage(tx, params.bidPackageId);
+      if (!SUBMITTED_OR_LATER.includes(pkg.status)) {
+        throw new BidDomainError(
+          `Bid package ${params.bidPackageId} is ${pkg.status} — a delivery outcome reports on a bid that went to the general contractor, and this one has not been submitted.`,
+          "wrong_status",
+        );
+      }
+      const documentHash = params.documentHash.trim();
+      await assertSameSubmittedDocumentInTx(tx, params.bidPackageId, documentHash);
+
+      let delivery;
+      try {
+        [delivery] = await tx
+          .insert(bidDelivery)
+          .values({
+            companyId,
+            bidPackageId: params.bidPackageId,
+            method: "email",
+            recipient: params.recipient,
+            sentAt: now,
+            documentHash,
+            deliveryStatus: params.deliveryStatus,
+            failureReason: params.deliveryStatus === "failed" ? params.failureReason!.trim() : null,
+            sentBy: null,
+            providerRef: params.providerRef ?? null,
+          })
+          .returning({ id: bidDelivery.id });
+      } catch (error) {
+        if (isUniqueViolation(error, "bid_delivery_package_provider_ref_unique")) {
+          return { status: "duplicate" as const };
+        }
+        throw error;
+      }
+
+      await writeAudit(tx, {
+        companyId,
+        entityType: "bid_delivery",
+        entityId: delivery!.id,
+        action: "recorded",
+        actor: "system",
+        newValue: {
+          bidPackageId: params.bidPackageId,
+          method: "email",
+          recipient: params.recipient,
+          deliveryStatus: params.deliveryStatus,
+          failureReason: params.deliveryStatus === "failed" ? params.failureReason!.trim() : null,
+          providerRef: params.providerRef ?? null,
+        },
+      });
+
+      return { status: "recorded" as const, bidDeliveryId: delivery!.id };
     },
     db,
   );

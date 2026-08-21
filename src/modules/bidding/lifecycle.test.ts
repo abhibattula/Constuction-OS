@@ -603,7 +603,9 @@ describe("every writer of bid_package.status, enumerated from the source", () =>
         "caller outside this module can write `status: \"submitted\"` past the role check, the readiness " +
         "sweep, the delivery row and the audit row. Submit through `submitBid`, or make the new path " +
         "enforce what `submitBid` enforces.",
-    ).toEqual({ "modules/bidding/index.ts": 8 });
+    // 8 -> 9 in group G2: `reopenMissedBidPackage` (T075) is the ninth
+    // mention — a caller INSIDE the module, guarded, audited, owner-only.
+    ).toEqual({ "modules/bidding/index.ts": 9 });
   });
 });
 

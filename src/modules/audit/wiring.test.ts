@@ -105,6 +105,8 @@ import {
   beginBidding,
   createBidPackage,
   markOverdueBidPackagesMissed,
+  recordSystemBidDeliveryOutcome,
+  reopenMissedBidPackage,
   recordAddendum,
   recordBidDelivery,
   recordBidNoBid,
@@ -178,6 +180,7 @@ const ids = {
   missedBidPackageId: "",
   bidAddendumId: "",
   bidDeliveryId: "",
+  systemBidDeliveryId: "",
   scopeStatementId: "",
 };
 
@@ -689,6 +692,24 @@ beforeAll(async () => {
         testDb.db,
       )
     ).bidDeliveryId;
+    // The email job's own writer (T074): the provider outcome, recorded by
+    // the SYSTEM as a new append-only row — driven here so the system actor
+    // on bid_delivery is part of the audited surface from the day it exists.
+    const systemOutcome = await recordSystemBidDeliveryOutcome(
+      companyId,
+      {
+        bidPackageId: ids.bidPackageId,
+        recipient: "estimating@wiring-gc.example",
+        documentHash: "sha256:wiring-bid",
+        deliveryStatus: "sent",
+        providerRef: "re_wiring",
+      },
+      testDb.db,
+    );
+    if (systemOutcome.status !== "recorded") {
+      throw new Error("wiring drive: the system delivery outcome was not recorded");
+    }
+    ids.systemBidDeliveryId = systemOutcome.bidDeliveryId;
     await recordOutcome(session, { bidPackageId: ids.bidPackageId, outcome: "awarded" }, testDb.db);
     await recordSubcontract(
       session,
@@ -726,6 +747,20 @@ beforeAll(async () => {
     if (!sweptBids.includes(ids.missedBidPackageId)) {
       throw new Error("wiring drive: the deadline sweep did not mark the overdue bid package missed");
     }
+
+    // The GC extended the date (T075): the reopen reverses the sweep's
+    // automatic decision, so it is audited with the true pre-image and lands
+    // in the same drive as the sweep that made it necessary.
+    await reopenMissedBidPackage(
+      session,
+      {
+        bidPackageId: ids.missedBidPackageId,
+        dueAt: new Date("2026-07-01T14:00:00.000Z"),
+        reason: "GC extended the bid date",
+      },
+      testDb.db,
+      { now: new Date("2026-06-02T00:00:00.000Z") },
+    );
   }
 
   // --- Expiry sweep LAST: by now every other proposal is terminal, so the
@@ -1014,6 +1049,7 @@ const EXPECTED_AUDIT_SURFACE = [
   "bid_package/missed",
   "bid_package/no_bid_recorded",
   "bid_package/outcome_recorded",
+  "bid_package/reopened",
   "bid_package/scope_reordered",
   "bid_package/subcontract_recorded",
   "bid_package/submitted",
@@ -1118,6 +1154,16 @@ describe("the commercial bid package: every audited mutation of the bidding doma
     // person to notice" is exactly what the actor column has to say.
     const swept = expectAudit(missed, { entityType: "bid_package", action: "missed", actor: "system", previousValueNonNull: true });
     expect(swept.previousValue).toMatchObject({ status: "invited" });
+
+    // ...and the reopen is a PERSON's act again, restoring the status the
+    // sweep recorded and moving `due_at` in the same update (T075).
+    const reopened = expectAudit(missed, { entityType: "bid_package", action: "reopened", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(reopened.previousValue).toMatchObject({ status: "missed", dueAt: "2026-01-05T14:00:00.000Z" });
+    expect(reopened.newValue).toMatchObject({
+      status: "invited",
+      dueAt: "2026-07-01T14:00:00.000Z",
+      reason: "GC extended the bid date",
+    });
   });
 
   it("scope statements: created / updated (pre-image) / deleted (pre-image)", async () => {
@@ -1151,6 +1197,17 @@ describe("the commercial bid package: every audited mutation of the bidding doma
     const rows = await rowsFor(ids.bidDeliveryId);
     const delivery = expectAudit(rows, { entityType: "bid_delivery", action: "recorded", actor: USER_ACTOR });
     expect(delivery.newValue).toMatchObject({ bidPackageId: ids.bidPackageId, method: "download" });
+  });
+
+  it("the provider outcome is the SYSTEM's row — no person acted, and the actor column says so (T074)", async () => {
+    const rows = await rowsFor(ids.systemBidDeliveryId);
+    const outcome = expectAudit(rows, { entityType: "bid_delivery", action: "recorded", actor: "system" });
+    expect(outcome.newValue).toMatchObject({
+      bidPackageId: ids.bidPackageId,
+      method: "email",
+      deliveryStatus: "sent",
+      providerRef: "re_wiring",
+    });
   });
 });
 
