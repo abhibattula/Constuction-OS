@@ -98,6 +98,23 @@ import { startOrFinalizeSigning } from "@/modules/contract/sign";
 import { assignLead } from "@/modules/crm/assignment";
 import { mergeCustomers } from "@/modules/crm/dedupe";
 import { createLead, recordVerbalConsent, updateLeadStage } from "@/modules/crm/leads";
+import {
+  acknowledgeAddendum,
+  addScopeStatement,
+  attachEstimate,
+  beginBidding,
+  createBidPackage,
+  markOverdueBidPackagesMissed,
+  recordAddendum,
+  recordBidDelivery,
+  recordBidNoBid,
+  recordOutcome,
+  recordSubcontract,
+  removeScopeStatement,
+  reorderScopeStatements,
+  submitBid,
+  updateScopeStatement,
+} from "@/modules/bidding";
 import { recordPhoneOptOut } from "@/modules/crm/optout";
 import { addLine, approve, createEstimate, deleteLine, submitForReview, updateLine } from "@/modules/estimate";
 import { createExportJob } from "@/modules/export";
@@ -155,6 +172,13 @@ const ids = {
   measurementReportId: "",
   draftEstimateId: "",
   draftLineRun2Id: "",
+  // G1 review, M5 — the bidding domain's fifteen audited mutations:
+  bidPackageId: "",
+  noBidPackageId: "",
+  missedBidPackageId: "",
+  bidAddendumId: "",
+  bidDeliveryId: "",
+  scopeStatementId: "",
 };
 
 type AuditRow = typeof auditLog.$inferSelect;
@@ -566,6 +590,144 @@ beforeAll(async () => {
     await setAiDraftingDefaultOn(session, true, testDb.db);
   }
 
+  // --- Commercial bid package: the whole lifecycle (G1 review, M5) --------
+  // Fifteen audited mutations arrived with the bidding domain, on a record
+  // that group's own report calls "a document a general contractor will accept
+  // and a subcontractor is bound by", and not one of them was driven here — so
+  // EXPECTED_AUDIT_SURFACE and the blanket pre-image rule said nothing about
+  // any of them. This file's own header states the rule that was skipped: new
+  // money/legal mutations get driven here in the same PR that adds them.
+  {
+    const dueAt = new Date("2026-12-01T14:00:00.000Z");
+    ids.bidPackageId = (
+      await createBidPackage(
+        session,
+        { generalContractorName: "Wiring General Contractors", projectName: "Wiring commercial bid", dueAt },
+        testDb.db,
+      )
+    ).bidPackageId;
+    await beginBidding(session, { bidPackageId: ids.bidPackageId }, testDb.db);
+
+    ids.scopeStatementId = (
+      await addScopeStatement(
+        session,
+        { bidPackageId: ids.bidPackageId, kind: "exclusion", body: "Deck replacement excluded" },
+        testDb.db,
+      )
+    ).scopeStatementId;
+    const secondScopeId = (
+      await addScopeStatement(
+        session,
+        { bidPackageId: ids.bidPackageId, kind: "exclusion", body: "Temporary protection excluded" },
+        testDb.db,
+      )
+    ).scopeStatementId;
+    await updateScopeStatement(
+      session,
+      { scopeStatementId: ids.scopeStatementId, body: "Roof deck replacement excluded" },
+      testDb.db,
+    );
+    await reorderScopeStatements(
+      session,
+      { bidPackageId: ids.bidPackageId, kind: "exclusion", orderedIds: [secondScopeId, ids.scopeStatementId] },
+      testDb.db,
+    );
+    await removeScopeStatement(session, { scopeStatementId: secondScopeId }, testDb.db);
+
+    await attachEstimate(session, { bidPackageId: ids.bidPackageId, estimateId: ids.estimateId }, testDb.db);
+    ids.bidAddendumId = (
+      await recordAddendum(
+        session,
+        { bidPackageId: ids.bidPackageId, number: "1", summary: "Insulation R-value raised" },
+        testDb.db,
+      )
+    ).addendumId;
+
+    // A second approved estimate: attaching it IS the re-pricing, and that is
+    // what brings FR-026's flag back down (bid_addendum/reprice_cleared).
+    const repricedEstimateId = (
+      await createEstimate(session, { propertyId: ids.propertyId, jobType: "replacement" }, testDb.db)
+    ).id;
+    await addLine(
+      session,
+      {
+        estimateId: repricedEstimateId,
+        line: {
+          description: "Repriced scope",
+          quantity: 1,
+          unit: "ea",
+          unitCostCents: 120_000,
+          markupBps: 0,
+          source: "manual",
+        },
+      },
+      testDb.db,
+    );
+    await submitForReview(session, repricedEstimateId, testDb.db);
+    await approve(session, repricedEstimateId, testDb.db);
+    await attachEstimate(session, { bidPackageId: ids.bidPackageId, estimateId: repricedEstimateId }, testDb.db);
+
+    await acknowledgeAddendum(session, { addendumId: ids.bidAddendumId }, testDb.db);
+    await submitBid(
+      session,
+      {
+        bidPackageId: ids.bidPackageId,
+        method: "email",
+        recipient: "estimating@wiring-gc.example",
+        documentHash: "sha256:wiring-bid",
+      },
+      testDb.db,
+      // The compliance store is group I's (tasks.md T093); the shipped default
+      // refuses, so a gate is injected HERE, in a test, which is the only
+      // place src/modules/bidding/submit-gate.test.ts permits one.
+      { complianceGate: async () => ({ available: true, expired: [], missing: [] }) },
+    );
+    ids.bidDeliveryId = (
+      await recordBidDelivery(
+        session,
+        { bidPackageId: ids.bidPackageId, method: "download", documentHash: "sha256:wiring-bid" },
+        testDb.db,
+      )
+    ).bidDeliveryId;
+    await recordOutcome(session, { bidPackageId: ids.bidPackageId, outcome: "awarded" }, testDb.db);
+    await recordSubcontract(
+      session,
+      { bidPackageId: ids.bidPackageId, valueCents: 1_250_000, executedOn: "2026-12-15" },
+      testDb.db,
+    );
+
+    // FR-028's two facts that must stay distinguishable: a decision, and a
+    // deadline nobody met. The sweep is also this domain's only `system` actor.
+    ids.noBidPackageId = (
+      await createBidPackage(
+        session,
+        { generalContractorName: "Wiring General Contractors", projectName: "Wiring declined bid", dueAt },
+        testDb.db,
+      )
+    ).bidPackageId;
+    await recordBidNoBid(session, { bidPackageId: ids.noBidPackageId, reason: "Outside our trade" }, testDb.db);
+
+    ids.missedBidPackageId = (
+      await createBidPackage(
+        session,
+        {
+          generalContractorName: "Wiring General Contractors",
+          projectName: "Wiring missed bid",
+          dueAt: new Date("2026-01-05T14:00:00.000Z"),
+        },
+        testDb.db,
+      )
+    ).bidPackageId;
+    const sweptBids = await markOverdueBidPackagesMissed(
+      companyId,
+      new Date("2026-06-01T00:00:00.000Z"),
+      testDb.db,
+    );
+    if (!sweptBids.includes(ids.missedBidPackageId)) {
+      throw new Error("wiring drive: the deadline sweep did not mark the overdue bid package missed");
+    }
+  }
+
   // --- Expiry sweep LAST: by now every other proposal is terminal, so the
   // --- injected future clock expires exactly the one live proposal ---------
   {
@@ -826,6 +988,13 @@ const NO_PRE_IMAGE_EXEMPT = new Set([
   // pre-image-bearing transition is audited on the PROPOSAL row instead.
   "contract/signed",
   "contract/declined",
+  // A `bid_addendum` row IS the arrival of the addendum, and a `bid_delivery`
+  // row IS one delivery ATTEMPT — both are inserts with nothing before them.
+  // `bid_delivery` is append-only at the database (migration 0051's REVOKE and
+  // trigger), so a pre-image is not merely absent here, it is impossible by
+  // construction: a delivery that later fails is a NEW row.
+  "bid_addendum/recorded",
+  "bid_delivery/recorded",
 ]);
 
 /**
@@ -835,6 +1004,19 @@ const NO_PRE_IMAGE_EXEMPT = new Set([
  * change. (See the file docstring for this formulation's honest limits.)
  */
 const EXPECTED_AUDIT_SURFACE = [
+  "bid_addendum/acknowledged",
+  "bid_addendum/recorded",
+  "bid_addendum/reprice_cleared",
+  "bid_delivery/recorded",
+  "bid_package/bidding_started",
+  "bid_package/created",
+  "bid_package/estimate_attached",
+  "bid_package/missed",
+  "bid_package/no_bid_recorded",
+  "bid_package/outcome_recorded",
+  "bid_package/scope_reordered",
+  "bid_package/subcontract_recorded",
+  "bid_package/submitted",
   "company/ai_drafting_default_on_changed",
   "company/settings_updated",
   "company/stripe_connect_status_changed",
@@ -890,9 +1072,87 @@ const EXPECTED_AUDIT_SURFACE = [
   "proposal/signed",
   "proposal/superseded",
   "proposal/viewed",
+  "scope_statement/created",
+  "scope_statement/deleted",
+  "scope_statement/updated",
   "sms_opt_out_registry/opt_out_re_confirmed",
   "sms_opt_out_registry/opted_out",
 ].sort();
+
+describe("the commercial bid package: every audited mutation of the bidding domain (G1 review, M5)", () => {
+  it("the package's own lifecycle, each transition carrying the status it moved FROM", async () => {
+    const rows = await rowsFor(ids.bidPackageId);
+    expectAudit(rows, { entityType: "bid_package", action: "created", actor: USER_ACTOR });
+    const started = expectAudit(rows, { entityType: "bid_package", action: "bidding_started", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(started.previousValue).toMatchObject({ status: "invited" });
+    // TWO attachments: the first pricing, and the re-pricing after the
+    // addendum arrived. Both carry a pre-image, and they carry DIFFERENT ones
+    // — which is the fact that makes a re-price legible in the trail at all.
+    const attachments = rows.filter((r) => r.entityType === "bid_package" && r.action === "estimate_attached");
+    expect(attachments).toHaveLength(2);
+    for (const row of attachments) expect(row.previousValue, "estimate_attached previous_value").not.toBeNull();
+    const attachedFrom = attachments.map((r) => (r.previousValue as { status: string }).status).sort();
+    expect(attachedFrom).toEqual(["bidding", "priced"]);
+    const submitted = expectAudit(rows, { entityType: "bid_package", action: "submitted", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(submitted.previousValue).toMatchObject({ status: "priced" });
+    // FR-029: the permanent record pins WHICH document went, not merely that
+    // one did.
+    expect(submitted.newValue).toMatchObject({ method: "email", documentHash: "sha256:wiring-bid" });
+    const outcome = expectAudit(rows, { entityType: "bid_package", action: "outcome_recorded", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(outcome.previousValue).toMatchObject({ status: "submitted", outcome: null });
+    const subcontract = expectAudit(rows, { entityType: "bid_package", action: "subcontract_recorded", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(subcontract.previousValue).toMatchObject({ subcontractValueCents: null, subcontractExecutedOn: null });
+    expect(subcontract.newValue).toMatchObject({ subcontractValueCents: 1_250_000, subcontractExecutedOn: "2026-12-15" });
+    // The reorder is audited on the PACKAGE, carrying the order it replaced.
+    const reordered = expectAudit(rows, { entityType: "bid_package", action: "scope_reordered", actor: USER_ACTOR, previousValueNonNull: true });
+    expect((reordered.previousValue as { order: string[] }).order).toHaveLength(2);
+  });
+
+  it("a declined invitation and a missed deadline are different rows, and only one of them has a person behind it", async () => {
+    const declined = await rowsFor(ids.noBidPackageId);
+    const noBid = expectAudit(declined, { entityType: "bid_package", action: "no_bid_recorded", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(noBid.newValue).toMatchObject({ status: "no_bid", bidNoBidReason: "Outside our trade" });
+
+    const missed = await rowsFor(ids.missedBidPackageId);
+    // `system`, because no person did this — FR-028's "without waiting for a
+    // person to notice" is exactly what the actor column has to say.
+    const swept = expectAudit(missed, { entityType: "bid_package", action: "missed", actor: "system", previousValueNonNull: true });
+    expect(swept.previousValue).toMatchObject({ status: "invited" });
+  });
+
+  it("scope statements: created / updated (pre-image) / deleted (pre-image)", async () => {
+    const rows = await rowsFor(ids.scopeStatementId);
+    expectAudit(rows, { entityType: "scope_statement", action: "created", actor: USER_ACTOR });
+    const updated = expectAudit(rows, { entityType: "scope_statement", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(updated.previousValue).toMatchObject({ body: "Deck replacement excluded" });
+
+    const deleted = await withCompany(
+      companyId,
+      (tx) => tx.select().from(auditLog).where(and(eq(auditLog.entityType, "scope_statement"), eq(auditLog.action, "deleted"))),
+      testDb.db,
+    );
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]!.previousValue).toMatchObject({ kind: "exclusion", body: "Temporary protection excluded" });
+  });
+
+  it("the addendum: recorded, re-priced, acknowledged — three rows on one legal fact", async () => {
+    const rows = await rowsFor(ids.bidAddendumId);
+    const recorded = expectAudit(rows, { entityType: "bid_addendum", action: "recorded", actor: USER_ACTOR });
+    expect(recorded.newValue).toMatchObject({ number: "1", requiresReprice: true, recordedAfterSubmission: false });
+    // FR-026's flag came back down when the new approved estimate landed, and
+    // the fact it used to carry for ever is in this row's pre-image.
+    const cleared = expectAudit(rows, { entityType: "bid_addendum", action: "reprice_cleared", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(cleared.previousValue).toMatchObject({ requiresReprice: true });
+    const acknowledged = expectAudit(rows, { entityType: "bid_addendum", action: "acknowledged", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(acknowledged.previousValue).toMatchObject({ acknowledgedAt: null, acknowledgedBy: null });
+  });
+
+  it("the re-delivery is its own row, because bid_delivery is append-only", async () => {
+    const rows = await rowsFor(ids.bidDeliveryId);
+    const delivery = expectAudit(rows, { entityType: "bid_delivery", action: "recorded", actor: USER_ACTOR });
+    expect(delivery.newValue).toMatchObject({ bidPackageId: ids.bidPackageId, method: "download" });
+  });
+});
 
 describe("I8 — audit-coverage invariant over everything the drive produced", () => {
   it("the distinct (entity_type, action) surface matches the checked-in list exactly", async () => {

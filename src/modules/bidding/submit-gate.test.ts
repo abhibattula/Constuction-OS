@@ -10,6 +10,8 @@
  * the two grounds the bid path has of its own — an unacknowledged addendum
  * (SC-006) and a designated-required compliance document.
  */
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bidDelivery, bidPackage } from "@/db/schema/bidding";
@@ -245,6 +247,60 @@ describe("T067 / FR-032a — designated-required compliance documents", () => {
     expect(error?.message).toContain("additional-insured endorsement");
     expect(error?.message).toContain("contractor licence");
     expect(error?.message).toContain("no compliance document record");
+  });
+
+  /**
+   * THE SEAM IS A PUBLIC PARAMETER, AND THE ONE THING THAT MUST NOT HAPPEN TO
+   * IT IS THIS.
+   *
+   * `SubmitBidOptions.complianceGate` exists so group I can pass a real reader
+   * over `compliance_document` (tasks.md T093). Until then the shipped default
+   * refuses — deliberately — so the submit button refuses on every company,
+   * and the fastest way to "fix" that while waiting is one line in an action:
+   *
+   *   submitBid(session, params, undefined, {
+   *     complianceGate: async () => ({ available: true, expired: [], missing: [] }),
+   *   });
+   *
+   * Nothing in the repository would have gone red, and six test files already
+   * declare exactly that constant ready to be copied (G1 review, M8). The
+   * refusal is safe by default; it is not safe against a hurry.
+   *
+   * So the seam is watched, the same way the guarded write is: the parameter
+   * may be named in this module and in tests, and nowhere else in `src/`,
+   * until group I passes a real reader through it. THIS TEST DELETES ITSELF
+   * that day — the diff that adds the real gate is the diff that changes the
+   * expectation below, in front of a reviewer, which is the whole point.
+   */
+  it("no non-test caller anywhere in src/ passes a compliance gate — the seam cannot be made permissive by accident", () => {
+    const SRC = fileURLToPath(new URL("../../", import.meta.url));
+    const walk = (dir: string, acc: string[] = []): string[] => {
+      for (const entry of readdirSync(dir)) {
+        const full = `${dir}/${entry}`;
+        if (statSync(full).isDirectory()) {
+          walk(full, acc);
+          continue;
+        }
+        if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
+        acc.push(full);
+      }
+      return acc;
+    };
+
+    const mentions: Record<string, number> = {};
+    for (const file of walk(SRC)) {
+      const matches = readFileSync(file, "utf8").match(/complianceGate/g);
+      if (!matches) continue;
+      mentions[file.slice(SRC.length).replaceAll("\\", "/").replace(/^\/+/, "")] = matches.length;
+    }
+
+    expect(
+      mentions,
+      "somebody outside the bidding module is passing a `complianceGate`. Until migration 0053 ships " +
+        "`compliance_document`, the only gate that exists is a stub, and injecting a permissive one writes " +
+        "a `submitted` row asserting a check nobody performed — a subcontractor whose certificate lapsed in " +
+        "March would be told the product had verified it.",
+    ).toEqual({ "modules/bidding/index.ts": 6 });
   });
 
   it("refuses an expired designated-required document, naming the document and the date it expired", async () => {
