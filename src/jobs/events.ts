@@ -42,6 +42,15 @@ export const DOMAIN_EVENTS = {
     draftRequested: "estimate/draft.requested",
     lineDisposed: "estimate/line.disposed",
   },
+  /**
+   * specs/002-estimating-core-gc-bidding/contracts/events.md: enqueued on
+   * submit (and on an owner's re-send) when the delivery method is email.
+   * The deadline sweep (`bid/package.deadline-passed`) is cron-triggered and
+   * therefore has no event name here.
+   */
+  bid: {
+    packageDeliver: "bid/package.deliver",
+  },
   proposal: {
     sent: "proposal/sent",
     expiringSoon: "proposal/expiring.soon",

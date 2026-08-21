@@ -6,6 +6,7 @@
  * via this app's Clerk session.
  */
 import { serve } from "inngest/next";
+import { bidPackageDeadlinePassed, bidPackageDeliver } from "@/jobs/bidding";
 import { estimateDraft } from "@/jobs/estimate-draft";
 import { exportBuild } from "@/jobs/export";
 import { geocodeProperty } from "@/jobs/geocode";
@@ -34,5 +35,7 @@ export const { GET, POST, PUT } = serve({
     importMapping,
     exportBuild,
     aiDispositionRollup,
+    bidPackageDeliver,
+    bidPackageDeadlinePassed,
   ],
 });

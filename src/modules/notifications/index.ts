@@ -99,8 +99,14 @@ export interface SendEmailParams {
  * rejects the request (never swallows — callers decide how to handle a
  * failed send, matching `notify`'s own "caller decides" contract for this
  * layer).
+ *
+ * Returns Resend's own message id when the response carries one — the bid
+ * email delivery job (src/jobs/bidding.ts, T074) records it as
+ * `bid_delivery.provider_ref` so a replayed provider outcome can be deduped.
+ * Null when the response body has no id; existing callers ignore the return
+ * value entirely, so this widening changes nothing for them.
  */
-export async function sendEmail(params: SendEmailParams): Promise<void> {
+export async function sendEmail(params: SendEmailParams): Promise<{ providerId: string | null }> {
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
     headers: {
@@ -114,6 +120,17 @@ export async function sendEmail(params: SendEmailParams): Promise<void> {
   if (!response.ok) {
     throw new Error(`sendEmail: Resend responded ${response.status}`);
   }
+
+  let providerId: string | null = null;
+  try {
+    const body = (await response.json()) as { id?: unknown };
+    providerId = typeof body.id === "string" && body.id.length > 0 ? body.id : null;
+  } catch {
+    // A 2xx with an unparseable body is still a sent email; the id is a
+    // bonus for dedupe, never a reason to report a delivered message failed.
+    providerId = null;
+  }
+  return { providerId };
 }
 
 async function sendNotificationEmail(to: string, params: NotifyParams): Promise<void> {
