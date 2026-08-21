@@ -10,14 +10,14 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import { AuthError, requireSession } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
-import { getWithLines, isAccessible, isAiDraftStale, type EstimateLineWithAmounts } from "@/modules/estimate";
+import { getWithLines, isAccessible, isAiDraftStale, type EstimateLineWithAmounts, type EstimateWithLines } from "@/modules/estimate";
 import { getProposalReadiness } from "@/modules/estimate/dispositions";
 import { getConditionExplanations } from "@/modules/estimate/explain";
 import { listAssemblies } from "@/modules/pricebook";
 import { money, percentFromBps, relativeTime, ticketNo } from "@/app/_ui/format";
 import { ConfirmSubmitButton } from "@/app/_ui/confirm-submit-button";
 import { ErrorNotice } from "@/app/_ui/error-notice";
-import { Chip, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
+import { Chip, Entry, Field, Masthead, Notice, Stamp, Tape, TicketBlock, TicketFrame } from "@/app/_ui/ticket";
 import { CostMovedNotice, parseMovedCents } from "./cost-moved-notice";
 import { LineDetail } from "./line-detail";
 import { createProposalFromEstimateAction } from "../../proposals/actions";
@@ -28,6 +28,8 @@ import {
   insertAssemblyAction,
   newRevisionAction,
   requestAiDraftAction,
+  setEstimatePricingAction,
+  setPricingModeAction,
   submitForReviewAction,
   updateLineAction,
 } from "./actions";
@@ -139,6 +141,11 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
   const canTransitionStatus = !isLocked && isAccessible(session, estimate);
   const canSubmitForReview = canTransitionStatus && estimate.status === "draft";
   const taxNotConfigured = companyRow?.taxRateBps == null;
+  // T077 — the estimate-level pricing controls are the owner's
+  // (`setPricingMode` / `setEstimatePricing` refuse anyone else); this only
+  // decides whether the FORMS are drawn. Everyone else reads the values.
+  const isOwner = session.role === "owner_office";
+  const costPlus = estimate.pricingMode === "cost_plus";
 
   // Mirrors requestAiDraft's own guard (group-H-brief.md binding decision 1;
   // group-H fix-round-1 Finding 1b: a stale queued/drafting draft no longer
@@ -339,6 +346,7 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
                           index={index}
                           estimateId={estimate.id}
                           isLocked={isLocked}
+                          costPlus={costPlus}
                           authorNameById={authorNameById}
                         />
                       ))}
@@ -415,9 +423,14 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
                 <Field label="Unit cost ($)" className="w-28">
                   <input type="number" step="0.01" name="unitCostDollars" required className="t-field" />
                 </Field>
-                <Field label="Markup (%)" className="w-24">
-                  <input type="number" step="0.01" name="markupPercent" defaultValue={0} className="t-field" />
-                </Field>
+                {/* Under cost-plus a line markup is refused by invariant
+                    (FR-021) — the blank is not drawn, rather than drawn and
+                    refused on submit. */}
+                {!costPlus && (
+                  <Field label="Markup (%)" className="w-24">
+                    <input type="number" step="0.01" name="markupPercent" defaultValue={0} className="t-field" />
+                  </Field>
+                )}
                 <button type="submit" className="t-btn">
                   Add line
                 </button>
@@ -459,7 +472,12 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
             { label: "Tax", value: money(totals.taxCents) },
             { label: "Cost", value: money(totals.totalCostCents), muted: true },
             { label: "Gross profit", value: money(totals.grossProfitCents), muted: true },
-            { label: "Margin", value: percentFromBps(totals.marginBps), muted: true },
+            // GROSS margin, and the word matters (T120): under cost-plus this
+            // figure carries the overhead recovery as well as the profit, so
+            // it reads LARGER than the profit rate configured in the Pricing
+            // block — a contractor reading it as profit underbids the next
+            // job. Never printed beside the word "profit rate".
+            { label: "Gross margin", value: percentFromBps(totals.marginBps), muted: true },
           ]}
           total={{ label: "Total", value: money(totals.totalCents) }}
           // Cost, gross profit and margin are decompositions of the total, not
@@ -482,6 +500,8 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
          * looks exactly as it did.
          */}
         {outOfBaseRows.length > 0 && <Tape title="Not in this total" rows={outOfBaseRows} />}
+
+        <PricingBlock estimate={estimate} totals={totals} isOwner={isOwner} isLocked={isLocked} />
         </div>
       </div>
 
@@ -543,12 +563,15 @@ function EstimateLineRow({
   index,
   estimateId,
   isLocked,
+  costPlus,
   authorNameById,
 }: {
   line: EstimateLineWithAmounts;
   index: number;
   estimateId: string;
   isLocked: boolean;
+  /** T077: under cost-plus every line markup is zero BY INVARIANT, so the column draws a dash and no input — a blank that invites a number the domain will refuse is a trap, not a control. */
+  costPlus: boolean;
   authorNameById: Map<string, string>;
 }) {
   const formId = `line-${line.id}`;
@@ -657,7 +680,11 @@ function EstimateLineRow({
         )}
       </td>
       <td className="px-2 py-1 text-right">
-        {isLocked ? (
+        {costPlus ? (
+          <span className="t-data text-ink-soft">
+            &mdash;<span className="sr-only">no per-line markup under cost-plus pricing</span>
+          </span>
+        ) : isLocked ? (
           <span className={valueClass}>{percentFromBps(line.markupBps)}</span>
         ) : (
           <input
@@ -782,5 +809,202 @@ function VoidedLineRow({
         </td>
       )}
     </tr>
+  );
+}
+
+const TAX_BASIS_LABELS: Record<EstimateWithLines["estimate"]["taxBasis"], string> = {
+  full_subtotal: "full subtotal",
+  material_only: "materials only",
+  none: "none",
+};
+
+function overheadTerm(estimate: EstimateWithLines["estimate"]): string {
+  switch (estimate.overheadMethod) {
+    case "per_labor_hour":
+      return `Overhead (${money(estimate.overheadRateCentsPerHour)}/labor hour)`;
+    case "percent_of_cost":
+      return `Overhead (${percentFromBps(estimate.overheadBps, 2)} of cost)`;
+    case "none":
+      return "Overhead (none)";
+  }
+}
+
+/**
+ * T077 — the estimate-level pricing controls: mode, overhead method, profit
+ * method, contingency, tax basis (FR-017/FR-018/FR-019/FR-022).
+ *
+ * TWO RULES THIS BLOCK IS BUILT AROUND:
+ *
+ *   - The MODE has its own form and its own refusals (FR-021): switching to
+ *     cost-plus is refused while any line carries a markup, NAMING the
+ *     lines; switching back is refused while estimate-level overhead,
+ *     contingency or profit is set. Both land here verbatim via `?error=`.
+ *   - THE WORD "PROFIT" IS RESERVED FOR THE CONFIGURED RATE (T120). The
+ *     tape's gross margin includes the overhead recovery, so under
+ *     cost-plus it reads LARGER than the profit rate — a contractor who
+ *     reads their overhead recovery as profit underbids the next job, and
+ *     the sentence below the buildup says so on the sheet itself.
+ */
+function PricingBlock({
+  estimate,
+  totals,
+  isOwner,
+  isLocked,
+}: {
+  estimate: EstimateWithLines["estimate"];
+  totals: EstimateWithLines["totals"];
+  isOwner: boolean;
+  isLocked: boolean;
+}) {
+  const costPlus = estimate.pricingMode === "cost_plus";
+  const editable = isOwner && !isLocked;
+
+  return (
+    <TicketBlock title="Pricing" tone="stock" note={costPlus ? "cost-plus" : "per-line markup"}>
+      {costPlus ? (
+        <>
+          {/* The buildup, in the computation order that is normative
+              (contracts/api.md section 1 steps 12-17) — the same figures the
+              totals engine produced, never a re-derivation. */}
+          <dl>
+            <Entry term="Direct cost">{money(totals.totalCostCents)}</Entry>
+            <Entry term={`Contingency (${percentFromBps(estimate.contingencyBps, 2)})`}>
+              {money(totals.contingencyCents)}
+            </Entry>
+            <Entry term={overheadTerm(estimate)}>{money(totals.overheadCents)}</Entry>
+            <Entry term="Burdened cost">{money(totals.burdenedCostCents)}</Entry>
+            <Entry
+              term={`Profit (${estimate.profitMethod === "margin" ? "margin on price" : "markup on cost"}, ${percentFromBps(estimate.profitBps, 2)})`}
+            >
+              {money(totals.profitCents)}
+            </Entry>
+            <Entry term="Subtotal">{money(totals.subtotalCents)}</Entry>
+            <Entry term="Tax basis">{TAX_BASIS_LABELS[estimate.taxBasis]}</Entry>
+          </dl>
+          <p className="mt-2 max-w-[52ch] text-xs text-ink-soft">
+            The tape&rsquo;s gross margin includes the overhead recovery as well as this profit rate, so it
+            reads larger than the rate set here. It is not the profit rate.
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="max-w-[52ch] text-sm text-ink-soft">
+            Margin is carried on each line&rsquo;s markup. Estimate-level overhead, contingency and profit are
+            not applied under per-line pricing.
+          </p>
+          <dl>
+            <Entry term="Tax basis">{TAX_BASIS_LABELS[estimate.taxBasis]}</Entry>
+          </dl>
+        </>
+      )}
+
+      {editable && costPlus && (
+        <form action={setEstimatePricingAction} className="mt-3 flex flex-col gap-3 border-t border-rule pt-3">
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <div className="flex flex-wrap items-end gap-3">
+            <Field label="Overhead method">
+              <select name="overheadMethod" defaultValue={estimate.overheadMethod} className="t-field">
+                <option value="none">None</option>
+                <option value="per_labor_hour">Per labor hour</option>
+                <option value="percent_of_cost">Percent of cost</option>
+              </select>
+            </Field>
+            <Field label="Overhead (%)" className="w-24">
+              <input
+                type="number"
+                step="0.01"
+                name="overheadPercent"
+                defaultValue={(estimate.overheadBps / 100).toFixed(2)}
+                className="t-field"
+              />
+            </Field>
+            <Field label="Overhead ($/h)" className="w-28">
+              <input
+                type="number"
+                step="0.01"
+                name="overheadRatePerHourDollars"
+                defaultValue={(estimate.overheadRateCentsPerHour / 100).toFixed(2)}
+                className="t-field"
+              />
+            </Field>
+          </div>
+          <div className="flex flex-wrap items-end gap-3">
+            <Field
+              label="Profit method"
+              hint="20% markup on $100 of cost is $20; a 20% margin on price is $25. The method is half the number."
+            >
+              <select name="profitMethod" defaultValue={estimate.profitMethod} className="t-field">
+                <option value="markup">Markup on cost</option>
+                <option value="margin">Margin on price</option>
+              </select>
+            </Field>
+            <Field label="Profit (%)" className="w-24">
+              <input
+                type="number"
+                step="0.01"
+                name="profitPercent"
+                defaultValue={(estimate.profitBps / 100).toFixed(2)}
+                className="t-field"
+              />
+            </Field>
+            <Field label="Contingency (%)" className="w-24">
+              <input
+                type="number"
+                step="0.01"
+                name="contingencyPercent"
+                defaultValue={(estimate.contingencyBps / 100).toFixed(2)}
+                className="t-field"
+              />
+            </Field>
+            <Field label="Tax basis">
+              <select name="taxBasis" defaultValue={estimate.taxBasis} className="t-field">
+                <option value="full_subtotal">Full subtotal</option>
+                <option value="material_only">Materials only</option>
+                <option value="none">None</option>
+              </select>
+            </Field>
+            <button type="submit" className="t-btn">
+              Save pricing
+            </button>
+          </div>
+        </form>
+      )}
+
+      {editable && !costPlus && (
+        <form action={setEstimatePricingAction} className="mt-3 flex flex-wrap items-end gap-3 border-t border-rule pt-3">
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          {/* Only the tax basis is settable under per-line pricing (FR-022 —
+              it narrows what is taxed, never a second recovery of margin);
+              the rest post their neutral values so one action serves both
+              modes. */}
+          <input type="hidden" name="overheadMethod" value="none" />
+          <input type="hidden" name="overheadPercent" value="0" />
+          <input type="hidden" name="overheadRatePerHourDollars" value="0" />
+          <input type="hidden" name="profitMethod" value={estimate.profitMethod} />
+          <input type="hidden" name="profitPercent" value="0" />
+          <input type="hidden" name="contingencyPercent" value="0" />
+          <Field label="Tax basis">
+            <select name="taxBasis" defaultValue={estimate.taxBasis} className="t-field">
+              <option value="full_subtotal">Full subtotal</option>
+              <option value="material_only">Materials only</option>
+              <option value="none">None</option>
+            </select>
+          </Field>
+          <button type="submit" className="t-btn">
+            Save tax basis
+          </button>
+        </form>
+      )}
+
+      {editable && (
+        <form action={setPricingModeAction} className="mt-3 border-t border-rule pt-3">
+          <input type="hidden" name="estimateId" value={estimate.id} />
+          <input type="hidden" name="pricingMode" value={costPlus ? "line_markup" : "cost_plus"} />
+          <button type="submit" className="t-btn">
+            {costPlus ? "Switch to per-line markup" : "Switch to cost-plus pricing"}
+          </button>
+        </form>
+      )}
+    </TicketBlock>
   );
 }

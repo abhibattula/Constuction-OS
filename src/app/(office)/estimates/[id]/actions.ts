@@ -14,9 +14,12 @@ import {
   EstimateDomainError,
   insertAssembly,
   newRevision,
+  setEstimatePricing,
+  setPricingMode,
   submitForReview,
   updateLine,
 } from "@/modules/estimate";
+import { ESTIMATE_OVERHEAD_METHODS, ESTIMATE_PROFIT_METHODS, ESTIMATE_TAX_BASES } from "@/db/schema/estimate";
 
 /**
  * Server actions for the estimate builder (T036). Every action:
@@ -351,6 +354,95 @@ export async function requestAiDraftAction(formData: FormData): Promise<void> {
 
   revalidatePath(path(estimateId));
   redirect(`${path(estimateId)}/review`);
+}
+
+/**
+ * T077 — the pricing MODE. Its own action because it is its own invariant:
+ * the domain refuses `cost_plus` while any line carries a markup (naming
+ * them), and refuses the way back while estimate-level overhead, contingency
+ * or profit is still set. Both refusals land on the page verbatim through
+ * the `?error=` redirect.
+ */
+export async function setPricingModeAction(formData: FormData): Promise<void> {
+  const session = await requireSessionOrRedirectToSignIn();
+  const estimateId = String(formData.get("estimateId") ?? "");
+  const mode = String(formData.get("pricingMode") ?? "");
+  if (mode !== "line_markup" && mode !== "cost_plus") {
+    redirectWithError(estimateId, "Choose per-line markup or cost-plus pricing.");
+  }
+
+  try {
+    await setPricingMode(session, { estimateId, pricingMode: mode });
+  } catch (err) {
+    if (err instanceof EstimateDomainError) {
+      redirectWithError(estimateId, err.message);
+    }
+    throw err;
+  }
+
+  revalidatePath(path(estimateId));
+  redirect(path(estimateId));
+}
+
+const pricingFormSchema = z.object({
+  overheadMethod: z.enum(ESTIMATE_OVERHEAD_METHODS),
+  overheadPercent: percentToBps,
+  overheadRatePerHourDollars: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() === "" ? 0 : v),
+    z.coerce.number().finite().min(0).transform((v) => Math.round(v * 100)),
+  ),
+  profitMethod: z.enum(ESTIMATE_PROFIT_METHODS),
+  profitPercent: percentToBps,
+  contingencyPercent: percentToBps,
+  taxBasis: z.enum(ESTIMATE_TAX_BASES),
+});
+
+/**
+ * T077 — the estimate-level rates: overhead method and rate, profit method
+ * and rate, contingency, tax basis. The domain is the arbiter of what may be
+ * set under which mode (`setEstimatePricing` refuses a non-neutral rate on a
+ * `line_markup` estimate, and a margin at or past 100%); this action only
+ * turns the form's percent-and-dollar blanks into basis points and cents.
+ */
+export async function setEstimatePricingAction(formData: FormData): Promise<void> {
+  const session = await requireSessionOrRedirectToSignIn();
+  const estimateId = String(formData.get("estimateId") ?? "");
+
+  const parsed = pricingFormSchema.safeParse({
+    overheadMethod: formData.get("overheadMethod"),
+    overheadPercent: formData.get("overheadPercent"),
+    overheadRatePerHourDollars: formData.get("overheadRatePerHourDollars"),
+    profitMethod: formData.get("profitMethod"),
+    profitPercent: formData.get("profitPercent"),
+    contingencyPercent: formData.get("contingencyPercent"),
+    taxBasis: formData.get("taxBasis"),
+  });
+  if (!parsed.success) {
+    redirectWithError(estimateId, "Enter valid overhead, profit, contingency and tax-basis values.");
+  }
+
+  try {
+    await setEstimatePricing(session, {
+      estimateId,
+      patch: {
+        overheadMethod: parsed.data.overheadMethod,
+        overheadBps: parsed.data.overheadPercent,
+        overheadRateCentsPerHour: parsed.data.overheadRatePerHourDollars,
+        profitMethod: parsed.data.profitMethod,
+        profitBps: parsed.data.profitPercent,
+        contingencyBps: parsed.data.contingencyPercent,
+        taxBasis: parsed.data.taxBasis,
+      },
+    });
+  } catch (err) {
+    if (err instanceof EstimateDomainError) {
+      redirectWithError(estimateId, err.message);
+    }
+    throw err;
+  }
+
+  revalidatePath(path(estimateId));
+  redirect(path(estimateId));
 }
 
 export async function newRevisionAction(formData: FormData): Promise<void> {

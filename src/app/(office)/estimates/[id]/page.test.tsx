@@ -73,6 +73,8 @@ vi.mock("./actions", () => ({
   insertAssemblyAction: async () => {},
   newRevisionAction: async () => {},
   requestAiDraftAction: async () => {},
+  setEstimatePricingAction: async () => {},
+  setPricingModeAction: async () => {},
   submitForReviewAction: async () => {},
   updateLineAction: async () => {},
   updateLineDetailAction: async () => {},
@@ -374,6 +376,60 @@ describe("the estimate builder, rendered", () => {
 
     expect(text).not.toContain("Not in this total");
     expect(text).not.toContain("Alternates");
+  });
+
+  /**
+   * T077 — the pricing controls, and the two labelling rules they carry.
+   *
+   * `marginBps` is GROSS margin: under cost-plus it includes the overhead
+   * recovery, so it is LARGER than the configured profit rate (T120 — two of
+   * group F's own tests asserted the wrong thing before the arithmetic was
+   * derived). The tape must say "Gross margin", the word "Profit" is
+   * reserved for the configured rate, and the sheet itself says why.
+   */
+  it("prints the cost-plus buildup with its own figures, and the margin as GROSS margin — never as profit", async () => {
+    h.getWithLines.mockResolvedValue(COST_PLUS);
+    h.getConditionExplanations.mockResolvedValue(new Map());
+
+    const text = visibleText(await render());
+
+    // The buildup, each figure the engine's own: 150000 direct, 10% overhead
+    // of cost = 15000, burdened 165000, 20% markup profit = 33000.
+    expect(text).toContain("Pricing");
+    expect(text).toContain("Direct cost $1,500.00");
+    expect(text).toContain("Overhead (10.00% of cost) $150.00");
+    expect(text).toContain("Burdened cost $1,650.00");
+    expect(text).toContain("Profit (markup on cost, 20.00%) $330.00");
+    // The tape's decomposition is labelled GROSS margin (2424 bps), with the
+    // warning sentence on the sheet.
+    expect(text).toContain("Gross margin 24.2%");
+    expect(text).toContain("It is not the profit rate.");
+    expect(text).not.toContain("Margin 24.2%");
+  });
+
+  it("draws no markup blank under cost-plus — the column is a dash, and the add-line form has no markup field", async () => {
+    h.getWithLines.mockResolvedValue(COST_PLUS);
+    h.getConditionExplanations.mockResolvedValue(new Map());
+
+    const html = await render();
+
+    // A blank that invites a number the domain will refuse is a trap, not a
+    // control: no markup input anywhere on the page.
+    expect(html).not.toContain('name="markupPercent"');
+    expect(html).toContain("no per-line markup under cost-plus pricing");
+  });
+
+  it("offers per-line pricing its markup blanks and only the tax basis of the estimate-level controls", async () => {
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(html).toContain('name="markupPercent"');
+    expect(text).toContain("per-line markup");
+    expect(text).toContain("Tax basis full subtotal");
+    // No cost-plus buildup on a line-markup estimate: those figures are 0 by
+    // contract and printing them would be noise claiming meaning.
+    expect(text).not.toContain("Burdened cost");
+    expect(text).toContain("Switch to cost-plus pricing");
   });
 });
 
