@@ -89,7 +89,8 @@ interface RoleSite {
  * bottom of this file check the ones that are not answerable by inspection.
  */
 const ROLE_SITES: RoleSite[] = [
-  { file: "app/(office)/layout.tsx", lines: 2, reason: "isOwner drives nav visibility; exact match on owner_office, so a third role is simply not an owner." },
+  { file: "app/(office)/layout.tsx", lines: 2, reason: "isOwner drives nav visibility; exact match on owner_office, so a third role is simply not an owner. The Bids tab itself is gated by the exported seesWholeCompany predicate, never a restated role list." },
+  { file: "app/(office)/bids/[id]/page.tsx", lines: 1, reason: "isOwner decides which CONTROLS are drawn (submit, email, outcome, subcontract, reopen) — exact match; the domain refuses anyone else regardless (FR-029g)." },
   { file: "app/(office)/settings/ai/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/ai/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/company/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },

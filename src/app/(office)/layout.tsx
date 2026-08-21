@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { redirect } from "next/navigation";
-import { AuthError, requireSession } from "@/lib/auth";
+import { AuthError, requireSession, seesWholeCompany } from "@/lib/auth";
 import { OfficeNav, type NavItem } from "./nav";
 
 /**
@@ -64,7 +64,15 @@ export default async function OfficeLayout({ children }: { children: ReactNode }
   }
 
   const isOwner = session.role === "owner_office";
-  const items = isOwner ? [...NAV_ITEMS, { href: "/settings", label: "Settings" }] : NAV_ITEMS;
+  // Bids is drawn only for the roles the bidding domain will answer:
+  // `sales` is on neither side of a bid package (data-model.md section 8),
+  // and a tab whose every destination refuses is worse than no tab. The
+  // predicate is the exported one, never a restated role list.
+  const items: NavItem[] = [
+    ...NAV_ITEMS,
+    ...(seesWholeCompany(session.role) ? [{ href: "/bids", label: "Bids" }] : []),
+    ...(isOwner ? [{ href: "/settings", label: "Settings" }] : []),
+  ];
 
   return (
     <div className="flex min-h-screen flex-col bg-ground text-ink md:flex-row">
