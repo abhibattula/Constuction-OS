@@ -141,6 +141,29 @@ function claimsMadeBy(sentence: string): string[] {
   );
 }
 
+/**
+ * A string literal, and every sentence in it.
+ *
+ * A CLAIM IS A SENTENCE. An exemption that reads the whole literal lets a
+ * denial launder its own contradiction by adjacency: "Private bid networks are
+ * not included. We scan private bid networks so you do not have to." is one
+ * string, and the first half satisfies the exemption for the second. Every
+ * fragment is checked, so a page has to be innocent sentence by sentence AND
+ * as a whole.
+ */
+function fragmentsOf(value: string): string[] {
+  const sentences = value
+    .split(/(?<=[.!?])\s+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  return sentences.length > 1 ? [value, ...sentences] : [value];
+}
+
+/** Every claim made anywhere in a literal — by the whole of it, or by one sentence of it. */
+function claimsMadeAnywhereIn(value: string): string[] {
+  return [...new Set(fragmentsOf(value).flatMap(claimsMadeBy))];
+}
+
 describe("the copy contract holds on every opportunity surface", () => {
   it("walks every surface that talks about opportunities, not three directories", () => {
     const files = surfaceFiles();
@@ -184,7 +207,7 @@ describe("the copy contract holds on every opportunity surface", () => {
     const offences: string[] = [];
     for (const { label, source } of surfaceFiles()) {
       for (const value of visibleStrings(source)) {
-        for (const claim of claimsMadeBy(value)) {
+        for (const claim of claimsMadeAnywhereIn(value)) {
           offences.push(`${label}: ${claim} -> ${JSON.stringify(value)}`);
         }
       }
@@ -242,6 +265,13 @@ describe("the copy contract holds on every opportunity surface", () => {
     for (const [claim, sentence] of planted) {
       expect(claimsMadeBy(sentence), `nothing fired on ${JSON.stringify(sentence)}`).toContain(claim);
     }
+
+    // ...and a claim does not escape by sitting next to a denial in the same
+    // string literal, which is how a page would most naturally acquire one.
+    expect(
+      claimsMadeAnywhereIn("Private bid networks are not included. We scan private bid networks so you do not have to."),
+      "a denial laundered its own contradiction by adjacency",
+    ).toContain("coverage of private bid networks, in the category's own words");
   });
 
   it("does NOT fire on the sentences the surfaces legitimately need to say", () => {
@@ -279,7 +309,9 @@ describe("the copy contract holds on every opportunity surface", () => {
     const occurrences: string[] = [];
     for (const { label, source } of surfaceFiles()) {
       for (const value of visibleStrings(source)) {
-        if (/\bprivate bid networks?\b/i.test(value)) occurrences.push(`${label}: ${JSON.stringify(value)}`);
+        for (const fragment of fragmentsOf(value)) {
+          if (/\bprivate bid networks?\b/i.test(fragment)) occurrences.push(`${label}: ${JSON.stringify(fragment)}`);
+        }
       }
     }
     // Non-vacuity: the page does say it, so this is not passing on an empty set.
