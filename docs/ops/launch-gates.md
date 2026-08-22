@@ -616,6 +616,48 @@ both out loud:
       contractor actually works, or authors a replacement by script. There is no in-product
       assembly editor (`docs/known-limitations.md` 7.15).
 
+### 6.8 The federal opportunity extract has actually been downloaded once
+
+**Why.** `federalOpportunityAdapter.defaultBaseUrl` is
+`https://sam.gov/api/prod/opps/v3/opportunities/archive/ContractOpportunitiesFullCSV.csv`, and it
+was written from the extract's **published description**, not from a request — the build
+environment has no network. Its path, its availability without a key, and the exact spelling of
+every column name in `COLUMNS` (`Department/Ind.Agency`, `ResponseDeadLine`, `PopState`, `Active`,
+`Type`, `Link`) are all unverified, and the name says FULL archive while
+`refreshOpportunities` runs inside the user's request by design (contracts/events.md D13: there is
+no job).
+
+The product's answer today is to seed the source **switched off**:
+`OpportunitySourceAdapter.endpointVerified` is `false`, `syncApprovedSourcesInTx` copies it into
+`opportunity_source.enabled`, and the opportunities page says in as many words that no source is
+switched on and why. So the feature is inert rather than experimental, and the first contractor to
+press Refresh is not the experiment. The read is also bounded rather than uncapped — streamed,
+refused past 64 MB by name, on a 30-second `AbortSignal` — so a wrong guess is a sentence on a page
+instead of a dead worker.
+
+**This row closes when all four artefacts exist, in one change.** A claim is not one of them.
+
+- [ ] A human downloads the extract once, from a browser, and records **the final URL after
+      redirects**, the HTTP status, the `Content-Length` and the `Content-Type`. The final URL
+      matters on its own: the seam sets `redirect: "manual"` and refuses to follow a 3xx, because
+      the approved list names a host a person approved and a host named by a response is not one.
+- [ ] The **header row** of that download is checked in as a second fixture beside
+      `src/integrations/opportunity-sources/fixtures/federal-bulk-extract.csv`, and
+      `federal.test.ts` gains a case asserting every value in `COLUMNS` appears in it. That is the
+      three lines that turn "documented default" into "verified endpoint".
+- [ ] The measured `Content-Length` sets `MAX_EXTRACT_BYTES`
+      (`src/integrations/opportunity-sources/index.ts`) with a stated multiple, written beside the
+      number. If the archive turns out to be far larger than a request can carry, the right answer
+      is a daily or filtered extract as `defaultBaseUrl`, not a bigger ceiling.
+- [ ] The recorded URL becomes `defaultBaseUrl`, `endpointVerified` becomes `true`, and the source
+      is therefore seeded enabled — **in the same change**, so no window exists where an enabled
+      source points at an address nobody fetched.
+
+**And one thing this row does not cover.** `opportunity_source.enabled` and `base_url` have no
+interface (`docs/known-limitations.md` 11.2): they can only be changed by a database write. Until a
+source-management surface exists, flipping `endpointVerified` is what switches the feature on for
+**new** companies, and companies provisioned before it need the `UPDATE` run against them.
+
 ---
 
 ## Tier 7 — Evidence

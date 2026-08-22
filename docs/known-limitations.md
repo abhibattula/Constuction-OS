@@ -218,6 +218,7 @@ This section is about how much the green suite actually proves.
 | 8.5 | A 300-case property test uses the same formula as the implementation | Circular. The hand-computed cases alongside it are what carry the proof | No |
 | 8.6 | The Clerk-configured code path is never exercised by typecheck, lint, test, or build in this zero-environment repository | Authentication has never been run for real | **Yes** — see 7.2 |
 | 8.7 | `T075`'s performance fixes landed but the **p75 and Lighthouse measurement never ran** | The performance budget is a commitment with no measurement behind it | Judgment: **Yes** — it is stated as a commitment, not an aspiration |
+| 8.8 | **338 of 510 tracked files under `src/` hold CRLF bytes on disk while their committed blobs are LF**, and `git status` prints nothing, because git's stat cache has not re-hashed them. Cause: `core.autocrlf = true` in the SYSTEM gitconfig, `false` in `.git/config`, and no `.gitattributes` in the repository. Measured byte-level at `50ec400` and again during the group H fix round | Any tool that rewrites one of those files preserving its bytes makes it appear wholly modified, and committing it puts a CRLF file in a repository whose blobs are all LF. Every agent so far has had to normalise each file by hand before editing it | Judgment: **No** for correctness, **Yes** before the next multi-file change — it is a one-commit repair and it is growing (303 → 338) |
 
 ---
 
@@ -268,6 +269,22 @@ Not defects. Listed so nobody promises them.
   pointing at one (7.13). Customers are reached through **Leads** and **Properties**. Building the
   surface needs an FR-021 visibility rule first — `customer` has neither `assigned_user_id` nor
   `created_by`, so there is no answer yet to which customers a `sales` user may see.
+
+---
+
+## 11. Public bid opportunities
+
+Built in feature 002 (T079–T090). The mechanism is complete and tested; what it is pointed at is
+not, and the section exists so that is never mistaken for the other.
+
+| # | What | Impact | Blocks launch |
+| --- | --- | --- | --- |
+| 11.1 | **The federal endpoint is a documented default, not a verified one, and the source is therefore seeded SWITCHED OFF.** `endpointVerified: false` on the adapter is what does it; the page says so and why. Four artefacts close this — `docs/ops/launch-gates.md` 6.8 | The feature ships inert. A contractor who opens the page is told no source is switched on, rather than being handed an empty list or an experiment | **Yes** — but the off switch is what makes it a launch gate instead of an incident |
+| 11.2 | **`opportunity_source.enabled` and `base_url` have no interface.** Both are honoured by the refresh and shown on the page; neither can be changed from the product | Switching the source on for a company provisioned before 11.1 closes needs a database write. A company cannot switch a failing source off from the UI either | Judgment: **No** — but 11.1 cannot be closed without knowing this |
+| 11.3 | **The extract is read into memory, bounded at 64 MB, inside the user's request.** contracts/events.md D13 says there is no job, deliberately. The read is streamed, refused past the ceiling by name, and carries a 30-second `AbortSignal` | A refresh is as slow as the publisher is. The failure modes are named on the page rather than silent, but the ceiling is a number nobody has measured against the real file — see 11.1's third artefact | Judgment: **No**, given 11.1 |
+| 11.4 | **A service area of counties alone matches nothing from the only shipped source.** FR-033d permits states and/or counties; the federal extract publishes a city and a state and no county. The page now says so beside the empty list, derived from `OpportunitySourceAdapter.publishesCounty` rather than hard-coded | A counties-only company sees an explained empty list rather than an unexplained one. The capability is waiting on a source, not on code | No |
+| 11.5 | **Nothing alerts a contractor to a new match or an approaching deadline**, because retrieval is on demand (FR-033c). `src/modules/opportunity/copy.test.ts` enforces the prohibition on claiming otherwise across every surface that mentions opportunities | A contractor who does not open the page does not see new work. This is a product decision, stated on the page, not a defect | No |
+| 11.6 | **`bid/package.due-soon` (T122) is still owned by nobody.** It is the one contract row specifying a job nobody has built | Once a package exists, FR-028's deadline sweep is what tracks it — and that sweep is the thing 11.5's copy points at | Carried from feature 002's contracts; not this section's to close |
 
 ---
 
