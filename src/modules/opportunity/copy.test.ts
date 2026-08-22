@@ -746,13 +746,27 @@ describe("FR-038 / FR-033c — the manual makes no claim the product cannot keep
     expect(offences, offences.join("\n")).toEqual([]);
   });
 
-  it("says the two things the bidding chapter must say", () => {
-    const bidding = unwrap(readFileSync(`${REPO_ROOT}docs/manual/bidding.md`, "utf8"));
-    // The boundary of what this feature reads, in the same words the page uses.
-    expect(bidding).toMatch(/private bid networks are not/i);
+  it("says the two things the bidding chapter must say, WHERE a reader meets them", () => {
+    const raw = readFileSync(`${REPO_ROOT}docs/manual/bidding.md`, "utf8");
+    const sections = sectionsOf("docs/manual/bidding.md", raw);
+
+    // NOT "somewhere in the file" — that was the first version of this case and
+    // a mutation walked through it: deleting the boundary statement from the
+    // opening paragraph left the same words standing four screens further down,
+    // under "What is never done on your behalf", and the assertion was still
+    // satisfied. A denial a contractor reads after they have formed the
+    // impression is not the same claim. So it is asserted in the section that
+    // INTRODUCES the feature.
+    const intro = sections.find((section) => /public bid opportunities/i.test(section.heading));
+    expect(intro, "docs/manual/bidding.md has no section introducing public bid opportunities").toBeDefined();
+    expect(unwrap(intro!.text)).toMatch(/private bid networks are not/i);
+
     // And that the one approved source ships inert, which is the fact a
-    // contractor is most likely to be surprised by.
-    expect(bidding).toMatch(/switched off/i);
+    // contractor is most likely to be surprised by. Same reasoning: it belongs
+    // in the section about the source, not anywhere at all.
+    const source = sections.find((section) => /switched off/i.test(section.heading));
+    expect(source, "docs/manual/bidding.md never headlines that the source ships switched off").toBeDefined();
+    expect(unwrap(source!.text)).toMatch(/no switch on any screen|database change/i);
   });
 
   it("never contradicts itself in the manual either", () => {
