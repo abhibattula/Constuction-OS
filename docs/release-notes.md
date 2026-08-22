@@ -19,7 +19,7 @@ if you read nothing else.
 
 ### A price can now say why it is what it is
 
-A steep, two-storey, two-layer roof costs more **labour** and not one cent more shingle, and until
+A steep, two-storey, two-layer roof costs more **labor** and not one cent more shingle, and until
 this release the software could not express that. It priced every roof at the flat catalog cost and
 applied a steep-slope charge to jobs whether or not they were steep.
 
@@ -40,11 +40,11 @@ you any, deliberately: your pricing configuration is yours to change. The page c
 **Industry baseline** — like your starter price book items — so a line one of them moved will block a
 proposal and a bid until somebody decides the percentage is right.
 
-### Your labour cost can come off a crew instead of a guess
+### Your labor cost can come off a crew instead of a guess
 
 **Settings → Crews** records what an hour actually costs you: a crew size, a base wage, and the
 burden over it — payroll tax, workers' comp, general liability, routinely 40% or more. A price book
-item can then derive its labour from that crew and a production rate, instead of a number somebody
+item can then derive its labor from that crew and a production rate, instead of a number somebody
 typed once.
 
 **A wage rise does not reprice anything by itself.** The items derived from that crew are flagged
@@ -77,7 +77,7 @@ bid document reads them from.
 The estimate builder has a new **Pricing** block, for owners and office staff. Estimates keep working
 exactly as before — margin on each line's markup — unless you switch to **cost-plus**, which is how a
 general contractor's bid tab expects to see a number: direct cost, contingency, overhead (a rate per
-labour hour, or a percentage of cost), then profit as a markup on cost or a margin on price, with the
+labor hour, or a percentage of cost), then profit as a markup on cost or a margin on price, with the
 whole buildup printed.
 
 **The gross margin on the totals tape is not your profit rate.** Under cost-plus it includes the
