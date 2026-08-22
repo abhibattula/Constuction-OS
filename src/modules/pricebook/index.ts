@@ -1065,6 +1065,21 @@ export async function createConditionModifier(
       );
     }
   }
+  // Migration `0055` made `applies_to_kinds = '{}'` a constraint violation
+  // rather than a silent "every kind" — the predicate it replaced used
+  // `array_length`, which returns NULL on an empty array and so accepted the
+  // exact value it was written to refuse. Nothing shipped passes `[]` (the
+  // settings action normalises empty to null), so this is prophylactic; but a
+  // module that lets the database answer a domain question answers it with
+  // `condition_modifier_applies_to_kinds_check` and a stack trace, and a
+  // caller cannot act on that.
+  if (params.appliesToKinds !== undefined && params.appliesToKinds !== null && params.appliesToKinds.length === 0) {
+    throw new PriceBookDomainError(
+      `createConditionModifier: "${params.code}" was given an empty list of line kinds. An empty list is not "every ` +
+        'kind" — leave it unset for a modifier that applies to every kind, or name the kinds it applies to.',
+      "invalid_condition",
+    );
+  }
 
   return withCompany(
     session.companyId,

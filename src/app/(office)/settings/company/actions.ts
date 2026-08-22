@@ -27,10 +27,27 @@ async function requireOwnerOrRedirect() {
   }
 }
 
-/** Blank-string-safe non-negative number, used for every "amount or percent, dollars or points" input below — an empty field parses to `undefined` (leave unset), never `0`/`NaN`. */
+/**
+ * Blank-string-safe non-negative number, used for every "amount or percent,
+ * dollars or points" input below — an empty field parses to `undefined`
+ * (leave unset), never `0`/`NaN`.
+ *
+ * THE `.optional()` HAS TO BE INSIDE THE PIPE, and it was outside. An outer
+ * `.optional()` short-circuits on an `undefined` INPUT, and the input here is
+ * `""` — the browser's value for an empty `<input type="number">`, which is
+ * what both of these fields submit for a company that has not set a deposit or
+ * a tax rate. So the preprocess turned `""` into `undefined`, the inner
+ * `z.coerce.number()` turned that into `NaN`, `.finite()` refused it, and the
+ * whole save died on "Check the highlighted fields and try again" with nothing
+ * highlighted. A company that had never set a deposit value could not save its
+ * trade classification or its service area at all, which is FR-033d made
+ * unreachable by a blank box three sections up the same form.
+ *
+ * Found by the first test ever pointed at this action.
+ */
 const optionalNonNegativeNumber = z.preprocess(
   (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
-  z.coerce.number().finite().min(0),
+  z.coerce.number().finite().min(0).optional(),
 );
 
 const settingsFormSchema = z.object({

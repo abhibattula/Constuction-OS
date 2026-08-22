@@ -428,6 +428,36 @@ describe("condition bands in the catalog", () => {
     expect((await listConditionModifiers(session, testDb.db)).map((b) => b.code)).not.toContain("BROKEN");
   });
 
+  it("refuses an EMPTY list of line kinds by name, rather than letting the database answer", async () => {
+    // Before migration `0055`, `appliesToKinds: []` stored `'{}'` and quietly
+    // meant "every kind" — the CHECK that was supposed to refuse it used
+    // `array_length`, which returns NULL on an empty array. `0055` fixed the
+    // predicate, which turned the same argument into a raw
+    // `condition_modifier_applies_to_kinds_check` violation with no sentence a
+    // caller could act on. No shipped caller passes `[]` today, so this is
+    // prophylactic — and a module that lets the database answer a domain
+    // question hands its caller a stack trace.
+    const refusal = await createConditionModifier(
+      session,
+      { code: "EMPTY_KINDS", name: "Empty kinds", category: "other", target: "labor", factorBps: 100, appliesToKinds: [] },
+      testDb.db,
+    ).catch((error: unknown) => error);
+
+    expect(refusal).toMatchObject({ code: "invalid_condition" });
+    expect((refusal as Error).message).toContain("EMPTY_KINDS");
+    expect((refusal as Error).message).toContain("every");
+    expect((await listConditionModifiers(session, testDb.db)).map((b) => b.code)).not.toContain("EMPTY_KINDS");
+
+    // ...and `null` still means every kind, which is the distinction that
+    // makes the refusal worth having.
+    const { id } = await createConditionModifier(
+      session,
+      { code: "NULL_KINDS", name: "Null kinds", category: "other", target: "labor", factorBps: 100, appliesToKinds: null },
+      testDb.db,
+    );
+    expect(id).toBeTruthy();
+  });
+
   it("refuses a predicate it cannot read, on update", async () => {
     const { id } = await createConditionModifier(
       session,
