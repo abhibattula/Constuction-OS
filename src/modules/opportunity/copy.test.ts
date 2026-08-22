@@ -19,28 +19,33 @@
  * anything on the opportunity surface, so a page or a component added
  * tomorrow is inspected tomorrow. And each detector is run against a planted
  * sentence, so a green here means the detectors still fire rather than that a
- * regex quietly stopped matching.
+ * query quietly stopped matching.
+ *
+ * WHERE THE SENTENCES COME FROM, which is the part that used to be broken.
+ * The strings are read out of `ts.createSourceFile`'s tree through
+ * `src/test/source-census.ts`. The hand-rolled comment stripper this replaced
+ * let a STRING open a block comment -- `"extracts/*.csv"` is enough -- and
+ * everything after it, including every sentence on a page, vanished from this
+ * walk without anything going red.
+ *
+ * WHAT IS STILL A PATTERN HERE, AND WHY THAT IS A DIFFERENT THING. The
+ * forbidden-claim list matches ENGLISH SENTENCES the parser has already handed
+ * over, and the vocabulary below decides which files to read by looking at the
+ * WHOLE undivided text of a file with nothing removed. Neither of them lexes
+ * anything: the first is given prose, and the second reads every byte, so no
+ * delimiter can blind it and its only failure direction is to inspect a file
+ * it did not have to. What is banned -- and what broke this walk -- is
+ * deciding which part of a file is code by matching the file's text.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-
-const SRC = fileURLToPath(new URL("../../", import.meta.url));
-
-function sourceFiles(dir: string, acc: string[] = []): string[] {
-  for (const entry of readdirSync(dir)) {
-    const full = `${dir}${entry}`;
-    if (statSync(full).isDirectory()) {
-      sourceFiles(`${full}/`, acc);
-      continue;
-    }
-    // Every extension a runtime executes, not `.tsx?` -- a surface saved as
-    // `.mjs` renders the same prose to the same contractor.
-    if (!/\.[cm]?[jt]sx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
-    acc.push(full);
-  }
-  return acc;
-}
+import {
+  literalTexts,
+  parseSource,
+  walkRepository,
+  wordsIn,
+  zoneOf,
+  type ParsedSource,
+} from "@/test/source-census";
 
 /**
  * THE VOCABULARY OF THE THING, not one stem of one word.
@@ -74,8 +79,8 @@ const OPPORTUNITY_VOCABULARY =
  */
 function isOpportunitySurface(label: string, source: string): boolean {
   return (
-    label.startsWith("modules/opportunity/") ||
-    label.startsWith("integrations/opportunity-sources/") ||
+    label.startsWith("src/modules/opportunity/") ||
+    label.startsWith("src/integrations/opportunity-sources/") ||
     label.includes("/opportunities/") ||
     OPPORTUNITY_VOCABULARY.test(source)
   );
@@ -89,35 +94,53 @@ function isOpportunitySurface(label: string, source: string): boolean {
  * a file inside them is inspected whatever it says; the vocabulary carries the
  * rest, so a page that talks about opportunities is inspected wherever it
  * lives.
+ *
+ * The walk is the repository's, not this file's: every root that runs, minus
+ * what vitest runs -- the test files are where the planted sentences that
+ * prove these detectors fire have to live.
  */
-function surfaceFiles(): { label: string; source: string }[] {
-  return sourceFiles(SRC)
-    .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
-    .filter(({ label, source }) => isOpportunitySurface(label, source))
+function surfaceFiles(): ParsedSource[] {
+  return walkRepository()
+    .filter((parsed) => zoneOf(parsed.label) !== "test")
+    .filter((parsed) => isOpportunitySurface(parsed.label, parsed.text))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
 /**
- * The user-visible strings: double-quoted string literals and JSX text.
+ * The user-visible strings: every string literal, every part of every
+ * template, and the text between JSX tags.
  *
  * Deliberately NOT the whole file. Half of these files are docstrings whose
  * job is to explain what the product does NOT do — "no crawler, no headless
  * browser", "private bid networks are not ingested" — and a detector that
  * fired on the argument for a rule would be a detector somebody deletes. What
  * FR-038 constrains is what a contractor READS.
+ *
+ * The separation is the PARSER's now. The version this replaced stripped
+ * comments with two regular expressions and then matched quotes, which meant
+ * one glob string in one file could delete every sentence after it from this
+ * walk -- silently, with the page still rendering them.
  */
-function visibleStrings(source: string): string[] {
-  const strings: string[] = [];
-  // Strip the comments first: the reasoning lives there. LINE COMMENTS BEFORE
-  // BLOCK ONES -- the other order reads the `/*` inside a `//` comment as an
-  // opening delimiter and loses every string up to the next closing one, which
-  // is how `src/db/client.ts` hid its own imports from a sibling census.
-  const code = source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
-  for (const match of code.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) strings.push(match[1]!);
-  for (const match of code.matchAll(/'((?:[^'\\\n]|\\.)*)'/g)) strings.push(match[1]!);
-  // JSX text between tags, which is where most of a page's prose lives.
-  for (const match of code.matchAll(/>([^<>{}]{4,})</g)) strings.push(match[1]!);
-  return strings.map((value) => value.replace(/\s+/g, " ").trim()).filter((value) => value.length > 0);
+function visibleStrings(parsed: ParsedSource): string[] {
+  return literalTexts(parsed)
+    .map(normaliseSpacing)
+    .filter((value) => value.length > 0);
+}
+
+/** Collapse runs of whitespace and trim, so a sentence broken across lines of JSX reads as one. */
+function normaliseSpacing(value: string): string {
+  let out = "";
+  let pending = false;
+  for (const character of value) {
+    if (character === " " || character === "\t" || character === "\n" || character === "\r" || character === "\f") {
+      pending = true;
+      continue;
+    }
+    if (pending && out !== "") out += " ";
+    pending = false;
+    out += character;
+  }
+  return out;
 }
 
 /**
@@ -209,14 +232,32 @@ function claimsMadeAnywhereIn(value: string): string[] {
  * "Private bid networks are not included." from "px-3 py-1.5 text-left" and
  * from "invited" without needing a list of either.
  */
-function proseOf(source: string): string[] {
-  return [
-    ...new Set(
-      visibleStrings(source).filter(
-        (value) => /[.!?](\s|$)/.test(value) && (value.match(/\b[a-z]{4,}\b/gi) ?? []).length >= 3,
-      ),
-    ),
-  ];
+function proseOf(parsed: ParsedSource): string[] {
+  return [...new Set(visibleStrings(parsed).filter(isProse))];
+}
+
+function isProse(value: string): boolean {
+  return endsASentenceSomewhere(value) && longWordsIn(value) >= 3;
+}
+
+/** A `.`, `!` or `?` followed by a space or the end of the fragment. */
+function endsASentenceSomewhere(value: string): boolean {
+  for (let at = 0; at < value.length; at += 1) {
+    const character = value[at]!;
+    if (character !== "." && character !== "!" && character !== "?") continue;
+    const next = value[at + 1];
+    if (next === undefined || next === " ") return true;
+  }
+  return false;
+}
+
+/** Words of four letters or more — enough to tell a sentence from `px-3 py-1.5 text-left`. */
+function longWordsIn(value: string): number {
+  return wordsIn(value).filter((word) => word.length >= 4 && [...word].every(isLetter)).length;
+}
+
+function isLetter(character: string): boolean {
+  return (character >= "a" && character <= "z") || (character >= "A" && character <= "Z");
 }
 
 /**
@@ -245,22 +286,36 @@ function proseOf(source: string): string[] {
  * net with holes in it. Widening the allowlist to those surfaces would couple
  * their unrelated copy to this feature's tests; that trade is worth making for
  * the page FR-038 is about and has not been made for the rest.
+ *
+ * THE ORDER IS THE PAGE'S. It is source order, because the parser walks the
+ * file in source order -- where the version this replaced listed every
+ * double-quoted string, then every single-quoted one, then the JSX, which is
+ * the order two regular expressions happened to run in and no order a reader
+ * would recognise.
  */
 const OPPORTUNITY_PAGE_PROSE: string[] = [
   "Solicitations published by public agencies, read from their own official sources when you ask for them.",
   "Private bid networks are not included.",
-  "No public solicitations currently match your trade classification and service area. Press Refresh to read the sources again.",
-  "Nothing has been matched yet. What is still to be filled in is listed above.",
   "This list is read only when you press Refresh, so it is as current as the time above and no more. Nothing here watches for new solicitations or warns you about a deadline. Once you accept one it becomes a bid package, and its deadline is tracked there.",
   "Nothing can be matched until you say what you bid and where. This is not an empty list — it is a list that has not been asked for anything yet.",
   "Every approved source is switched off for this company, so pressing Refresh reads nothing at all. This is not an empty result — it is a result nobody asked a source for.",
   "The federal extract stays off until its published address has been downloaded once by hand and what came back recorded; docs/known-limitations.md carries that checklist. Anything listed below was read while a source was switched on, and nothing has looked at it since.",
   "The sources switched on publish a city and a state for each solicitation and no county, so a service area written as counties alone matches nothing from them. That is why this list is empty, rather than because nothing was posted.",
   "Everything already retrieved is still below. Nothing was marked withdrawn on account of a source that did not answer.",
+  "No public solicitations currently match your trade classification and service area. Press Refresh to read the sources again.",
+  "Nothing has been matched yet. What is still to be filled in is listed above.",
   "No bid or no-bid decisions recorded yet. Every one you make is kept here, including after the solicitation closes.",
   "No sources on the approved list yet. Press Refresh and the approved public sources are recorded here.",
   "Only official public sources are read, and only the ones listed above. Private bid networks are not read, and this product never signs in to any service on your behalf.",
 ];
+
+/** The page FR-038 is about, whose every sentence is checked in below. */
+const PAGE = "src/app/(office)/opportunities/page.tsx";
+
+/** A snippet, parsed the way a real surface is, so the non-vacuity cases run the same extractor. */
+function planted(snippet: string): ParsedSource {
+  return parseSource("planted.tsx", snippet);
+}
 
 describe("the copy contract holds on every opportunity surface", () => {
   it("walks every surface that talks about opportunities, not three directories", () => {
@@ -269,29 +324,29 @@ describe("the copy contract holds on every opportunity surface", () => {
     expect(files.length).toBeGreaterThanOrEqual(8);
 
     // One named file from each root.
-    expect(labels).toContain("app/(office)/opportunities/page.tsx");
-    expect(labels).toContain("modules/opportunity/index.ts");
-    expect(labels).toContain("integrations/opportunity-sources/federal.ts");
+    expect(labels).toContain(PAGE);
+    expect(labels).toContain("src/modules/opportunity/index.ts");
+    expect(labels).toContain("src/integrations/opportunity-sources/federal.ts");
 
     // AND the surfaces outside those roots. The settings page carries a
     // "Public bid opportunities" block with three paragraphs of prose on it
     // and matched none of the three roots, so an FR-033c alerting claim
     // planted in it was green. The nav names the feature too.
-    expect(labels).toContain("app/(office)/settings/company/page.tsx");
-    expect(labels).toContain("app/(office)/layout.tsx");
+    expect(labels).toContain("src/app/(office)/settings/company/page.tsx");
+    expect(labels).toContain("src/app/(office)/layout.tsx");
     expect(
       labels.filter(
         (label) =>
-          !label.startsWith("modules/opportunity/") &&
-          !label.startsWith("integrations/opportunity-sources/") &&
+          !label.startsWith("src/modules/opportunity/") &&
+          !label.startsWith("src/integrations/opportunity-sources/") &&
           !label.includes("/opportunities/"),
       ).length,
       "the walk is back to being three directory prefixes",
     ).toBeGreaterThanOrEqual(3);
 
     // And the strings can actually be read out of the one with the prose on it.
-    const page = files.find((f) => f.label === "app/(office)/opportunities/page.tsx")!;
-    expect(visibleStrings(page.source).length).toBeGreaterThan(20);
+    const page = files.find((f) => f.label === PAGE)!;
+    expect(visibleStrings(page).length).toBeGreaterThan(20);
   });
 
   it("inspects a file inside one of the three roots even when it says nothing at all", () => {
@@ -310,16 +365,16 @@ describe("the copy contract holds on every opportunity surface", () => {
       "the subject must say nothing, or this case proves nothing -- which is exactly how its predecessor passed",
     ).toBe(false);
     for (const label of [
-      "modules/opportunity/retry.ts",
-      "integrations/opportunity-sources/state-portal.ts",
-      "app/(office)/opportunities/refresh-button.tsx",
+      "src/modules/opportunity/retry.ts",
+      "src/integrations/opportunity-sources/state-portal.ts",
+      "src/app/(office)/opportunities/refresh-button.tsx",
     ]) {
       expect(isOpportunitySurface(label, silent), `${label} is inside a root and was not walked`).toBe(true);
     }
     // ...and the roots do not swallow the rest of the tree, or the walk would
     // be "every file", which is a different claim and a much weaker one.
-    expect(isOpportunitySurface("lib/env.ts", silent)).toBe(false);
-    expect(isOpportunitySurface("modules/bidding/index.ts", silent)).toBe(false);
+    expect(isOpportunitySurface("src/lib/env.ts", silent)).toBe(false);
+    expect(isOpportunitySurface("src/modules/bidding/index.ts", silent)).toBe(false);
   });
 
   it("inspects a surface that talks about the feature without ever using the word", () => {
@@ -336,19 +391,19 @@ describe("the copy contract holds on every opportunity surface", () => {
       "<p>Now with BidNet Direct and Dodge Construction Network coverage.</p>",
     ].join("\n");
     expect(/opportunit/i.test(card), "the card must not say the word, or this case proves nothing").toBe(false);
-    expect(isOpportunitySurface("app/(office)/dashboard-bid-board-card.tsx", card)).toBe(true);
+    expect(isOpportunitySurface("src/app/(office)/dashboard-bid-board-card.tsx", card)).toBe(true);
     // ...and once walked, the detectors have something to say about it.
-    const claims = visibleStrings(card).flatMap(claimsMadeAnywhereIn);
+    const claims = visibleStrings(planted(card)).flatMap(claimsMadeAnywhereIn);
     expect(claims).toContain("alerting the product cannot deliver (FR-033c)");
     expect(claims).toContain("coverage of private bid networks");
   });
 
   it("makes no claim this product cannot honour", () => {
     const offences: string[] = [];
-    for (const { label, source } of surfaceFiles()) {
-      for (const value of visibleStrings(source)) {
+    for (const parsed of surfaceFiles()) {
+      for (const value of visibleStrings(parsed)) {
         for (const claim of claimsMadeAnywhereIn(value)) {
-          offences.push(`${label}: ${claim} -> ${JSON.stringify(value)}`);
+          offences.push(`${parsed.label}: ${claim} -> ${JSON.stringify(value)}`);
         }
       }
     }
@@ -361,7 +416,7 @@ describe("the copy contract holds on every opportunity surface", () => {
   });
 
   it("says nothing on the opportunities page that nobody wrote down", () => {
-    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
+    const page = surfaceFiles().find((f) => f.label === PAGE)!;
     expect(
       proseOf(page),
       "a sentence appeared on the opportunities page that is not on the checked-in list. This is deliberate and it " +
@@ -388,35 +443,35 @@ describe("the copy contract holds on every opportunity surface", () => {
         claimsMadeBy(smuggled),
         `a detector caught ${JSON.stringify(smuggled)} -- welcome, but this case is about the ones they do not`,
       ).toEqual([]);
-      expect(proseOf(`<p>${smuggled}</p>`), smuggled).toEqual([smuggled]);
+      expect(proseOf(planted(`<p>${smuggled}</p>`)), smuggled).toEqual([smuggled]);
       expect(OPPORTUNITY_PAGE_PROSE, smuggled).not.toContain(smuggled);
     }
     // Non-vacuity of the extractor itself: it reads the page's real sentences
     // out, so "the allowlist matched" is not "the extractor found nothing".
-    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
+    const page = surfaceFiles().find((f) => f.label === PAGE)!;
     expect(proseOf(page).length).toBeGreaterThanOrEqual(10);
     expect(proseOf(page)).toContain("Private bid networks are not included.");
     // ...and it does not mistake markup for prose, or the list would churn on
     // every class name and get deleted.
-    expect(proseOf('<div className="px-3 py-1.5 text-left font-normal" role="status" />')).toEqual([]);
+    expect(proseOf(planted('<div className="px-3 py-1.5 text-left font-normal" role="status" />'))).toEqual([]);
   });
 
   it("SAYS what it is: public bid opportunities, with the source named and the origin stated (FR-038)", () => {
-    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
+    const page = surfaceFiles().find((f) => f.label === PAGE)!;
     // The positive half. A page that made no claim at all would pass the
     // detector above and still fail FR-038's first sentence.
-    expect(page).toContain("Public bid opportunities");
-    expect(page).toContain("published by public agencies");
-    expect(page).toContain("Private bid networks are not included");
-    expect(page).toContain("Where these come from");
+    expect(page.text).toContain("Public bid opportunities");
+    expect(page.text).toContain("published by public agencies");
+    expect(page.text).toContain("Private bid networks are not included");
+    expect(page.text).toContain("Where these come from");
     // The access basis is PRINTED, not merely stored.
-    expect(page).toContain("accessBasis");
+    expect(page.text).toContain("accessBasis");
   });
 
   it("says outright that nothing refreshes in the background (FR-033c)", () => {
-    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
-    expect(page).toContain("Nothing refreshes this in the background");
-    expect(page).toContain("read only when you press Refresh");
+    const page = surfaceFiles().find((f) => f.label === PAGE)!;
+    expect(page.text).toContain("Nothing refreshes this in the background");
+    expect(page.text).toContain("read only when you press Refresh");
   });
 
   it("the detectors FIRE on planted sentences, so a green above is not a regex that stopped matching", () => {
@@ -488,10 +543,10 @@ describe("the copy contract holds on every opportunity surface", () => {
     // paragraphs down and stay green. This says the thing that actually
     // matters: on every surface, every occurrence of the phrase is a denial.
     const occurrences: string[] = [];
-    for (const { label, source } of surfaceFiles()) {
-      for (const value of visibleStrings(source)) {
+    for (const parsed of surfaceFiles()) {
+      for (const value of visibleStrings(parsed)) {
         for (const fragment of fragmentsOf(value)) {
-          if (/\bprivate bid networks?\b/i.test(fragment)) occurrences.push(`${label}: ${JSON.stringify(fragment)}`);
+          if (/\bprivate bid networks?\b/i.test(fragment)) occurrences.push(`${parsed.label}: ${JSON.stringify(fragment)}`);
         }
       }
     }
