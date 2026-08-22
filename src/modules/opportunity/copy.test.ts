@@ -34,34 +34,66 @@ function sourceFiles(dir: string, acc: string[] = []): string[] {
       sourceFiles(`${full}/`, acc);
       continue;
     }
-    if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
+    // Every extension a runtime executes, not `.tsx?` -- a surface saved as
+    // `.mjs` renders the same prose to the same contractor.
+    if (!/\.[cm]?[jt]sx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
     acc.push(full);
   }
   return acc;
 }
 
 /**
+ * THE VOCABULARY OF THE THING, not one stem of one word.
+ *
+ * The walk used to derive from `/opportunit/i`, and that made a surface which
+ * talks about the feature without using the word invisible. A dashboard card
+ * reading "Bid boards / We watch the boards and will notify you the moment a
+ * match is posted / Now with BidNet Direct and Dodge Construction Network
+ * coverage" was measured green: two sentences this file's own planted list
+ * names, uninspected, because the file never said "opportunit".
+ *
+ * A contractor does not read the word "opportunity" and conclude they are
+ * being told about public solicitations; they read "bid board", "solicitation",
+ * "NAICS", "service area". So the walk reads for the domain.
+ */
+const OPPORTUNITY_VOCABULARY =
+  /opportunit|solicitation|bid board|bid network|private bid|subscription bid|invitation to bid|procurement|public agenc|naics|sam\.gov|trade classification|service area/i;
+
+/**
+ * Is this a surface a contractor could read about opportunities on?
+ *
+ * A NAMED PREDICATE rather than an inline filter, because the assertion that
+ * the three roots still do something has to be able to fail. The previous
+ * version asserted `labels.filter(startsWith(root)).length > 0` over today's
+ * tree, and every file inside every root happens to contain the vocabulary --
+ * so dropping a root removed nothing from the walk and the line that said
+ * "dropping one still has to go red" could not go red. It was a vacuous
+ * assertion that read as a live one, which is this project's recurring defect.
+ * With the predicate exposed, a root can be tested for what it is FOR: a file
+ * inside it that says nothing at all is still inspected.
+ */
+function isOpportunitySurface(label: string, source: string): boolean {
+  return (
+    label.startsWith("modules/opportunity/") ||
+    label.startsWith("integrations/opportunity-sources/") ||
+    label.includes("/opportunities/") ||
+    OPPORTUNITY_VOCABULARY.test(source)
+  );
+}
+
+/**
  * Everything a contractor could read about opportunities.
  *
  * DERIVED FROM WHAT A FILE TALKS ABOUT, not from where it lives. The three
- * directory roots below are kept, because they are the surfaces this feature
- * owns and dropping one has to go red; but the roots were the WHOLE rule, and
- * a "Public bid opportunities" block with three paragraphs of prose on
- * `app/(office)/settings/company/page.tsx` matched none of them and was never
- * inspected. A page that talks about opportunities is inspected wherever it
- * lives, which is the only version of this rule that survives the next
- * surface somebody adds.
+ * directory roots are kept because they are the surfaces this feature owns and
+ * a file inside them is inspected whatever it says; the vocabulary carries the
+ * rest, so a page that talks about opportunities is inspected wherever it
+ * lives.
  */
 function surfaceFiles(): { label: string; source: string }[] {
   return sourceFiles(SRC)
     .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
-    .filter(
-      ({ label, source }) =>
-        label.startsWith("modules/opportunity/") ||
-        label.startsWith("integrations/opportunity-sources/") ||
-        label.includes("/opportunities/") ||
-        /opportunit/i.test(source),
-    )
+    .filter(({ label, source }) => isOpportunitySurface(label, source))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
@@ -164,23 +196,79 @@ function claimsMadeAnywhereIn(value: string): string[] {
   return [...new Set(fragmentsOf(value).flatMap(claimsMadeBy))];
 }
 
+/**
+ * The prose on a surface: what a contractor reads, as opposed to a class name
+ * or a status token.
+ *
+ * A fragment counts as prose if it ends a sentence somewhere (`.`/`!`/`?`
+ * followed by a space or the end) and carries at least three words of four
+ * letters or more. That is enough to separate
+ * "Private bid networks are not included." from "px-3 py-1.5 text-left" and
+ * from "invited" without needing a list of either.
+ */
+function proseOf(source: string): string[] {
+  return [
+    ...new Set(
+      visibleStrings(source).filter(
+        (value) => /[.!?](\s|$)/.test(value) && (value.match(/\b[a-z]{4,}\b/gi) ?? []).length >= 3,
+      ),
+    ),
+  ];
+}
+
+/**
+ * EVERY SENTENCE ON THE OPPORTUNITIES PAGE, checked in.
+ *
+ * THE DETECTORS ARE A NET AND THIS IS THE FLOOR. Every version of the
+ * forbidden-claim list has been a list of ways of saying a thing, and every
+ * version has been beaten by a way of saying it that nobody listed:
+ * "We scan private bid networks so you do not have to" beat a list of seven
+ * brand names; "You will be alerted whenever" beat a detector that required
+ * "notify you"; and both of these were measured green on this very page after
+ * the list was widened:
+ *
+ *     "We watch the boards and tell you the moment something matches your trade."
+ *     "Postings from the major subscription bid boards are included too."
+ *
+ * Enumerating every claim somebody might make is not a solvable problem. So
+ * this inverts it: the page's prose is an ALLOWLIST, and a sentence nobody
+ * wrote down is a failing test whatever it says. FR-038 and FR-033c are the
+ * reason it is worth the churn -- the FTC's $7.2M HomeAdvisor order rested on
+ * claims about matching and coverage, and this is the page that makes them.
+ *
+ * SCOPE, STATED PLAINLY: this is the OPPORTUNITIES PAGE and no other surface.
+ * Copy elsewhere -- the settings block, the nav, a dashboard card added
+ * tomorrow -- is covered by the detectors above and by the walk, which are a
+ * net with holes in it. Widening the allowlist to those surfaces would couple
+ * their unrelated copy to this feature's tests; that trade is worth making for
+ * the page FR-038 is about and has not been made for the rest.
+ */
+const OPPORTUNITY_PAGE_PROSE: string[] = [
+  "Solicitations published by public agencies, read from their own official sources when you ask for them.",
+  "Private bid networks are not included.",
+  "No public solicitations currently match your trade classification and service area. Press Refresh to read the sources again.",
+  "Nothing has been matched yet. What is still to be filled in is listed above.",
+  "This list is read only when you press Refresh, so it is as current as the time above and no more. Nothing here watches for new solicitations or warns you about a deadline. Once you accept one it becomes a bid package, and its deadline is tracked there.",
+  "Nothing can be matched until you say what you bid and where. This is not an empty list — it is a list that has not been asked for anything yet.",
+  "Every approved source is switched off for this company, so pressing Refresh reads nothing at all. This is not an empty result — it is a result nobody asked a source for.",
+  "The federal extract stays off until its published address has been downloaded once by hand and what came back recorded; docs/known-limitations.md carries that checklist. Anything listed below was read while a source was switched on, and nothing has looked at it since.",
+  "The sources switched on publish a city and a state for each solicitation and no county, so a service area written as counties alone matches nothing from them. That is why this list is empty, rather than because nothing was posted.",
+  "Everything already retrieved is still below. Nothing was marked withdrawn on account of a source that did not answer.",
+  "No bid or no-bid decisions recorded yet. Every one you make is kept here, including after the solicitation closes.",
+  "No sources on the approved list yet. Press Refresh and the approved public sources are recorded here.",
+  "Only official public sources are read, and only the ones listed above. Private bid networks are not read, and this product never signs in to any service on your behalf.",
+];
+
 describe("the copy contract holds on every opportunity surface", () => {
   it("walks every surface that talks about opportunities, not three directories", () => {
     const files = surfaceFiles();
     const labels = files.map((f) => f.label);
     expect(files.length).toBeGreaterThanOrEqual(8);
 
-    // One named file from each root. Asserting only the page passed with the
-    // module root dropped from the filter entirely (mutation H48 survived
-    // until this line existed): two of the three sources of copy would have
-    // gone uninspected while every case below stayed green, which is the
-    // "derived from a walk" claim quietly becoming false.
+    // One named file from each root.
     expect(labels).toContain("app/(office)/opportunities/page.tsx");
     expect(labels).toContain("modules/opportunity/index.ts");
     expect(labels).toContain("integrations/opportunity-sources/federal.ts");
-    for (const root of ["app/(office)/opportunities/", "modules/opportunity/", "integrations/opportunity-sources/"]) {
-      expect(labels.filter((label) => label.startsWith(root)).length, root).toBeGreaterThan(0);
-    }
 
     // AND the surfaces outside those roots. The settings page carries a
     // "Public bid opportunities" block with three paragraphs of prose on it
@@ -203,6 +291,55 @@ describe("the copy contract holds on every opportunity surface", () => {
     expect(visibleStrings(page.source).length).toBeGreaterThan(20);
   });
 
+  it("inspects a file inside one of the three roots even when it says nothing at all", () => {
+    // WHAT THE ROOTS ARE FOR, and the only assertion that can prove it.
+    //
+    // This used to be `labels.filter(startsWith(root)).length > 0` over the
+    // real tree, and it was measured VACUOUS: every file inside every root
+    // contains the vocabulary anyway, so dropping a root removed nothing from
+    // the walk and all three "dropping one has to go red" mutations survived.
+    // The roots exist for the file that does NOT talk about the feature -- a
+    // retry helper, a formatter, a button -- and proving that needs a silent
+    // subject rather than a filter over today's labels.
+    const silent = "export const RETRY_LIMIT = 3;\n";
+    expect(
+      OPPORTUNITY_VOCABULARY.test(silent),
+      "the subject must say nothing, or this case proves nothing -- which is exactly how its predecessor passed",
+    ).toBe(false);
+    for (const label of [
+      "modules/opportunity/retry.ts",
+      "integrations/opportunity-sources/state-portal.ts",
+      "app/(office)/opportunities/refresh-button.tsx",
+    ]) {
+      expect(isOpportunitySurface(label, silent), `${label} is inside a root and was not walked`).toBe(true);
+    }
+    // ...and the roots do not swallow the rest of the tree, or the walk would
+    // be "every file", which is a different claim and a much weaker one.
+    expect(isOpportunitySurface("lib/env.ts", silent)).toBe(false);
+    expect(isOpportunitySurface("modules/bidding/index.ts", silent)).toBe(false);
+  });
+
+  it("inspects a surface that talks about the feature without ever using the word", () => {
+    // The other half. A dashboard card reading "Bid boards / We watch the
+    // boards and will notify you the moment a match is posted / Now with
+    // BidNet Direct and Dodge Construction Network coverage" was measured
+    // green under a walk derived from `/opportunit/i`: two sentences this
+    // file's own planted list names, uninspected, because the file never said
+    // the word. One word in a heading was the whole difference between a
+    // policed surface and an unpoliced one.
+    const card = [
+      "<h2>Bid boards</h2>",
+      "<p>We watch the boards and will notify you the moment a match is posted.</p>",
+      "<p>Now with BidNet Direct and Dodge Construction Network coverage.</p>",
+    ].join("\n");
+    expect(/opportunit/i.test(card), "the card must not say the word, or this case proves nothing").toBe(false);
+    expect(isOpportunitySurface("app/(office)/dashboard-bid-board-card.tsx", card)).toBe(true);
+    // ...and once walked, the detectors have something to say about it.
+    const claims = visibleStrings(card).flatMap(claimsMadeAnywhereIn);
+    expect(claims).toContain("alerting the product cannot deliver (FR-033c)");
+    expect(claims).toContain("coverage of private bid networks");
+  });
+
   it("makes no claim this product cannot honour", () => {
     const offences: string[] = [];
     for (const { label, source } of surfaceFiles()) {
@@ -218,6 +355,47 @@ describe("the copy contract holds on every opportunity surface", () => {
         "of private bid networks, and promises no alerting the product cannot deliver. The FTC's HomeAdvisor order " +
         "is the template any matching or coverage claim gets measured against.",
     ).toEqual([]);
+  });
+
+  it("says nothing on the opportunities page that nobody wrote down", () => {
+    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
+    expect(
+      proseOf(page),
+      "a sentence appeared on the opportunities page that is not on the checked-in list. This is deliberate and it " +
+        "is the floor under the detectors: every version of the forbidden-claim list has been beaten by a way of " +
+        "saying the thing that nobody listed, and enumerating every possible claim is not a solvable problem. If " +
+        "the new sentence is right, add it here IN THE SAME COMMIT -- that is the review FR-038 and FR-033c ask " +
+        "for, measured against the FTC's HomeAdvisor order.",
+    ).toEqual(OPPORTUNITY_PAGE_PROSE);
+  });
+
+  it("a NEW sentence is a diff whatever it says, which is the half the detectors cannot do", () => {
+    // Each of these was measured GREEN on the shipped lede against the widened
+    // detector list: the first says "tell you the moment" rather than
+    // "notify", the second names no brand and avoids the exact phrase the
+    // category detector wants, the third is a coverage claim in words nobody
+    // enumerated. The allowlist does not have to recognise a claim to refuse
+    // it; it only has to notice that nobody wrote this down.
+    for (const smuggled of [
+      "We watch the boards and tell you the moment something matches your trade.",
+      "Postings from the major subscription bid boards are included too.",
+      "Coverage now extends to the boards your competitors pay for.",
+    ]) {
+      expect(
+        claimsMadeBy(smuggled),
+        `a detector caught ${JSON.stringify(smuggled)} -- welcome, but this case is about the ones they do not`,
+      ).toEqual([]);
+      expect(proseOf(`<p>${smuggled}</p>`), smuggled).toEqual([smuggled]);
+      expect(OPPORTUNITY_PAGE_PROSE, smuggled).not.toContain(smuggled);
+    }
+    // Non-vacuity of the extractor itself: it reads the page's real sentences
+    // out, so "the allowlist matched" is not "the extractor found nothing".
+    const page = surfaceFiles().find((f) => f.label === "app/(office)/opportunities/page.tsx")!.source;
+    expect(proseOf(page).length).toBeGreaterThanOrEqual(10);
+    expect(proseOf(page)).toContain("Private bid networks are not included.");
+    // ...and it does not mistake markup for prose, or the list would churn on
+    // every class name and get deleted.
+    expect(proseOf('<div className="px-3 py-1.5 text-left font-normal" role="status" />')).toEqual([]);
   });
 
   it("SAYS what it is: public bid opportunities, with the source named and the origin stated (FR-038)", () => {
