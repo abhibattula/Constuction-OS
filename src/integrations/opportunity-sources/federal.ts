@@ -32,27 +32,39 @@ import type {
  * genuinely changed shape fails with the name of the column it wanted rather
  * than silently reading the wrong field into `official_url`.
  *
- * TWO THINGS ARE OWED BEFORE THIS IS POINTED AT PRODUCTION, and neither can be
- * done from here:
+ * THIS SOURCE IS SEEDED SWITCHED OFF, and `endpointVerified: false` below is
+ * what does it. `FEDERAL_BULK_EXTRACT_URL` is a DOCUMENTED DEFAULT, not a
+ * verified endpoint: its path, its availability without a key and the exact
+ * spelling of every column name in `COLUMNS` are taken from the extract's
+ * published description, and this environment has no network to check them
+ * with. An enabled source pointed at an address nobody has ever fetched makes
+ * the first contractor who presses Refresh the experiment, so the row is
+ * created off and stays off until four artefacts exist. They are a checklist
+ * that produces evidence rather than a claim, and they are recorded in
+ * docs/known-limitations.md:
  *
- *   1. `FEDERAL_BULK_EXTRACT_URL` below is a DOCUMENTED DEFAULT, not a
- *      verified endpoint. Its path, its availability without a key and the
- *      exact spelling of every column name in `COLUMNS` are taken from the
- *      extract's published description. Capture the real file once by hand and
- *      diff it against the fixture.
- *   2. The name says FULL archive, and `refreshOpportunities` reads the whole
- *      body into a string INSIDE THE USER'S REQUEST (contracts/events.md D13:
- *      there is no job). A multi-hundred-megabyte body is a memory and
- *      duration problem on exactly the path this was designed for. The right
- *      artefact is probably a daily or filtered extract rather than the whole
- *      archive; if it is not, this needs a streamed parse rather than
- *      `response.text()`. No size cap was added, deliberately -- a ceiling set
- *      to a number nobody could justify would ship a feature that refuses in
- *      production while looking safe.
+ *   1. a human downloads the extract once, from a browser, and records the
+ *      FINAL URL AFTER REDIRECTS, the HTTP status, the `Content-Length` and
+ *      the `Content-Type`;
+ *   2. the HEADER ROW of that download is checked in as a second fixture, and
+ *      ./federal.test.ts gains a case asserting that every value in `COLUMNS`
+ *      appears in it -- that is what turns "documented default" into
+ *      "verified endpoint";
+ *   3. the measured `Content-Length` sets `MAX_EXTRACT_BYTES` in ./index.ts
+ *      with a stated multiple, written beside the number;
+ *   4. the recorded URL becomes `defaultBaseUrl`, `endpointVerified` becomes
+ *      true, and the source is seeded enabled IN THE SAME CHANGE.
+ *
+ * Until then the read is bounded rather than uncapped -- ./index.ts streams
+ * the body and refuses past 64 MB with a sentence naming the ceiling, and
+ * carries a 30-second timeout, because `refreshOpportunities` runs inside the
+ * user's request (contracts/events.md D13: there is no job) and an unbounded
+ * `response.text()` there is a dead worker rather than a message on a page.
  *
  * `opportunity_source.base_url` is per company, so an operator can repoint
  * this once the right file is known, and the origin lock in ./index.ts means
- * it can only ever be repointed within the approved origin.
+ * it can only ever be repointed within the approved origin, with no
+ * credentials and no query string on it.
  */
 
 /** Roofing (research.md D13). Seeded as a company's trade classification, and the only code this trade bids under. */
@@ -342,6 +354,12 @@ export const federalOpportunityAdapter: OpportunitySourceAdapter = {
     "-- no account, no credentials, and the web interface is never scraped.",
   defaultBaseUrl: FEDERAL_BULK_EXTRACT_URL,
   allowedOrigin: FEDERAL_ORIGIN,
+  // FALSE until the four artefacts of the launch gate exist (see the file
+  // docstring). While it is false every company's registry row is seeded
+  // SWITCHED OFF, which is the honest state for a URL nobody has fetched.
+  endpointVerified: false,
+  // The extract publishes PopCity and PopState and no county at all.
+  publishesCounty: false,
 
   async retrieve({ source, tradeClassificationCodes, fetch }: OpportunityRetrievalInput): Promise<OpportunityRetrievalResult> {
     const response = await fetch(source.baseUrl);

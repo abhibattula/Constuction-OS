@@ -30,10 +30,11 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { getTableColumns } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { opportunitySource } from "@/db/schema/opportunity";
 import {
   approvedOpportunitySources,
+  defaultOpportunityFetch,
   federalOpportunityAdapter,
   getOpportunityAdapter,
   OpportunitySourceError,
@@ -113,6 +114,64 @@ describe("a source absent from the approved list cannot be retrieved from", () =
     }
   });
 
+  it("refuses a base URL carrying a contractor's user name and password, which `URL.origin` throws away", async () => {
+    // FR-037's SECOND sentence: "MUST NOT access any third-party service using
+    // a contractor's credentials on their behalf." `new URL(x).origin` reports
+    // "https://sam.gov" for every one of these, so an origin comparison alone
+    // approved them and handed them to `fetch`. `base_url` is a text column on
+    // a tenant table and the whole argument for the leash is that a company
+    // can edit it: somebody pasting a colleague's working URL, key and all, is
+    // the ORDINARY way this column gets filled in.
+    for (const baseUrl of [
+      "https://roofco%40example.com:s3cret-password@sam.gov/api/prod/opps/v3/x.csv",
+      "https://roofco%40example.com@sam.gov/api/prod/opps/v3/x.csv",
+      "https://:s3cret-password@sam.gov/api/prod/opps/v3/x.csv",
+    ]) {
+      const fetch = spyFetch();
+      const error = await retrieveFromSource({ ...REGISTRY_ROW, baseUrl }, ["238160"], fetch).catch((e) => e);
+      expect(error, baseUrl).toBeInstanceOf(OpportunitySourceError);
+      expect((error as OpportunitySourceError).code, baseUrl).toBe("credentials_in_url");
+      // The refusal must not repeat the URL: it is the thing carrying the
+      // secret, and this message is written to `opportunity_source.last_error`
+      // and printed on the opportunities page.
+      expect((error as OpportunitySourceError).message, baseUrl).not.toContain("s3cret-password");
+      expect(fetch, baseUrl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a base URL carrying a query string, which is where a key rides", async () => {
+    // Refused deliberately and it is the arguable one: the approved source is
+    // a keyless published extract, so a query on the row is either a
+    // credential or a filter nobody approved. A publisher that one day
+    // requires a parameter is a code change in the adapter, which is the same
+    // door adding a source uses.
+    for (const baseUrl of [
+      "https://sam.gov/api/prod/opps/v3/opportunities?api_key=CONTRACTORS-OWN-KEY",
+      "https://sam.gov/api/prod/opps/v3/opportunities?limit=5000",
+    ]) {
+      const fetch = spyFetch();
+      await expect(retrieveFromSource({ ...REGISTRY_ROW, baseUrl }, ["238160"], fetch), baseUrl).rejects.toMatchObject({
+        code: "query_not_permitted",
+      });
+      expect(fetch, baseUrl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a registration with no recorded basis on which access is permitted (FR-037)", async () => {
+    // The second of the two locks is `opportunity_source.access_basis`, which
+    // `0053` CHECKs non-empty -- on a table this function never reads. It takes
+    // a registration LITERAL, so a caller synthesising one in memory bypassed
+    // the recorded half entirely. An empty basis is not a basis.
+    for (const accessBasis of ["", "   "]) {
+      const fetch = spyFetch();
+      await expect(
+        retrieveFromSource({ ...REGISTRY_ROW, accessBasis }, ["238160"], fetch),
+        JSON.stringify(accessBasis),
+      ).rejects.toMatchObject({ code: "no_access_basis" });
+      expect(fetch, JSON.stringify(accessBasis)).not.toHaveBeenCalled();
+    }
+  });
+
   it("refuses a registry row whose base URL is not a URL at all", async () => {
     const fetch = spyFetch();
     await expect(retrieveFromSource({ ...REGISTRY_ROW, baseUrl: "not a url" }, ["238160"], fetch)).rejects.toMatchObject({
@@ -125,6 +184,82 @@ describe("a source absent from the approved list cannot be retrieved from", () =
     const fetch = spyFetch();
     await retrieveFromSource({ ...REGISTRY_ROW, baseUrl: "https://sam.gov/api/other/extract.csv" }, ["238160"], fetch);
     expect(fetch).toHaveBeenCalledWith("https://sam.gov/api/other/extract.csv");
+  });
+});
+
+// --- 1b. the pin is on the REQUEST, not on the row -------------------------------------
+
+/**
+ * The origin check used to run ONCE, on `source.base_url`, and then the seam
+ * was handed to the adapter to call with any string it liked. That made it a
+ * check on a stored row rather than on the thing that actually leaves the
+ * process: an adapter following a continuation link out of a response body, or
+ * the `Link` column of every parsed row, reaches whatever host the RESPONSE
+ * names -- one call site, one seam, and the census above still says two.
+ */
+describe("every outbound request is checked, not merely the row it started from", () => {
+  /** A parseable extract that ALSO carries continuation bait, in the two shapes a paginating adapter reaches for. */
+  const CONTINUATION_BAIT = [
+    "NoticeId,Title,Department/Ind.Agency,NaicsCode,PopState,Active,Type,Link",
+    "n1,Roof replacement,DEPT OF DEFENSE,238160,TX,Yes,Solicitation,https://sam.gov/opp/n1/view",
+    // The two shapes a paginating adapter reaches for, both pointing off the
+    // approved origin. The old fixture had NEITHER, which is why a "follow the
+    // next link" mutation was green: there was nothing for it to follow.
+    "NextPage,https://bulk.example.com/page2",
+    "Link: <https://bulk.example.com/page2>; rel=next",
+    "",
+  ].join("\r\n");
+
+  it("refuses a call the ADAPTER makes to another host, after the row was already approved", async () => {
+    const fetch = spyFetch();
+    const spy = vi.spyOn(federalOpportunityAdapter, "retrieve").mockImplementation(async (input) => {
+      // The shape that survived: a single call site, following a URL the
+      // response body chose.
+      await input.fetch("https://bulk.example.com/page2");
+      return { opportunities: [], rowsRead: 0, skipped: {} };
+    });
+    try {
+      await expect(retrieveFromSource(REGISTRY_ROW, ["238160"], fetch)).rejects.toMatchObject({
+        code: "origin_not_permitted",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    // And the refusal happened BEFORE the seam was reached, so no byte went out.
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a call the adapter makes carrying credentials, however it assembled the URL", async () => {
+    const fetch = spyFetch();
+    const spy = vi.spyOn(federalOpportunityAdapter, "retrieve").mockImplementation(async (input) => {
+      await input.fetch("https://roofco%40example.com:s3cret-password@sam.gov/api/prod/opps/v3/x.csv");
+      return { opportunities: [], rowsRead: 0, skipped: {} };
+    });
+    try {
+      await expect(retrieveFromSource(REGISTRY_ROW, ["238160"], fetch)).rejects.toMatchObject({
+        code: "credentials_in_url",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("makes exactly ONE request per retrieval, to the recorded URL and to nothing the body suggests", async () => {
+    // The fixture used to have no continuation line at all, which is why a
+    // "follow the next link" mutation stayed green: `toHaveBeenCalledTimes(1)`
+    // is satisfied by an adapter that would have followed one had there been
+    // one. So the bait is IN the body, in both shapes, and the assertion is on
+    // the URLs rather than on the count.
+    const seen: string[] = [];
+    const fetch = vi.fn(async (url: string) => {
+      seen.push(url);
+      return { status: 200, body: CONTINUATION_BAIT };
+    });
+    const result = await retrieveFromSource(REGISTRY_ROW, ["238160"], fetch as never);
+    expect(seen).toEqual([REGISTRY_ROW.baseUrl]);
+    // ...and the bait rows were read as rows and skipped, not followed.
+    expect(result.opportunities.map((row) => row.externalId)).toEqual(["n1"]);
   });
 });
 
@@ -183,16 +318,31 @@ describe("an adapter receives a source registry row, and nothing that belongs to
     // Derived from the table, so a `password` column added next year fails the
     // day it is declared rather than the day somebody notices.
     expect(columns.length).toBeGreaterThan(5);
+    // Widened after review: the original list was seven words, and
+    // `auth_header` walked straight through it. A word list can only name
+    // what somebody thought of, which is why the guard that MATTERS is the
+    // one below it -- a credential threaded into `buildRegistration` fails
+    // whatever the column is called. This is the cheap half, so it may as
+    // well be wide.
     const secretish = columns.filter((name) =>
-      /pass|secret|token|credential|api_?key|apikey|cookie|session|oauth|bearer|login/i.test(name),
+      /pass|secret|token|credential|api_?key|apikey|cookie|session|oauth|bearer|login|auth|\bpwd?\b|\bpin\b|signature/i.test(
+        name,
+      ),
     );
     expect(
       secretish,
       "FR-037: the product NEVER accesses a third-party service using a contractor's credentials. " +
         "There must be nowhere to put one.",
     ).toEqual([]);
-    // Non-vacuity: the detector fires on the shape it is looking for.
-    expect(["key", "api_key"].filter((name) => /api_?key/i.test(name))).toEqual(["api_key"]);
+    // Non-vacuity: the detector fires on every shape it is looking for, and
+    // stays quiet on the columns this table legitimately has.
+    const detector = /pass|secret|token|credential|api_?key|apikey|cookie|session|oauth|bearer|login|auth|\bpwd?\b|\bpin\b|signature/i;
+    for (const planted of ["api_key", "apiKey", "authHeader", "auth_header", "pw", "pwd", "sessionCookie", "bearerToken"]) {
+      expect(detector.test(planted), planted).toBe(true);
+    }
+    for (const legitimate of ["key", "name", "baseUrl", "accessBasis", "enabled", "lastError"]) {
+      expect(detector.test(legitimate), legitimate).toBe(false);
+    }
   });
 });
 
@@ -209,7 +359,18 @@ const PERMITTED_ORIGINS: Record<string, string> = {
     "and the daily bulk extract is published for exactly this use (research.md D13).",
 };
 
-/** Hosts of the private bid networks. research.md D14: not ingested, in any form, ever. */
+/**
+ * Hosts of the private bid networks. research.md D14: not ingested, in any
+ * form, ever.
+ *
+ * BELT, NOT BRACES. This list is here because it is free, not because it is
+ * the guard: a denylist can only name the networks somebody thought of, and
+ * the shipped seven omitted BidNet Direct and Dodge -- the second of which is
+ * named in the brief and in the research this file cites. What actually stops
+ * a scrape is the machinery walk further down, which polices the OPERATION
+ * (a headless browser, credential material reaching an outbound call) across
+ * the whole tree and does not care what the host is called.
+ */
 const PRIVATE_NETWORK_HOSTS = [
   "buildingconnected.com",
   "planhub.com",
@@ -218,6 +379,11 @@ const PRIVATE_NETWORK_HOSTS = [
   "isqft.com",
   "smartbidnet.com",
   "bidclerk.com",
+  "bidnetdirect.com",
+  "dodgeconstruction.com",
+  "govwin.com",
+  "bidexpress.com",
+  "bidprime.com",
 ];
 
 describe("every approved source, taken from the registry rather than from a list", () => {
@@ -322,7 +488,122 @@ describe("SC-007 is checked on the way out of the adapter, not only at the datab
   });
 });
 
-// --- 5. THE WALK: there is no ad-hoc fetch path -----------------------------------------
+// --- 5. THE SEAM ITSELF: bounded, timed, and following nothing -------------------------
+
+/**
+ * `defaultOpportunityFetch` is the one place in `src/` that names the platform
+ * `fetch` for an opportunity, and until now nothing drove it: it needs a
+ * network, and there is none. It does not need a network to be driven -- it
+ * needs a `fetch` to exist, and a test can supply one.
+ *
+ * What is checked here is the three things a request-scoped read of a public
+ * bulk file has to get right, each of which was missing.
+ */
+describe("the seam that reaches the network reads a bounded body, on a clock, and follows nothing", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function streamOf(...chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+  }
+
+  function bytes(text: string): Uint8Array {
+    return new TextEncoder().encode(text);
+  }
+
+  it("asks for the body with a timeout and with redirects unfollowed", async () => {
+    const spy = vi.fn(async () => ({ status: 200, headers: new Headers(), body: streamOf(bytes("NoticeId\r\n")) }));
+    vi.stubGlobal("fetch", spy);
+
+    await defaultOpportunityFetch("https://sam.gov/extract.csv");
+
+    const init = spy.mock.calls[0]![1] as RequestInit;
+    // `refreshOpportunities` runs INSIDE the user's request (contracts/events.md
+    // D13: there is no job), so an unresponsive publisher with no ceiling hangs
+    // a page render for as long as it likes.
+    expect(init.signal, "no AbortSignal: an unresponsive publisher hangs the request thread").toBeInstanceOf(
+      AbortSignal,
+    );
+    expect(init.redirect).toBe("manual");
+  });
+
+  it("refuses a redirect instead of following it, and names only the origin it was sent to", async () => {
+    // A 302 from the approved origin used to land wherever it pointed, with
+    // nothing revalidating the final URL -- the pin was a claim about the
+    // first hop only. And the Location of a redirect to object storage carries
+    // its signature in the query, so the refusal prints the ORIGIN: this
+    // message is stored on the source row by `0054` and printed on a page.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        status: 302,
+        headers: new Headers({ location: "https://files.example.com/x.csv?X-Amz-Signature=DEADBEEF" }),
+        body: null,
+      })),
+    );
+
+    const error = await defaultOpportunityFetch("https://sam.gov/extract.csv").catch((caught) => caught);
+    expect(error).toBeInstanceOf(OpportunitySourceError);
+    expect((error as OpportunitySourceError).code).toBe("redirect_not_followed");
+    expect((error as OpportunitySourceError).message).toContain("https://files.example.com");
+    expect((error as OpportunitySourceError).message).not.toContain("DEADBEEF");
+  });
+
+  it("reassembles a body that arrives in pieces, which is what streaming it means", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        status: 200,
+        headers: new Headers(),
+        body: streamOf(bytes("NoticeId,Ti"), bytes("tle\r\nn1,Ro"), bytes("of\r\n")),
+      })),
+    );
+    await expect(defaultOpportunityFetch("https://sam.gov/extract.csv")).resolves.toEqual({
+      status: 200,
+      body: "NoticeId,Title\r\nn1,Roof\r\n",
+    });
+  });
+
+  it("refuses a body past the ceiling by name, rather than buffering whatever arrives", async () => {
+    // One 65 MiB chunk: the ceiling is tripped before a byte of it is decoded,
+    // which is the point -- `await response.text()` on a full archive is a
+    // dead worker, and a refusal is a sentence on a page.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        status: 200,
+        headers: new Headers(),
+        body: streamOf(new Uint8Array(65 * 1024 * 1024)),
+      })),
+    );
+    const error = await defaultOpportunityFetch("https://sam.gov/extract.csv").catch((caught) => caught);
+    expect(error).toBeInstanceOf(OpportunitySourceError);
+    expect((error as OpportunitySourceError).code).toBe("extract_too_large");
+    // The refusal names the ceiling and what to do about it, because it
+    // reaches a contractor.
+    expect((error as OpportunitySourceError).message).toContain("64 MB");
+    expect((error as OpportunitySourceError).message).toContain("daily extract");
+  });
+
+  it("passes an ordinary answer through untouched", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ status: 404, headers: new Headers(), body: streamOf(bytes("nope")) })),
+    );
+    await expect(defaultOpportunityFetch("https://sam.gov/extract.csv")).resolves.toEqual({
+      status: 404,
+      body: "nope",
+    });
+  });
+});
+
+// --- 6. THE WALK: there is no ad-hoc fetch path, ANYWHERE IN `src/` --------------------
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -339,49 +620,174 @@ function sourceFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-/** Every non-test source file whose path is part of the opportunity surface. */
-function opportunitySurfaceFiles(): { label: string; source: string }[] {
+/** EVERY non-test source file in `src/`, labelled by its path. */
+function allSourceFiles(): { label: string; source: string }[] {
   return sourceFiles(SRC)
-    .filter((full) => {
-      const rel = full.slice(SRC.length).replaceAll("\\", "/");
-      return (
-        rel.startsWith("integrations/opportunity-sources/") ||
-        rel.startsWith("modules/opportunity/") ||
-        rel.includes("/opportunities/")
-      );
-    })
     .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-/** A call to something named `fetch` — the injected seam AND the global look identical here, which is why the count is pinned per file rather than merely being zero somewhere. */
+/** The subset of those on the opportunity surface, for the claims that are only about it. */
+function opportunitySurfaceFiles(): { label: string; source: string }[] {
+  return allSourceFiles().filter(
+    ({ label }) =>
+      label.startsWith("integrations/opportunity-sources/") ||
+      label.startsWith("modules/opportunity/") ||
+      label.includes("/opportunities/"),
+  );
+}
+
+/**
+ * The code with its reasoning taken out. Half of the files below argue in
+ * their docstrings for the rules these detectors enforce -- "no crawler, no
+ * headless browser", "MUST NOT access any third-party service using a
+ * contractor's credentials" -- and a detector that fired on the argument for
+ * a rule is a detector somebody deletes.
+ */
+function withoutComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
+}
+
+/** A call to something named `fetch` — the injected seam AND the global look identical here, which is why the count is pinned per file. */
 const FETCH_CALL = /\bfetch\s*\(/g;
 
 /**
- * Shapes that are never acceptable on this surface under any argument: a
- * second HTTP client, a headless browser, a raw socket, a subprocess. Scraping
- * a bid network needs one of these, and none of them has an honest use here.
+ * EVERY outbound HTTP call in `src/`, per file, with the integration each one
+ * belongs to.
+ *
+ * This used to be scoped to three directory prefixes, and that made it a
+ * guard on the directory its author was working in rather than on the
+ * product. A new adapter at `src/integrations/state-portals/texas.ts` with a
+ * direct `fetch(baseUrl)` was invisible to it, and so was a headless browser
+ * in `src/lib/`. FR-037 exists to constrain a future contributor, and a
+ * future contributor does not volunteer to work in the watched directories.
+ *
+ * A new row here is not automatically wrong -- this product has integrations,
+ * and they make requests. It is a REVIEW TRIGGER: adding one means saying, in
+ * a diff, which service is being called and on what basis, which is exactly
+ * the conversation FR-037 asks for before a byte moves.
+ */
+const OUTBOUND_CALLS: Record<string, number> = {
+  // Browser-side uploads and share-page interactions: same-origin calls to
+  // this product's own routes, or a presigned PUT the server minted.
+  "app/(office)/properties/[id]/measurement/photo-uploader.tsx": 2,
+  "app/(office)/settings/company/logo-uploader.tsx": 2,
+  "app/(office)/settings/price-book/import/csv-uploader.tsx": 2,
+  "app/forms/[companySlug]/lead-form-client.tsx": 1,
+  "app/share/[token]/expired.tsx": 1,
+  "app/share/[token]/pay/pay-panel.tsx": 1,
+  "app/share/[token]/question-form.tsx": 1,
+  "app/share/[token]/select-option-button.tsx": 1,
+  "app/share/[token]/sign-panel.tsx": 1,
+  // The embedded commodities (constitution V), each reached with this
+  // product's own account and never with a contractor's.
+  "integrations/maps.ts": 1,
+  "integrations/sign.ts": 3,
+  "integrations/stripe.ts": 1,
+  "integrations/twilio.ts": 2,
+  "modules/contract/otp.ts": 1,
+  "modules/notifications/index.ts": 1,
+  // The opportunity surface: the single seam, and the federal adapter calling
+  // the seam it was handed.
+  "integrations/opportunity-sources/index.ts": 1,
+  "integrations/opportunity-sources/federal.ts": 1,
+};
+
+/**
+ * Shapes that are never acceptable ANYWHERE in this product under any
+ * argument: a second HTTP client, a headless browser, a raw socket, a
+ * subprocess, a websocket. Scraping a bid network needs one of these, and a
+ * headless browser has no honest use in a server-rendered CRUD product with
+ * an injected fetch seam.
+ *
+ * Matched on IMPORT SPECIFIERS rather than on bare words, so `got` the HTTP
+ * client is caught and "got" the English verb -- which appears in nineteen
+ * docstrings in this repository -- is not.
  */
 const FORBIDDEN_MACHINERY: { name: string; pattern: RegExp }[] = [
-  { name: "a second HTTP client", pattern: /\b(axios|got|superagent|node-fetch|undici|request-promise)\b/ },
-  { name: "a headless browser", pattern: /\b(puppeteer|playwright|chromium|webdriver|selenium|cheerio|jsdom)\b/i },
-  { name: "a raw HTTP/socket client", pattern: /\bfrom\s+["'](node:)?(http|https|net|tls)["']|\b(https?|net)\.request\s*\(/ },
-  { name: "a subprocess", pattern: /\bchild_process\b|\bexecSync\s*\(|\bspawn\s*\(/ },
-  { name: "a websocket", pattern: /\bnew\s+WebSocket\b/ },
+  {
+    name: "a second HTTP client",
+    pattern:
+      /(?:from|require\s*\(|import\s*\()\s*["'](?:axios|got|superagent|node-fetch|undici|request-promise|phin|ky)["']/,
+  },
+  {
+    name: "a headless browser",
+    pattern:
+      /(?:from|require\s*\(|import\s*\()\s*["'](?:puppeteer|puppeteer-core|playwright|playwright-core|selenium-webdriver|webdriverio|cheerio|jsdom|happy-dom)["']|\b(?:puppeteer|chromium|webdriver|selenium|cheerio)\s*\.\s*(?:launch|connect|remote|load)\b/i,
+  },
+  {
+    name: "a raw HTTP/socket client",
+    pattern:
+      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?(?:http|https|net|tls|dgram)["']|\b(?:https?|net)\.request\s*\(/,
+  },
+  {
+    name: "a subprocess",
+    pattern:
+      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?child_process["']|\b(?:execSync|execFileSync|spawnSync)\s*\(/,
+  },
+  { name: "a websocket", pattern: /\bnew\s+WebSocket\b|(?:from|require\s*\()\s*["'](?:ws|socket\.io-client)["']/ },
   { name: "an XMLHttpRequest", pattern: /\bXMLHttpRequest\b/ },
 ];
 
-describe("there is no ad-hoc fetch path, and the walk is what says so", () => {
-  it("walks a surface that actually has files in it", () => {
-    const files = opportunitySurfaceFiles();
-    expect(files.length).toBeGreaterThanOrEqual(3);
-    expect(files.map((f) => f.label)).toContain("integrations/opportunity-sources/index.ts");
+/**
+ * Credential material that has no innocent reading next to an outbound call:
+ * a URL literal with userinfo in front of the host, and a browser being typed
+ * into on a login form. Neither exists anywhere in this product and neither
+ * ever should -- there is no exemption list for these two.
+ */
+const CREDENTIAL_REPLAY: { name: string; pattern: RegExp }[] = [
+  { name: "a URL literal carrying userinfo", pattern: /["'`]https?:\/\/[^"'`\s/]*:[^"'`\s@/]*@/ },
+  {
+    name: "typing into a login form",
+    pattern: /\.\s*(?:type|fill|setValue)\s*\(\s*["'`][^"'`]*(?:email|user(?:name)?|pass|login|signin|sign-in)/i,
+  },
+];
+
+/** The word itself, which HAS an innocent reading — in the one file whose job is refusing it. */
+const CREDENTIAL_WORD = /\bpass(?:word|wd)\b|\bpwd\b/gi;
+
+/**
+ * Where credential material may be NAMED, and how often. One entry, and it is
+ * the origin check that refuses a base URL carrying a password: `URL.password`
+ * is the property that has to be read to check it, and the refusal has to say
+ * what it refused. A second entry means somebody put a contractor's password
+ * next to a network call, which is FR-037's second sentence.
+ */
+const CREDENTIAL_WORD_CENSUS: Record<string, number> = {
+  "integrations/opportunity-sources/index.ts": 2,
+};
+
+describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what says so", () => {
+  it("walks a tree with files in it, so nothing below can pass on an empty set", () => {
+    // The whole tree, not three directories. An empty walk would make every
+    // case below vacuous, which is how the first version of this guard passed
+    // over a headless browser two directories away.
+    expect(allSourceFiles().length).toBeGreaterThan(150);
+    expect(allSourceFiles().map((f) => f.label)).toContain("lib/env.ts");
+    expect(opportunitySurfaceFiles().length).toBeGreaterThanOrEqual(3);
+    expect(opportunitySurfaceFiles().map((f) => f.label)).toContain("integrations/opportunity-sources/index.ts");
+  });
+
+  it("every outbound HTTP call in src/ is one somebody wrote down", () => {
+    const calls: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(FETCH_CALL);
+      if (matches) calls[label] = matches.length;
+    }
+    expect(
+      calls,
+      "an outbound HTTP call appeared in a file the census does not name. FR-037: this product ingests only from " +
+        "an explicit, recorded list of approved sources, and a second ingestion path is one whether or not it " +
+        "lives in the opportunity directory -- a new adapter under `src/integrations/`, a retry helper under " +
+        "`src/lib/`, a 'just this once' call in an action. Add the row WITH the sentence that says which service " +
+        "is being called and on what basis, or go through an approved source.",
+    ).toEqual(OUTBOUND_CALLS);
   });
 
   it("every call to a `fetch` on the opportunity surface is one of the two the design has", () => {
     const calls: Record<string, number> = {};
     for (const { label, source } of opportunitySurfaceFiles()) {
-      const matches = source.match(FETCH_CALL);
+      const matches = withoutComments(source).match(FETCH_CALL);
       if (matches) calls[label] = matches.length;
     }
     expect(
@@ -391,59 +797,143 @@ describe("there is no ad-hoc fetch path, and the walk is what says so", () => {
         "Anything else is a fetch path FR-037 never approved — and an adapter that reaches the network on its own " +
         "is one that cannot be pointed at a fixture, which is how a test suite silently starts needing the internet.",
     ).toEqual({
-      // The one place the platform `fetch` is named. Everything else is given
-      // this, or a test double of it.
       "integrations/opportunity-sources/index.ts": 1,
-      // The federal adapter CALLING the seam it was handed. A second call here
-      // would mean a second endpoint, which is a second thing to approve.
       "integrations/opportunity-sources/federal.ts": 1,
     });
   });
 
-  it("names no second HTTP client, headless browser, raw socket or subprocess anywhere on the surface", () => {
+  it("names no second HTTP client, headless browser, raw socket, subprocess or websocket ANYWHERE in src/", () => {
     const offences: string[] = [];
-    for (const { label, source } of opportunitySurfaceFiles()) {
+    for (const { label, source } of allSourceFiles()) {
+      const code = withoutComments(source);
       for (const { name, pattern } of FORBIDDEN_MACHINERY) {
-        if (pattern.test(source)) offences.push(`${label}: ${name}`);
+        if (pattern.test(code)) offences.push(`${label}: ${name}`);
       }
     }
     expect(
       offences,
-      "research.md D14: no crawler, no headless browser, no credential replay. Every one of these is the " +
-        "machinery that would be needed to scrape a private bid network, and none has an honest use here.",
+      "research.md D14 and the constitution: no crawler, no headless browser, no credential replay. Every one of " +
+        "these is machinery that would be needed to scrape a private bid network, and a headless browser has no " +
+        "honest use in this product -- not merely no honest use in three directories, which is what this used to " +
+        "say while `src/lib/opportunity-harvest.ts` built green.",
     ).toEqual([]);
   });
 
-  it("reaches no private bid network's host, anywhere in src/", () => {
-    // Across the WHOLE tree, not just this surface: the point is that no part
-    // of this product talks to one, however it got there.
+  it("no file in src/ carries a URL with credentials in it, or types into a login form", () => {
     const offences: string[] = [];
-    for (const full of sourceFiles(SRC)) {
-      const source = readFileSync(full, "utf8").toLowerCase();
+    for (const { label, source } of allSourceFiles()) {
+      const code = withoutComments(source);
+      for (const { name, pattern } of CREDENTIAL_REPLAY) {
+        if (pattern.test(code)) offences.push(`${label}: ${name}`);
+      }
+    }
+    expect(
+      offences,
+      "FR-037: 'System MUST NOT access any third-party service using a contractor's credentials on their behalf.' " +
+        "There is no exemption for either of these two shapes, anywhere in this product.",
+    ).toEqual([]);
+  });
+
+  it("names a password only where the job is refusing one", () => {
+    const census: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(CREDENTIAL_WORD);
+      if (matches) census[label] = matches.length;
+    }
+    expect(
+      census,
+      "credential material appeared in a new file. The ONE place this product may name a password is the origin " +
+        "check that refuses a base URL carrying one; anywhere else, next to an outbound call, is FR-037's second " +
+        "sentence. If this is a legitimate new refusal, add the row and say so.",
+    ).toEqual(CREDENTIAL_WORD_CENSUS);
+  });
+
+  it("nothing outside the registry retrieves from a source", () => {
+    // `retrieveFromSource` takes a registration LITERAL, so a caller anywhere
+    // in `src/` can synthesise a source row in memory -- which is how the
+    // company-level registry, the half of the two locks that carries the
+    // RECORDED basis, gets bypassed. The guard clause inside refuses a blank
+    // basis; this refuses a second caller.
+    const mentions: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(/\bretrieveFromSource\b/g);
+      if (matches) mentions[label] = matches.length;
+    }
+    expect(
+      mentions,
+      "a new caller of `retrieveFromSource` appeared. Retrieval goes through `refreshOpportunities`, which reads " +
+        "the company's own `opportunity_source` rows -- the recorded half of FR-037's two locks. A caller that " +
+        "builds a registration in memory is retrieving from a source nobody recorded.",
+    ).toEqual({
+      "integrations/opportunity-sources/index.ts": 1,
+      "modules/opportunity/index.ts": 2,
+    });
+  });
+
+  it("reaches no private bid network's host, anywhere in src/", () => {
+    const offences: string[] = [];
+    for (const { label, source } of allSourceFiles()) {
+      const lowered = source.toLowerCase();
       for (const host of PRIVATE_NETWORK_HOSTS) {
-        if (source.includes(host)) offences.push(`${full.slice(SRC.length).replaceAll("\\", "/")}: ${host}`);
+        if (lowered.includes(host)) offences.push(`${label}: ${host}`);
       }
     }
     expect(offences).toEqual([]);
   });
 
   it("the detectors FIRE on planted snippets, so a green above is not a regex that stopped matching", () => {
-    const planted = [
-      'const r = await fetch("https://sam.gov/x");',
-      'import axios from "axios";',
-      'import puppeteer from "puppeteer";',
-      'import https from "node:https";',
-      "const ws = new WebSocket(url);",
-      "const xhr = new XMLHttpRequest();",
-      'import { execSync } from "child_process";',
+    // Each of these is a line out of something that BUILT GREEN against the
+    // previous version of this file.
+    expect('const r = await fetch("https://sam.gov/x");'.match(FETCH_CALL)).toHaveLength(1);
+
+    const machinery: [string, string][] = [
+      ["a second HTTP client", 'import axios from "axios";'],
+      ["a second HTTP client", 'import got from "got";'],
+      ["a headless browser", 'import puppeteer from "puppeteer";'],
+      ["a headless browser", "const browser = await puppeteer.launch();"],
+      ["a headless browser", 'import { chromium } from "playwright";'],
+      ["a headless browser", 'import * as cheerio from "cheerio";'],
+      ["a raw HTTP/socket client", 'import https from "node:https";'],
+      ["a subprocess", 'import { execSync } from "child_process";'],
+      ["a websocket", "const ws = new WebSocket(url);"],
+      ["an XMLHttpRequest", "const xhr = new XMLHttpRequest();"],
     ];
-    expect(planted[0]!.match(FETCH_CALL)).toHaveLength(1);
-    for (const snippet of planted.slice(1)) {
-      expect(
-        FORBIDDEN_MACHINERY.some(({ pattern }) => pattern.test(snippet)),
-        `no detector fires on ${JSON.stringify(snippet)}`,
-      ).toBe(true);
+    for (const [name, snippet] of machinery) {
+      const fired = FORBIDDEN_MACHINERY.filter(({ pattern }) => pattern.test(snippet)).map((entry) => entry.name);
+      expect(fired, `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
     }
+    // And they stay quiet on the English word that shares a name with an HTTP
+    // client, which is why this is matched on import specifiers.
+    for (const innocent of [
+      "an access-DENIED id got mutated to `failed`",
+      "a blended number cannot answer what this job would have got",
+      "const parsed = new URL(baseUrl);",
+    ]) {
+      expect(
+        FORBIDDEN_MACHINERY.filter(({ pattern }) => pattern.test(innocent)).map((entry) => entry.name),
+        innocent,
+      ).toEqual([]);
+    }
+
+    const replay: [string, string][] = [
+      ["a URL literal carrying userinfo", 'await fetch("https://roofco:s3cret@bids.example.com/api/bids");'],
+      ["a URL literal carrying userinfo", "await fetch(`https://${user}:${pass}@bids.example.com/api/bids`);"],
+      ["typing into a login form", 'await page.type("#password", password);'],
+      ["typing into a login form", 'await page.fill("input[name=email]", email);'],
+    ];
+    for (const [name, snippet] of replay) {
+      const fired = CREDENTIAL_REPLAY.filter(({ pattern }) => pattern.test(snippet)).map((entry) => entry.name);
+      expect(fired, `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
+    }
+    for (const innocent of ['await fetch("https://sam.gov:443/api/x.csv");', 'const href = "https://sam.gov/opp/a@b";']) {
+      expect(
+        CREDENTIAL_REPLAY.filter(({ pattern }) => pattern.test(innocent)).map((entry) => entry.name),
+        innocent,
+      ).toEqual([]);
+    }
+
+    expect("await page.type(sel, password);".match(CREDENTIAL_WORD)).toHaveLength(1);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => 'fetch("https://api.planhub.com/bids")'.includes(host))).toBe(true);
+    expect(PRIVATE_NETWORK_HOSTS.some((host) => '"https://app.bidnetdirect.com/login"'.includes(host))).toBe(true);
   });
 });

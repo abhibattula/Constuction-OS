@@ -134,5 +134,27 @@ export interface OpportunitySourceAdapter {
   defaultBaseUrl: string;
   /** The one origin this adapter may ever reach. */
   allowedOrigin: string;
+  /**
+   * Has a person downloaded this endpoint and recorded what came back?
+   *
+   * `false` means the URL above is a DOCUMENTED default rather than a
+   * verified one, and the registry row is seeded SWITCHED OFF. A source
+   * pointed at an address nobody has fetched is an experiment, and the first
+   * contractor to press Refresh should not be the one running it. What turns
+   * this true is a checklist that produces artefacts, not a claim -- see
+   * `federal.ts` and docs/known-limitations.md.
+   */
+  endpointVerified: boolean;
+  /**
+   * Does this source publish a county for its places of performance?
+   *
+   * FR-033d lets a service area be states AND/OR counties, so a company may
+   * legitimately configure counties alone -- and against a source that
+   * publishes none, that is a permanently empty list. The flag is on the
+   * ADAPTER so the surfaces can say which it is, and so the sentence becomes
+   * automatically correct the day a source that does publish counties lands,
+   * rather than being a hard-coded remark about the federal extract.
+   */
+  publishesCounty: boolean;
   retrieve(input: OpportunityRetrievalInput): Promise<OpportunityRetrievalResult>;
 }
