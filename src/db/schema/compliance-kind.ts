@@ -35,9 +35,20 @@
  * `other` is here because a general contractor's prequalification packet asks
  * for things nobody enumerated -- a drug-testing policy, an EMR letter, a
  * union agreement -- and a vault that cannot hold them sends the contractor
- * back to email. It is deliberately NOT in the default designated set: a kind
- * whose meaning is "something else" cannot block a submission, because the
- * refusal could not name what was missing.
+ * back to email. It is deliberately NOT in the default designated set,
+ * because a kind whose meaning is "something else" makes a poor blocker: the
+ * refusal can only say "No other document is on file", which names nothing
+ * to go and get.
+ *
+ * A COMPANY MAY STILL DESIGNATE IT, and this sentence used to say it could
+ * not. The settings page draws a checkbox for all seven kinds,
+ * `setBidRequiredDocumentKinds` accepts all seven and
+ * `company_bid_required_document_kinds_check` accepts all seven -- so a
+ * contractor who ticks `other` gets exactly the weak refusal above. That is
+ * a capability with a cost rather than a hole (a GC prequal packet really
+ * does ask for things nobody enumerated), and the honest thing is to say so
+ * here rather than to claim a restriction three layers of code do not
+ * enforce. Recorded in docs/known-limitations.md 12.6.
  */
 export const COMPLIANCE_DOCUMENT_KINDS = [
   "insurance_certificate",

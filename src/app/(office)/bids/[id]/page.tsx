@@ -66,9 +66,18 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
     notFound();
   }
 
+  // ONE INSTANT THROUGH BOTH READS. The detail page asks two questions about
+  // the same certificates — "what should this page warn about" and "would a
+  // submission be refused" — and each used to default its own `new Date()`.
+  // The window is microseconds and neither read writes anything, but a page
+  // that warns from one clock read and refuses from another is the shape of
+  // the disagreement this whole group was arranged to prevent. The settings
+  // sheet already stamps one `asOf` through both of its reads.
+  const asOf = new Date();
+
   let detail: BidPackageDetail;
   try {
-    detail = await getBidPackageDetail(session, bidPackageId);
+    detail = await getBidPackageDetail(session, bidPackageId, undefined, { asOf });
   } catch (caught) {
     if (caught instanceof BidDomainError) {
       // `sales` and a missing id land here alike — the same "not found"
@@ -88,7 +97,7 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
 
   const [readiness, approvedEstimates] = await Promise.all([
     pkg.status === "bidding" || pkg.status === "priced"
-      ? getBidSubmissionReadiness(session, bidPackageId)
+      ? getBidSubmissionReadiness(session, bidPackageId, { asOf })
       : Promise.resolve(null),
     isAssembling && pkg.status !== "invited"
       ? listEstimates(session).then((rows) => rows.filter((row) => row.status === "approved"))
@@ -156,10 +165,25 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
               <li key={`${warning.reason}-${warning.subject}`}>{warning.detail}</li>
             ))}
           </ul>
+          {/* THE LINK IS DRAWN FOR THE ROLE THAT CAN USE IT, and only that
+              role. `settings/layout.tsx` redirects every non-owner session
+              to `/`, and an estimator is EXACTLY who this warning is written
+              for (compliance-gate.test.ts asserts they receive it) — so the
+              shipped page used to name the lapsed certificate, offer the fix
+              and bounce them to the home page when they took it. An
+              estimator is told who can file it instead; a read-only vault
+              view outside `/settings` is the fix that would give them the
+              document itself, and it is a surface with its own route,
+              capability row and tests rather than a conditional
+              (known-limitations 12.3). */}
           <p className="mt-2">
-            <Link href="/settings/compliance" className="t-link">
-              Open the compliance vault
-            </Link>
+            {isOwner ? (
+              <Link href="/settings/compliance" className="t-link">
+                Open the compliance vault
+              </Link>
+            ) : (
+              "An owner or office user can file the renewal in Settings -> Compliance."
+            )}
           </p>
         </Notice>
       )}

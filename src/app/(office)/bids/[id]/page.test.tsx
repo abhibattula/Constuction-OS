@@ -391,6 +391,39 @@ describe("the bid package detail page", () => {
     expect(html).toContain('href="/settings/compliance"');
   });
 
+  /**
+   * THE LINK IS FOR THE ROLE THAT CAN FOLLOW IT.
+   *
+   * An estimator is exactly who this warning is written for — the module's
+   * read guard admits them by name because "a surface that names it and then
+   * refuses to show it would be worse than useless" — and
+   * `settings/layout.tsx` redirects every non-owner session to `/`. So the
+   * page named the lapsed certificate, offered the fix, and bounced them to
+   * the home page when they took it.
+   */
+  it("offers the vault link to an owner and tells an estimator who can file it instead", async () => {
+    const lapsed = detailFixture({
+      complianceWarnings: [
+        {
+          reason: "compliance_expired",
+          subject: "insurance_certificate",
+          detail: 'The certificate of insurance "General liability 2025-26" lapsed on 2026-06-30.',
+        },
+      ],
+    });
+    h.getBidPackageDetail.mockResolvedValue(lapsed);
+    h.requireSession.mockResolvedValue({ userId: "user-2", companyId: "company-1", role: "estimator" });
+
+    const html = await render();
+    const text = visibleText(html);
+
+    // The warning still reaches them, by name — that half is deliberate.
+    expect(text).toContain("General liability 2025-26");
+    // ...and the door they cannot open is not offered.
+    expect(html).not.toContain('href="/settings/compliance"');
+    expect(text).toContain("An owner or office user can file the renewal");
+  });
+
   it("says nothing about compliance when nothing has lapsed — a warning nobody needs is one people learn to skip", async () => {
     const text = visibleText(await render());
     expect(text).not.toContain("A required document has lapsed");

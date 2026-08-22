@@ -11,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { withCompany, withoutTenant } from "@/db";
 import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
+import { complianceDocument } from "@/db/schema/compliance";
 import { customer } from "@/db/schema/customer";
 import { estimate } from "@/db/schema/estimate";
 import { exportJob } from "@/db/schema/export";
@@ -43,6 +44,7 @@ const MEDIA_KEYS = {
   logo: (companyId: string) => `${companyId}/logo/export-test-logo.png`,
   measurement: (companyId: string) => `${companyId}/document/export-test-measurement.pdf`,
   contract: (companyId: string) => `${companyId}/document/export-test-contract.pdf`,
+  compliance: (companyId: string) => `${companyId}/document/export-test-coi.pdf`,
 };
 
 beforeAll(async () => {
@@ -105,6 +107,19 @@ beforeAll(async () => {
         contractPriceCents: 100000,
         depositDueCents: 50000,
         documentUrl: MEDIA_KEYS.contract(companyId),
+      });
+      // A compliance document with a real key on it. The vault is the entity
+      // src/modules/compliance/index.ts calls "the worst thing in this
+      // product to leak sideways" -- a competitor's carrier, limits, policy
+      // number and licence -- and its redaction is asserted below beside
+      // every other one.
+      await tx.insert(complianceDocument).values({
+        companyId,
+        kind: "insurance_certificate",
+        label: "GL 2026-27",
+        expiresOn: "2027-06-30",
+        storageKey: MEDIA_KEYS.compliance(companyId),
+        createdBy: owner!.id,
       });
       return { ownerId: owner!.id, salesId: sales!.id };
     },
@@ -224,6 +239,7 @@ describe("buildExportBundle", () => {
       MEDIA_KEYS.logo(session.companyId),
       MEDIA_KEYS.measurement(session.companyId),
       MEDIA_KEYS.contract(session.companyId),
+      MEDIA_KEYS.compliance(session.companyId),
     ];
     for (const entry of entries) {
       const text = entry.data.toString("utf-8");
@@ -243,6 +259,19 @@ describe("buildExportBundle", () => {
       entries.find((e) => e.name === "measurement_reports/measurement_reports.json")!.data.toString("utf-8"),
     );
     expect(measurementsJson[0].reportDocumentUrl).toBe(refByFilename.get("export-test-measurement.pdf"));
+    // The vault's own column. `redact: (row) => row` on this one -- shipping
+    // a raw `<companyId>/document/<uuid>-name.pdf` path for every
+    // certificate in the bundle -- used to survive this file: the coverage
+    // test proves the TABLE is in the bundle, not that the COLUMN is
+    // redacted.
+    const complianceJson = JSON.parse(
+      entries.find((e) => e.name === "compliance_documents/compliance_documents.json")!.data.toString("utf-8"),
+    );
+    const coiRef = refByFilename.get("export-test-coi.pdf");
+    // Non-vacuity: `toBe(undefined)` would pass on a bundle that carried
+    // neither the manifest entry nor the column.
+    expect(typeof coiRef).toBe("string");
+    expect(complianceJson[0].storageKey).toBe(coiRef);
 
     const usersJson = JSON.parse(entries.find((e) => e.name === "users/users.json")!.data.toString("utf-8"));
     // "users (sans clerk ids)" — clerk_id must never appear.
