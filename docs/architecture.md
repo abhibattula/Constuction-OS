@@ -227,18 +227,47 @@ the schema but no pipeline writes them yet.
 
 ### 4.2 Pricing authority is server-side, always
 
-`draftEstimateLines` returns the model's proposed `price_book_item_id`, `quantity`,
-`rationale`, and `confidence`. It has no pricing logic to get wrong. Every price is looked up
-and computed in [`src/jobs/estimate-draft.ts`](../src/jobs/estimate-draft.ts) from the company's
-own price book, inside `withCompany`. That job also:
+`draftEstimateLines` returns the model's proposed `price_book_item_id`, a **pre-waste**
+`base_quantity`, a `line_type` from three of the six, `rationale`, and `confidence`. It has no
+pricing logic to get wrong, and since T100 **the catalog it is shown carries no cost at all** —
+`buildEstimateDraftPrompt` projects every row onto `{id, name, kind, unit}` rather than serialising
+what it was handed, because a model that has been shown the numbers can echo one back and the
+resulting line would look exactly like a line the server priced. Every price is looked up and
+computed in [`src/jobs/estimate-draft.ts`](../src/jobs/estimate-draft.ts) from the company's own
+price book, inside `withCompany`. That job also:
 
 - drops lines referencing unknown or soft-deleted price book items (`unknown_item`);
 - forces confidence down when a quantity exceeds `QUANTITY_CLAMP_MULTIPLE` (10×) of the matching
-  assembly formula's value;
+  assembly formula's value — run against `base_quantity`, so a waste factor cannot eat the clamp's
+  headroom;
 - drops any line above `ABSOLUTE_QUANTITY_CAP` (1000) outright — the formula clamp only fires
   when a matching formula exists, so this is the backstop for items with none;
+- refuses the three human-only line types at the writer, dropping the line rather than repricing an
+  allowance as ordinary work;
+- resolves waste itself and applies it to the model's pre-waste figure. A stored assembly formula
+  that already multiplies waste in is **withheld from the prompt**, with a note in its place saying
+  why, because asking for a pre-waste number while showing a formula that includes waste is the same
+  instruction twice;
 - writes every surviving line as `review_state: "unreviewed"`, linked to the run's
   `ai_event_id`. It never locks the estimate and never advances a status.
+
+**The two advisory channels, and why neither is obeyed.** The model may also return
+`modifier_codes_suggested` and `conditions_observed`. The server evaluates every condition predicate
+independently against the company's own measurement report — applying ones the model never named and
+refusing ones it did — and records both directions on `ai_event.suggestion_review`
+(`src/modules/ai/suggestion-review.ts`, migration 0058): accepted, rejected with the server's own
+reason, and `appliedUnsuggested`.
+
+A **model-observed measurement never reaches a predicate**, and the guarantee is structural rather
+than careful: the observed value is not in the measurement object the server builds, so
+`buildFormulaValues` never sees it and no predicate can read it. It becomes a *suggestion*, and
+every line whose conditions could not be evaluated for want of that exact field is held at `low`
+confidence so the bulk-accept cannot admit it. The only route from suggestion to price runs through
+a human editing the measurement report, which clears that report's verification and audits the
+change — surfaced on the review screen as **What the AI suggested, and what the server did**. A
+value the report already records is marked `already_recorded` and does nothing, because offering an
+estimator a choice between the number they entered and the number the model guessed is how a
+verified measurement gets quietly replaced.
 
 ### 4.3 Dispositions
 
@@ -314,7 +343,107 @@ in the line-level counts. That is why AI-drafted lines are soft-rejected.
 
 ---
 
-## 5. The money path and its state machines
+## 5. The cost model: what a price is made of
+
+Feature 001 priced a line as `quantity × unit_cost × (1 + markup)`. Feature 002 replaced that
+because it cannot express how the work is actually priced: a steep, two-storey, two-layer roof
+costs more **labour** and not one cent more shingle, and a single opaque `unit_cost` has nowhere to
+put that fact.
+
+### 5.1 The computation order is normative and lives in one place
+
+**[`specs/002-estimating-core-gc-bidding/contracts/api.md` §1](../specs/002-estimating-core-gc-bidding/contracts/api.md)
+is the contract, and it is not restated here.** Any implementation that runs those twenty-two steps
+in a different order produces different money, so a second copy of them in this document would be a
+second answer the day one of them changed. Read it there; what follows is why it has the shape it
+has.
+
+`src/modules/estimate/line-pricing.ts` runs steps 1–11 (per line) and
+`src/modules/estimate/totals.ts` runs steps 12–22 (per estimate).
+
+### 5.2 Why each modifier is rounded against the running basis
+
+Step 6 is the load-bearing one. Each active condition takes as its basis **the component as the
+previous condition left it**, computes `round_half_up(basis × factor_bps / 10000)`, adds that delta
+to the running component, and **writes the delta it actually applied** into
+`estimate_line_modifier`.
+
+Rounding once at the end over a combined factor would be defensible arithmetic and would break the
+product. The estimate detail panel prints one row per applied condition with the cents it added, and
+its whole claim is that those rows sum to the movement in the line's cost. If the deltas are
+re-derived for display rather than recorded at pricing time, the printed rows and the printed total
+disagree by a cent or two on ordinary numbers — and a panel whose figures do not add up to the
+number beside them is not an explanation, it is an argument with a customer that nobody can win.
+
+So the invariant is structural: `Σ line_delta_cents == (post − pre) component cost`, held by
+construction because the stored deltas *are* the movement. `modifiers.test.ts` asserts it as a
+property over generated cases, and `totals.overhead.test.ts` does the same for step 18's
+largest-remainder allocation (`Σ allocated_price == subtotal`, exactly, over ≥1000 generated
+estimates).
+
+The ordering that makes it deterministic is `(apply_order, code)` — a total order, so two conditions
+with the same `apply_order` still stack in one defined sequence rather than in whatever order the
+query returned.
+
+### 5.3 The condition snapshot: what an estimate remembers
+
+`condition_modifier` is a **catalog** row: live, editable, retirable. `estimate_line_modifier` is a
+**snapshot** row: the code, the name, the factor, the target, the reason the predicate matched *this
+roof*, and the cents it moved, written at the moment the line was priced.
+
+The snapshot exists because the catalog changes and priced work must not.
+
+- Retire a band and estimates already priced keep their copy of the factor and the sentence. The
+  conditions page says so in the confirmation: *"Estimates already priced keep their own copy of the
+  factor and the reason, so nothing you have quoted moves."*
+- Re-tune a percentage and nothing you have quoted moves either. Re-pricing is a separate,
+  deliberate act.
+- The reason string is the one the evaluator wrote **at pricing time**, about the measurement as it
+  then stood — not re-derived on render, which would answer a different question.
+
+The **un**applied list on the panel is the opposite case and is deliberately live: it is evaluated
+against the price book and the measurement as they stand *now*, because "what would apply today" is
+what an estimator wants when a charge is missing. The two are drawn differently for that reason.
+
+A third state matters as much as the two obvious ones. `ConditionEvaluation.missingVars` is
+non-empty exactly when a predicate's verdict was **unknown** — the measurement has no value for the
+field it reads — so the panel can distinguish *did not apply* from *could not be checked*. A charge
+that is absent looks identical either way on a total, and they are completely different things to
+tell an estimator. A malformed stored predicate does **not** drop the item: it is included and
+reported in `conditionWarnings`, because removing money from an estimate on the strength of bad JSON
+is the worse failure.
+
+### 5.4 Why derived labour is materialised, and never recomputed implicitly
+
+An item whose labour comes from a crew stores the **computed cents** on the item
+(`labor_cost_cents`, with `labor_cost_source: "derived"` and `labor_cost_recomputed_at`), not a
+reference resolved at pricing time.
+
+A live join would be simpler and it would mean that raising a crew's wage silently repriced every
+drafted estimate in the company — including ones sitting in a review queue and ones a salesperson
+has already read out at a kitchen table. So the wage rise makes derived items **stale**
+(`listStaleDerivedLaborItems` compares `labor_cost_recomputed_at` against the crew's `updated_at`),
+the price book and the crews page say how many, and `recomputeDerivedLabor` — owner-only, audited,
+one pre-image per item — is what moves the cents. FR-004 and research.md D2 both say "never
+implicit"; this is the mechanism that makes it true rather than intended.
+
+The same reasoning runs through the pricing settings: `setPricingMode` refuses `cost_plus` while any
+line carries a non-zero markup and refuses the way back while estimate-level overhead, contingency
+or profit is set, **naming the offending lines** rather than silently zeroing them.
+
+### 5.5 Line types decide what is in the base bid
+
+`estimate_line.line_type` has six values and `totals.ts` keys off a `Record` over the enum, so a
+seventh will not compile until somebody decides what it does to the money. `standard` and
+`allowance` are in the base bid; `note` carries no money at all; `alternate`, `optional` and
+`unit_price` are each priced as **their own small bid** — the same steps 12–18 over their own lines,
+so an alternate carries its own share of overhead and profit and a sub does not bid an add at cost.
+Tax is charged on the base lines only.
+
+That ruling is contracts/api.md §1's "out-of-base groups" paragraph, and it is normative there
+rather than a reading taken here.
+
+## 6. The money path and its state machines
 
 `lead → estimate → proposal → contract → payment`. Statuses as the schema defines them:
 
@@ -326,8 +455,23 @@ in the line-level counts. That is why AI-drafted lines are soft-rejected.
 | `proposal.status` | `draft → sent → viewed → option_selected → signed → deposit_paid`, plus `expired`, `declined`, `superseded` |
 | `payment.status` | `requires_payment → processing → succeeded \| failed → refunded` |
 | `lead.stage` | `new, contacted, inspection, estimating, proposal_sent, negotiation, won, lost` |
+| `estimate.pricing_mode` | `line_markup \| cost_plus` (not a lifecycle; a mode, guarded in both directions) |
+| `estimate_line.line_type` | `standard, allowance, unit_price, alternate, optional, note` |
+| `bid_package.status` | `invited → bidding → priced → submitted → awarded \| lost \| no_decision`, plus `no_bid` from any pre-submission state and `missed` when the deadline passes |
 
-### 5.1 The guarded-UPDATE-plus-rowcount discipline
+The bidding machine is the money path's sibling and obeys the same discipline as §6.1: every
+transition is a status-predicated UPDATE with a rowcount check, through one helper
+(`transitionBidPackageInTx`), so a replayed transition is refused naming what already happened and
+when. Two of its edges are worth knowing:
+
+- **`missed` is not `no_bid`.** One is a deadline the company let go by, the other is a decision it
+  made, and the hourly sweep touches only the three pre-submission statuses. `reopenMissedBidPackage`
+  restores the status the sweep *recorded as its pre-image* rather than guessing, because returning
+  an `invited` package to `priced` would claim a pricing that never happened.
+- **Attaching the approved estimate is what makes a package `priced`.** There is no separate "mark
+  priced" step because there is no moment between the two that means anything.
+
+### 6.1 The guarded-UPDATE-plus-rowcount discipline
 
 **Every** status transition in the money path is written as a status-predicated UPDATE whose
 affected-row count is the arbiter:
@@ -368,7 +512,7 @@ Three cooperating layers make transitions safe:
    exposes one, SQLSTATE otherwise) and retries **once** rather than mishandling an unrelated
    unique violation.
 
-### 5.2 Estimate → proposal
+### 6.2 Estimate → proposal
 
 `createProposal` (`src/modules/proposal/index.ts`) requires the estimate to be `approved`, and
 runs the FR-008 readiness check **inside the same transaction** as the supersede + insert it
@@ -394,7 +538,7 @@ baseline *number* on the line, and filtering would make **Delete item** a one-cl
 without contract terms cannot exist, and cannot be sent — the UPL guardrail's real enforcement
 point.
 
-### 5.3 The human send gate
+### 6.3 The human send gate
 
 `approveAndSend` in [`src/modules/proposal/send.ts`](../src/modules/proposal/send.ts) is the
 **only** code path in the product that sets `proposal.approved_by`, `sent_at`, or
@@ -404,7 +548,7 @@ confirm step. In one transaction it writes the status transition, `expires_at` (
 `company.proposal_expiry_days`, default 30), a `proposal_event('sent')`, an audit row, the lead
 auto-advance, the funnel event, and a notification.
 
-### 5.4 Share → signature → contract
+### 6.4 Share → signature → contract
 
 The homeowner surface resolves the token to exactly one row (`resolveShareTokenRow`) and returns
 a discriminated state — `active | signed | paid | expired | superseded | declined | not_found` —
@@ -432,7 +576,7 @@ Signing:
   contract row's own `pending_*` columns, never from a webhook body: a Dropbox Sign callback
   authenticates time and type, never state.
 
-### 5.5 Payments
+### 6.5 Payments
 
 Direct charges on the contractor's connected Stripe account, optionally carrying an
 `application_fee_amount`. The platform never holds funds. `company.application_fee_bps` defaults
@@ -486,7 +630,7 @@ Sentry.
 
 ---
 
-## 6. Webhook intake
+## 7. Webhook intake
 
 One pattern for all three providers (`stripe`, `twilio`, `sign`):
 
@@ -537,13 +681,14 @@ registered adapter today is the manual/photo-assisted one with `capabilities.ord
 
 ---
 
-## 7. Background jobs
+## 8. Background jobs
 
 All Inngest functions are registered in one place,
 [`src/app/api/inngest/route.ts`](../src/app/api/inngest/route.ts): `healthCheck`,
 `geocodeProperty`, `estimateDraft`, `signingFinalize`, `paymentsWebhook`,
 `proposalExpiringSoon`, `proposalExpirySweep`, `leadCreated`, `smsInboundReceived`,
-`importMapping`, `exportBuild`, `aiDispositionRollup`. Event names live in
+`importMapping`, `exportBuild`, `aiDispositionRollup`, `bidPackageDeliver`,
+`bidPackageDeadlinePassed`, `complianceDocumentExpiring`. Event names live in
 [`src/jobs/events.ts`](../src/jobs/events.ts) (`domain/event.name`), which is the single source
 of truth for names only.
 
@@ -554,8 +699,18 @@ Conventions worth keeping:
   Inngest `step` dependency, plus a thin `inngest.createFunction` wrapper. Unit tests drive the
   core against pglite with integrations mocked.
 - **Crons**: `proposal-expiring-soon` at `0 13 * * *`, `proposal-expiry-sweep` at `10 13 * * *`
-  (offset ten minutes so the two sweeps never contend for the same rows), `ai-disposition-rollup`
-  at `0 6 * * 1`.
+  (offset ten minutes so the two sweeps never contend for the same rows),
+  `compliance-document-expiring` at `20 13 * * *` (another twenty minutes behind, and late enough in the
+  UTC day that a contractor in the Americas gets the message on the morning it is about),
+  `ai-disposition-rollup` at `0 6 * * 1`, and `bid-package-deadline-passed` **hourly** — a
+  commercial bid is due at 2pm and a daily sweep would call it missed a day late.
+- **A bid email is three-phase around the provider call, like every other outbound.** The attempt
+  row a person wrote is durable first; the document is re-assembled and its hash re-checked against
+  the attempt before anything is sent, so a package that changed since submission refuses rather than
+  quietly mailing a different document; the outcome is appended as a **new** row, never an edit. The
+  honest window is stated in the job itself: a crash between the provider call and the recording
+  re-sends on retry and the GC gets two copies, each recorded truthfully — the reverse trade would
+  let a recorded success stand over an email that never left.
 - **Never call an external API inside an open transaction.** The pattern is: commit the
   intention, call out, record the outcome in a fresh transaction. `src/jobs/sms.ts` splits
   `queueOutboundMessageTx` (commits a `queued` row, no Twilio call) from `deliverQueuedMessage`
@@ -594,7 +749,7 @@ Stripe key to `paymentId` instead of `contractId`.
 
 ---
 
-## 8. Audit and append-only guarantees
+## 9. Audit and append-only guarantees
 
 `writeAudit(tx, {...})` ([`src/modules/audit/index.ts`](../src/modules/audit/index.ts)) takes an
 **already-open transaction** on purpose: the audit row and the mutation it documents commit or
@@ -647,7 +802,7 @@ locks in the opposite order.
 
 ---
 
-## 9. Storage: the R2 bucket is private by design
+## 10. Storage: the R2 bucket is private by design
 
 **Do not regress this.** There is deliberately no `R2_PUBLIC_URL` anywhere in the codebase, and
 the bucket must never be made public.
@@ -698,7 +853,7 @@ allowlists content types, enforces per-purpose size caps (25 MB photos/documents
 
 ---
 
-## 10. The public and tokenized surface
+## 11. The public and tokenized surface
 
 Everything reachable without an office session, and what protects it:
 
@@ -723,7 +878,48 @@ contractor.
 
 ---
 
-## 11. Testing strategy
+## 12. Outbound retrieval: one seam, one registry
+
+Everything else in this document is about what may come *in*. Public bid opportunities are the one
+feature that asks this product to go *out* to a third party on a schedule the contractor sets, and
+it is built so that an unapproved destination is unreachable rather than merely disallowed.
+
+Four things carry it, and each one is checked by a test rather than by review:
+
+1. **The registry is code.** `src/integrations/opportunity-sources/index.ts` holds a frozen list of
+   adapters. A `source_key` with no adapter is unreachable whatever a database row says, and the
+   refusal says so: *"A source absent from the approved list is unreachable (FR-037); adding one is
+   a code change, not a database row."* There is no lookup by URL and no generic HTTP adapter.
+2. **The row is per company, and its `enabled` flag belongs to the company.** `name` and
+   `access_basis` are re-synced from the code registry on every refresh, because a stale legal
+   statement beside a live feed is worse than churn; `enabled` and `base_url` are never touched
+   after the row exists. A new row is seeded `enabled: adapter.endpointVerified` — which is `false`
+   for the one shipped source, so it arrives switched off and the page says why.
+3. **The choke point returns a branded type.** `assertEgressPermitted` checks the exact string about
+   to be requested against the origins of every approved adapter, and returns
+   `PermittedRequest = URL & { [checkedAtTheChokePoint]: true }` — a `unique symbol` nothing else
+   can mint. The one function in this product that names `fetch` for an opportunity accepts nothing
+   else, so **skipping the check does not typecheck**. Origin comparison is exact equality, never
+   `includes`, because `sam.gov.evil.example.com` contains `sam.gov`.
+4. **Redirects are not followed**, the read is streamed with a byte ceiling and a 30-second abort,
+   and userinfo or a query string in a base URL is refused by name — `new URL(x).origin` discards
+   both, so checking the origin alone would wave a credential through.
+
+No adapter is ever handed a `Session`, a company secret or anything but four public fields, and the
+key set is pinned by a test. The census that says all of this is true of the tree — and the several
+things it cannot see — is `docs/known-limitations.md` §13, which is a disclosure rather than a
+summary.
+
+**And there is a copy contract on top of it**, because the legal risk here is a claim rather than a
+request: `src/modules/opportunity/copy.test.ts` reads the user-visible strings of every surface that
+talks about the domain — and, since group K, the contractor-facing documentation — and fails on six
+families of claim this product cannot honour. Its own blind spot is named in the file and in
+limitation 13.3: the vocabulary decides whether a surface is inspected at all, so a card headed
+"Live boards" instead of "Bid boards" is never opened.
+
+---
+
+## 13. Testing strategy
 
 ```
 pnpm typecheck     tsc --noEmit
@@ -809,7 +1005,7 @@ flow; the DB-only baseline exercises the honest "payments unavailable" path inst
 
 ---
 
-## 12. Things that are not built, and operational hazards
+## 14. Things that are not built, and operational hazards
 
 Stated here so nobody infers capability from the surrounding structure.
 
@@ -821,6 +1017,22 @@ Stated here so nobody infers capability from the surrounding structure.
 - **Photo-assisted measurement is human-keyed**, not AI extraction. The manual adapter serves
   both modes; only `provenance` differs. Any future extraction from photos must route through
   the AI gateway with confidence and source per quantity.
+- **The one approved opportunity source ships disabled.** `federalOpportunityAdapter.endpointVerified`
+  is `false`, so `syncApprovedSourcesInTx` seeds every company's registry row switched off and the
+  page says why. `opportunity_source.enabled` and `base_url` have no interface at all, so turning a
+  source on is a database `UPDATE` until T126 ships (`docs/known-limitations.md` 11.1–11.2).
+- **Nothing retrieves opportunities in the background, by decision.** `contracts/events.md` D13 says
+  there is deliberately no job: `refreshOpportunities` runs inside the request that serves the view.
+  The consequence — the product cannot tell a contractor about a new match or an approaching
+  response date — is FR-033c, and the copy contract turns it into a prohibition on claiming
+  otherwise rather than leaving it as an omission.
+- **Assemblies still cannot be authored through the product.** `createAssembly` / `addAssemblyItem`
+  have no caller in `src/app`. Crews and condition modifiers *can* be authored, which is the
+  difference to keep straight when somebody asks what is configurable.
+- **A submitted bid cannot be revised.** `submitBid` acts only from `priced` and nothing moves a
+  package back, so FR-028a's third clause — prompt the sub to decide whether to submit a revised
+  bid — has no mechanism to decide into. The page says so in its own words rather than offering a
+  button that pretends.
 - **There is no `/customers` route and no nav entry pointing at one.** The office nav linked to
   `/customers` with no route module behind it, so the tab 404'd on every office screen; the entry
   was removed in `542ac23` rather than the surface built. `NAV_ITEMS`
@@ -876,7 +1088,7 @@ release checklist is `docs/ops/launch-gates.md`; the standing security checklist
 
 ---
 
-## 13. Rules to keep
+## 15. Rules to keep
 
 If you change one thing in this codebase, keep these true.
 
@@ -894,3 +1106,14 @@ If you change one thing in this codebase, keep these true.
 8. The R2 bucket stays private. Every read is a short-lived presign; the tenant prefix is
    asserted at both the domain layer and the storage edge.
 9. The app boots and the unit suite passes with zero environment variables.
+10. The pricing computation order is
+    [`specs/002-estimating-core-gc-bidding/contracts/api.md` §1](../specs/002-estimating-core-gc-bidding/contracts/api.md),
+    it is normative, and a different order is different money. Change the contract first.
+11. A condition's contribution is **recorded as it is applied**, never re-derived for display. The
+    panel's figures reconcile to the cent because the stored deltas are the movement.
+12. Derived labour is materialised and moves only by an explicit, audited action. A wage edit must
+    never reprice a drafted estimate.
+13. The model is never shown a cost, and a model-observed measurement never reaches a predicate. It
+    is a suggestion a human confirms through the measurement report.
+14. Outbound retrieval goes through the one seam and the approved registry. The choke point's
+    branded return type is what makes skipping it a compile error; keep it that way.
