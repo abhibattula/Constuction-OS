@@ -5,27 +5,37 @@
  * without adding it. System MUST NOT access any third-party service using a
  * contractor's credentials on their behalf."
  *
- * THE BRIEF'S WORDS: "write it so a new fetch path nobody told it about
- * fails, not a string search." So nothing below takes a list of sources from
- * anywhere. Every subject is derived:
+ * WHERE THIS FILE SITS. FR-037 is enforced in three layers, and this file is
+ * two of them. Read them in order of authority, because the order is the
+ * point:
  *
- *   - the approved sources come from the registry itself, so an adapter added
- *     tomorrow is checked tomorrow, on its access basis, its pinned origin
- *     and the host it is allowed to reach;
- *   - the module's public surface comes from its own namespace, so an export
- *     that would let a caller register a source at runtime is a red test and
- *     a visible diff, rather than a capability;
- *   - `opportunity_source`'s columns come from the Drizzle table, so a column
- *     that looks like a place to keep a contractor's password fails the day
- *     it is declared;
- *   - the network calls come from WALKING `src/`, counted per file against a
- *     checked-in map. A second fetch path — a new adapter, a retry helper, a
- *     "just this once" call in an action — changes that map, which is the
- *     whole point.
+ *   1. `./capability.test.ts` — THE MACHINERY IS NOT INSTALLED. The production
+ *      dependency closure is pinned out of the lockfile, every module `src/`
+ *      loads is a literal, every literal is a declared dependency, and nothing
+ *      may load a module through a variable. An import that cannot resolve is
+ *      not defeatable by aliasing it.
+ *   2. SECTIONS 1–5 BELOW, and `assertEgressPermitted` in `./index.ts` — THE
+ *      REQUEST IS CHECKED AT RUNTIME, on the exact string about to leave, by
+ *      the function that mints the only value the single `fetch` call site
+ *      accepts. A bypass does not compile.
+ *   3. SECTION 6 — A TRIPWIRE over the source text. It has its own docstring
+ *      saying what it does and does not catch, and it is a tripwire because
+ *      two rounds of calling a text detector a guard were both defeated by one
+ *      level of ordinary indirection.
  *
- * AND IT PROVES IT CAN FAIL. The walker is run against a planted snippet of
- * each forbidden shape, so a green above means the detectors still fire
- * rather than that the regexes quietly stopped matching.
+ * Nothing here takes a list of sources from anywhere. Every subject is derived:
+ * the approved sources come from the registry itself, so an adapter added
+ * tomorrow is checked tomorrow, on its access basis, its pinned origin and the
+ * host it is allowed to reach; the module's public surface comes from its own
+ * namespace, so an export that would let a caller register a source at runtime
+ * is a red test and a visible diff rather than a capability;
+ * `opportunity_source`'s columns come from the Drizzle table, so a column that
+ * looks like a place to keep a contractor's password fails the day it is
+ * declared.
+ *
+ * AND IT PROVES IT CAN FAIL. Every detector is run against a planted snippet
+ * of the shape that beat its predecessor, so a green above means the detectors
+ * still fire rather than that the regexes quietly stopped matching.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -679,24 +689,83 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   });
 });
 
-// --- 6. THE WALK: there is no ad-hoc fetch path, ANYWHERE IN `src/` --------------------
+// --- 6. THE TRIPWIRE: a walk over `src/`, and an honest account of what it is ----------
+
+/**
+ * WHAT FOLLOWS IS A TRIPWIRE, NOT A WALL. This paragraph is the third attempt
+ * to say that accurately, and the two failures are why it is written first.
+ *
+ * Round one policed three directory prefixes and called itself a guard on the
+ * product; a headless browser two directories away built green. Round two
+ * policed the whole tree and called itself "a detector for the operation"; it
+ * was a longer list of spellings, and seven harvesters written by a reviewer
+ * passed the entire suite at byte-identical counts -- among them the round's
+ * own reproduction, renamed `.mjs`. Both times the comment claimed more than
+ * the code did, and the comment is what the next contributor reads.
+ *
+ * So: EVERY DETECTOR BELOW IS A PATTERN OVER SOURCE TEXT, AND SOURCE TEXT CAN
+ * BE SPELLED ANOTHER WAY. What stops a scrape is the other two layers:
+ *
+ *   1. `capability.test.ts` -- the package is not installed, every module
+ *      `src/` loads is a literal, and every literal is a declared dependency
+ *      or a two-name builtin allowlist. `await import(driver)` does not need
+ *      to be recognised if `puppeteer` is not on disk and nothing may load a
+ *      module through a variable.
+ *   2. `assertEgressPermitted` in `./index.ts` -- checked at runtime, on the
+ *      exact string about to be requested, and it mints the only value the one
+ *      `fetch` call site accepts. A bypass does not compile.
+ *   3. THIS FILE -- a census of what the tree says, so that a change which
+ *      slips past both of those is at least a red test and a conversation.
+ *
+ * WHAT THIS LAYER CATCHES: a new file that names a network primitive, a new
+ * absolute URL, a new file extension, a credential-shaped literal, an import
+ * of scraping machinery, a private bid network's host. All censuses -- a new
+ * row is a REVIEW TRIGGER rather than a verdict, because this product has
+ * integrations and they make requests.
+ *
+ * WHAT IT DOES NOT CATCH, stated rather than discovered by the next reviewer:
+ * a global reached through a computed key (`globalThis["fet" + "ch"]`), a host
+ * assembled from fragments or read out of the environment, or anything a
+ * `.test.ts` file does -- vitest runs those and this walk exempts them,
+ * because the planted snippets that prove these detectors fire live in one.
+ * None of those three is defended here. Two of them are defended by layer 2,
+ * which does not read source text at all.
+ */
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
 
-function sourceFiles(dir: string, acc: string[] = []): string[] {
+/** Every file under `src/`, whatever it is called -- the extension census below needs all of them. */
+function everyFileUnder(dir: string, acc: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     const full = `${dir}${entry}`;
     if (statSync(full).isDirectory()) {
-      sourceFiles(`${full}/`, acc);
+      everyFileUnder(`${full}/`, acc);
       continue;
     }
-    if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
     acc.push(full);
   }
   return acc;
 }
 
-/** EVERY non-test source file in `src/`, labelled by its path. */
+/**
+ * Anything a JavaScript runtime will execute.
+ *
+ * This used to be `/\.tsx?$/`, and the review's own harvester -- the same
+ * bytes, byte for byte -- became invisible to every detector below by being
+ * saved as `.mjs`. The extension is a property of the file name, and a file
+ * name is not a guard. The family is closed by the runtime rather than by
+ * imagination, which is the difference between this and a denylist.
+ */
+const EXECUTABLE = /\.[cm]?[jt]sx?$/;
+
+/** What vitest actually runs (see the include glob in `vitest.config.ts`), and therefore all that is exempt. */
+const VITEST_RUNS = /\.test\.tsx?$/;
+
+function sourceFiles(dir: string): string[] {
+  return everyFileUnder(dir).filter((full) => EXECUTABLE.test(full) && !VITEST_RUNS.test(full));
+}
+
+/** EVERY executable non-test file in `src/`, labelled by its path. */
 function allSourceFiles(): { label: string; source: string }[] {
   return sourceFiles(SRC)
     .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
@@ -724,57 +793,144 @@ function withoutComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
 }
 
+/**
+ * THE PLATFORM'S WAYS OUT OF A PROCESS, censused by NAME rather than by call.
+ *
+ * Two changes from the version that was defeated. First, the census counts the
+ * IDENTIFIER and not `fetch(`: `const send = globalThis.fetch` followed by
+ * `send(url)` made an entire second ingestion path invisible, and no shipped
+ * file in this product needs to name the global at all, because the seam is
+ * injected. Second, `fetch` is not the only door -- `EventSource` and
+ * `WebSocket` are outbound HTTP that no detector here knew existed, and both
+ * were used to walk past the previous version.
+ *
+ * This list is bounded by the PLATFORM, which is the reason it can be a list
+ * at all. The set of npm HTTP clients is open and a denylist of them is
+ * hopeless (see `FORBIDDEN_MACHINERY` below, which is kept because it is free
+ * and not because it works); the set of browser and node network globals is
+ * finite and closable. `eval` and `new Function` are here for the same reason:
+ * they are how source text stops being a description of what runs.
+ */
+const NETWORK_PRIMITIVES: { name: string; pattern: RegExp }[] = [
+  { name: "fetch", pattern: /\bfetch\b/g },
+  { name: "XMLHttpRequest", pattern: /\bXMLHttpRequest\b/g },
+  { name: "WebSocket", pattern: /\bWebSocket\b/g },
+  { name: "EventSource", pattern: /\bEventSource\b/g },
+  { name: "sendBeacon", pattern: /\bsendBeacon\b/g },
+  { name: "Worker", pattern: /\b(?:Shared)?Worker\b/g },
+  { name: "importScripts", pattern: /\bimportScripts\b/g },
+  { name: "eval", pattern: /\beval\s*\(/g },
+  { name: "new Function", pattern: /\bnew\s+Function\b/g },
+];
+
+/** What a file says about leaving the process, as one readable string. Empty when it says nothing. */
+function outboundMentions(source: string): string {
+  const code = withoutComments(source);
+  return NETWORK_PRIMITIVES.map(({ name, pattern }) => ({ name, hits: code.match(pattern)?.length ?? 0 }))
+    .filter(({ hits }) => hits > 0)
+    .map(({ name, hits }) => `${name}:${hits}`)
+    .join(", ");
+}
+
 /** A call to something named `fetch` — the injected seam AND the global look identical here, which is why the count is pinned per file. */
 const FETCH_CALL = /\bfetch\s*\(/g;
 
 /**
- * EVERY outbound HTTP call in `src/`, per file, with the integration each one
- * belongs to.
- *
- * This used to be scoped to three directory prefixes, and that made it a
- * guard on the directory its author was working in rather than on the
- * product. A new adapter at `src/integrations/state-portals/texas.ts` with a
- * direct `fetch(baseUrl)` was invisible to it, and so was a headless browser
- * in `src/lib/`. FR-037 exists to constrain a future contributor, and a
- * future contributor does not volunteer to work in the watched directories.
+ * EVERY MENTION OF A PLATFORM NETWORK PRIMITIVE IN `src/`, per file.
  *
  * A new row here is not automatically wrong -- this product has integrations,
  * and they make requests. It is a REVIEW TRIGGER: adding one means saying, in
  * a diff, which service is being called and on what basis, which is exactly
  * the conversation FR-037 asks for before a byte moves.
  */
-const OUTBOUND_CALLS: Record<string, number> = {
+const OUTBOUND_MENTIONS: Record<string, string> = {
   // Browser-side uploads and share-page interactions: same-origin calls to
   // this product's own routes, or a presigned PUT the server minted.
-  "app/(office)/properties/[id]/measurement/photo-uploader.tsx": 2,
-  "app/(office)/settings/company/logo-uploader.tsx": 2,
-  "app/(office)/settings/price-book/import/csv-uploader.tsx": 2,
-  "app/forms/[companySlug]/lead-form-client.tsx": 1,
-  "app/share/[token]/expired.tsx": 1,
-  "app/share/[token]/pay/pay-panel.tsx": 1,
-  "app/share/[token]/question-form.tsx": 1,
-  "app/share/[token]/select-option-button.tsx": 1,
-  "app/share/[token]/sign-panel.tsx": 1,
+  "app/(office)/properties/[id]/measurement/photo-uploader.tsx": "fetch:2",
+  "app/(office)/settings/company/logo-uploader.tsx": "fetch:2",
+  "app/(office)/settings/price-book/import/csv-uploader.tsx": "fetch:2",
+  "app/forms/[companySlug]/lead-form-client.tsx": "fetch:1",
+  "app/share/[token]/expired.tsx": "fetch:1",
+  "app/share/[token]/pay/pay-panel.tsx": "fetch:1",
+  "app/share/[token]/question-form.tsx": "fetch:1",
+  "app/share/[token]/select-option-button.tsx": "fetch:1",
+  "app/share/[token]/sign-panel.tsx": "fetch:1",
   // The embedded commodities (constitution V), each reached with this
   // product's own account and never with a contractor's.
-  "integrations/maps.ts": 1,
-  "integrations/sign.ts": 3,
-  "integrations/stripe.ts": 1,
-  "integrations/twilio.ts": 2,
-  "modules/contract/otp.ts": 1,
-  "modules/notifications/index.ts": 1,
-  // The opportunity surface: the single seam, and the federal adapter calling
-  // the seam it was handed.
-  "integrations/opportunity-sources/index.ts": 1,
-  "integrations/opportunity-sources/federal.ts": 1,
+  "integrations/maps.ts": "fetch:1",
+  "integrations/sign.ts": "fetch:3",
+  "integrations/stripe.ts": "fetch:1",
+  "integrations/twilio.ts": "fetch:2",
+  "modules/contract/otp.ts": "fetch:1",
+  "modules/notifications/index.ts": "fetch:1",
+  // Named parameters and injected seams rather than calls: these files pass a
+  // fetch around, which is the shape that lets everything else be tested
+  // without a network.
+  "jobs/payments.ts": "fetch:1",
+  "jobs/signing.ts": "fetch:1",
+  "modules/import/index.ts": "fetch:2",
+  // The opportunity surface: the seam's declaration, the one call site behind
+  // the choke point, and the federal adapter calling the seam it was handed.
+  "integrations/opportunity-sources/types.ts": "fetch:1",
+  "integrations/opportunity-sources/index.ts": "fetch:3",
+  "integrations/opportunity-sources/federal.ts": "fetch:2",
 };
+
+/**
+ * EVERY ABSOLUTE URL WRITTEN DOWN IN `src/`.
+ *
+ * A harvester needs somewhere to go, and in every reproduction of this finding
+ * the address was a literal in the file -- `https://vendor.demandstar.com`,
+ * `https://app.bidnetdirect.com/login`. This census does not care what
+ * machinery fetches it: a host that appears in the source is a host somebody
+ * has to justify, whether it is reached by `fetch`, by a browser driver, by an
+ * SDK's `baseURL` override or by a shelled-out `curl`.
+ */
+const ABSOLUTE_URL = /["'`](https?:\/\/[^"'`\s]*)/g;
+
+const ABSOLUTE_URLS: Record<string, string[]> = {
+  // A CHECK constraint's LIKE pattern: `official_url LIKE 'https://%'`.
+  "db/schema/opportunity.ts": ["https://%", "https://%"],
+  // The embedded commodities, each this product's own account.
+  "integrations/maps.ts": ["https://maps.googleapis.com/maps/api/geocode/json"],
+  "integrations/r2.ts": ["https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com"],
+  "integrations/sign.ts": ["https://api.hellosign.com/v3"],
+  "integrations/stripe.ts": ["https://api.stripe.com/v1"],
+  "integrations/twilio.ts": ["https://api.twilio.com/2010-04-01", "https://api.twilio.com${payload.next_page_uri}"],
+  "integrations/wisetack.ts": ["https://www.wisetack.com/apply"],
+  "lib/env.ts": ["https://us.i.posthog.com"],
+  "modules/contract/otp.ts": ["https://api.resend.com/emails"],
+  "modules/notifications/index.ts": ["https://api.resend.com/emails"],
+  // The one approved source, and the two `startsWith("https://")` guards that
+  // refuse an opportunity with no official public link (SC-007).
+  "integrations/opportunity-sources/federal.ts": ["https://sam.gov", "https://"],
+  "integrations/opportunity-sources/index.ts": ["https://"],
+  // A fixture's synthesised official link, on the approved origin.
+  "test/opportunity-fixtures.ts": ["https://sam.gov/opp/${notice.noticeId}/view"],
+};
+
+/**
+ * Every extension under `src/`, pinned as a SET.
+ *
+ * The cheapest possible answer to the `.mjs` escape, and it is orthogonal to
+ * the one above: even if a detector missed the file, a new KIND of file under
+ * `src/` is a diff. Counts are deliberately not pinned -- adding a page is
+ * routine, adding a new sort of file is not.
+ */
+const FILE_EXTENSIONS = ["css", "csv", "gitkeep", "json", "sql", "ts", "tsx", "woff2"];
 
 /**
  * Shapes that are never acceptable ANYWHERE in this product under any
  * argument: a second HTTP client, a headless browser, a raw socket, a
- * subprocess, a websocket. Scraping a bid network needs one of these, and a
- * headless browser has no honest use in a server-rendered CRUD product with
- * an injected fetch seam.
+ * subprocess, a websocket.
+ *
+ * KEPT BECAUSE IT IS FREE, NOT BECAUSE IT WORKS. This is a denylist of npm
+ * package names, and the set of npm packages is not closable: `const DRIVER =
+ * "puppeteer"; await import(DRIVER)` defeats every arm of it, and so does
+ * choosing a client nobody listed. What actually makes those two impossible is
+ * `capability.test.ts` -- the package is not installed, and nothing may load a
+ * module through a variable. This catches the honest mistake, quickly, with a
+ * message that explains the rule.
  *
  * Matched on IMPORT SPECIFIERS rather than on bare words, so `got` the HTTP
  * client is caught and "got" the English verb -- which appears in nineteen
@@ -799,7 +955,7 @@ const FORBIDDEN_MACHINERY: { name: string; pattern: RegExp }[] = [
   {
     name: "a subprocess",
     pattern:
-      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?child_process["']|\b(?:execSync|execFileSync|spawnSync)\s*\(/,
+      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?child_process["']|\b(?:execSync|execFile|execFileSync|spawn|spawnSync)\s*\(/,
   },
   { name: "a websocket", pattern: /\bnew\s+WebSocket\b|(?:from|require\s*\()\s*["'](?:ws|socket\.io-client)["']/ },
   { name: "an XMLHttpRequest", pattern: /\bXMLHttpRequest\b/ },
@@ -810,12 +966,21 @@ const FORBIDDEN_MACHINERY: { name: string; pattern: RegExp }[] = [
  * a URL literal with userinfo in front of the host, and a browser being typed
  * into on a login form. Neither exists anywhere in this product and neither
  * ever should -- there is no exemption list for these two.
+ *
+ * The login-form arm no longer requires the selector to be a literal:
+ * `page.type(FIELD.account, credentials.account)` walked past a pattern that
+ * demanded a quote immediately after the parenthesis, and a selector held in a
+ * `const` is what anybody writing this would actually do.
  */
 const CREDENTIAL_REPLAY: { name: string; pattern: RegExp }[] = [
   { name: "a URL literal carrying userinfo", pattern: /["'`]https?:\/\/[^"'`\s/]*:[^"'`\s@/]*@/ },
   {
     name: "typing into a login form",
     pattern: /\.\s*(?:type|fill|setValue)\s*\(\s*["'`][^"'`]*(?:email|user(?:name)?|pass|login|signin|sign-in)/i,
+  },
+  {
+    name: "driving a page through a selector",
+    pattern: /\b(?:page|frame|browser|driver)\s*\.\s*(?:type|fill|setValue|click|goto|\$\$?eval|waitForSelector)\s*\(/i,
   },
 ];
 
@@ -833,7 +998,7 @@ const CREDENTIAL_WORD_CENSUS: Record<string, number> = {
   "integrations/opportunity-sources/index.ts": 2,
 };
 
-describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what says so", () => {
+describe("the tripwire: what src/ says about leaving this process is written down", () => {
   it("walks a tree with files in it, so nothing below can pass on an empty set", () => {
     // The whole tree, not three directories. An empty walk would make every
     // case below vacuous, which is how the first version of this guard passed
@@ -842,25 +1007,46 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     expect(allSourceFiles().map((f) => f.label)).toContain("lib/env.ts");
     expect(opportunitySurfaceFiles().length).toBeGreaterThanOrEqual(3);
     expect(opportunitySurfaceFiles().map((f) => f.label)).toContain("integrations/opportunity-sources/index.ts");
+
+    // ...and it opens every kind of file a runtime executes, because the
+    // review's own harvester became invisible by being renamed `.mjs`.
+    for (const name of ["x.mjs", "x.cjs", "x.js", "x.jsx", "x.mts", "x.cts", "x.ts", "x.tsx"]) {
+      expect(EXECUTABLE.test(name), name).toBe(true);
+    }
+    expect(VITEST_RUNS.test("copy.test.ts")).toBe(true);
+    expect(VITEST_RUNS.test("harvest.test.mjs"), "a .mjs 'test' is not run by vitest, so it is not exempt").toBe(false);
   });
 
-  it("every outbound HTTP call in src/ is one somebody wrote down", () => {
-    const calls: Record<string, number> = {};
+  it("holds no kind of file this repository has not seen before", () => {
+    const extensions = new Set<string>();
+    for (const full of everyFileUnder(SRC)) extensions.add(/\.([^.\\/]+)$/.exec(full)?.[1] ?? "(no extension)");
+    expect(
+      [...extensions].sort(),
+      "a new kind of file appeared under `src/`. Say what it is for. This is the cheapest half of the answer to a " +
+        "harvester that made itself invisible by being saved as `.mjs`: even a detector that missed the contents " +
+        "notices that the tree grew a new sort of file.",
+    ).toEqual(FILE_EXTENSIONS);
+  });
+
+  it("every mention of a way out of this process is one somebody wrote down", () => {
+    const census: Record<string, string> = {};
     for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(FETCH_CALL);
-      if (matches) calls[label] = matches.length;
+      const mentions = outboundMentions(source);
+      if (mentions.length > 0) census[label] = mentions;
     }
     expect(
-      calls,
-      "an outbound HTTP call appeared in a file the census does not name. FR-037: this product ingests only from " +
-        "an explicit, recorded list of approved sources, and a second ingestion path is one whether or not it " +
+      census,
+      "a platform network primitive appeared in a file the census does not name. FR-037: this product ingests only " +
+        "from an explicit, recorded list of approved sources, and a second ingestion path is one whether or not it " +
         "lives in the opportunity directory -- a new adapter under `src/integrations/`, a retry helper under " +
-        "`src/lib/`, a 'just this once' call in an action. Add the row WITH the sentence that says which service " +
-        "is being called and on what basis, or go through an approved source.",
-    ).toEqual(OUTBOUND_CALLS);
+        "`src/lib/`, a 'just this once' call in an action. NOTE THE SHAPE: this counts the NAME, not the call, " +
+        "because `const send = globalThis.fetch` hid a whole second adapter from the version that counted calls. " +
+        "Add the row WITH the sentence that says which service is being called and on what basis, or go through " +
+        "an approved source.",
+    ).toEqual(OUTBOUND_MENTIONS);
   });
 
-  it("every call to a `fetch` on the opportunity surface is one of the two the design has", () => {
+  it("every CALL to a `fetch` on the opportunity surface is one of the two the design has", () => {
     const calls: Record<string, number> = {};
     for (const { label, source } of opportunitySurfaceFiles()) {
       const matches = withoutComments(source).match(FETCH_CALL);
@@ -869,13 +1055,28 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     expect(
       calls,
       "a new network call appeared on the opportunity surface. There are exactly two places one belongs: " +
-        "`defaultOpportunityFetch`, which is the single seam, and the adapter's own call OF that injected seam. " +
-        "Anything else is a fetch path FR-037 never approved — and an adapter that reaches the network on its own " +
-        "is one that cannot be pointed at a fixture, which is how a test suite silently starts needing the internet.",
+        "`egress`, which is the single call site behind the choke point, and the adapter's own call OF the " +
+        "injected seam. Anything else is a fetch path FR-037 never approved — and an adapter that reaches the " +
+        "network on its own is one that cannot be pointed at a fixture, which is how a test suite silently starts " +
+        "needing the internet.",
     ).toEqual({
       "integrations/opportunity-sources/index.ts": 1,
       "integrations/opportunity-sources/federal.ts": 1,
     });
+  });
+
+  it("every absolute address written down in src/ is one somebody wrote down on purpose", () => {
+    const census: Record<string, string[]> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const found = [...withoutComments(source).matchAll(ABSOLUTE_URL)].map((match) => match[1]!);
+      if (found.length > 0) census[label] = found;
+    }
+    expect(
+      census,
+      "a new absolute address appeared in `src/`. A harvester needs somewhere to go, and in every reproduction of " +
+        "this finding the address was a literal in the file. This census does not care what fetches it: a host in " +
+        "the source is a host somebody has to justify. research.md D14: no private bid network, in any form, ever.",
+    ).toEqual(ABSOLUTE_URLS);
   });
 
   it("names no second HTTP client, headless browser, raw socket, subprocess or websocket ANYWHERE in src/", () => {
@@ -888,14 +1089,14 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     }
     expect(
       offences,
-      "research.md D14 and the constitution: no crawler, no headless browser, no credential replay. Every one of " +
-        "these is machinery that would be needed to scrape a private bid network, and a headless browser has no " +
-        "honest use in this product -- not merely no honest use in three directories, which is what this used to " +
-        "say while `src/lib/opportunity-harvest.ts` built green.",
+      "research.md D14 and the constitution: no crawler, no headless browser, no credential replay. This is the " +
+        "WEAKEST of the three layers and it is kept because it is free -- a denylist of package names is defeated " +
+        "by putting the name in a const. The claim that holds is `capability.test.ts`: none of these is installed, " +
+        "and nothing in `src/` may load a module through a variable.",
     ).toEqual([]);
   });
 
-  it("no file in src/ carries a URL with credentials in it, or types into a login form", () => {
+  it("no file in src/ carries a URL with credentials in it, or drives a page through a login form", () => {
     const offences: string[] = [];
     for (const { label, source } of allSourceFiles()) {
       const code = withoutComments(source);
@@ -906,7 +1107,7 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     expect(
       offences,
       "FR-037: 'System MUST NOT access any third-party service using a contractor's credentials on their behalf.' " +
-        "There is no exemption for either of these two shapes, anywhere in this product.",
+        "There is no exemption for any of these shapes, anywhere in this product.",
     ).toEqual([]);
   });
 
@@ -957,10 +1158,39 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     expect(offences).toEqual([]);
   });
 
-  it("the detectors FIRE on planted snippets, so a green above is not a regex that stopped matching", () => {
-    // Each of these is a line out of something that BUILT GREEN against the
-    // previous version of this file.
-    expect('const r = await fetch("https://sam.gov/x");'.match(FETCH_CALL)).toHaveLength(1);
+  it("the detectors FIRE on the shapes that defeated their predecessors", () => {
+    // Every snippet here is a line out of something that BUILT GREEN against
+    // an earlier version of this file. They are kept in the order they beat
+    // it, because the list of things somebody has already got past is the only
+    // honest evidence a text detector can offer.
+    const outbound: [string, string][] = [
+      ["fetch:1", 'const r = await fetch("https://sam.gov/x");'],
+      // The alias. `fetch(` was the whole census, and this made a second
+      // adapter to any host on the internet invisible.
+      ["fetch:1", "const send = globalThis.fetch;"],
+      ["fetch:1", "const send = window.fetch;"],
+      // Outbound HTTP the previous census did not know existed.
+      ["EventSource:1", "const stream = new EventSource(FEED);"],
+      ["WebSocket:1", "const Socket = globalThis.WebSocket;"],
+      ["XMLHttpRequest:1", "const xhr = new XMLHttpRequest();"],
+      ["sendBeacon:1", "navigator.sendBeacon(url, body);"],
+      ["Worker:1", 'const w = new Worker("./harvest.js");'],
+      ["eval:1", "eval(downloaded);"],
+      ["new Function:1", 'const run = new Function("return fetch");'],
+    ];
+    for (const [expected, snippet] of outbound) {
+      expect(outboundMentions(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toContain(expected);
+    }
+    // ...and it stays quiet on the ordinary words that share a stem, because a
+    // census that cries wolf is a census somebody deletes.
+    for (const innocent of [
+      "const result = await fetchImpl(url);",
+      "await prefetchRows(db);",
+      "const evaluated = evaluateFormula(line);",
+      "const worker = crewWorkerCount;",
+    ]) {
+      expect(outboundMentions(innocent), innocent).toBe("");
+    }
 
     const machinery: [string, string][] = [
       ["a second HTTP client", 'import axios from "axios";'],
@@ -971,6 +1201,9 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
       ["a headless browser", 'import * as cheerio from "cheerio";'],
       ["a raw HTTP/socket client", 'import https from "node:https";'],
       ["a subprocess", 'import { execSync } from "child_process";'],
+      // The async siblings, which are the ones anybody would actually use.
+      ["a subprocess", 'cp.execFile("curl", ["-sSL", TARGET], done);'],
+      ["a subprocess", 'spawn("curl", args);'],
       ["a websocket", "const ws = new WebSocket(url);"],
       ["an XMLHttpRequest", "const xhr = new XMLHttpRequest();"],
     ];
@@ -996,6 +1229,10 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
       ["a URL literal carrying userinfo", "await fetch(`https://${user}:${pass}@bids.example.com/api/bids`);"],
       ["typing into a login form", 'await page.type("#password", password);'],
       ["typing into a login form", 'await page.fill("input[name=email]", email);'],
+      // The selector held in a `const`, which walked past the two arms above.
+      ["driving a page through a selector", "await page.type(FIELD.account, credentials.account);"],
+      ["driving a page through a selector", 'await page.goto(`${BOARD_ORIGIN}/login`);'],
+      ["driving a page through a selector", 'const rows = await page.$$eval("tr.bid", read);'],
     ];
     for (const [name, snippet] of replay) {
       const fired = CREDENTIAL_REPLAY.filter(({ pattern }) => pattern.test(snippet)).map((entry) => entry.name);
@@ -1011,5 +1248,15 @@ describe("there is no ad-hoc fetch path anywhere in src/, and the walk is what s
     expect("await page.type(sel, password);".match(CREDENTIAL_WORD)).toHaveLength(1);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => 'fetch("https://api.planhub.com/bids")'.includes(host))).toBe(true);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => '"https://app.bidnetdirect.com/login"'.includes(host))).toBe(true);
+
+    // The address census, which is the one detector that does not care HOW the
+    // request is made -- the shape that beat everything else here.
+    for (const snippet of [
+      'const BOARD_ORIGIN = "https://vendor.demandstar.com";',
+      'new Anthropic({ baseURL: "https://vendor.example.com" });',
+      'execFile("curl", ["-sSL", "https://vendor.example.com/bids"]);',
+    ]) {
+      expect([...snippet.matchAll(ABSOLUTE_URL)].length, snippet).toBeGreaterThan(0);
+    }
   });
 });
