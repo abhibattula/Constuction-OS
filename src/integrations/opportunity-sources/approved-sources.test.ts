@@ -48,6 +48,7 @@ import {
   constructedTargets,
   elementAccesses,
   everyFileUnder,
+  identifierCounts,
   isExecutable,
   isVitestFile,
   literalValues,
@@ -861,6 +862,15 @@ const NETWORK_PRIMITIVES = [
   "EventSource",
   "sendBeacon",
   "importScripts",
+  // `new Image().src = target` is a GET, and so is `new Audio().src`. Neither
+  // was on this list; I wrote a harvester that used one and it survived the
+  // finished guard, with the address taken as an argument so the census below
+  // had no literal to look at either. Adding them is free -- this product
+  // names neither, and it imports no `next/image` -- but see the note on the
+  // DOM under WHAT IT DOES NOT CATCH: a tag with a `src` on it is an outbound
+  // request too, and no list of names closes that.
+  "Image",
+  "Audio",
 ];
 
 /** `Worker` and `SharedWorker` are one door with two names, so they are counted as one. */
@@ -997,6 +1007,40 @@ function dynamicGlobalAccess(parsed: ParsedSource): number {
     (target) => target !== null && REFLECTED_ACCESS.includes(target),
   ).length;
   return indexed + reflected;
+}
+
+/**
+ * EVERY REFERENCE TO A GLOBAL NAMESPACE AT ALL, per file.
+ *
+ * The census above asks whether a global is INDEXED, which is a shape. I then
+ * wrote the same attack in a different shape -- `const { [KEY]: send } =
+ * globalThis` -- and it walked straight past, because a computed key in a
+ * DESTRUCTURING PATTERN is a computed property name and not an element access.
+ * That is the standing risk with a structural detector: the parser is exact,
+ * and being exact about one node kind says nothing about its neighbours.
+ *
+ * So this is the net under it, and it is cheap because this product barely
+ * touches a global namespace: two files, one `window.confirm` and one
+ * `window.location.origin`, both in browser components. Anything else naming
+ * `globalThis`, `window` or `global` -- indexed, destructured, spread,
+ * reflected, or passed to something else -- is a row that was not here before.
+ *
+ * `self` is deliberately NOT on this list: it is an ordinary parameter name in
+ * `src/db/schema/tenant.ts`, and it is not defined at all under node. The
+ * element-access census above still names it.
+ */
+const GLOBAL_NAMESPACES = ["globalThis", "window", "global"];
+
+const GLOBAL_NAMESPACE_REFERENCES: Record<string, number> = {
+  // `window.confirm(message)` before a destructive submit.
+  "src/app/_ui/confirm-submit-button.tsx": 1,
+  // `window.location.origin`, to build Stripe's return URL.
+  "src/app/share/[token]/pay/pay-panel.tsx": 1,
+};
+
+function globalNamespaceReferences(parsed: ParsedSource): number {
+  const counts = identifierCounts(parsed);
+  return GLOBAL_NAMESPACES.reduce((total, name) => total + (counts.get(name) ?? 0), 0);
 }
 
 /**
@@ -1374,6 +1418,22 @@ describe("the tripwire: what this repository says about leaving the process is w
     ).toEqual({});
   });
 
+  it("names a global namespace in two browser components and nowhere else", () => {
+    const census: Record<string, number> = {};
+    for (const parsed of censusedFiles()) {
+      const hits = globalNamespaceReferences(parsed);
+      if (hits > 0) census[parsed.label] = hits;
+    }
+    expect(
+      census,
+      "a file reaches for `globalThis`, `window` or `global`. The census above catches one SHAPE of that -- " +
+        "indexing it -- and I got past that census by writing the same attack as a destructuring with a computed " +
+        "key, which is a different node and not an element access. This is the net under it: naming a global " +
+        "namespace at all is rare in this product and always worth reading. If there is a reason, add the row and " +
+        "say what it is.",
+    ).toEqual(GLOBAL_NAMESPACE_REFERENCES);
+  });
+
   it("reads its environment only where it was written down, so a new file that depends on a secret is a diff", () => {
     const census: Record<string, number> = {};
     for (const parsed of censusedFiles()) {
@@ -1658,6 +1718,23 @@ describe("the tripwire: what this repository says about leaving the process is w
     for (const innocent of ["const rows = byCompany[companyId];", "const key = globalThis.crypto.randomUUID();"]) {
       expect(dynamicGlobalAccess(planted(innocent)), innocent).toBe(0);
     }
+    // THE SHAPE THAT GOT PAST THE CENSUS ABOVE, and the wider one that catches
+    // it. A computed key in a destructuring pattern is not an element access,
+    // so the sharp detector says nothing and the net says one.
+    const destructured = 'const { [KEY]: send } = globalThis as unknown as Record<string, unknown>;';
+    expect(dynamicGlobalAccess(planted(destructured)), "the sharp census was never going to see this").toBe(0);
+    expect(globalNamespaceReferences(planted(destructured)), destructured).toBe(1);
+    for (const snippet of [
+      'const send = window["fetch"];',
+      "const copy = { ...globalThis };",
+      "hand(global);",
+    ]) {
+      expect(globalNamespaceReferences(planted(snippet)), snippet).toBeGreaterThan(0);
+    }
+    expect(globalNamespaceReferences(planted("const rows = byCompany[companyId];"))).toBe(0);
+    // ...and the two outbound channels that are not called `fetch`.
+    expect(outboundMentions(planted("const beacon = new Image();")), "new Image().src is a GET").toContain("Image:1");
+    expect(outboundMentions(planted("const chime = new Audio(src);"))).toContain("Audio:1");
     for (const snippet of ['const x = { endpoint: process.env.BOARD_ENDPOINT ?? "" };', "const target = process . env . FEED;"]) {
       expect(
         memberPaths(planted(snippet)).filter((path) => path === "process.env").length,

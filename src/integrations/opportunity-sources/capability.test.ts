@@ -62,7 +62,7 @@
  * runs is walked now, and `package.json`'s `scripts` map is pinned beside the
  * two dependency lists.
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
@@ -316,6 +316,95 @@ const DEVDEPENDENCIES_PERMITTED: Record<Zone, boolean> = {
   scripts: true,
   e2e: true,
   config: true,
+};
+
+/**
+ * EVERY COMMAND AND EVERY THIRD-PARTY ACTION THE CI WORKFLOWS RUN.
+ *
+ * The same argument as `package.json`'s `scripts`, one level further out. A
+ * workflow step runs on every push, on a machine with a checkout token in
+ * `.git/config` and a network, before any test in this repository has had an
+ * opinion -- and a `uses:` line hands a third party's code the same
+ * privileges. It is YAML rather than a module, so no walk over parsed source
+ * will ever see it. I wrote a harvester as a workflow step to check, and it
+ * passed the finished guard; this is what closed it.
+ *
+ * The extraction is a line scan over the file's own indentation -- `run:` and
+ * `uses:` values, including the lines of a block scalar -- because YAML is not
+ * JavaScript and the parser that reads the rest of this repository cannot read
+ * it. It is a pin over a handful of short strings rather than a detector, so
+ * there is nothing here to be spelled around: any change at all is a diff with
+ * a sentence on it.
+ */
+const WORKFLOWS = ".github/workflows/";
+
+const BLOCK_SCALARS = ["|", ">", "|-", ">-", "|+", ">+"];
+const STEP_KEYS = ["run:", "uses:"];
+
+function workflowSteps(): Record<string, string[]> {
+  const steps: Record<string, string[]> = {};
+  for (const name of readdirSync(`${REPO}${WORKFLOWS}`).sort((a, b) => a.localeCompare(b))) {
+    const lines = readFileSync(`${REPO}${WORKFLOWS}${name}`, "utf8").split("\n");
+    const found: string[] = [];
+    for (let at = 0; at < lines.length; at += 1) {
+      const line = lines[at]!;
+      const trimmed = line.trimStart();
+      const indent = line.length - trimmed.length;
+      const body = trimmed.startsWith("- ") ? trimmed.slice(2) : trimmed;
+      for (const key of STEP_KEYS) {
+        if (!body.startsWith(key)) continue;
+        const value = body.slice(key.length).trim();
+        if (!BLOCK_SCALARS.includes(value)) {
+          found.push(`${key} ${value}`);
+          continue;
+        }
+        for (let look = at + 1; look < lines.length; look += 1) {
+          const next = lines[look]!;
+          if (next.trim() === "") continue;
+          if (next.length - next.trimStart().length <= indent) break;
+          found.push(`${key} ${next.trim()}`);
+        }
+      }
+    }
+    steps[`${WORKFLOWS}${name}`] = found;
+  }
+  return steps;
+}
+
+const CI_WORKFLOW_STEPS: Record<string, string[]> = {
+  ".github/workflows/ci.yml": [
+    "uses: actions/checkout@v4",
+    "uses: pnpm/action-setup@v4",
+    "uses: actions/setup-node@v4",
+    "run: pnpm install --frozen-lockfile",
+    "run: pnpm typecheck",
+    "run: pnpm lint",
+    "run: pnpm test",
+    "uses: actions/checkout@v4",
+    "uses: pnpm/action-setup@v4",
+    "uses: actions/setup-node@v4",
+    "run: pnpm install --frozen-lockfile",
+    "run: pnpm exec playwright install --with-deps chromium",
+    "run: pnpm build",
+    "run: pnpm test:e2e",
+    "uses: actions/upload-artifact@v4",
+    "uses: actions/checkout@v4",
+    "uses: pnpm/action-setup@v4",
+    "uses: actions/setup-node@v4",
+    "run: pnpm install --frozen-lockfile",
+    "run: pnpm evals",
+    "uses: actions/checkout@v4",
+    "uses: pnpm/action-setup@v4",
+    "uses: actions/setup-node@v4",
+    "run: pnpm install --frozen-lockfile",
+    "uses: neondatabase/create-branch-action@v6",
+    'run: if pnpm run | grep -q "db:migrate"; then',
+    "run: pnpm db:migrate",
+    "run: else",
+    'run: echo "db:migrate script not defined yet (see T011) — skipping"',
+    "run: fi",
+    "uses: neondatabase/delete-branch-action@v3",
+  ],
 };
 
 /** Why a specifier is allowed to be loaded where it is. DERIVED -- nothing here is a name somebody typed. */
@@ -1328,6 +1417,16 @@ describe("nothing this repository runs can load a module it did not install", ()
         "it while the two dependency lists stayed untouched and the whole gate stayed green. It is not a module, " +
         "so no walk sees it. Update this deliberately and say what the script does.",
     ).toEqual(PACKAGE_SCRIPTS);
+  });
+
+  it("pins every command and every third-party action CI runs, which run before anything here does", () => {
+    expect(
+      workflowSteps(),
+      "a CI workflow changed. A workflow step runs on every push with a checkout token and a network, and a " +
+        "`uses:` line runs a third party's code with the same privileges -- and it is YAML, so nothing that " +
+        "parses this repository's source can see it. A harvester written as a workflow step passed everything " +
+        "else in this guard. Update this deliberately, in the same commit, saying what the step is for.",
+    ).toEqual(CI_WORKFLOW_STEPS);
   });
 
   it("nothing anywhere loads a module through a name computed at runtime", () => {
