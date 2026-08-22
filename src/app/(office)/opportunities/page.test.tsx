@@ -367,6 +367,16 @@ describe("decisions on record", () => {
     expect(visibleText(await render())).toContain("Withdrawn");
   });
 
+  it("names the solicitation in every repeated control, so forty rows are forty distinguishable controls", async () => {
+    // Three controls per row, all reading "Pursue" / "Reason" / "No bid" to a
+    // screen reader without this. The visible label is contained in the
+    // accessible name, so WCAG 2.5.3 holds too.
+    const html = await render();
+    expect(html).toContain('aria-label="Pursue Roof replacement, Building 4207"');
+    expect(html).toContain('aria-label="Reason for not bidding Roof replacement, Building 4207"');
+    expect(html).toContain('aria-label="Record no bid on Roof replacement, Building 4207"');
+  });
+
   it("offers both decisions on an undecided row, and requires a reason on the no-bid", async () => {
     const html = await render();
     expect(html).toContain(">Pursue<");

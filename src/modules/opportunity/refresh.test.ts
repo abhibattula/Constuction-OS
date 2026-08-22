@@ -16,7 +16,7 @@
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema/opportunity";
 import { withCompany } from "@/db/tenancy";
@@ -282,6 +282,40 @@ describe("T080 / SC-007 — every presented opportunity carries a non-empty offi
     await fixture.close();
   });
 
+  it("the database refuses an EMPTIED service-area list, which is not the same fact as an unset one", async () => {
+    // Migration 0055's whole subject. `array_length('{}', 1)` is NULL, `NULL > 0`
+    // is NULL, and a CHECK PASSES on NULL -- so the predicate these three columns
+    // shipped with in 0053 accepted the empty array it was written to refuse, and
+    // nothing in this suite was inserting one to notice. `cardinality('{}')` is 0.
+    //
+    // The distinction is load-bearing: NULL means NOT CONFIGURED and the
+    // opportunities view says which setting to fill in (FR-033d), while `{}`
+    // would mean a list somebody emptied and would read as "matches nothing,
+    // with no explanation" -- the exact outcome that requirement forbids.
+    const fixture = await scenario("opp-empty-array");
+    for (const column of ["service_area_states", "service_area_counties", "trade_classification_codes"]) {
+      expect(
+        await refusal(() =>
+          withCompany(
+            fixture.companyId,
+            (tx) => tx.execute(sql.raw(`update "company" set "${column}" = '{}' where "id" = '${fixture.companyId}'`)),
+            fixture.testDb.db,
+          ),
+        ),
+        column,
+      ).toMatch(new RegExp(`company_${column}_check`));
+    }
+
+    // ...and NULL still goes in, because "not configured" has to remain
+    // expressible: it is the state FR-033d's whole prompt hangs off.
+    await expect(
+      setOpportunityConfiguration(fixture, { serviceAreaStates: null, tradeClassificationCodes: null }),
+    ).resolves.toBeUndefined();
+    const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(listing.configuration.missing).toEqual(["trade_classification", "service_area"]);
+    await fixture.close();
+  });
+
   it("names the source on every presented row, because FR-038 says the origin is stated and not implied", async () => {
     const fixture = await scenario("opp-source-named");
     await refreshOpportunities(
@@ -349,6 +383,10 @@ describe("T081 / FR-036 — absent on a later retrieval is WITHDRAWN, never dele
     // the table.
     const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
     expect(listing.withdrawnCount).toBe(1);
+    // "Of N retrieved" counts what is still out there. Both rows are kept, and
+    // one of them is a tombstone; counting it would overstate what a contractor
+    // could still bid.
+    expect(listing.retrievedCount).toBe(1);
     expect(listing.history.map((row) => row.opportunity.externalId)).toEqual(["vanishes"]);
     expect(listing.open.map((row) => row.opportunity.externalId)).toEqual(["stays"]);
     await fixture.close();

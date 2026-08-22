@@ -162,7 +162,12 @@ export const conditionModifier = tenantTable(
     /** An empty array is refused; NULL is how "every kind" is spelled. */
     check(
       "condition_modifier_applies_to_kinds_check",
-      sql`${t.appliesToKinds} is null or array_length(${t.appliesToKinds}, 1) > 0`,
+      // `cardinality`, not `array_length(x, 1)`: the latter is NULL for an
+      // empty array, `NULL > 0` is NULL, and a CHECK passes on NULL -- so this
+      // constraint accepted `{}` from migration 0045 until 0055 corrected it.
+      // Group H found it on a real server; the shape was copied from here into
+      // three more constraints before anyone drove it.
+      sql`${t.appliesToKinds} is null or cardinality(${t.appliesToKinds}) > 0`,
     ),
   ],
 );

@@ -321,7 +321,7 @@ function OpportunityRow({ row }: { row: OpportunityListRow }) {
             <form action={recordOpportunityDecisionAction}>
               <input type="hidden" name="opportunityId" value={opportunity.id} />
               <input type="hidden" name="decision" value="pursue" />
-              <button type="submit" className="t-btn-ink">
+              <button type="submit" className="t-btn-ink" aria-label={`Pursue ${opportunity.title}`}>
                 Pursue
               </button>
             </form>
@@ -329,9 +329,16 @@ function OpportunityRow({ row }: { row: OpportunityListRow }) {
               <input type="hidden" name="opportunityId" value={opportunity.id} />
               <input type="hidden" name="decision" value="no_bid" />
               <Field label="Reason" className="w-52">
-                <input type="text" name="reason" required className="t-field" placeholder="Why not this one?" />
+                <input
+                  type="text"
+                  name="reason"
+                  required
+                  className="t-field"
+                  placeholder="Why not this one?"
+                  aria-label={`Reason for not bidding ${opportunity.title}`}
+                />
               </Field>
-              <button type="submit" className="t-btn-void">
+              <button type="submit" className="t-btn-void" aria-label={`Record no bid on ${opportunity.title}`}>
                 No bid
               </button>
             </form>

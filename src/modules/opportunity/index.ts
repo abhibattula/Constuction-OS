@@ -169,12 +169,6 @@ async function readConfigurationInTx(tx: DatabaseTransaction, companyId: string)
   return readConfiguration(row);
 }
 
-/** What the surfaces read to decide between "nothing matched" and "you have not told us what you bid or where". */
-export async function getOpportunityConfiguration(session: Session, db?: Database): Promise<OpportunityConfiguration> {
-  assertCanUseOpportunities(session, "getOpportunityConfiguration");
-  return withCompany(session.companyId, (tx) => readConfigurationInTx(tx, session.companyId), db);
-}
-
 /** The sentence a surface prints for each gap. One place, so the page and the action cannot drift. */
 export const OPPORTUNITY_CONFIGURATION_PROMPTS: Record<OpportunityConfigurationGap, string> = {
   trade_classification:
@@ -464,8 +458,21 @@ export async function refreshOpportunities(
         const fresh = incoming.filter((row) => !byExternalId.has(row.externalId));
         let updatedCount = 0;
 
+        let insertedCount = 0;
         if (fresh.length > 0) {
-          await tx.insert(opportunity).values(
+          // ON CONFLICT DO NOTHING, because two refreshes of the same company
+          // can overlap -- a double-clicked Refresh is enough. Both passes read
+          // the same source and both try to insert the same notice; without
+          // this the second transaction dies on
+          // `opportunity_company_source_external_unique` and rolls back
+          // everything it had done for every other source. The same row
+          // arriving twice is the same fact arriving twice, not an error.
+          //
+          // `returning` is what keeps `newCount` honest: it reports the rows
+          // this pass actually inserted, not the rows it hoped to.
+          const inserted = await tx
+            .insert(opportunity)
+            .values(
             fresh.map((row) => ({
               companyId: session.companyId,
               sourceKey: source.key,
@@ -482,7 +489,12 @@ export async function refreshOpportunities(
               rawPayload: row.rawPayload,
               retrievedAt,
             })),
-          );
+            )
+            .onConflictDoNothing({
+              target: [opportunity.companyId, opportunity.sourceKey, opportunity.externalId],
+            })
+            .returning({ id: opportunity.id });
+          insertedCount = inserted.length;
         }
 
         if (presentIds.length > 0) {
@@ -517,10 +529,12 @@ export async function refreshOpportunities(
 
         // FR-036: absent from a SUCCESSFUL pass -> withdrawn, never deleted,
         // and dated with the retrieval that observed it gone.
-        const stillHere =
-          presentIds.length > 0
-            ? notInArray(opportunity.externalId, presentIds)
-            : sql`true`;
+        // Named for what it SELECTS, which is the rows the source no longer
+        // publishes. An empty pass selects every row this company holds for
+        // this source, which is right: the source answered, and it published
+        // nothing.
+        const noLongerPublished =
+          presentIds.length > 0 ? notInArray(opportunity.externalId, presentIds) : sql`true`;
         const withdrawn = await tx
           .update(opportunity)
           .set({ withdrawnAt: new Date(), withdrawnObservedAt: retrievedAt })
@@ -529,7 +543,7 @@ export async function refreshOpportunities(
               eq(opportunity.companyId, session.companyId),
               eq(opportunity.sourceKey, source.key),
               isNull(opportunity.withdrawnAt),
-              stillHere,
+              noLongerPublished,
             ),
           )
           .returning({ id: opportunity.id });
@@ -547,7 +561,7 @@ export async function refreshOpportunities(
           error: null,
           rowsRead: result.rowsRead,
           skipped: result.skipped,
-          newCount: fresh.length,
+          newCount: insertedCount,
           updatedCount,
           withdrawnCount: withdrawn.length,
         });
@@ -611,7 +625,15 @@ export interface OpportunityListing {
   history: OpportunityListRow[];
   /** How many of this company's stored solicitations the source has since withdrawn. */
   withdrawnCount: number;
-  /** How many were retrieved in total, before the service-area filter — the difference between "nothing posted" and "nothing near you". */
+  /**
+   * How many solicitations this company currently HOLDS from its sources,
+   * before the service-area filter — the difference between "nothing was
+   * posted" and "nothing near you".
+   *
+   * Withdrawn rows are excluded. They were retrieved once and they are gone
+   * now, and printing "0 matching, of 12 retrieved" beside a set that is
+   * eight-twelfths tombstones would overstate what is actually out there.
+   */
   retrievedCount: number;
 }
 
@@ -701,7 +723,7 @@ export async function listOpportunities(session: Session, db?: Database): Promis
         open,
         history,
         withdrawnCount: rows.filter((row) => row.withdrawnAt !== null).length,
-        retrievedCount: rows.length,
+        retrievedCount: rows.filter((row) => row.withdrawnAt === null).length,
       };
     },
     db,

@@ -231,20 +231,39 @@ describe("the two refusals that look like pedantry and are not", () => {
 });
 
 describe("no_bid needs a reason, and keeps it", () => {
-  it("refuses a no-bid with no reason, and with a blank one", async () => {
+  it("refuses a no-bid with no reason IN THE DOMAIN, not only at the database", async () => {
     const fixture = await createOpportunityFixture("opp-no-reason");
     const ids = await retrieved(fixture, [{ noticeId: "reasonless" }]);
 
+    // Matched on the SENTENCE, not on the word "reason" -- and that is a
+    // correction rather than fussiness. `opportunity_decision_reason_check`
+    // refuses this row at the database too, and its message contains the word
+    // "reason", so an assertion of /reason/i passed with the domain's own
+    // refusal deleted (mutation H21 survived until this line changed). What is
+    // under test is that a contractor gets a sentence they can act on rather
+    // than a constraint violation, and only the domain produces one.
     await expect(
       recordOpportunityDecision(fixture.owner, { opportunityId: ids.reasonless!, decision: "no_bid" }, fixture.testDb.db),
-    ).rejects.toThrow(/reason/i);
+    ).rejects.toThrow(/reads back next quarter/);
+
+    // Whitespace is not a reason either, and that is the SCHEMA's trim rather
+    // than the refinement -- a different guard, asserted on its own message.
     await expect(
       recordOpportunityDecision(
         fixture.owner,
         { opportunityId: ids.reasonless!, decision: "no_bid", reason: "   " },
         fixture.testDb.db,
       ),
-    ).rejects.toThrow();
+    ).rejects.toThrow(/reads back next quarter|Too small|at least 1/i);
+
+    // Neither attempt left a decision behind, which is the half a refusal
+    // assertion on its own cannot see.
+    const decisions = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select().from(opportunityDecision).where(eq(opportunityDecision.companyId, fixture.companyId)),
+      fixture.testDb.db,
+    );
+    expect(decisions).toEqual([]);
     await fixture.close();
   });
 

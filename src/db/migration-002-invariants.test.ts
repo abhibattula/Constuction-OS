@@ -83,6 +83,7 @@ const FEATURE_002_TAGS = [
   "0052_bid-delivery-provider-ref",
   "0053_opportunity",
   "0054_opportunity-source-retrieval-state",
+  "0055_empty-array-checks",
 ];
 
 function migrationStatements(tag: string): string[] {

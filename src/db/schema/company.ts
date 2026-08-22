@@ -282,20 +282,27 @@ export const company = pgTable(
       sql`${t.overheadRateCentsPerHour} >= 0 and ${t.overheadBps} >= 0 and ${t.profitBps} >= 0 and ${t.contingencyBps} >= 0`,
     ),
     check("company_margin_bound_check", sql`${t.profitMethod} <> 'margin' or ${t.profitBps} < 10000`),
-    // --- Public bid opportunities (migration 0053) -------------------------
-    // Null (not configured) or a genuinely non-empty list. Same shape, and the
-    // same reason, as `condition_modifier_applies_to_kinds_check`.
+    // --- Public bid opportunities (migration 0053, corrected by 0055) ------
+    // Null (not configured) or a genuinely non-empty list.
+    //
+    // `cardinality`, NOT `array_length(x, 1)`, and the difference is the whole
+    // constraint. `array_length('{}', 1)` is NULL rather than 0, `NULL > 0` is
+    // NULL, and a CHECK PASSES on NULL -- so the predicate these three shipped
+    // with in 0053 accepted the empty array it was written to refuse. Found by
+    // applying the migration folder to a real PostgreSQL server and driving the
+    // constraint, which is a thing no test in this suite was doing.
+    // `cardinality('{}')` is 0, and `0 > 0` is false.
     check(
       "company_service_area_states_check",
-      sql`${t.serviceAreaStates} is null or array_length(${t.serviceAreaStates}, 1) > 0`,
+      sql`${t.serviceAreaStates} is null or cardinality(${t.serviceAreaStates}) > 0`,
     ),
     check(
       "company_service_area_counties_check",
-      sql`${t.serviceAreaCounties} is null or array_length(${t.serviceAreaCounties}, 1) > 0`,
+      sql`${t.serviceAreaCounties} is null or cardinality(${t.serviceAreaCounties}) > 0`,
     ),
     check(
       "company_trade_classification_codes_check",
-      sql`${t.tradeClassificationCodes} is null or array_length(${t.tradeClassificationCodes}, 1) > 0`,
+      sql`${t.tradeClassificationCodes} is null or cardinality(${t.tradeClassificationCodes}) > 0`,
     ),
   ],
 ).enableRLS();

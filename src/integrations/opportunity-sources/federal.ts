@@ -30,9 +30,29 @@ import type {
  * one is absent, instead of indexing into fixed positions: a real extract with
  * extra columns, or columns in another order, still parses, and one that has
  * genuinely changed shape fails with the name of the column it wanted rather
- * than silently reading the wrong field into `official_url`. A capture against
- * the live extract is still owed before this is pointed at production, and is
- * recorded as such in the group report.
+ * than silently reading the wrong field into `official_url`.
+ *
+ * TWO THINGS ARE OWED BEFORE THIS IS POINTED AT PRODUCTION, and neither can be
+ * done from here:
+ *
+ *   1. `FEDERAL_BULK_EXTRACT_URL` below is a DOCUMENTED DEFAULT, not a
+ *      verified endpoint. Its path, its availability without a key and the
+ *      exact spelling of every column name in `COLUMNS` are taken from the
+ *      extract's published description. Capture the real file once by hand and
+ *      diff it against the fixture.
+ *   2. The name says FULL archive, and `refreshOpportunities` reads the whole
+ *      body into a string INSIDE THE USER'S REQUEST (contracts/events.md D13:
+ *      there is no job). A multi-hundred-megabyte body is a memory and
+ *      duration problem on exactly the path this was designed for. The right
+ *      artefact is probably a daily or filtered extract rather than the whole
+ *      archive; if it is not, this needs a streamed parse rather than
+ *      `response.text()`. No size cap was added, deliberately -- a ceiling set
+ *      to a number nobody could justify would ship a feature that refuses in
+ *      production while looking safe.
+ *
+ * `opportunity_source.base_url` is per company, so an operator can repoint
+ * this once the right file is known, and the origin lock in ./index.ts means
+ * it can only ever be repointed within the approved origin.
  */
 
 /** Roofing (research.md D13). Seeded as a company's trade classification, and the only code this trade bids under. */
