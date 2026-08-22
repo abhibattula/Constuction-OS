@@ -106,12 +106,25 @@ const FORBIDDEN_CLAIMS: { claim: string; pattern: RegExp }[] = [
 ];
 
 describe("the copy contract holds on every opportunity surface", () => {
-  it("walks a surface that actually has files and prose in it", () => {
+  it("walks ALL THREE roots of the surface, not just the one with the most prose in it", () => {
     const files = surfaceFiles();
+    const labels = files.map((f) => f.label);
     expect(files.length).toBeGreaterThanOrEqual(4);
-    expect(files.map((f) => f.label)).toContain("app/(office)/opportunities/page.tsx");
+
+    // One named file from each root. Asserting only the page passed with the
+    // module root dropped from the filter entirely (mutation H48 survived
+    // until this line existed): two of the three sources of copy would have
+    // gone uninspected while every case below stayed green, which is the
+    // "derived from a walk" claim quietly becoming false.
+    expect(labels).toContain("app/(office)/opportunities/page.tsx");
+    expect(labels).toContain("modules/opportunity/index.ts");
+    expect(labels).toContain("integrations/opportunity-sources/federal.ts");
+    for (const root of ["app/(office)/opportunities/", "modules/opportunity/", "integrations/opportunity-sources/"]) {
+      expect(labels.filter((label) => label.startsWith(root)).length, root).toBeGreaterThan(0);
+    }
+
+    // And the strings can actually be read out of the one with the prose on it.
     const page = files.find((f) => f.label === "app/(office)/opportunities/page.tsx")!;
-    // A page whose strings could not be read would pass everything below.
     expect(visibleStrings(page.source).length).toBeGreaterThan(20);
   });
 
