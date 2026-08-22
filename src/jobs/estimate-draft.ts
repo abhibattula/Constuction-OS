@@ -41,6 +41,11 @@ import {
   type EstimateDraftLineType,
   type EstimateDraftMeasurement,
 } from "@/modules/ai/prompts/estimate";
+import type {
+  AiSuggestionReview,
+  MeasurementSuggestion,
+  MeasurementSuggestionStatus,
+} from "@/modules/ai/suggestion-review";
 import { writeAudit } from "@/modules/audit";
 import { assertAccessible, catalogMarkupFor, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { loadLinePricingContext, priceLine, writeLineModifiersInTx } from "@/modules/estimate/line-pricing";
@@ -560,57 +565,23 @@ function priceProposedLines(
 
 // --- The advisory channels the server does not obey (T101, T102) ------------------
 
-/** One suggested condition code and what the server did about it, independently of what the model said. */
-export interface ModifierSuggestionVerdict {
-  code: string;
-  reason: string;
-}
-
 /**
- * The server's verdict on everything advisory the model returned, written to
- * `ai_event.suggestion_review` (FR-042, contracts/api.md §5.2-§5.3).
+ * The verdict shape moved to `@/modules/ai/suggestion-review` and is
+ * re-exported here so every existing importer keeps working.
  *
- * BOTH DIRECTIONS ARE RECORDED, and that is the half most easily forgotten:
- * `appliedUnsuggested` is a condition the measurement earned that the model
- * never named. Without it the record would read as though the model's
- * suggestions were the universe of conditions considered, which is precisely
- * the impression §5.2 exists to prevent — the model is advisory in BOTH
- * directions, and a contractor reading this row must be able to see that the
- * money moved on the report's evidence rather than on the model's opinion.
+ * WHY IT MOVED. It was declared in this file, and this file's import graph
+ * reaches Inngest and the Anthropic SDK — so no page could import it, and the
+ * record the server writes about what it refused to obey had no reader
+ * anywhere in the product (`docs/known-limitations.md` 1.36). The module it
+ * now lives in carries the zod schema the review screen parses the `jsonb`
+ * column back with, so there is still exactly one definition of the shape.
  */
-export interface AiSuggestionReview {
-  modifierCodes: {
-    suggested: string[];
-    /** Suggested AND applied on at least one line, because the predicate held against the report. */
-    accepted: ModifierSuggestionVerdict[];
-    /** Suggested and NOT applied to any line, with the server's own reason. */
-    rejected: ModifierSuggestionVerdict[];
-    /** Applied although the model never suggested it — the other half of §5.2. */
-    appliedUnsuggested: string[];
-  };
-  /**
-   * FR-041 / §5.3. Each model-observed measurement value, as a SUGGESTION
-   * awaiting a human. `status` is always `awaiting_confirmation` for a field
-   * the report leaves empty; a field the report already records is
-   * `already_recorded` and changes nothing at all, and a key that is not a
-   * measurement field is `not_a_measurement_field`.
-   */
-  measurementSuggestions: MeasurementSuggestion[];
-}
-
-export type MeasurementSuggestionStatus = "awaiting_confirmation" | "already_recorded" | "not_a_measurement_field";
-
-export interface MeasurementSuggestion {
-  field: string;
-  value: number;
-  status: MeasurementSuggestionStatus;
-  /**
-   * How many of this run's lines are held at low confidence because a
-   * condition could not be evaluated for want of THIS field. Zero is a real
-   * answer: the model observed something no condition reads.
-   */
-  heldLineCount: number;
-}
+export type {
+  AiSuggestionReview,
+  MeasurementSuggestion,
+  MeasurementSuggestionStatus,
+  ModifierSuggestionVerdict,
+} from "@/modules/ai/suggestion-review";
 
 /**
  * THE CONSTITUTIONAL LINE (T102, FR-041, contracts/api.md §5.3).

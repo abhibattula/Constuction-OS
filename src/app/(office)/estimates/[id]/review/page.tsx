@@ -8,6 +8,12 @@ import { AuthError, requireSession, type Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { presignMediaUrl } from "@/integrations/r2";
 import { estimateDraftOutputSchema } from "@/modules/ai/prompts/estimate";
+import {
+  aiSuggestionReviewSchema,
+  measurementFieldWords,
+  suggestionReviewHasContent,
+  type AiSuggestionReview,
+} from "@/modules/ai/suggestion-review";
 import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { getMeasurementReport } from "@/modules/measurement";
 import { listPropertyPhotos } from "@/modules/measurement/photos";
@@ -88,6 +94,48 @@ async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAm
     if (rationale) result.set(line.id, rationale);
   }
   return result;
+}
+
+/**
+ * T107 / known-limitations 1.36 — WHAT THE SERVER DID WITH EVERYTHING THE
+ * MODEL ONLY SUGGESTED.
+ *
+ * `ai_event.suggestion_review` has been written on every draft since T101/T102
+ * and read by nothing. That is not a cosmetic gap: when the model claims to
+ * have observed a measurement the report does not record, the server refuses
+ * to price from it AND holds every line whose conditions turn on that field at
+ * `low` confidence — so an estimator met a line marked low, with a rationale
+ * that reads fine, and no way at all to learn that the reason was a layer
+ * count nobody has confirmed. The hold was a dead end because the
+ * confirmation had no front door.
+ *
+ * One row per draft run, so this reads the NEWEST event among the lines on
+ * screen — a re-draft's verdict supersedes the one before it, exactly as its
+ * lines do. Parsed, never cast: the column is `jsonb`, and a row written by an
+ * older shape must make this block say less rather than say something wrong.
+ */
+async function loadSuggestionReview(
+  session: Session,
+  lines: EstimateLineWithAmounts[],
+): Promise<AiSuggestionReview | null> {
+  const aiEventIds = [...new Set(lines.map((line) => line.aiEventId).filter((id): id is string => id !== null))];
+  if (aiEventIds.length === 0) return null;
+
+  const rows = await withCompany(session.companyId, (tx) =>
+    tx
+      .select({ createdAt: aiEvent.createdAt, suggestionReview: aiEvent.suggestionReview })
+      .from(aiEvent)
+      .where(inArray(aiEvent.id, aiEventIds)),
+  );
+  const newest = rows.reduce<(typeof rows)[number] | null>(
+    (best, row) => (best === null || row.createdAt > best.createdAt ? row : best),
+    null,
+  );
+  if (!newest?.suggestionReview) return null;
+
+  const parsed = aiSuggestionReviewSchema.safeParse(newest.suggestionReview);
+  if (!parsed.success) return null;
+  return suggestionReviewHasContent(parsed.data) ? parsed.data : null;
 }
 
 /**
@@ -179,8 +227,9 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   const { estimate, lines } = result;
   const isLocked = estimate.status === "approved";
 
-  const [rationaleByLineId, plate] = await Promise.all([
+  const [rationaleByLineId, suggestionReview, plate] = await Promise.all([
     estimate.draftStatus === "ready" ? loadRationaleByLineId(session, lines) : Promise.resolve(new Map<string, string>()),
+    estimate.draftStatus === "ready" ? loadSuggestionReview(session, lines) : Promise.resolve(null),
     // The plate the estimate is priced from. Composed from the same scoped
     // reads the measurement page already uses — no new domain query — and only
     // fetched when this estimate actually has a measurement linked.
@@ -325,6 +374,14 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         </TicketBlock>
       )}
 
+      {suggestionReview && (
+        <SuggestionReviewBlock
+          review={suggestionReview}
+          measurementReportId={estimate.measurementReportId}
+          propertyId={estimate.propertyId}
+        />
+      )}
+
       {estimate.draftStatus === "ready" && hasUnreviewedHighConfidence && !isLocked && (
         <form action={acceptAllHighConfidenceAction}>
           <input type="hidden" name="estimateId" value={estimate.id} />
@@ -398,6 +455,135 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
         />
       )}
     </div>
+  );
+}
+
+/**
+ * The block itself. Three things, in the order an estimator needs them:
+ *
+ *   1. WHAT THE MODEL CLAIMS TO HAVE SEEN, and what it cost — because a
+ *      measurement the model asserts is the only one of these that is holding
+ *      lines back, and the fix is a human editing the report. The link goes to
+ *      the measurement page and the sentence says what editing it does, which
+ *      is clear the verification: an estimator who confirms a number the model
+ *      guessed should know they are signing for it.
+ *   2. WHICH SITE CONDITIONS THE MODEL NAMED and what the server decided about
+ *      each, independently. A rejection carries the server's own reason, which
+ *      is the sentence FR-042 exists to make available: "the AI thought this
+ *      roof was steep and the report does not support it."
+ *   3. WHICH CONDITIONS APPLIED THAT THE MODEL NEVER NAMED — the other
+ *      direction, and the one that says the money moved on the report's
+ *      evidence rather than on the model's opinion.
+ *
+ * It is drawn in pencil, because every word of it is something a machine said.
+ * There is no control on it at all: nothing here changes a number, and the one
+ * action it points at lives on the measurement report, where the existing
+ * "editing quantities clears verification" path can audit it.
+ */
+function SuggestionReviewBlock({
+  review,
+  measurementReportId,
+  propertyId,
+}: {
+  review: AiSuggestionReview;
+  measurementReportId: string | null;
+  propertyId: string;
+}) {
+  const { accepted, rejected, appliedUnsuggested } = review.modifierCodes;
+  const observed = review.measurementSuggestions;
+
+  return (
+    <TicketBlock title="What the AI suggested, and what the server did" tone="pencil">
+      <div className="flex flex-col gap-4">
+        <p className="max-w-[68ch] text-sm text-ink-soft">
+          None of this priced anything. The model may point at a site condition, or say what it thinks it can see on
+          the roof; the server checks every one of those against your own measurement report and records what it
+          decided, which is what you are reading.
+        </p>
+
+        {observed.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <h3 className="t-label text-ink-soft">Measurements the model says it observed</h3>
+            <ul className="ruled" data-density="ledger">
+              {observed.map((suggestion) => (
+                <li key={suggestion.field} className="flex flex-col gap-0.5 py-1.5">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm text-ink">
+                      {measurementFieldWords(suggestion.field)} <span className="t-data">{suggestion.value}</span>
+                    </span>
+                    {suggestion.status === "awaiting_confirmation" && <Chip tone="pencil">Not confirmed</Chip>}
+                    {suggestion.status === "already_recorded" && <Chip>Already measured</Chip>}
+                    {suggestion.status === "not_a_measurement_field" && <Chip tone="pencil">Not a measurement</Chip>}
+                    {suggestion.heldLineCount > 0 && (
+                      <Chip tone="red">
+                        {suggestion.heldLineCount} line{suggestion.heldLineCount === 1 ? "" : "s"} held
+                      </Chip>
+                    )}
+                  </span>
+                  <span className="max-w-[68ch] text-xs text-ink-soft">
+                    {suggestion.status === "already_recorded"
+                      ? "Your report already records this, so nothing was done with it. The price came off your number, not the model's."
+                      : suggestion.status === "not_a_measurement_field"
+                        ? "This is not a measurement this product stores, so nothing could be done with it."
+                        : suggestion.heldLineCount > 0
+                          ? `Nothing was priced from this. ${suggestion.heldLineCount} line${suggestion.heldLineCount === 1 ? " is" : "s are"} held at low confidence because a site condition could not be checked without it — that is why those lines read low, and it does not clear until somebody measures the roof.`
+                          : "Nothing was priced from this. No site condition on your price book reads it, so no line moved either way."}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            {observed.some((suggestion) => suggestion.status === "awaiting_confirmation") && measurementReportId && (
+              <p className="max-w-[68ch] text-xs text-ink-soft">
+                If you check the roof and the model was right, put the number on the report yourself:{" "}
+                <Link href={`/properties/${propertyId}/measurement`} className="t-link">
+                  open the measurement
+                </Link>
+                . Saving a quantity clears that report&rsquo;s verification, so somebody has to verify it again — which
+                is the point. A number nobody has stood behind must not price a job.
+              </p>
+            )}
+          </div>
+        )}
+
+        {(accepted.length > 0 || rejected.length > 0) && (
+          <div className="flex flex-col gap-2">
+            <h3 className="t-label text-ink-soft">Site conditions the model named</h3>
+            <ul className="ruled" data-density="ledger">
+              {accepted.map((verdict) => (
+                <li key={`accepted-${verdict.code}`} className="flex flex-col gap-0.5 py-1.5">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="t-data text-sm text-ink">{verdict.code}</span>
+                    <Chip>Applied</Chip>
+                  </span>
+                  <span className="max-w-[68ch] text-xs text-ink-soft">{verdict.reason}</span>
+                </li>
+              ))}
+              {rejected.map((verdict) => (
+                <li key={`rejected-${verdict.code}`} className="flex flex-col gap-0.5 py-1.5">
+                  <span className="flex flex-wrap items-center gap-2">
+                    <span className="t-data text-sm text-pencil">{verdict.code}</span>
+                    <Chip tone="pencil">Not applied</Chip>
+                  </span>
+                  <span className="max-w-[68ch] text-xs text-ink-soft">{verdict.reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {appliedUnsuggested.length > 0 && (
+          <div className="flex flex-col gap-2">
+            <h3 className="t-label text-ink-soft">Applied without the model asking</h3>
+            <p className="max-w-[68ch] text-xs text-ink-soft">
+              Your measurement earned {appliedUnsuggested.length === 1 ? "this band" : "these bands"} and the model
+              never mentioned {appliedUnsuggested.length === 1 ? "it" : "them"}:{" "}
+              <span className="t-data">{appliedUnsuggested.join(", ")}</span>. Every condition is decided against the
+              report, whatever the model does or does not say.
+            </p>
+          </div>
+        )}
+      </div>
+    </TicketBlock>
   );
 }
 

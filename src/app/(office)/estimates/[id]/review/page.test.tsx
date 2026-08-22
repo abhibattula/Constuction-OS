@@ -331,3 +331,136 @@ const COST_PLUS: EstimateWithLines = {
     lineCount: 2,
   },
 };
+
+/**
+ * T107 / known-limitations 1.36 — THE SERVER'S VERDICT, ON A SCREEN.
+ *
+ * `ai_event.suggestion_review` has been written on every draft since T101/T102
+ * and read by nothing, so the governance was complete and invisible: when the
+ * model claims to have observed a measurement the report does not record, the
+ * server refuses to price from it AND holds every line whose conditions turn
+ * on that field at low confidence — and an estimator saw a line marked low,
+ * with a rationale that reads perfectly well, and no way at all to learn why.
+ *
+ * Deleting the whole block, or passing `null` for the review, left the entire
+ * gate green before this. Each case below names one of the four things the
+ * column records, because each is a different sentence a contractor needs.
+ */
+describe("what the AI suggested, and what the server did", () => {
+  const DRAFTED_LINE: EstimateLineWithAmounts = { ...LINE, aiEventId: "event-1", confidence: "low" as const };
+
+  function withReview(review: unknown, overrides: Partial<EstimateWithLines["estimate"]> = {}): void {
+    h.getWithLines.mockResolvedValue({
+      ...WITH_LINES,
+      estimate: { ...WITH_LINES.estimate, ...overrides },
+      lines: [DRAFTED_LINE],
+    });
+    // One mocked `withCompany` serves both reads on this page. The rationale
+    // lookup finds no parsable `output` here and returns an empty map, which
+    // is what isolates these cases to the block under test.
+    h.withCompany.mockResolvedValue([
+      { id: "event-1", output: null, createdAt: new Date("2026-08-02T00:00:00Z"), suggestionReview: review },
+    ]);
+  }
+
+  const EMPTY_REVIEW = {
+    modifierCodes: { suggested: [], accepted: [], rejected: [], appliedUnsuggested: [] },
+    measurementSuggestions: [],
+  };
+
+  it("says why a line is held when the model observed a measurement nobody has confirmed", async () => {
+    withReview(
+      {
+        ...EMPTY_REVIEW,
+        measurementSuggestions: [
+          { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 3 },
+        ],
+      },
+      { measurementReportId: "report-1" },
+    );
+
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(text).toContain("What the AI suggested, and what the server did");
+    expect(text).toContain("layer count");
+    expect(text).toContain("3 lines held");
+    expect(text).toContain("Nothing was priced from this.");
+    expect(text).toContain("held at low confidence because a site condition could not be checked without it");
+    // The confirmation has a front door, and it is the measurement report —
+    // where saving clears the verification, which is the whole point.
+    expect(html).toContain('href="/properties/property-1/measurement"');
+    expect(text).toContain("verification, so somebody has to verify it again");
+  });
+
+  it("does not offer the confirmation route for a field the report already records", async () => {
+    withReview(
+      {
+        ...EMPTY_REVIEW,
+        measurementSuggestions: [{ field: "squares", value: 41, status: "already_recorded", heldLineCount: 0 }],
+      },
+      { measurementReportId: "report-1" },
+    );
+
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(text).toContain("Already measured");
+    expect(text).toContain("The price came off your number, not the model's.");
+    // Offering a choice between the number a human entered and the number the
+    // model guessed is how a verified measurement gets quietly replaced.
+    expect(html).not.toContain('href="/properties/property-1/measurement"');
+  });
+
+  it("prints the server's own reason for a condition it refused to apply", async () => {
+    withReview({
+      ...EMPTY_REVIEW,
+      modifierCodes: {
+        suggested: ["STEEP_GT"],
+        accepted: [],
+        rejected: [{ code: "STEEP_GT", reason: "this report records a pitch rise of 4, and the band starts at 8" }],
+        appliedUnsuggested: [],
+      },
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("Site conditions the model named");
+    expect(text).toContain("STEEP_GT");
+    expect(text).toContain("Not applied");
+    expect(text).toContain("this report records a pitch rise of 4, and the band starts at 8");
+  });
+
+  it("says which bands the measurement earned that the model never mentioned", async () => {
+    withReview({
+      ...EMPTY_REVIEW,
+      modifierCodes: { suggested: [], accepted: [], rejected: [], appliedUnsuggested: ["HIGH_2STORY"] },
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("Applied without the model asking");
+    expect(text).toContain("HIGH_2STORY");
+    expect(text).toContain("Every condition is decided against the report");
+  });
+
+  it("draws nothing at all when the draft suggested and observed nothing", async () => {
+    withReview(EMPTY_REVIEW);
+
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("What the AI suggested, and what the server did");
+  });
+
+  /**
+   * A `jsonb` column comes back as `unknown`, and a row written by an older
+   * shape must make this block say LESS rather than say something wrong.
+   */
+  it("draws nothing when the stored verdict does not parse", async () => {
+    withReview({ modifierCodes: "not an object" });
+
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("What the AI suggested, and what the server did");
+  });
+});
