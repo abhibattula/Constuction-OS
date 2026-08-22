@@ -379,12 +379,36 @@ interface ExportEntitySpec {
    */
   table: PgTable;
   fetchPage: (tx: DatabaseTransaction, afterId: string | null) => Promise<ExportRow[]>;
-  /** Harvest media-manifest entries while this entity's rows are in hand (so no second pass re-materializes them). */
-  collectMedia?: (row: ExportRow, media: MediaManifestEntry[]) => void;
-  /** Rewrite a row before it is serialized into the bundle's JSON/CSV — runs AFTER `collectMedia`, which needs the raw key. See `redactStorageKeyColumn`. */
-  redact?: (row: ExportRow) => ExportRow;
+  /**
+   * The one column of this entity that holds a private storage key, if it has
+   * one — and BOTH things that happen to it, from one declaration.
+   *
+   * IT USED TO BE TWO INDEPENDENT HOOKS (review J, R16). `collectMedia` put the
+   * file in `media/manifest.json`; `redact` replaced the raw bucket path in the
+   * row with the manifest's opaque ref. Deleting the redaction is caught. But
+   * deleting `collectMedia` while keeping `redact` left the export suite green
+   * at 26 passed — and the result is a bundle in which the addendum's document
+   * is neither named by its key nor listed in the manifest. The file has
+   * silently left the export, which is the whole of what FR-018 and
+   * constitution VII's portability guarantee are about.
+   *
+   * Two halves of one fact should not be two fields somebody can delete one of.
+   * `buildExportBundle` now derives both from this, so a bundle cannot redact a
+   * key it did not list, or list one it did not redact.
+   */
+  media?: MediaColumnSpec;
   /** True -> rows feed ONLY the media manifest; no folder/CSV/JSON/count is emitted. */
   mediaOnly?: boolean;
+}
+
+/** One storage-key column: what it is called, whose file it is, and how to describe it. */
+export interface MediaColumnSpec {
+  /** The row property holding the raw storage key. Redacted in the bundle; digested into the manifest ref. */
+  column: string;
+  /** `entityType` on the manifest entry — the domain word, not the folder name. */
+  entityType: string;
+  /** The human sentence beside the file in the manifest. */
+  describe: (row: ExportRow) => string;
 }
 
 /**
@@ -413,12 +437,7 @@ function exportEntities(): ExportEntitySpec[] {
   return [
     {
       ...simple("company", company),
-      collectMedia: (row, media) => {
-        if (row.logoUrl) {
-          media.push(mediaManifestEntry("company", row.id, String(row.logoUrl), "Company logo"));
-        }
-      },
-      redact: (row) => redactStorageKeyColumn(row, "logoUrl"),
+      media: { column: "logoUrl", entityType: "company", describe: () => "Company logo" },
     },
     {
       // "users (sans clerk ids)" (binding decision 5) — clerk_id is a
@@ -465,12 +484,11 @@ function exportEntities(): ExportEntitySpec[] {
     simple("condition_modifiers", conditionModifier),
     {
       ...simple("measurement_reports", measurementReport),
-      collectMedia: (row, media) => {
-        if (row.reportDocumentUrl) {
-          media.push(mediaManifestEntry("measurement_report", row.id, String(row.reportDocumentUrl), "Measurement report document"));
-        }
+      media: {
+        column: "reportDocumentUrl",
+        entityType: "measurement_report",
+        describe: () => "Measurement report document",
       },
-      redact: (row) => redactStorageKeyColumn(row, "reportDocumentUrl"),
     },
     // Feature 002 (T025). A facet is per-plane measurement the contractor's
     // own estimator recorded; the report's `facets` jsonb holds whatever a
@@ -488,12 +506,7 @@ function exportEntities(): ExportEntitySpec[] {
     simple("proposal_events", proposalEvent),
     {
       ...simple("contracts", contract),
-      collectMedia: (row, media) => {
-        if (row.documentUrl) {
-          media.push(mediaManifestEntry("contract", row.id, String(row.documentUrl), "Signed contract document"));
-        }
-      },
-      redact: (row) => redactStorageKeyColumn(row, "documentUrl"),
+      media: { column: "documentUrl", entityType: "contract", describe: () => "Signed contract document" },
     },
     simple("signature_records", signatureRecord),
     // Feature 002 (T062). A bid package IS the record of what this company
@@ -517,19 +530,11 @@ function exportEntities(): ExportEntitySpec[] {
       // Keys are what the private bucket's tenant prefix protects; the
       // manifest's opaque ref is what a consumer joins on.
       ...simple("bid_addenda", bidAddendum),
-      collectMedia: (row, media) => {
-        if (row.documentStorageKey) {
-          media.push(
-            mediaManifestEntry(
-              "bid_addendum",
-              row.id,
-              String(row.documentStorageKey),
-              `Bid addendum ${String(row.number)}`,
-            ),
-          );
-        }
+      media: {
+        column: "documentStorageKey",
+        entityType: "bid_addendum",
+        describe: (row) => `Bid addendum ${String(row.number)}`,
       },
-      redact: (row) => redactStorageKeyColumn(row, "documentStorageKey"),
     },
     simple("bid_deliveries", bidDelivery),
     // Feature 002 (T083). The opportunity rows themselves are copies of a
@@ -557,19 +562,11 @@ function exportEntities(): ExportEntitySpec[] {
     // certificates without them would leave "were we told?" unanswerable.
     {
       ...simple("compliance_documents", complianceDocument),
-      collectMedia: (row, media) => {
-        if (row.storageKey) {
-          media.push(
-            mediaManifestEntry(
-              "compliance_document",
-              row.id,
-              String(row.storageKey),
-              `Compliance document (${String(row.kind)}: ${String(row.label)})`,
-            ),
-          );
-        }
+      media: {
+        column: "storageKey",
+        entityType: "compliance_document",
+        describe: (row) => `Compliance document (${String(row.kind)}: ${String(row.label)})`,
       },
-      redact: (row) => redactStorageKeyColumn(row, "storageKey"),
     },
     simple("compliance_document_notices", complianceDocumentNotice),
     simple("payments", payment),
@@ -583,8 +580,10 @@ function exportEntities(): ExportEntitySpec[] {
       // keeps the bundle contents identical to the pre-I10 shape.
       ...simple("property_photos", propertyPhoto),
       mediaOnly: true,
-      collectMedia: (row, media) => {
-        media.push(mediaManifestEntry("property_photo", row.id, String(row.storageKey), `Property photo (property ${String(row.propertyId)})`));
+      media: {
+        column: "storageKey",
+        entityType: "property_photo",
+        describe: (row) => `Property photo (property ${String(row.propertyId)})`,
       },
     },
     simple("import_batches", importBatch),
@@ -599,6 +598,26 @@ function exportEntities(): ExportEntitySpec[] {
  */
 export function exportedTableNames(): string[] {
   return exportEntities().map((spec) => getTableName(spec.table));
+}
+
+/**
+ * Every storage-key column the bundle carries, derived from the specs
+ * themselves — the list `src/modules/export/index.test.ts` holds the whole
+ * manifest to, rather than one assertion per entity written by hand.
+ *
+ * The property it exists for: EVERY redacted storage-key column in the bundle
+ * has a matching `media/manifest.json` entry. One assertion over the bundle,
+ * so a new key-bearing column joins it the day its spec does (review J, R16).
+ */
+export function exportedMediaColumns(): { folder: string; column: string; entityType: string; mediaOnly: boolean }[] {
+  return exportEntities()
+    .filter((spec): spec is ExportEntitySpec & { media: MediaColumnSpec } => spec.media !== undefined)
+    .map((spec) => ({
+      folder: spec.folder,
+      column: spec.media.column,
+      entityType: spec.media.entityType,
+      mediaOnly: spec.mediaOnly === true,
+    }));
 }
 
 /**
@@ -741,11 +760,17 @@ export async function buildExportBundle(companyId: string, db?: Database, now: D
             );
           }
           for (const rawRow of page) {
-            // collectMedia needs the REAL key (it digests it into the
-            // manifest ref); everything written into the bundle sees the
-            // redacted row (review N3).
-            if (entity.collectMedia) entity.collectMedia(rawRow, media);
-            const row = entity.redact ? entity.redact(rawRow) : rawRow;
+            // ONE DECLARATION, BOTH HALVES (review J, R16). The manifest entry
+            // needs the REAL key (it digests it into the ref); everything
+            // written into the bundle sees the redacted row (review N3). They
+            // are the same column, read once, so a bundle cannot redact a key
+            // it never listed or list one it never redacted.
+            let row = rawRow;
+            if (entity.media && rawRow[entity.media.column]) {
+              const key = String(rawRow[entity.media.column]);
+              media.push(mediaManifestEntry(entity.media.entityType, rawRow.id, key, entity.media.describe(rawRow)));
+              row = redactStorageKeyColumn(rawRow, entity.media.column);
+            }
             if (!entity.mediaOnly) {
               // Matches JSON.stringify(rows, null, 2)'s per-element layout so
               // the emitted file is parse- and format-identical to the

@@ -14,7 +14,13 @@
  * `pnpm evals` with a key configured.
  */
 import { describe, expect, it } from "vitest";
-import { runAiEvals, runDeterministicEvals, scoreSeededConditions, type GoldenCase } from "./runner";
+import {
+  runAiEvals,
+  runDeterministicEvals,
+  scoreGoldenFormulasArePreWaste,
+  scoreSeededConditions,
+  type GoldenCase,
+} from "./runner";
 
 describe("eval harness: ai mode (T037 — completes the T027 reservation)", () => {
   it("returns null (CI-safe skip) when ANTHROPIC_API_KEY is not set", async () => {
@@ -98,5 +104,74 @@ describe("scoring the seeded condition bands (T050)", () => {
     // because it cannot be aimed at tear-off alone (known-limitations 1.22)
     // and ships `active: false` for that reason.
     expect(scoreSeededConditions(caseWith({ squares: 20, stories: 1, layer_count: 2 }, []))).toEqual([]);
+  });
+});
+
+/**
+ * T099 / REVIEW J R15 — THE PRE-WASTE GUARD'S OWN NON-VACUITY, AND THE SHARING
+ * THAT MAKES IT WORTH ANYTHING.
+ *
+ * `scoreGoldenFormulasArePreWaste` refuses a fixture whose `quantity_formula`
+ * applies a waste factor itself — the divergence that produced a 10.6%
+ * overcharge, and the one thing a reverted golden would NOT reveal on its own,
+ * because a reverted fixture stays internally coherent: its formula and its
+ * expectation would still agree with each other while grading the model against
+ * a post-waste figure.
+ *
+ * Its docstring makes the SHARING load-bearing: the same predicate
+ * `applyBaselineCatalog` refuses to seed against and the pricing path forces
+ * waste to zero for. Nothing pinned that. Swapping the shared predicate for a
+ * literal substring test left this file green at 7 passed, because all ten
+ * goldens spell waste the same way and a hand-rolled check agrees with the
+ * parser on every one of them.
+ *
+ * So these cases spell it in ways the golden set does not. Each is a formula
+ * the PARSER calls waste-bearing and a plausible hand-rolled check does not.
+ */
+describe("the golden set is graded PRE-waste, and the rule is the pricing path's own (T099)", () => {
+  function caseWithFormula(formula: string): GoldenCase {
+    return {
+      id: "synthetic",
+      description: "synthetic",
+      measurement: { squares: 20 },
+      price_book: [],
+      assemblies: [
+        { id: "asm", name: "asm", job_type: "replacement", items: [{ price_book_item_id: "pb-shingle", quantity_formula: formula }] },
+      ],
+      expected_estimate: { lines: [], tolerance: { quantity_pct: 5 } },
+      expected_conditions: { codes: [], cost_band_cents: null },
+    } as unknown as GoldenCase;
+  }
+
+  it("passes a formula that leaves waste to the line, which is what every golden carries", () => {
+    expect(scoreGoldenFormulasArePreWaste(caseWithFormula("ceil(squares * 3)"))).toEqual([]);
+    expect(scoreGoldenFormulasArePreWaste(caseWithFormula("ceil(squares / 4)"))).toEqual([]);
+  });
+
+  it("refuses the spelling the golden set used before T099", () => {
+    const details = scoreGoldenFormulasArePreWaste(caseWithFormula("ceil(squares * (1 + waste_bps/10000) * 3)"));
+    expect(details).toHaveLength(1);
+    expect(details[0]).toContain("pb-shingle");
+  });
+
+  it("refuses the SAME waste factor written another way — the case a literal check misses", () => {
+    // Arithmetically identical to the line above and textually nothing like
+    // it. A substring test for "(1 + waste_bps/10000)" passes this; the
+    // parser, which asks which identifiers the formula reads, does not.
+    const details = scoreGoldenFormulasArePreWaste(caseWithFormula("ceil(squares * 3 * (10000 + waste_bps) / 10000)"));
+    expect(details).toHaveLength(1);
+    expect(details[0]).toContain("pb-shingle");
+  });
+
+  it("refuses a formula that only applies waste on ONE branch", () => {
+    // The capability question, not the necessity one: this formula DOES take
+    // waste on the branch that fires, and applying it twice there is just as
+    // wrong as applying it twice unconditionally. A check built on
+    // `requiredVariables` — the natural way to get this wrong — passes it.
+    const details = scoreGoldenFormulasArePreWaste(
+      caseWithFormula("if(pitch_rise >= 8, ceil(squares * (1 + waste_bps/10000) * 3), ceil(squares * 3))"),
+    );
+    expect(details).toHaveLength(1);
+    expect(details[0]).toContain("pb-shingle");
   });
 });

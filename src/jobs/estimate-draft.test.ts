@@ -43,6 +43,7 @@ let propertyId: string;
 let measurementReportId: string;
 let itemAId: string; // has a matching assembly formula: squares * 3 (=60 for squares=20)
 let itemBId: string; // no matching assembly item, defaultMarkupBps null (falls back to company default)
+let itemCId: string; // matching assembly formula that STILL applies waste itself (review J LOW 1)
 let deletedItemId: string;
 
 async function insertAiEventRow(output: unknown): Promise<string> {
@@ -163,10 +164,29 @@ beforeAll(async () => {
           deletedAt: new Date(),
         })
         .returning({ id: priceBookItem.id });
+      // REVIEW J LOW 1 — the un-migrated company. Its own `quantity_formula`
+      // still multiplies waste in, which is the state migration 0046
+      // deliberately declines to rewrite and `formulaAppliesWaste` exists for.
+      const [itemC] = await tx
+        .insert(priceBookItem)
+        .values({ companyId, kind: "material", name: "Legacy Formula Shingle", unit: "bundle", unitCostCents: 3500, ...costComponentsForKind("material", 3500), defaultMarkupBps: 3000, wasteApplies: true, origin: "manual" })
+        .returning({ id: priceBookItem.id });
+
       const [asm] = await tx.insert(assembly).values({ companyId, name: "Standard Replacement", jobType: "replacement" }).returning({ id: assembly.id });
       await tx.insert(assemblyItem).values({ companyId, assemblyId: asm!.id, priceBookItemId: itemA!.id, quantityFormula: "squares * 3" });
+      // Its own assembly, so "Insert assembly" on the one above is untouched.
+      const [legacyAsm] = await tx
+        .insert(assembly)
+        .values({ companyId, name: "Legacy Replacement", jobType: "replacement" })
+        .returning({ id: assembly.id });
+      await tx.insert(assemblyItem).values({
+        companyId,
+        assemblyId: legacyAsm!.id,
+        priceBookItemId: itemC!.id,
+        quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)",
+      });
 
-      return { ownerId: owner!.id, propertyId: prop!.id, measurementReportId: mr!.id, itemAId: itemA!.id, itemBId: itemB!.id, deletedItemId: deletedItem!.id };
+      return { ownerId: owner!.id, propertyId: prop!.id, measurementReportId: mr!.id, itemAId: itemA!.id, itemBId: itemB!.id, itemCId: itemC!.id, deletedItemId: deletedItem!.id };
     },
     testDb.db,
   );
@@ -176,6 +196,7 @@ beforeAll(async () => {
   measurementReportId = setup.measurementReportId;
   itemAId = setup.itemAId;
   itemBId = setup.itemBId;
+  itemCId = setup.itemCId;
   deletedItemId = setup.deletedItemId;
 });
 
@@ -338,6 +359,46 @@ describe("runEstimateDraft — happy path", () => {
     expect(result.clampedLineCount).toBe(1);
     const lines = await getLines(estimateId);
     expect(lines[0]).toMatchObject({ quantity: 700, confidence: "low" });
+  });
+
+  /**
+   * REVIEW J LOW 1 — BOTH SIDES OF THE CLAMP ARE PRE-WASTE, INCLUDING ON A
+   * COMPANY WHOSE FORMULA HAS NOT MIGRATED.
+   *
+   * The comment beside this clamp asserted both sides were pre-waste. The
+   * model's side was; the BASELINE was not, on a contractor's own
+   * waste-bearing formula — `evaluateFormula` returned the post-waste figure,
+   * so the threshold was inflated by the waste factor and the clamp was looser
+   * on exactly those companies. The mirror of the bug this group closed, in
+   * the same expression.
+   *
+   * This roof: 20 squares at 750 bps. `ceil(20 * 3) = 60` pre-waste, so the
+   * threshold is 600; the raw formula gives `ceil(20 * 1.075 * 3) = 65`, so it
+   * used to be 650. 630 falls between them and is the only quantity that can
+   * tell the two apart.
+   */
+  it("clamps against the PRE-waste baseline even when the contractor's own formula still applies waste", async () => {
+    await mockDraftResolvesWith([{ price_book_item_id: itemCId, base_quantity: 630, confidence: "high" }]);
+    const estimateId = await createDraftableEstimate();
+    const result = await runEstimateDraft(
+      { companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } },
+      testDb.db,
+    );
+
+    expect(result.clampedLineCount).toBe(1);
+    expect((await getLines(estimateId))[0]!.confidence).toBe("low");
+  });
+
+  it("leaves a quantity under the pre-waste threshold alone — the case above is a threshold, not a blanket", async () => {
+    await mockDraftResolvesWith([{ price_book_item_id: itemCId, base_quantity: 590, confidence: "high" }]);
+    const estimateId = await createDraftableEstimate();
+    const result = await runEstimateDraft(
+      { companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } },
+      testDb.db,
+    );
+
+    expect(result.clampedLineCount).toBe(0);
+    expect((await getLines(estimateId))[0]!.confidence).toBe("high");
   });
 
   it("does NOT clamp a large quantity for an item with no matching assembly formula, but caps its confidence at 'medium' (Finding 4b)", async () => {

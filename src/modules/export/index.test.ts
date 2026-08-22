@@ -13,6 +13,7 @@ import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
 import { complianceDocument } from "@/db/schema/compliance";
 import { customer } from "@/db/schema/customer";
+import { aiEvent } from "@/db/schema/ai";
 import { estimate, estimateLine } from "@/db/schema/estimate";
 import { exportJob } from "@/db/schema/export";
 import { measurementFacet, measurementReport } from "@/db/schema/measurement";
@@ -35,6 +36,7 @@ import {
   ExportDomainError,
   getExportJob,
   listExportJobs,
+  exportedMediaColumns,
   runExportBuild,
   toCsv,
   type CreateExportJobResult,
@@ -311,6 +313,38 @@ beforeAll(async () => {
         reason: "the roof's predominant pitch is 10/12",
         source: "auto",
         baselineLabeled: true,
+      });
+
+      /**
+       * REVIEW J LOW 4 — MIGRATION 0058'S OWN COLUMN, IN THE BUNDLE, PROVEN.
+       *
+       * `ai_events` was on the argued list of folders this fixture does not
+       * seed, excused as "written by the AI gateway; estimate-draft.test.ts
+       * drives it" — which drives the WRITE, not the EXPORT. So the one column
+       * feature 002 added to this table shipped in the bundle by inheritance
+       * from `simple(...)` and by nothing that checks. Small, and exactly the
+       * vacuity T106 exists to remove.
+       */
+      await tx.insert(aiEvent).values({
+        companyId,
+        kind: "estimate_draft",
+        model: "claude-opus-5",
+        inputHash: "export-fixture",
+        output: { lines: [{ price_book_item_id: fullItem!.id, base_quantity: 20, rationale: "20 squares", confidence: "high" }] },
+        disposition: "accepted",
+        suggestionReview: {
+          modifierCodes: {
+            suggested: ["EXPORT_STEEP"],
+            accepted: [{ code: "EXPORT_STEEP", reason: "the measurement report's own values satisfy this condition" }],
+            rejected: [],
+            appliedUnsuggested: [],
+          },
+          measurementSuggestions: [
+            { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 1 },
+          ],
+          droppedLines: [{ priceBookItemId: fullItem!.id, reason: "quantity_exceeds_cap" }],
+          clampedLineCount: 1,
+        },
       });
 
       // --- The bidding domain, including the addendum's storage key ------
@@ -638,6 +672,86 @@ describe("buildExportBundle", () => {
 });
 
 /**
+ * REVIEW J, R16 — THE FILE, NOT ONLY THE KEY.
+ *
+ * The addendum fix had two halves: `redact` replaced the raw bucket path in
+ * the row with an opaque ref, and `collectMedia` put the file in
+ * `media/manifest.json`. Deleting the redaction is caught. Deleting the
+ * manifest entry while KEEPING the redaction left this file green at 26
+ * passed — and the result is a bundle in which the addendum's document is
+ * neither named by its key nor listed anywhere: the file has left the export
+ * entirely, unnoticed. FR-018 and constitution VII's portability guarantee are
+ * about the FILE.
+ *
+ * Every other storage-key column had the same exposure — `logoUrl`,
+ * `reportDocumentUrl`, `documentUrl`, `storageKey` — so this is ONE assertion
+ * over the whole manifest rather than one per entity, and its subjects come
+ * from `exportedMediaColumns()`. A new key-bearing column is under it the day
+ * its spec is written.
+ */
+describe("every redacted storage key in the bundle is a file the manifest lists (R16, FR-018)", () => {
+  it("holds the whole bundle to it, with the columns derived from the export specs", async () => {
+    const { zip } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+    const entries = readZip(zip);
+    const manifest = JSON.parse(
+      entries.find((e) => e.name === "media/manifest.json")!.data.toString("utf-8"),
+    ) as Record<string, unknown>[];
+    const refs = new Set(manifest.map((entry) => String(entry.ref)));
+
+    const columns = exportedMediaColumns();
+    // Non-vacuity for the derivation itself: the bundle really does carry
+    // several key-bearing columns.
+    expect(columns.length).toBeGreaterThanOrEqual(5);
+
+    const orphans: string[] = [];
+    let checked = 0;
+    for (const { folder, column, mediaOnly } of columns) {
+      // A media-only folder emits no JSON at all (its rows feed the manifest
+      // and nothing else), so there is no row in the bundle to join back.
+      if (mediaOnly) continue;
+      const entry = entries.find((e) => e.name === `${folder}/${folder}.json`);
+      expect(entry, `${folder} declares a media column but has no folder in the bundle`).toBeDefined();
+      const rows = JSON.parse(entry!.data.toString("utf-8")) as Record<string, unknown>[];
+      for (const row of rows) {
+        const value = row[column];
+        if (!value) continue;
+        checked += 1;
+        // It is a ref rather than a path — the redaction half.
+        if (String(value).includes("/")) orphans.push(`${folder}.${column} still holds a raw storage key`);
+        // ...and the manifest lists the file that ref names — the half that
+        // was unguarded, and the half the guarantee is actually about.
+        else if (!refs.has(String(value))) orphans.push(`${folder}.${column} = ${String(value)} is in no manifest entry`);
+      }
+    }
+
+    // Non-vacuity for the fixture: the assertion above had real values to look
+    // at, on more than one entity.
+    expect(checked).toBeGreaterThanOrEqual(4);
+    expect(
+      orphans.sort(),
+      "a storage-key column was redacted to an opaque ref that names no file in `media/manifest.json`, or was " +
+        "not redacted at all. Redacting the key without listing the file removes the document from the bundle " +
+        "entirely — every entity's key column must do BOTH, which is why `ExportEntitySpec.media` is one " +
+        "declaration rather than two hooks.",
+    ).toEqual([]);
+  });
+
+  it("lists a manifest entry for every declared entity type the fixture seeds", async () => {
+    // The other direction, so the case above cannot pass on a bundle that
+    // simply stopped emitting rows.
+    const { zip } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+    const manifest = JSON.parse(
+      readZip(zip).find((e) => e.name === "media/manifest.json")!.data.toString("utf-8"),
+    ) as Record<string, unknown>[];
+    const seen = new Set(manifest.map((entry) => String(entry.entityType)));
+
+    for (const entityType of ["company", "measurement_report", "contract", "bid_addendum", "compliance_document"]) {
+      expect(seen, `${entityType} seeds a storage key in this fixture but has no manifest entry`).toContain(entityType);
+    }
+  });
+});
+
+/**
  * T106 — THE BUNDLE'S CONTENT, NOT MERELY ITS TABLE OF CONTENTS.
  *
  * `coverage.test.ts` proves every tenant table has a FOLDER. Nothing proved a
@@ -669,7 +783,6 @@ describe("the bundle carries rows, and rows carry columns (T106, FR-018)", () =>
     ["signature_records", "signing is feature 001's, and needs the whole OTP/sign flow to produce one"],
     ["payments", "Stripe intents need the payment suite's mocks"],
     ["notifications", "written by the domain functions, not by a fixture row"],
-    ["ai_events", "written by the AI gateway; src/jobs/estimate-draft.test.ts drives it"],
     ["sms_opt_out_registry", "the opt-out registry is feature 001's, driven in its own suite"],
     ["import_batches", "an import batch is created by the import pipeline"],
     ["export_jobs", "created by createExportJob, which the tests below drive separately"],
@@ -781,6 +894,28 @@ describe("the bundle carries rows, and rows carry columns (T106, FR-018)", () =>
       expect(rows!.some((row) => column in row), `${qualified} is excused but is not an exported column`).toBe(true);
       expect(rows!.every((row) => row[column] === null), `${qualified} is excused but the fixture now fills it in`).toBe(true);
     }
+  });
+
+  it("carries migration 0058's ai_event.suggestion_review, with the server's verdict intact", async () => {
+    // `ai_events` is not a table feature 002 ADDED, so the null-column guard
+    // above does not reach it — but 0058's column is this group's, and a jsonb
+    // payload is exactly the shape a hand-rolled writer mangles.
+    const { zip } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+    const rows = JSON.parse(
+      readZip(zip).find((e) => e.name === "ai_events/ai_events.json")!.data.toString("utf-8"),
+    ) as Record<string, unknown>[];
+
+    expect(rows).toHaveLength(1);
+    const review = rows[0]!.suggestionReview as {
+      modifierCodes: { accepted: { code: string }[] };
+      measurementSuggestions: { field: string; heldLineCount: number }[];
+      droppedLines: { reason: string }[];
+      clampedLineCount: number;
+    };
+    expect(review.modifierCodes.accepted[0]!.code).toBe("EXPORT_STEEP");
+    expect(review.measurementSuggestions[0]).toMatchObject({ field: "layer_count", heldLineCount: 1 });
+    expect(review.droppedLines[0]!.reason).toBe("quantity_exceeds_cap");
+    expect(review.clampedLineCount).toBe(1);
   });
 
   it("the feature 002 rows really are in the bundle, with their awkward column types intact", async () => {

@@ -49,7 +49,13 @@ import type {
 } from "@/modules/ai/suggestion-review";
 import { writeAudit } from "@/modules/audit";
 import { assertAccessible, catalogMarkupFor, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
-import { loadLinePricingContext, priceLine, writeLineModifiersInTx, type UnappliedCondition } from "@/modules/estimate/line-pricing";
+import {
+  formulaAppliesWaste,
+  loadLinePricingContext,
+  priceLine,
+  writeLineModifiersInTx,
+  type UnappliedCondition,
+} from "@/modules/estimate/line-pricing";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { CONFIRMABLE_MEASUREMENT_FIELDS } from "@/modules/measurement";
 import { notify } from "@/modules/notifications";
@@ -527,16 +533,26 @@ function priceProposedLines(
     const formula = assemblyItemRow?.quantityFormula;
     if (formula) {
       try {
-        const formulaQuantity = evaluateFormula(formula, formulaValues);
+        // BOTH SIDES PRE-WASTE (T103), AND THE BASELINE HAS TO BE MADE SO
+        // (review J LOW 1). Since T038 an assembly formula no longer
+        // multiplies waste in, so `formulaQuantity` is normally a base
+        // quantity already. Where a contractor's OWN formula still does — the
+        // un-migrated company `formulaAppliesWaste` exists for — the raw
+        // formula returns a POST-waste figure, and comparing the model's
+        // pre-waste proposal against it inflated the baseline by the waste
+        // factor and made this clamp looser on exactly those companies. The
+        // comment here used to claim the opposite.
+        //
+        // Zeroing `waste_bps` is the whole fix: it is the identifier such a
+        // formula multiplies in (`ceil(squares * (1 + waste_bps/10000) * 3)`),
+        // so evaluating with it at zero yields the figure the formula would
+        // have produced had T038 already reached it. The pricing path solves
+        // the same problem the other way, by forcing the LINE's waste to zero
+        // for that formula — one hazard, one predicate, two consequences.
+        const baselineValues = formulaAppliesWaste(formula) ? { ...formulaValues, waste_bps: 0 } : formulaValues;
+        const formulaQuantity = evaluateFormula(formula, baselineValues);
         if (formulaQuantity > 0) {
           hasFormulaBaseline = true;
-          // BOTH SIDES PRE-WASTE (T103). Since T038 an assembly formula no
-          // longer multiplies waste in, so `formulaQuantity` is a base
-          // quantity too — and where a contractor's own formula still does,
-          // `buildEstimateDraftPrompt` withholds it from the model, so the
-          // model's figure is not derived from it either. Comparing a
-          // post-waste proposal against a pre-waste baseline is what used to
-          // make this clamp stricter on some companies than others.
           if (line.base_quantity > formulaQuantity * QUANTITY_CLAMP_MULTIPLE) {
             confidence = "low";
             clampedLineCount += 1;

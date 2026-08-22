@@ -379,8 +379,18 @@ export function scoreSeededConditions(goldenCase: GoldenCase): string[] {
  * src/modules/estimate/line-pricing.ts forces the line's waste to zero for.
  * One rule; a fixture cannot be waste-free by this file's reckoning and
  * waste-bearing by the pricing path's.
+ *
+ * AND THAT SHARING IS NOW PINNED (review J, R15). Replacing the shared
+ * predicate with a hand-rolled substring test left `runner.test.ts` green at 7
+ * passed: the ten goldens all spell waste the same way, so a literal check
+ * agrees with the parser on every one of them. That is the identical failure
+ * `formula.ts`'s own docstring records one file over — "pointing this at the
+ * wrong query left the provisioning test green" — and the rule has to be pinned
+ * on its own terms rather than through whatever the fixtures happen to contain
+ * this week. EXPORTED for that reason, and the cases in `runner.test.ts` spell
+ * waste in ways this set does not.
  */
-function scoreGoldenFormulasArePreWaste(goldenCase: GoldenCase): string[] {
+export function scoreGoldenFormulasArePreWaste(goldenCase: GoldenCase): string[] {
   const offenders: string[] = [];
   for (const asm of goldenCase.assemblies) {
     for (const item of asm.items) {
