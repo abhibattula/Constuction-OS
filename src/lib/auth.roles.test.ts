@@ -96,6 +96,8 @@ const ROLE_SITES: RoleSite[] = [
   { file: "app/(office)/settings/ai/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/company/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/company/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "app/(office)/settings/compliance/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match. Defence in depth behind settings/layout.tsx and the domain's own FR-029g write guard; a server action is reachable by POST whatever the page drew." },
+  { file: "app/(office)/settings/compliance/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/conditions/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/conditions/page.tsx", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/(office)/settings/crews/actions.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },

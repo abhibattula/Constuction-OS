@@ -29,6 +29,11 @@ const SETTINGS_SHEETS = [
     blurb: "Pitch, storey height and layer count: the named bands that make a price reflect the job.",
   },
   {
+    href: "/settings/compliance",
+    title: "Compliance",
+    blurb: "Insurance, the additional-insured endorsement, your W-9 and your licence — and which of them a bid cannot be submitted without.",
+  },
+  {
     href: "/settings/payments",
     title: "Payments",
     blurb: "Connect Stripe to collect signed-contract deposits.",
