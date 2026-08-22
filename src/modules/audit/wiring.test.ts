@@ -90,6 +90,7 @@ import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
 import { estimateLine } from "@/db/schema/estimate";
+import { priceBookItem } from "@/db/schema/pricebook";
 import { proposalOption } from "@/db/schema/proposal";
 import { withCompany, withoutTenant } from "@/db/tenancy";
 import type { Session } from "@/lib/auth";
@@ -118,7 +119,7 @@ import {
   updateScopeStatement,
 } from "@/modules/bidding";
 import { recordPhoneOptOut } from "@/modules/crm/optout";
-import { addLine, approve, createEstimate, deleteLine, submitForReview, updateLine } from "@/modules/estimate";
+import { addLine, approve, createEstimate, deleteLine, setEstimatePricing, setPricingMode, submitForReview, updateLine } from "@/modules/estimate";
 import { createExportJob } from "@/modules/export";
 import { applyPriceBookImportBatch, confirmPriceBookMapping, createImportBatch, runPriceBookMapping } from "@/modules/import";
 import { createOrResumeDepositIntent } from "@/modules/payment/pay";
@@ -135,6 +136,22 @@ import { requestAiDraft } from "@/modules/estimate";
 import { acceptLine } from "@/modules/estimate/dispositions";
 import { finalizeSignature } from "@/modules/contract/sign";
 import { createMeasurementReport, verifyMeasurementReport } from "@/modules/measurement";
+import {
+  deleteComplianceDocument,
+  fileComplianceDocument,
+  setBidRequiredDocumentKinds,
+  supersedeComplianceDocument,
+  updateComplianceDocument,
+} from "@/modules/compliance";
+import {
+  createConditionModifier,
+  createCrew,
+  deleteConditionModifier,
+  recomputeDerivedLabor,
+  setDerivedLabor,
+  updateConditionModifier,
+  updateCrew,
+} from "@/modules/pricebook";
 import { updateConnectStatusFromAccountEvent } from "@/modules/payment/connect";
 import { runDispositionRollup, setAiDraftingDefaultOn } from "@/modules/ai/rollup";
 import { updateCompanySettings } from "@/modules/company";
@@ -190,6 +207,18 @@ const ids = {
   // back next quarter, so it is audited and so it is driven here.
   pursuedDecisionId: "",
   declinedDecisionId: "",
+  // T105 — contracts/events.md's "Audit events added" table:
+  crewId: "",
+  derivedLaborItemId: "",
+  componentEditedItemId: "",
+  conditionModifierId: "",
+  deactivatedConditionModifierId: "",
+  steepMeasurementReportId: "",
+  pricingEstimateId: "",
+  pricedLineId: "",
+  complianceDocumentId: "",
+  supersedingComplianceDocumentId: "",
+  deletedComplianceDocumentId: "",
 };
 
 type AuditRow = typeof auditLog.$inferSelect;
@@ -851,6 +880,199 @@ beforeAll(async () => {
     ).decisionId;
   }
 
+
+  // ==== Feature 002's own audited mutations (T105) =======================
+  // contracts/events.md's "Audit events added" table, driven for real.
+  // Groups A-I shipped every one of these with an audit row nothing in this
+  // file produced — which is the gap the same-PR rule in this suite's
+  // docstring exists to close, arriving one group late.
+  {
+    // --- crew: created, then the wage rise (FR-004) --------------------
+    ids.crewId = (
+      await createCrew(session, { name: "Wiring Crew", size: 4, baseHourlyCents: 2800, burdenBps: 4500, hoursPerDay: 8 }, testDb.db)
+    ).id;
+
+    // --- price_book_item: labor_derived, then labor_recomputed after the
+    // --- wage rise that made it stale ----------------------------------
+    ids.derivedLaborItemId = (
+      await createPriceBookItem(
+        session,
+        { kind: "labor", name: "Wiring Install Labor", unit: "sq", unitCostCents: 7500, origin: "manual" },
+        testDb.db,
+      )
+    ).id;
+    await setDerivedLabor(
+      session,
+      { priceBookItemId: ids.derivedLaborItemId, crewId: ids.crewId, basis: "crew_hours", crewHoursPerUnit: 1.5 },
+      testDb.db,
+    );
+    await updateCrew(session, { crewId: ids.crewId, baseHourlyCents: 3200 }, testDb.db);
+    await recomputeDerivedLabor(session, {}, testDb.db);
+
+    // --- price_book_item: a components edit. contracts/events.md calls
+    // --- this `components_edited`; the domain writes `updated` carrying
+    // --- the split, which the assertion below reads. --------------------
+    ids.componentEditedItemId = (
+      await createPriceBookItem(
+        session,
+        { kind: "material", name: "Wiring Membrane", unit: "roll", unitCostCents: 9000, origin: "manual" },
+        testDb.db,
+      )
+    ).id;
+    await updatePriceBookItem(
+      session,
+      {
+        priceBookItemId: ids.componentEditedItemId,
+        components: { materialCostCents: 6000, laborCostCents: 3000, equipmentCostCents: 0, subCostCents: 0, otherCostCents: 0 },
+      },
+      testDb.db,
+    );
+
+    // --- condition_modifier: created / updated / deactivated ------------
+    ids.conditionModifierId = (
+      await createConditionModifier(
+        session,
+        {
+          code: "WIRING_STEEP",
+          name: "Steep slope, 8/12 and above",
+          category: "pitch",
+          target: "labor",
+          factorBps: 2500,
+          applyOrder: 10,
+          condition: { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+          appliesToKinds: ["labor"],
+          origin: "manual",
+        },
+        testDb.db,
+      )
+    ).id;
+    await updateConditionModifier(session, { conditionModifierId: ids.conditionModifierId, factorBps: 3000 }, testDb.db);
+
+    ids.deactivatedConditionModifierId = (
+      await createConditionModifier(
+        session,
+        { code: "WIRING_RETIRED", name: "A band this company stopped using", category: "other", target: "all", factorBps: 500, origin: "manual" },
+        testDb.db,
+      )
+    ).id;
+    await deleteConditionModifier(session, ids.deactivatedConditionModifierId, testDb.db);
+
+    // --- estimate: pricing_mode_changed, then the overhead/profit rates --
+    // A steep roof of its own, so the band above actually fires on the line
+    // below and `appliedConditions` is a non-empty list rather than a field
+    // that happens to serialise.
+    ids.steepMeasurementReportId = (
+      await createMeasurementReport(
+        session,
+        {
+          propertyId: ids.propertyId,
+          provenance: "manual",
+          status: "complete",
+          quantities: { totalAreaSqft: 2000, squares: 20, predominantPitch: "10/12", pitchRise: 10 },
+        },
+        testDb.db,
+      )
+    ).id;
+    ids.pricingEstimateId = (
+      await createEstimate(
+        session,
+        { propertyId: ids.propertyId, jobType: "replacement", measurementReportId: ids.steepMeasurementReportId },
+        testDb.db,
+      )
+    ).id;
+    await setPricingMode(session, { estimateId: ids.pricingEstimateId, pricingMode: "cost_plus" }, testDb.db);
+    await setEstimatePricing(
+      session,
+      {
+        estimateId: ids.pricingEstimateId,
+        patch: { overheadMethod: "percent_of_cost", overheadBps: 1200, profitMethod: "margin", profitBps: 1000, contingencyBps: 300 },
+      },
+      testDb.db,
+    );
+
+    // --- estimate_line: the conditions that applied, the line type and the
+    // --- waste factor. contracts/events.md names three actions here; the
+    // --- domain writes them into `created`/`updated`. -------------------
+    // READ BACK, not hard-coded: `addLine` only inherits the catalog row's
+    // COMPONENT SPLIT when the supplied unit cost equals the row's own, and a
+    // line whose cost nobody attributed takes no condition at all. Typing the
+    // derived figure here would make this fixture depend on the crew
+    // arithmetic and quietly stop exercising conditions the day it changed.
+    const derivedCostCents = (
+      await withCompany(
+        companyId,
+        (tx) => tx.select({ unitCostCents: priceBookItem.unitCostCents }).from(priceBookItem).where(eq(priceBookItem.id, ids.derivedLaborItemId)),
+        testDb.db,
+      )
+    )[0]!.unitCostCents;
+    ids.pricedLineId = (
+      await addLine(
+        session,
+        {
+          estimateId: ids.pricingEstimateId,
+          line: {
+            description: "Wiring Install Labor",
+            priceBookItemId: ids.derivedLaborItemId,
+            quantity: 20,
+            unit: "sq",
+            unitCostCents: derivedCostCents,
+            markupBps: 0,
+            source: `price_book:${ids.derivedLaborItemId}`,
+          },
+        },
+        testDb.db,
+      )
+    ).lineId;
+    await updateLine(session, { estimateLineId: ids.pricedLineId, patch: { lineType: "alternate", wasteBps: 500 } }, testDb.db);
+
+    // --- compliance_document: created / updated / superseded / deleted ---
+    ids.complianceDocumentId = (
+      await fileComplianceDocument(
+        session,
+        {
+          kind: "insurance_certificate",
+          label: "GL 2026-27",
+          issuer: "Wiring Mutual",
+          reference: "GL-1",
+          issuedOn: "2026-07-01",
+          expiresOn: "2027-06-30",
+          storageKey: `${companyId}/document/wiring-coi.pdf`,
+          notes: "Filed by the office.",
+        },
+        testDb.db,
+      )
+    ).complianceDocumentId;
+    await updateComplianceDocument(session, { complianceDocumentId: ids.complianceDocumentId, notes: "Renewal requested." }, testDb.db);
+    ids.supersedingComplianceDocumentId = (
+      await supersedeComplianceDocument(
+        session,
+        {
+          supersedesId: ids.complianceDocumentId,
+          kind: "insurance_certificate",
+          label: "GL 2027-28",
+          issuer: "Wiring Mutual",
+          reference: "GL-2",
+          issuedOn: "2027-07-01",
+          expiresOn: "2028-06-30",
+          storageKey: `${companyId}/document/wiring-coi-2.pdf`,
+        },
+        testDb.db,
+      )
+    ).complianceDocumentId;
+
+    ids.deletedComplianceDocumentId = (
+      await fileComplianceDocument(
+        session,
+        { kind: "w9", label: "W-9 filed by mistake", storageKey: `${companyId}/document/wiring-w9.pdf` },
+        testDb.db,
+      )
+    ).complianceDocumentId;
+    await deleteComplianceDocument(session, ids.deletedComplianceDocumentId, testDb.db);
+
+    // --- company: which document kinds a bid requires (FR-030) ----------
+    await setBidRequiredDocumentKinds(session, ["insurance_certificate", "w9"], testDb.db);
+  }
+
   // --- Expiry sweep LAST: by now every other proposal is terminal, so the
   // --- injected future clock expires exactly the one live proposal ---------
   {
@@ -986,7 +1208,7 @@ describe("T089 — every mutation class writes its audit row", () => {
       (tx) => tx.select().from(auditLog).where(eq(auditLog.entityType, "price_book_item")),
       testDb.db,
     );
-    expect(importedItemRows.filter((r) => r.action === "created")).toHaveLength(3); // two manual + one imported
+    expect(importedItemRows.filter((r) => r.action === "created")).toHaveLength(5); // four manual + one imported
   });
 
   it("export: the request is audited under the job's id", async () => {
@@ -1206,6 +1428,20 @@ const EXPECTED_AUDIT_SURFACE = [
   "scope_statement/updated",
   "sms_opt_out_registry/opt_out_re_confirmed",
   "sms_opt_out_registry/opted_out",
+  "company/bid_required_document_kinds_changed",
+  "compliance_document/created",
+  "compliance_document/deleted",
+  "compliance_document/superseded",
+  "compliance_document/updated",
+  "condition_modifier/created",
+  "condition_modifier/deleted",
+  "condition_modifier/updated",
+  "crew/created",
+  "crew/updated",
+  "estimate/pricing_changed",
+  "estimate/pricing_mode_changed",
+  "price_book_item/labor_derived",
+  "price_book_item/labor_recomputed",
 ].sort();
 
 describe("the commercial bid package: every audited mutation of the bidding domain (G1 review, M5)", () => {
@@ -1335,6 +1571,144 @@ describe("the commercial bid package: every audited mutation of the bidding doma
       deliveryStatus: "sent",
       providerRef: "re_wiring",
     });
+  });
+});
+
+/**
+ * T105 — contracts/events.md's "Audit events added" table, asserted.
+ *
+ * WHERE THE TABLE AND THE CODE DISAGREE, THE CODE IS DESCRIBED AND THE
+ * CONTRACT IS CORRECTED, not the other way round and not silently. Three of
+ * the table's names were never implemented under those names, and each
+ * disagreement is a real decision the domain made:
+ *
+ *   * `price_book_item/components_edited` is written as `updated` carrying
+ *     the five components — the same row a reprice writes, because a
+ *     component split IS a reprice (`unit_cost_cents` becomes their sum);
+ *   * `condition_modifier/deactivated` is `deleted`, a soft delete, which is
+ *     the vocabulary every other catalog row uses;
+ *   * `estimate/overhead_changed` and `profit_changed` are one
+ *     `pricing_changed` row, because `setEstimatePricing` sets overhead,
+ *     profit, contingency and tax basis in one guarded write and splitting
+ *     the audit row would claim four separate acts where there was one;
+ *   * `estimate_line/conditions_applied`, `line_type_changed` and
+ *     `waste_changed` are fields inside the `created`/`updated` rows the line
+ *     writers already produce, which is why the assertions below read the
+ *     PAYLOAD rather than looking for three more actions.
+ *
+ * Two rows of that table name mutations that do not exist at all —
+ * `crew/deleted` and `condition_modifier/baseline_cleared` — and no test can
+ * drive a function nobody wrote. contracts/events.md now says so.
+ */
+describe("T105 — feature 002's audited mutations (contracts/events.md)", () => {
+  it("the crew: created, and the wage rise that makes every derived cost stale (FR-004)", async () => {
+    const rows = await rowsFor(ids.crewId);
+    expectAudit(rows, { entityType: "crew", action: "created", actor: USER_ACTOR });
+    const updated = expectAudit(rows, { entityType: "crew", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(updated.previousValue).toMatchObject({ baseHourlyCents: 2800 });
+    expect(updated.newValue).toMatchObject({ baseHourlyCents: 3200 });
+  });
+
+  it("the derived labour cost: pointed at a crew, then recomputed after the wage moved", async () => {
+    const rows = await rowsFor(ids.derivedLaborItemId);
+    const derived = expectAudit(rows, { entityType: "price_book_item", action: "labor_derived", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(derived.newValue).toMatchObject({ crewId: ids.crewId, laborBasis: "crew_hours" });
+
+    // The recompute is the row that has to carry the whole before-and-after:
+    // "the shingle labour went from X to Y on the 3rd because the crew's wage
+    // moved" is a question asked a year later.
+    const recomputed = expectAudit(rows, {
+      entityType: "price_book_item",
+      action: "labor_recomputed",
+      actor: USER_ACTOR,
+      previousValueNonNull: true,
+    });
+    const before = recomputed.previousValue as { laborCostCents: number };
+    const after = recomputed.newValue as { laborCostCents: number };
+    expect(after.laborCostCents).toBeGreaterThan(before.laborCostCents);
+  });
+
+  it("a component split is audited as the reprice it is, carrying the five numbers", async () => {
+    const rows = await rowsFor(ids.componentEditedItemId);
+    const updated = expectAudit(rows, { entityType: "price_book_item", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    // 9000 in `material` before, split 6000/3000 after — and the total is
+    // unchanged, which is exactly why the pre-image has to name the split
+    // rather than the total.
+    expect(updated.previousValue).toMatchObject({ materialCostCents: 9000, laborCostCents: 0 });
+    expect(updated.newValue).toMatchObject({ materialCostCents: 6000, laborCostCents: 3000 });
+  });
+
+  it("the condition band: created / updated (pre-image carrying the OLD factor) / deactivated", async () => {
+    const rows = await rowsFor(ids.conditionModifierId);
+    const created = expectAudit(rows, { entityType: "condition_modifier", action: "created", actor: USER_ACTOR });
+    expect(created.newValue).toMatchObject({ code: "WIRING_STEEP", factorBps: 2500 });
+    const updated = expectAudit(rows, { entityType: "condition_modifier", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    // The factor is the number that decides money; a trail that recorded only
+    // the new one could not answer what an estimate priced last month.
+    expect(updated.previousValue).toMatchObject({ factorBps: 2500 });
+    expect(updated.newValue).toMatchObject({ factorBps: 3000 });
+
+    const retired = await rowsFor(ids.deactivatedConditionModifierId);
+    const deleted = expectAudit(retired, { entityType: "condition_modifier", action: "deleted", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(deleted.previousValue).toMatchObject({ code: "WIRING_RETIRED" });
+  });
+
+  it("the estimate's pricing: the MODE and the RATES are two different acts, and two different rows", async () => {
+    const rows = await rowsFor(ids.pricingEstimateId);
+    const mode = expectAudit(rows, { entityType: "estimate", action: "pricing_mode_changed", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(mode.previousValue).toMatchObject({ pricingMode: "line_markup" });
+    expect(mode.newValue).toMatchObject({ pricingMode: "cost_plus" });
+
+    const rates = expectAudit(rows, { entityType: "estimate", action: "pricing_changed", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(rates.newValue).toMatchObject({ overheadMethod: "percent_of_cost", overheadBps: 1200, profitMethod: "margin", profitBps: 1000 });
+    expect(rates.previousValue).toMatchObject({ overheadMethod: "none", profitMethod: "markup", profitBps: 0 });
+  });
+
+  it("the priced line records WHICH conditions moved the money, at the moment they applied", async () => {
+    const rows = await rowsFor(ids.pricedLineId);
+    const created = expectAudit(rows, { entityType: "estimate_line", action: "created", actor: USER_ACTOR });
+    // The steep band fired against this estimate's own 10/12 report. The
+    // trail names it — combined with the immutable estimate_line_modifier
+    // rows, this is what answers a general contractor months later.
+    expect((created.newValue as { appliedConditions: string[] }).appliedConditions).toEqual(["WIRING_STEEP"]);
+    // Non-vacuity: the list really can be empty, so a green assertion here
+    // means the band fired rather than that the field serialises.
+    expect((created.newValue as { appliedConditions: string[] }).appliedConditions).not.toEqual([]);
+
+    const updated = expectAudit(rows, { entityType: "estimate_line", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(updated.previousValue).toMatchObject({ lineType: "standard", wasteBps: 0 });
+    expect(updated.newValue).toMatchObject({ lineType: "alternate", wasteBps: 500 });
+  });
+
+  it("the compliance vault: filed / edited / superseded / deleted, each with what it replaced", async () => {
+    const rows = await rowsFor(ids.complianceDocumentId);
+    const created = expectAudit(rows, { entityType: "compliance_document", action: "created", actor: USER_ACTOR });
+    expect(created.newValue).toMatchObject({ kind: "insurance_certificate", label: "GL 2026-27" });
+    const updated = expectAudit(rows, { entityType: "compliance_document", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(updated.previousValue).toMatchObject({ notes: "Filed by the office." });
+    // The SUPERSEDED row is where "what cover was in force on the day of the
+    // loss" is answered, so the pre-image has to show it un-replaced.
+    const superseded = expectAudit(rows, { entityType: "compliance_document", action: "superseded", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(superseded.previousValue).toMatchObject({ supersededBy: null });
+    expect(superseded.newValue).toMatchObject({ supersededBy: ids.supersedingComplianceDocumentId });
+
+    const replacement = await rowsFor(ids.supersedingComplianceDocumentId);
+    expectAudit(replacement, { entityType: "compliance_document", action: "created", actor: USER_ACTOR });
+
+    const removed = await rowsFor(ids.deletedComplianceDocumentId);
+    const deleted = expectAudit(removed, { entityType: "compliance_document", action: "deleted", actor: USER_ACTOR, previousValueNonNull: true });
+    expect(deleted.previousValue).toMatchObject({ label: "W-9 filed by mistake" });
+  });
+
+  it("which document kinds a bid requires is a company setting, audited on the company (FR-030)", async () => {
+    const rows = await rowsFor(companyId);
+    const changed = expectAudit(rows, {
+      entityType: "company",
+      action: "bid_required_document_kinds_changed",
+      actor: USER_ACTOR,
+      previousValueNonNull: true,
+    });
+    expect(changed.newValue).toMatchObject({ bidRequiredDocumentKinds: ["insurance_certificate", "w9"] });
   });
 });
 

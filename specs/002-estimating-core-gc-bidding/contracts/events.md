@@ -45,19 +45,29 @@ high-volume consumers to it.
 
 Every one carries a true pre-image and the acting role.
 
-| Entity | Actions |
-|---|---|
-| `price_book_item` | `labor_recomputed`, `components_edited` |
-| `crew` | `created`, `updated`, `deleted` |
-| `condition_modifier` | `created`, `updated`, `deactivated`, `baseline_cleared` |
-| `estimate` | `pricing_mode_changed`, `overhead_changed`, `profit_changed` |
-| `estimate_line` | `conditions_applied` (with the applied set), `line_type_changed`, `waste_changed` |
-| `bid_package` | `created`, `no_bid_recorded`, `estimate_attached`, `submitted`, `outcome_recorded`, `subcontract_recorded` |
-| `bid_addendum` | `recorded`, `acknowledged` |
-| `compliance_document` | `created`, `superseded`, `deleted` |
-| `opportunity_decision` | `recorded` |
+**RECONCILED WITH THE SHIPPED CODE, 2026-08-22 (T105).** This table was written before the domain
+functions were, and named six actions the code spells differently and two it does not have at all.
+Every row below is now driven for real by `src/modules/audit/wiring.test.ts` and checked in to its
+`EXPECTED_AUDIT_SURFACE`, so the two can no longer drift. The "as shipped" column is what the trail
+actually says; the original names are kept beside them, because each difference is a decision worth
+being able to read back.
 
-`estimate_line.conditions_applied` is the one that matters for trust: it records which conditions
-moved the money and by how much, at the moment they were applied. Combined with the immutable
-`estimate_line_modifier` rows, it is what lets a contractor answer a general contractor asking why a
-number is what it is — months later, after the catalog has changed.
+| Entity | As shipped | Originally specified, and why it differs |
+|---|---|---|
+| `price_book_item` | `labor_derived`, `labor_recomputed` | `labor_derived` was missing here — pointing an item at a crew for the first time is its own act |
+| `price_book_item` | `updated` | `components_edited`: a component split IS a reprice (`unit_cost_cents` becomes their sum), so it writes the same row a reprice writes, carrying the five numbers |
+| `crew` | `created`, `updated` | `deleted`: **not implemented.** There is no `deleteCrew`. A crew is referenced by every item whose labour derives from it, and nobody has decided what deleting one should do to those costs |
+| `condition_modifier` | `created`, `updated`, `deleted` | `deactivated` is spelled `deleted` — a soft delete, the vocabulary every other catalog row uses. `baseline_cleared`: **not implemented.** `baseline_labeled` is cleared as part of an `updated` row when the factor moves, not as an act of its own |
+| `estimate` | `pricing_mode_changed`, `pricing_changed` | `overhead_changed` + `profit_changed` are one `pricing_changed` row: `setEstimatePricing` sets overhead, profit, contingency and tax basis in one guarded write, and splitting it would claim four acts where there was one |
+| `estimate_line` | `created`, `updated` (both carrying the fields below) | `conditions_applied`, `line_type_changed` and `waste_changed` are not separate actions. The applied set rides on `created` as `appliedConditions`; the line type and the waste factor ride on `updated` with their pre-image |
+| `bid_package` | `created`, `no_bid_recorded`, `estimate_attached`, `submitted`, `outcome_recorded`, `subcontract_recorded`, `bidding_started`, `missed`, `reopened`, `scope_reordered` | as specified, plus four the lifecycle grew |
+| `bid_addendum` | `recorded`, `acknowledged`, `reprice_cleared` | as specified, plus the flag coming back down |
+| `compliance_document` | `created`, `updated`, `superseded`, `deleted` | as specified, plus an edit that is not a supersession |
+| `company` | `bid_required_document_kinds_changed` | not previously listed; FR-030's requirement set is a company setting |
+| `opportunity_decision` | `recorded` | as specified |
+
+The `estimate_line` row is the one that matters for trust: `appliedConditions` records which
+conditions moved the money, at the moment they were applied. Combined with the immutable
+`estimate_line_modifier` rows — which carry the basis, the factor and the delta in cents — it is what
+lets a contractor answer a general contractor asking why a number is what it is, months later, after
+the catalog has changed.
