@@ -27,6 +27,15 @@ import { describe, expect, it } from "vitest";
  * 2.04:1 on them in dark mode. The bands now measure real tokens, and two
  * further cases below assert the two invariants that make a single measurement
  * per band sufficient.
+ *
+ * Group K closed the second hole, which was the same shape one level up: the
+ * WASHES were enumerated by hand, so six of their eighteen text pairings were
+ * measured and twelve were not, and no boundary was ever measured against one
+ * at all. The matrix is now a cross product of three named token sets, and
+ * deriving it turned up a real defect on the first run — `--edge` at 2.81:1
+ * against `--canary-wash` in dark, which is the border of every field and
+ * button inside a canary block. A pairing this product can render is now
+ * measured because the sets say it exists, not because somebody listed it.
  */
 
 const CSS_PATH = fileURLToPath(new URL("../globals.css", import.meta.url));
@@ -104,6 +113,27 @@ const BANDS = ["canary", "pink"] as const;
 /** The inks that theme-swap. None of them may ever be printed on a copy band; the `is unreadable on` cases below are what says so, in numbers. */
 const SWAPPING_TEXTS = ["ink", "ink-soft", "pencil", "stamp-text"] as const;
 
+/**
+ * The three background/foreground sets the matrix below is derived from, so a
+ * pairing is measured because the system CAN render it rather than because
+ * somebody remembered to list it.
+ *
+ * SHEETS is `BODY_TONE` in `src/app/_ui/ticket.tsx` read as data: every fill a
+ * block body, a page or a notice can take. TEXTS is every ink a child of one
+ * may set — the same four `SWAPPING_TEXTS`, which is not a coincidence: an ink
+ * that re-resolves with the theme is exactly an ink that belongs on a sheet
+ * and never on a band. BOUNDARIES is every token that draws a control's
+ * border: `--edge` for a field, a button or a ticket, `--stamp` for the
+ * primary button and an invalid field, `--pencil` for the dashed outline of a
+ * disabled control or an unfilled blank. `--rule` is deliberately absent —
+ * it draws the hairline between two rows, which SC 1.4.11 does not govern,
+ * and the whole point of the I16 token split was to stop one token doing both
+ * jobs.
+ */
+const SHEETS = ["ground", "ground-raised", "ground-sunk", "canary-wash", "pink-wash", "stamp-wash"] as const;
+const TEXTS = ["ink", "ink-soft", "pencil", "stamp-text"] as const;
+const BOUNDARIES = ["edge", "stamp", "pencil"] as const;
+
 interface Pairing {
   what: string;
   fg: string;
@@ -119,27 +149,21 @@ function pairings(tokens: Record<string, string>): Pairing[] {
     return value;
   };
 
-  const grounds = ["ground", "ground-raised", "ground-sunk"];
-  const texts = ["ink", "ink-soft", "pencil", "stamp-text"];
-
   const list: Pairing[] = [];
 
-  // Body text on every sheet the product prints on.
-  for (const ground of grounds) {
-    for (const text of texts) {
-      list.push({ what: `${text} on ${ground}`, fg: t(text), bg: t(ground), min: 4.5 });
+  // Body text on every sheet the product prints on. SHEETS is the whole set of
+  // backgrounds a block body can take — the three grounds plus the three
+  // washes, which are exactly `BODY_TONE` in `src/app/_ui/ticket.tsx` — and
+  // TEXTS is every ink a child of one may set. The cross product is derived
+  // rather than listed, because the listed version measured six of the
+  // eighteen wash pairings and said nothing about the other twelve: group K
+  // added the bid, compliance and opportunity surfaces, each of which prints
+  // ink-soft and pencil inside stamp- and pink-toned blocks.
+  for (const sheet of SHEETS) {
+    for (const text of TEXTS) {
+      list.push({ what: `${text} on ${sheet}`, fg: t(text), bg: t(sheet), min: 4.5 });
     }
   }
-
-  // Text on the copy washes and the red-stamped block.
-  list.push(
-    { what: "ink on canary-wash", fg: t("ink"), bg: t("canary-wash"), min: 4.5 },
-    { what: "ink-soft on canary-wash", fg: t("ink-soft"), bg: t("canary-wash"), min: 4.5 },
-    { what: "ink on pink-wash", fg: t("ink"), bg: t("pink-wash"), min: 4.5 },
-    { what: "ink-soft on pink-wash", fg: t("ink-soft"), bg: t("pink-wash"), min: 4.5 },
-    { what: "ink on stamp-wash", fg: t("ink"), bg: t("stamp-wash"), min: 4.5 },
-    { what: "stamp-text on stamp-wash", fg: t("stamp-text"), bg: t("stamp-wash"), min: 4.5 },
-  );
 
   // Filled controls and label strips: the `--stamp-ink` token is exactly the
   // `--accent-foreground` C9 asked for — the primary CTA is never `text-white`
@@ -162,13 +186,18 @@ function pairings(tokens: Record<string, string>): Pairing[] {
   // Control boundaries — WCAG 2.2 SC 1.4.11 non-text contrast. This is the
   // token split I16 required: `--edge` draws control borders, `--rule` only
   // ever draws decorative dividers between rows.
-  for (const ground of grounds) {
-    list.push({ what: `edge boundary on ${ground}`, fg: t("edge"), bg: t(ground), min: 3 });
+  //
+  // Derived over the same SHEETS, and that is what found the one real defect
+  // in this pass: a field or a button inside a canary- or pink-toned block
+  // draws `--edge` against the block's wash, and in dark that measured 2.81:1
+  // and 2.93:1 — under the floor, unmeasured, on three surfaces that shipped
+  // in this feature. `--edge` was lifted in `globals.css` rather than the
+  // pairing being argued away.
+  for (const sheet of SHEETS) {
+    for (const boundary of BOUNDARIES) {
+      list.push({ what: `${boundary} boundary on ${sheet}`, fg: t(boundary), bg: t(sheet), min: 3 });
+    }
   }
-  list.push(
-    { what: "stamp button border on ground", fg: t("stamp"), bg: t("ground"), min: 3 },
-    { what: "pencil dashed boundary on ground", fg: t("pencil"), bg: t("ground"), min: 3 },
-  );
 
   return list;
 }
@@ -225,6 +254,18 @@ describe("The Counter Ticket palette holds WCAG AA in both modes", () => {
       });
     }
   }
+
+  /**
+   * The matrix is only as wide as `SHEETS`, so a new wash token added to
+   * `globals.css` would be a whole column of pairings nobody measured — which
+   * is precisely how the twelve unmeasured wash pairings above came to exist.
+   * Every `--*-wash` in the stylesheet must therefore be a sheet here.
+   */
+  it("every wash token in the stylesheet is a sheet this matrix measures", () => {
+    const washes = Object.keys(LIGHT).filter((name) => name.endsWith("-wash"));
+    expect(washes.length).toBeGreaterThan(0);
+    expect([...SHEETS]).toEqual(expect.arrayContaining(washes));
+  });
 
   it("parses real values out of the shipped stylesheet, so a re-skin moves these numbers", () => {
     expect(Object.keys(LIGHT).length).toBeGreaterThan(10);

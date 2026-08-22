@@ -100,7 +100,15 @@ export default async function OfficeLayout({ children }: { children: ReactNode }
         </nav>
       </div>
 
-      <main id="office-main" className="min-w-0 flex-1 p-4 sm:p-6">
+      {/*
+        `tabIndex={-1}` is what makes the skip link above actually skip
+        (known-limitations 9.3, the half that was still open). A `<main>` is
+        not focusable by default, so Safari scrolls to the fragment and leaves
+        focus where it was — the next Tab returns the keyboard user to the top
+        of the nav rail they had just asked to skip. Negative, so it is a
+        programmatic focus target and never a tab stop of its own.
+      */}
+      <main id="office-main" tabIndex={-1} className="min-w-0 flex-1 p-4 sm:p-6">
         {children}
       </main>
     </div>

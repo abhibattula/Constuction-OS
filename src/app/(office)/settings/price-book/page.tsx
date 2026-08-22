@@ -213,8 +213,20 @@ export default async function PriceBookPage({ searchParams }: PriceBookPageProps
               ))}
             </select>
           </Field>
-          <Field label="Unit cost ($)" className="w-32" hint="Lands in the component the kind names. Split it afterwards.">
-            <input type="number" step="0.01" name="unitCostDollars" required className="t-field text-right" />
+          <Field
+            label="Unit cost ($)"
+            className="w-32"
+            hintId="new-item-unit-cost-hint"
+            hint="Lands in the component the kind names. Split it afterwards."
+          >
+            <input
+              type="number"
+              step="0.01"
+              name="unitCostDollars"
+              required
+              aria-describedby="new-item-unit-cost-hint"
+              className="t-field text-right"
+            />
           </Field>
           <Field label="Markup (%)" className="w-28">
             <input type="number" step="0.01" name="defaultMarkupPercent" className="t-field text-right" />
@@ -381,7 +393,12 @@ function ItemRow({
               />
               Takes waste
             </label>
-            <Field label="Default waste (%)" className="w-32" hint="Blank falls through to the measurement's suggestion.">
+            <Field
+              label="Default waste (%)"
+              className="w-32"
+              hintId={`default-waste-hint-${item.id}`}
+              hint="Blank falls through to the measurement's suggestion."
+            >
               <input
                 type="number"
                 step="0.01"
@@ -389,6 +406,7 @@ function ItemRow({
                 name="defaultWastePercent"
                 defaultValue={item.defaultWasteBps === null ? "" : (item.defaultWasteBps / 100).toFixed(2)}
                 aria-label={`Default waste for ${item.name}`}
+                aria-describedby={`default-waste-hint-${item.id}`}
                 className="t-field text-right"
               />
             </Field>

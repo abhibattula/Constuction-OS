@@ -153,7 +153,7 @@ Every money document in this product is one carbon-copy triplicate. The same rul
 
 The translation is honest flat print, not costume. Sheets are square-cut (`0px` radius everywhere), rules are true hairlines, stamps are boxed condensed caps struck a couple of degrees off-square, and the tear line between copies is a real perforation of dotted holes. What the build refuses is as load-bearing as what it draws: there is no faked paper grain, no CSS emboss, no imitation ink bleed, no drop shadow anywhere. Depth is carried by three ground tones and one hairline, exactly as a printed form carries it. The standing discipline this world was chosen under is that the moment it starts simulating the *texture* of paper rather than the *logic* of paper, it becomes a skin instead of a system.
 
-Light is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: `src/app/_ui/contrast.test.ts` parses the shipped `globals.css` and runs 68 assertions — 58 measured foreground/background pairings across the two modes, plus ten guards: that the copy bands and their inks never theme-swap, that no theme-swapping ink is legible on either band, and that the dark block genuinely overrides rather than silently inheriting — so changing a hex is what makes the suite go red.
+Light is the committed default because of the scene: an owner at a desk or a truck laptop in daylight, and a homeowner on a phone, often outdoors. Dark is the same ticket under a work light — the carbon sheet rather than the top copy — and it is held to the same AA floor. Both modes are machine-verified: `src/app/_ui/contrast.test.ts` parses the shipped `globals.css` and runs 107 assertions — 96 measured pairings across the two modes, plus eleven guards: that the copy bands and their inks never theme-swap, that no theme-swapping ink is legible on either band, that every wash token in the stylesheet is a sheet the matrix measures, and that the dark block genuinely overrides rather than silently inheriting — so changing a hex is what makes the suite go red. The pairings are a cross product of three named token sets rather than a list: every ink on every sheet, and every control-boundary token on every sheet. Deriving it rather than listing it is what found the last defect — `--edge` at 2.81:1 against `--canary-wash` in dark, the border of every field and button inside a canary block, unmeasured because nobody had thought to write that row down.
 
 **Key Characteristics:**
 - Six functional colors, each with a job; none decorative.
@@ -223,6 +223,8 @@ Neither token appears in the dark block, and that absence is asserted by name: `
 **The Typed-Into-The-Blank Rule.** If a value came off the system — an amount, a count, a date, an id, a ticket number — it is set in Courier. If it is a sentence a person reads, it is Libre Franklin. If it is printed onto the form rather than into it, it is Big Shoulders in caps. A number in the body face means someone reached for the wrong voice.
 
 **The One Masthead Rule.** Exactly one display-scale line per surface, in the masthead strip above the double rule. Section heads step down to Label; they never compete with the masthead.
+
+**The Heading Order Rule.** Every heading in this system is set in Label, so its level is invisible on the screen and carries no weight at all except for somebody navigating by heading. That is exactly why it goes wrong: `Masthead` is the surface's `h1`, a `TicketBlock` or `TicketFrame` label strip is an `h2` (`h3` with `headingLevel={3}`), a `Tape` opens at `h2`, and a component drawn inside a block starts at `h3` and steps down from there. A file may not skip a level and may not open deeper than `h3` — `src/app/_ui/a11y.test.ts` parses the JSX and says so, because two of these had already shipped: a panel that opened at `h4` under an `h2`, and four scope collections drawn as `h3` beside their own siblings so a heading list filed them under whichever block happened to precede them. A `Notice` heading is deliberately a `<p>`: a notice is an aside, not a section.
 
 ## Layout
 
@@ -310,7 +312,7 @@ Two animations, both structural. `.feeds-in` runs a ruled line in from `0.5rem` 
 - **Do** change density by changing `--rule-pitch` (`2.75rem` guided, `2rem` ledger) and nothing else — one grammar at two line-heights.
 - **Do** set every system-derived value in Courier with tabular figures, and every printed-on label in condensed display caps.
 - **Do** keep exactly one stamp-red primary action per surface.
-- **Do** run the contrast test after touching any hex; it parses the shipped stylesheet and runs 68 assertions across both modes.
+- **Do** run the contrast test after touching any hex; it parses the shipped stylesheet and runs 107 assertions across both modes.
 - **Do** print `{colors.band-ink}` or `{colors.band-stamp}` — and nothing else — on a canary or pink *fill*. The bands are paper and do not theme-swap, so their ink must not either.
 - **Do** render empty states as ruled blank lines with a plain sentence on them.
 - **Do** keep icons on the 24-grid at 1.75 stroke with butt caps and miter joins, always `aria-hidden`, always beside words.

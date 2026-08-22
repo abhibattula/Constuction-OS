@@ -260,9 +260,10 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
             <Field
               label={detail.estimate ? "Attach a newer approved revision" : "Attach an approved estimate"}
               className="min-w-[20rem]"
+              hintId="attach-estimate-hint"
               hint="Attaching the approved estimate is what prices the package — and what re-prices it after an addendum."
             >
-              <select name="estimateId" required className="t-field">
+              <select name="estimateId" required aria-describedby="attach-estimate-hint" className="t-field">
                 <option value="">Choose an approved estimate&hellip;</option>
                 {approvedEstimates.map((row) => (
                   <option key={row.id} value={row.id}>
@@ -372,8 +373,12 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
           <TicketBlock title="Submit this bid" tone="stock">
             <form action={submitBidAction} className="flex flex-wrap items-end gap-3">
               <input type="hidden" name="bidPackageId" value={pkg.id} />
-              <Field label="Delivery" hint="A download you hand over yourself, or an email sent for you.">
-                <select name="method" className="t-field">
+              <Field
+                label="Delivery"
+                hintId="bid-delivery-hint"
+                hint="A download you hand over yourself, or an email sent for you."
+              >
+                <select name="method" aria-describedby="bid-delivery-hint" className="t-field">
                   <option value="download">Download</option>
                   <option value="email">Email</option>
                 </select>
@@ -409,8 +414,19 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
                 <option value="no_decision">No decision</option>
               </select>
             </Field>
-            <Field label="Subcontract value ($)" className="w-40" hint="Awarded only — off the GC's document.">
-              <input type="number" step="0.01" name="subcontractValueDollars" className="t-field" />
+            <Field
+              label="Subcontract value ($)"
+              className="w-40"
+              hintId="subcontract-value-hint"
+              hint="Awarded only — off the GC's document."
+            >
+              <input
+                type="number"
+                step="0.01"
+                name="subcontractValueDollars"
+                aria-describedby="subcontract-value-hint"
+                className="t-field"
+              />
             </Field>
             <Field label="Executed on" className="w-40">
               <input type="date" name="subcontractExecutedOn" className="t-field" />
@@ -565,8 +581,14 @@ function ScopeCollection({
   bidPackageId: string;
   editable: boolean;
 }) {
+  // An `<h2>`, like every other block on this page (group K's heading sweep).
+  // These four sit in a grid at the page's own level, between "Priced from"
+  // and "Addenda" — drawn as `<h3>` they read, in a heading list, as
+  // subsections of whichever block precedes them, which is false: an exclusion
+  // is not part of the estimate attachment. `t-label` is the same class at
+  // either level, so nothing moves on the screen.
   return (
-    <TicketFrame title={SCOPE_LABELS[kind]} note={`${statements.length}`} headingLevel={3}>
+    <TicketFrame title={SCOPE_LABELS[kind]} note={`${statements.length}`}>
       {statements.length === 0 ? (
         <Blanks lines={2}>
           {kind === "exclusion"

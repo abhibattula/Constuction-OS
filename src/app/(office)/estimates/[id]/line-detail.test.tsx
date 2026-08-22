@@ -250,6 +250,36 @@ describe("the why-this-number panel, as it is actually drawn", () => {
     expect(visibleText(renderDetail({ isLocked: false }))).toContain("Save line detail");
     expect(visibleText(renderDetail({ isLocked: true }))).not.toContain("Save line detail");
   });
+
+  /**
+   * THE PANEL'S PLACE IN THE OUTLINE (group K's heading sweep; Group E's
+   * review left this one open by name).
+   *
+   * It is drawn inside `TicketFrame title="Why these numbers"`, whose label
+   * strip is an `<h2>`, so opening at `<h4>` skipped a level and claimed a
+   * parent section nobody had drawn. The `<summary>` above carries the line's
+   * description, but a disclosure control is not a heading and a screen
+   * reader's heading list never saw it. `t-label` is the same class at either
+   * level, so nothing about this is visible on the screen — which is exactly
+   * why it needs a test rather than an eye. `src/app/_ui/a11y.test.ts` catches
+   * the same defect statically; this catches it in the rendered markup.
+   */
+  it("opens at h3 under the frame's h2, and steps to h4 for the conditions that did not apply", () => {
+    const html = renderDetail({
+      explanation: explanation({
+        unapplied: [{ code: "STEEP_GT", name: "Steep slope", reason: "this report records no pitch rise", missingVars: ["pitch_rise"] }],
+      }),
+    });
+
+    expect(html).toContain("<h3");
+    expect(html).toContain("Why this number");
+    expect(html).toContain("<h4");
+    expect(html).toContain("Not applied, as things stand today");
+    expect(html).not.toContain("<h5");
+    // And nothing above h3: a component cannot be the page's own heading.
+    expect(html).not.toContain("<h1");
+    expect(html).not.toContain("<h2");
+  });
 });
 
 describe("the notice that says the catalog price moved", () => {

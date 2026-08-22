@@ -84,10 +84,12 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
           <div className="flex flex-col gap-3">
             <Field
               label="Message template"
+              hintId="ack-template-hint"
               hint="Placeholders: {{company_name}}, {{customer_name}}."
             >
               <textarea
                 name="ackMessageTemplate"
+                aria-describedby="ack-template-hint"
                 defaultValue={settings.ackMessageTemplate ?? ""}
                 rows={3}
                 placeholder={DEFAULT_ACK_TEMPLATE}
@@ -105,11 +107,26 @@ export default async function MessagingSettingsPage({ searchParams }: MessagingS
 
         <TicketBlock title="Sender">
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Sender number" hint="E.164, e.g. +15125550100.">
-              <input type="text" name="twilioNumber" defaultValue={settings.twilioNumber ?? ""} className="t-field" />
+            <Field label="Sender number" hintId="sender-number-hint" hint="E.164, e.g. +15125550100.">
+              <input
+                type="text"
+                name="twilioNumber"
+                defaultValue={settings.twilioNumber ?? ""}
+                aria-describedby="sender-number-hint"
+                className="t-field"
+              />
             </Field>
-            <Field label="Default assignee" hint={"Used when the assignment rule is “fixed”."}>
-              <select name="defaultAssigneeUserId" defaultValue={settings.defaultAssigneeUserId ?? ""} className="t-field">
+            <Field
+              label="Default assignee"
+              hintId="default-assignee-hint"
+              hint={"Used when the assignment rule is “fixed”."}
+            >
+              <select
+                name="defaultAssigneeUserId"
+                defaultValue={settings.defaultAssigneeUserId ?? ""}
+                aria-describedby="default-assignee-hint"
+                className="t-field"
+              >
                 <option value="">Not configured</option>
                 {assignableUsers.map((u) => (
                   <option key={u.id} value={u.id}>

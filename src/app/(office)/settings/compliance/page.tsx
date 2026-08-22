@@ -182,6 +182,7 @@ export default async function CompliancePage({ searchParams }: CompliancePagePro
 
                     <DocumentForm
                       action={supersedeComplianceDocumentAction}
+                      idPrefix={`supersede-${document.id}`}
                       hiddenName="supersedesId"
                       hiddenValue={document.id}
                       heading="File the replacement"
@@ -212,6 +213,7 @@ export default async function CompliancePage({ searchParams }: CompliancePagePro
       <TicketBlock title="File a document" tone="stock">
         <DocumentForm
           action={fileComplianceDocumentAction}
+          idPrefix="file"
           heading={null}
           hint="Leave the expiry blank for anything that does not lapse, such as a W-9."
           submitLabel="File document"
@@ -322,6 +324,7 @@ function Term({ label, value, unfilledAs = "not recorded" }: { label: string; va
  */
 function DocumentForm({
   action,
+  idPrefix,
   hiddenName,
   hiddenValue,
   heading,
@@ -331,6 +334,8 @@ function DocumentForm({
   primary = false,
 }: {
   action: (formData: FormData) => Promise<void>;
+  /** This form is drawn once per document plus once for filing, so every hint id it mints has to be its own. */
+  idPrefix: string;
   hiddenName?: string;
   hiddenValue?: string;
   heading?: string | null;
@@ -354,14 +359,19 @@ function DocumentForm({
             ))}
           </select>
         </Field>
-        <Field label="Name" className="min-w-[16rem] flex-1" hint="What you call it — a GC asks for the policy, not the category.">
-          <input type="text" name="label" required className="t-field" />
+        <Field
+          label="Name"
+          className="min-w-[16rem] flex-1"
+          hintId={`${idPrefix}-label-hint`}
+          hint="What you call it — a GC asks for the policy, not the category."
+        >
+          <input type="text" name="label" required aria-describedby={`${idPrefix}-label-hint`} className="t-field" />
         </Field>
         <Field label="Issued by" className="min-w-[12rem]">
           <input type="text" name="issuer" className="t-field" />
         </Field>
-        <Field label="Reference" className="w-44" hint="Policy or licence number.">
-          <input type="text" name="reference" className="t-field" />
+        <Field label="Reference" className="w-44" hintId={`${idPrefix}-reference-hint`} hint="Policy or licence number.">
+          <input type="text" name="reference" aria-describedby={`${idPrefix}-reference-hint`} className="t-field" />
         </Field>
         <Field label="Issued on" className="w-40">
           <input type="date" name="issuedOn" className="t-field" />
@@ -369,8 +379,13 @@ function DocumentForm({
         <Field label="Expires on" className="w-40">
           <input type="date" name="expiresOn" className="t-field" />
         </Field>
-        <Field label="File reference" className="min-w-[16rem] flex-1" hint="The uploaded file's key, if you have one.">
-          <input type="text" name="storageKey" className="t-field" />
+        <Field
+          label="File reference"
+          className="min-w-[16rem] flex-1"
+          hintId={`${idPrefix}-storage-key-hint`}
+          hint="The uploaded file's key, if you have one."
+        >
+          <input type="text" name="storageKey" aria-describedby={`${idPrefix}-storage-key-hint`} className="t-field" />
         </Field>
         <Field label="Notes" className="min-w-[16rem] flex-1">
           <input type="text" name="notes" className="t-field" />

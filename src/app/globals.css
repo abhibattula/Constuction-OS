@@ -81,7 +81,15 @@
     --pencil: #9a9384;
 
     --rule: #3a3630;
-    --edge: #726b5e;
+    /* Lifted from #726b5e (group K). `--edge` draws control boundaries and
+       owes WCAG 1.4.11's 3:1 against whatever sheet it is drawn on. It cleared
+       that on the three grounds and was measured for the first time against
+       the three WASHES, which is where a field or a button sits inside a
+       canary, pink or stamp-toned block: 2.81:1 on `--canary-wash` and 2.93:1
+       on `--pink-wash`, in dark only. Now 3.25:1 at its worst across all six.
+       src/app/_ui/contrast.test.ts derives that matrix, so the number is what
+       fails, not an eye. */
+    --edge: #7c7568;
 
     --stamp: #f0705f;
     --stamp-text: #f0705f;

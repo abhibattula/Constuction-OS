@@ -125,8 +125,12 @@ export default async function BidsPage({ searchParams }: BidsPageProps) {
           <Field label="Project" className="min-w-[16rem] flex-1">
             <input type="text" name="projectName" required className="t-field" />
           </Field>
-          <Field label="Bids due" hint="The date AND time — commercial bids are due at 2pm, and the sweep acts on the minute.">
-            <input type="datetime-local" name="dueAt" required className="t-field" />
+          <Field
+            label="Bids due"
+            hintId="bid-due-hint"
+            hint="The date AND time — commercial bids are due at 2pm, and the sweep acts on the minute."
+          >
+            <input type="datetime-local" name="dueAt" required aria-describedby="bid-due-hint" className="t-field" />
           </Field>
           <button type="submit" className="t-btn-stamp">
             Create bid package

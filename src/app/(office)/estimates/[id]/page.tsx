@@ -445,9 +445,16 @@ export default async function EstimatePage({ params, searchParams }: EstimatePag
                 <Field
                   label="Assembly"
                   className="min-w-[16rem] flex-1"
+                  hintId="insert-assembly-hint"
                   hint={!estimate.measurementReportId ? "Link a measurement to this estimate to insert assemblies." : undefined}
                 >
-                  <select name="assemblyId" required className="t-field" disabled={!estimate.measurementReportId}>
+                  <select
+                    name="assemblyId"
+                    required
+                    aria-describedby={!estimate.measurementReportId ? "insert-assembly-hint" : undefined}
+                    className="t-field"
+                    disabled={!estimate.measurementReportId}
+                  >
                     <option value="">Choose an assembly&hellip;</option>
                     {assemblies.map((asm) => (
                       <option key={asm.id} value={asm.id}>
@@ -931,9 +938,15 @@ function PricingBlock({
           <div className="flex flex-wrap items-end gap-3">
             <Field
               label="Profit method"
+              hintId="profit-method-hint"
               hint="20% markup on $100 of cost is $20; a 20% margin on price is $25. The method is half the number."
             >
-              <select name="profitMethod" defaultValue={estimate.profitMethod} className="t-field">
+              <select
+                name="profitMethod"
+                defaultValue={estimate.profitMethod}
+                aria-describedby="profit-method-hint"
+                className="t-field"
+              >
                 <option value="markup">Markup on cost</option>
                 <option value="margin">Margin on price</option>
               </select>

@@ -131,7 +131,15 @@ function WhyPanel({
 
   return (
     <section className="flex flex-col gap-3" aria-label={`Why ${line.description} costs what it does`}>
-      <h4 className="t-label text-ink-soft">Why this number</h4>
+      {/*
+        h3, not h4 (group K's heading sweep; Group E's review left this open by
+        name). The panel is drawn inside `TicketFrame title="Why these
+        numbers"`, whose label strip is an `<h2>` — so opening at `<h4>` skipped
+        a level and claimed a parent section nobody had drawn. The `<summary>`
+        above carries the line's description, but a disclosure control is not a
+        heading and a screen reader's heading list never saw it.
+      */}
+      <h3 className="t-label text-ink-soft">Why this number</h3>
 
       {applied.length === 0 ? (
         <p className="max-w-[68ch] text-sm text-ink-soft">
@@ -192,7 +200,7 @@ function WhyPanel({
 
       {unapplied.length > 0 && (
         <div className="flex flex-col gap-2">
-          <h5 className="t-label text-ink-soft">Not applied, as things stand today</h5>
+          <h4 className="t-label text-ink-soft">Not applied, as things stand today</h4>
           <ul className="ruled" data-density="ledger">
             {unapplied.map((condition) => (
               <li key={condition.code} className="flex flex-col gap-0.5 py-1.5">

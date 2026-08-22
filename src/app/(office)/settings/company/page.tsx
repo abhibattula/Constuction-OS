@@ -120,11 +120,12 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
                 ))}
               </select>
             </Field>
-            <Field label="Deposit value" hint="Dollars if flat, percent if percent.">
+            <Field label="Deposit value" hintId="deposit-value-hint" hint="Dollars if flat, percent if percent.">
               <input
                 type="number"
                 step="0.01"
                 name="depositValue"
+                aria-describedby="deposit-value-hint"
                 defaultValue={settings.depositValue == null ? "" : (settings.depositValue / 100).toFixed(2)}
                 className="t-field text-right"
               />
@@ -178,21 +179,28 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
             </p>
             <Field
               label="Trade classification (NAICS)"
+              hintId="trade-classification-hint"
               hint="Roofing contractors are 238160. Separate several with commas."
             >
               <input
                 type="text"
                 name="tradeClassification"
+                aria-describedby="trade-classification-hint"
                 defaultValue={formatEntries(settings.tradeClassificationCodes)}
                 placeholder="238160"
                 className="t-field"
               />
             </Field>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Service area — states" hint="Two-letter codes, separated by commas: TX, OK, NM.">
+              <Field
+                label="Service area — states"
+                hintId="service-area-states-hint"
+                hint="Two-letter codes, separated by commas: TX, OK, NM."
+              >
                 <input
                   type="text"
                   name="serviceAreaStates"
+                  aria-describedby="service-area-states-hint"
                   defaultValue={formatEntries(settings.serviceAreaStates)}
                   placeholder="TX"
                   className="t-field"
@@ -200,11 +208,13 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
               </Field>
               <Field
                 label="Service area — counties"
+                hintId="service-area-counties-hint"
                 hint="Written STATE:County, as TX:Bell — the state prefix is required, because Washington County exists in thirty states. The federal source publishes city and state and no county, so a county-only service area matches nothing from it."
               >
                 <input
                   type="text"
                   name="serviceAreaCounties"
+                  aria-describedby="service-area-counties-hint"
                   defaultValue={formatEntries(settings.serviceAreaCounties)}
                   placeholder="TX:Bell"
                   className="t-field"
