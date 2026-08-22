@@ -258,9 +258,18 @@ function labelled(): { label: string; source: string }[] {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-/** The code with its reasoning taken out: half these files argue in prose for the rules enforced here. */
+/**
+ * The code with its reasoning taken out: half these files argue in prose for
+ * the rules enforced here.
+ *
+ * LINE COMMENTS COME OFF FIRST. Doing it the other way round treats the `/*`
+ * inside a `//` comment as an opening delimiter and loses everything up to the
+ * next closing one -- which is not hypothetical: `src/db/client.ts`'s header
+ * sentence "do NOT import outside src/db/**" hid its own six imports from this
+ * census.
+ */
 function withoutComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
+  return source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
 }
 
 /**
@@ -1259,5 +1268,18 @@ describe("nothing in src/ can load a module this product did not install", () =>
     ]) {
       expect(innocent.match(LOADED_THROUGH_A_VARIABLE), innocent).toBeNull();
     }
+
+    // ...and a `//` line containing `/*` does not blind the extractor. Found
+    // in this repository: `src/db/client.ts`'s header sentence "do NOT import
+    // outside src/db/**" opened a comment that ran to the next docstring, and
+    // its own six imports were invisible to this census.
+    const hidden = ['// do NOT import outside src/db/**', 'import puppeteer from "puppeteer";', "/** later. */"].join(
+      "\n",
+    );
+    expect(specifiersIn(hidden), "the census went blind behind a line comment").toContain("puppeteer");
+    expect(
+      hidden.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " "),
+      "the order this replaced: the import between the two delimiters disappears",
+    ).not.toContain("puppeteer");
   });
 });

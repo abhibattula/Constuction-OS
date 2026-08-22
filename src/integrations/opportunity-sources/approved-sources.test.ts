@@ -788,9 +788,18 @@ function opportunitySurfaceFiles(): { label: string; source: string }[] {
  * headless browser", "MUST NOT access any third-party service using a
  * contractor's credentials" -- and a detector that fired on the argument for
  * a rule is a detector somebody deletes.
+ *
+ * LINE COMMENTS COME OFF FIRST, AND THE ORDER IS THE WHOLE POINT. Stripping
+ * block comments first treats the `/*` inside a `//` comment as an opening
+ * delimiter, and everything from there to the next `*` `/` in the file
+ * disappears. That is not hypothetical: `src/db/client.ts`'s header says "do
+ * NOT import outside src/db/**", the `b/**` in that sentence opened a comment
+ * that ran to the next docstring, and 341 characters of real code -- six
+ * import statements among them -- were invisible to every detector in this
+ * repository. One line of a comment, and a file drops out of the census.
  */
 function withoutComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
+  return source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
 }
 
 /**
@@ -1248,6 +1257,33 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     expect("await page.type(sel, password);".match(CREDENTIAL_WORD)).toHaveLength(1);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => 'fetch("https://api.planhub.com/bids")'.includes(host))).toBe(true);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => '"https://app.bidnetdirect.com/login"'.includes(host))).toBe(true);
+
+    // THE COMMENT STRIPPER'S ORDER, which is a detector in its own right.
+    //
+    // Stripping block comments first reads the `/*` inside a `//` line as an
+    // opening delimiter and loses everything up to the next closing one. Found
+    // in this repository, not imagined: `src/db/client.ts`'s header sentence
+    // "do NOT import outside src/db/**" hid its own six import statements from
+    // every census here. Anything a contributor writes after such a line is
+    // invisible, and the line reads as ordinary prose.
+    const hiddenBehindALineComment = [
+      "// do NOT import outside src/db/**",
+      "const send = globalThis.fetch;",
+      "/** A docstring, whose closing delimiter used to end the comment that line opened. */",
+      'await send("https://vendor.example.com/bids");',
+    ].join("\n");
+    expect(outboundMentions(hiddenBehindALineComment), "the census went blind behind a line comment").toContain(
+      "fetch:1",
+    );
+    expect([...withoutComments(hiddenBehindALineComment).matchAll(ABSOLUTE_URL)].map((match) => match[1])).toEqual([
+      "https://vendor.example.com/bids",
+    ]);
+    // The control: the order this replaced really did lose it, so the case
+    // above is a repair and not a decoration.
+    expect(
+      hiddenBehindALineComment.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " "),
+      "block comments first: the harvester between the two delimiters disappears",
+    ).not.toContain("globalThis.fetch");
 
     // The address census, which is the one detector that does not care HOW the
     // request is made -- the shape that beat everything else here.

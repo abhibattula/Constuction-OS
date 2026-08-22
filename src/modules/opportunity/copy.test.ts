@@ -108,8 +108,11 @@ function surfaceFiles(): { label: string; source: string }[] {
  */
 function visibleStrings(source: string): string[] {
   const strings: string[] = [];
-  // Strip block comments and line comments first: the reasoning lives there.
-  const code = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
+  // Strip the comments first: the reasoning lives there. LINE COMMENTS BEFORE
+  // BLOCK ONES -- the other order reads the `/*` inside a `//` comment as an
+  // opening delimiter and loses every string up to the next closing one, which
+  // is how `src/db/client.ts` hid its own imports from a sibling census.
+  const code = source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
   for (const match of code.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) strings.push(match[1]!);
   for (const match of code.matchAll(/'((?:[^'\\\n]|\\.)*)'/g)) strings.push(match[1]!);
   // JSX text between tags, which is where most of a page's prose lives.
