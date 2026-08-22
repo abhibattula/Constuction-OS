@@ -250,7 +250,12 @@ async function syncApprovedSourcesInTx(tx: DatabaseTransaction, companyId: strin
         name: adapter.name,
         accessBasis: adapter.accessBasis,
         baseUrl: adapter.defaultBaseUrl,
-        enabled: true,
+        // SWITCHED OFF while the adapter's endpoint is a documented default
+        // rather than a verified one. Seeding `true` against a URL nobody has
+        // ever fetched makes the first contractor who presses Refresh the
+        // experiment; the flag lives on the adapter so the day somebody
+        // captures the file, one line turns it on for everybody.
+        enabled: adapter.endpointVerified,
       });
       continue;
     }
@@ -535,6 +540,22 @@ export async function refreshOpportunities(
         // nothing.
         const noLongerPublished =
           presentIds.length > 0 ? notInArray(opportunity.externalId, presentIds) : sql`true`;
+        // AND ONLY WHAT THE PASS ACTUALLY ASKED FOR.
+        //
+        // The trade filter is applied AT RETRIEVAL (decision 3 above), so a
+        // pass only ever sees rows inside the company's current trade
+        // classification. Without this clause, editing that classification
+        // withdrew everything stored under the old one -- the product
+        // asserting that two agencies pulled their solicitations because
+        // somebody corrected a typo in a NAICS code. It is the same rule as
+        // the failed-source rule two branches up, and for the same reason:
+        // absence from a pass that never asked about a row is not evidence
+        // about that row. Widening the classification brings them back under
+        // the sweep on the next pass; narrowing it leaves them stored,
+        // unwithdrawn and unmatched, which is what they are.
+        const withinThisPassesTrades = inArray(opportunity.naicsCode, [
+          ...configuration.tradeClassificationCodes,
+        ]);
         const withdrawn = await tx
           .update(opportunity)
           .set({ withdrawnAt: new Date(), withdrawnObservedAt: retrievedAt })
@@ -543,6 +564,7 @@ export async function refreshOpportunities(
               eq(opportunity.companyId, session.companyId),
               eq(opportunity.sourceKey, source.key),
               isNull(opportunity.withdrawnAt),
+              withinThisPassesTrades,
               noLongerPublished,
             ),
           )
@@ -607,6 +629,18 @@ export interface OpportunitySourceStatus {
   lastAttemptedAt: Date | null;
   lastSucceededAt: Date | null;
   lastError: string | null;
+  /**
+   * Whether this source publishes a county, taken from the ADAPTER rather
+   * than from the row (FR-033d). A company whose service area is counties
+   * alone passes the configuration gate — "states and/or counties" — and
+   * against sources that publish none it then gets a permanently empty list
+   * with no explanation, which is the outcome FR-033d exists to forbid. The
+   * page says so beside the empty list, and says it from this.
+   *
+   * False for a source key with no adapter: an unregistered source publishes
+   * nothing at all.
+   */
+  publishesCounty: boolean;
 }
 
 export interface OpportunityListing {
@@ -739,6 +773,10 @@ function toSourceStatus(row: OpportunitySource): OpportunitySourceStatus {
     lastAttemptedAt: row.lastAttemptedAt,
     lastSucceededAt: row.lastSucceededAt,
     lastError: row.lastError,
+    // Derived from the approved list, not hard-coded: the day an adapter that
+    // publishes counties is registered, the sentence on the page stops being
+    // printed on its own.
+    publishesCounty: approvedOpportunitySources().some((adapter) => adapter.key === row.key && adapter.publishesCounty),
   };
 }
 

@@ -22,6 +22,7 @@ import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema
 import { withCompany } from "@/db/tenancy";
 import {
   createOpportunityFixture,
+  enableApprovedSources,
   federalExtract,
   FEDERAL_SOURCE_KEY,
   fetchFailing,
@@ -47,8 +48,12 @@ afterAll(async () => {
 });
 
 /** A fresh company per case, so one test's stored solicitations are never another's premise. */
-async function scenario(slug: string, configuration?: Parameters<typeof createOpportunityFixture>[1]) {
-  const fixture = await createOpportunityFixture(slug, configuration);
+async function scenario(
+  slug: string,
+  configuration?: Parameters<typeof createOpportunityFixture>[1],
+  options?: Parameters<typeof createOpportunityFixture>[2],
+) {
+  const fixture = await createOpportunityFixture(slug, configuration, options);
   return fixture;
 }
 
@@ -117,6 +122,39 @@ describe("T087 — a refresh reads the registry, stores what came back, and says
 
     expect(result.sources).toHaveLength(1);
     expect(result.sources[0]).toMatchObject({ key: FEDERAL_SOURCE_KEY, status: "ok", newCount: 1 });
+  });
+
+  it("seeds a source whose endpoint nobody has verified SWITCHED OFF, and retrieves nothing from it", async () => {
+    // `federalOpportunityAdapter.defaultBaseUrl` is a documented default, not a
+    // captured one -- its path, its keylessness and the spelling of every
+    // column name come from the extract's published description, and this
+    // environment has no network to check them with. Seeding that enabled makes
+    // the first contractor who presses Refresh the experiment. So the row is
+    // created off, and stays off until the launch gate in
+    // docs/known-limitations.md has produced its four artefacts.
+    const fixture = await scenario("opp-seeded-off", undefined, { enableSources: false });
+    const extract = federalExtract([{ noticeId: "off-1" }]);
+
+    const first = await refreshOpportunities(fixture.owner, { fetchImpl: fetchReturning(extract) }, fixture.testDb.db);
+    const seeded = await withCompany(
+      fixture.companyId,
+      (tx) => tx.select().from(opportunitySource).where(eq(opportunitySource.companyId, fixture.companyId)),
+      fixture.testDb.db,
+    );
+    expect(seeded.map((row) => row.key)).toEqual([FEDERAL_SOURCE_KEY]);
+    expect(seeded[0]!.enabled, "an unverified endpoint must be seeded switched off").toBe(false);
+    // ...and nothing was read from it, so no page can claim a retrieval.
+    expect(first.sources).toEqual([]);
+    expect(await storedFor(fixture)).toEqual([]);
+    expect((await listOpportunities(fixture.owner, fixture.testDb.db)).lastRetrievedAt).toBeNull();
+
+    // Switched on by an operator -- the step the launch gate ends with -- it
+    // retrieves normally. The off switch is a default, not a disablement.
+    await enableApprovedSources(fixture);
+    const second = await refreshOpportunities(fixture.owner, { fetchImpl: fetchReturning(extract) }, fixture.testDb.db);
+    expect(second.sources).toHaveLength(1);
+    expect(second).toMatchObject({ newCount: 1 });
+    await fixture.close();
   });
 
   it("counts a second pass over unchanged rows as neither new nor updated — a count that ticks up on every refresh says nothing", async () => {
@@ -711,6 +749,70 @@ describe("geography is applied on the way to the screen, and FR-036 is why", () 
     await fixture.close();
   });
 
+  it("NARROWING the trade classification withdraws nothing either, for the identical reason", async () => {
+    // The argument above was made for geography and not applied to trade, and
+    // the trade filter runs at RETRIEVAL: a pass under the new classification
+    // never asks about the rows stored under the old one, and the sweep then
+    // called every one of them withdrawn. A contractor who fixed a typo in
+    // their NAICS code was told two agencies had pulled their solicitations,
+    // with the rows stamped Withdrawn, `pursue` refusing them by name, and the
+    // tombstone surviving until another pass re-listed them.
+    const fixture = await scenario("opp-trade-narrowed", { tradeClassificationCodes: ["238160", "238170"] });
+    const extract = federalExtract([
+      { noticeId: "roof-1", naics: "238160" },
+      { noticeId: "side-1", naics: "238170" },
+    ]);
+    const first = await refreshOpportunities(fixture.owner, { fetchImpl: fetchReturning(extract) }, fixture.testDb.db);
+    expect(first).toMatchObject({ newCount: 2 });
+
+    await setOpportunityConfiguration(fixture, { tradeClassificationCodes: ["238160"] });
+    const after = await refreshOpportunities(fixture.owner, { fetchImpl: fetchReturning(extract) }, fixture.testDb.db);
+
+    expect(after.withdrawnCount, "a settings edit is not evidence that an agency withdrew anything").toBe(0);
+    for (const row of await storedFor(fixture)) expect(row.withdrawnAt).toBeNull();
+    const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(listing.withdrawnCount).toBe(0);
+    // The siding notice is simply no longer matched — which is the truthful
+    // account of a company that stopped bidding siding.
+    expect(listing.open.map((row) => row.opportunity.externalId)).toEqual(["roof-1"]);
+    expect(listing.retrievedCount).toBe(2);
+    await fixture.close();
+  });
+
+  it("still withdraws a solicitation that vanished from INSIDE the trade the pass asked about", async () => {
+    // The other half of the clause above: narrowing the sweep to the codes this
+    // pass asked for must not turn FR-036 off. A notice inside the current
+    // classification that stops being published is still withdrawn.
+    const fixture = await scenario("opp-trade-narrowed-still-withdraws", {
+      tradeClassificationCodes: ["238160", "238170"],
+    });
+    await refreshOpportunities(
+      fixture.owner,
+      {
+        fetchImpl: fetchReturning(
+          federalExtract([
+            { noticeId: "roof-1", naics: "238160" },
+            { noticeId: "roof-2", naics: "238160" },
+            { noticeId: "side-1", naics: "238170" },
+          ]),
+        ),
+      },
+      fixture.testDb.db,
+    );
+    await setOpportunityConfiguration(fixture, { tradeClassificationCodes: ["238160"] });
+    const after = await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "roof-1", naics: "238160" }])) },
+      fixture.testDb.db,
+    );
+
+    expect(after.withdrawnCount).toBe(1);
+    const stored = new Map((await storedFor(fixture)).map((row) => [row.externalId, row]));
+    expect(stored.get("roof-2")!.withdrawnAt).not.toBeNull();
+    expect(stored.get("side-1")!.withdrawnAt, "nobody asked about siding this pass").toBeNull();
+    await fixture.close();
+  });
+
   it("matches a county only with its state prefix, because Washington County is in thirty states", async () => {
     const fixture = await scenario("opp-county", {
       serviceAreaStates: null,
@@ -813,6 +915,27 @@ describe("the two doors this group opened are watched, not merely documented", (
     ).toEqual({
       "modules/bidding/index.ts": 2,
       "modules/opportunity/index.ts": 3,
+    });
+  });
+
+  /**
+   * ...and the same claim about the OPERATION rather than the identifier.
+   *
+   * The walker above enumerates mentions of a NAME, so a new module doing
+   * `tx.insert(bidPackage).values({...})` and never naming the helper walked
+   * straight past it — no role check, no zod validation, no audit row, which
+   * are precisely the three things the message above says a second writer
+   * would skip. A guard that watches a name only catches the contributor who
+   * used the name.
+   */
+  it("nothing outside the bidding module INSERTS a bid package, whatever it calls the helper", () => {
+    expect(
+      mentionsOf(/insert\s*\(\s*(?:\w+\.)?bidPackage\s*\)/g),
+      "a bid package is being written by something other than `createBidPackageInTx`. There is ONE writer in this " +
+        "codebase and G1 built it; a row inserted directly skips `assertCanAssemble`, the zod parse and the audit " +
+        "row, and an invited package with no audit row is an invitation nobody can explain.",
+    ).toEqual({
+      "modules/bidding/index.ts": 1,
     });
   });
 

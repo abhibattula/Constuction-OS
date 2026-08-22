@@ -518,12 +518,16 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   }
 
   it("asks for the body with a timeout and with redirects unfollowed", async () => {
-    const spy = vi.fn(async () => ({ status: 200, headers: new Headers(), body: streamOf(bytes("NoticeId\r\n")) }));
+    const spy = vi.fn(async (_url: string, _init: RequestInit) => ({
+      status: 200,
+      headers: new Headers(),
+      body: streamOf(bytes("NoticeId\r\n")),
+    }));
     vi.stubGlobal("fetch", spy);
 
     await defaultOpportunityFetch("https://sam.gov/extract.csv");
 
-    const init = spy.mock.calls[0]![1] as RequestInit;
+    const init = spy.mock.calls[0]![1];
     // `refreshOpportunities` runs INSIDE the user's request (contracts/events.md
     // D13: there is no job), so an unresponsive publisher with no ceiling hangs
     // a page render for as long as it likes.

@@ -73,6 +73,22 @@ export default async function OpportunitiesPage({ searchParams }: OpportunitiesP
 
   const { configuration, sources, lastRetrievedAt, open, history } = listing;
   const failing = sources.filter((source) => source.enabled && source.lastError !== null);
+  const switchedOn = sources.filter((source) => source.enabled);
+  // A company holding solicitations with every source switched off was being
+  // shown "Not retrieved yet" over a populated list: `lastRetrievedAt` is
+  // computed from the ENABLED sources and is null when there are none, while
+  // the list itself is not filtered by enablement. The list is real; what is
+  // not true is that nothing was ever retrieved.
+  const nothingSwitchedOn = sources.length > 0 && switchedOn.length === 0;
+  // FR-033d: a service area of counties alone passes the configuration gate —
+  // "states and/or counties" — and then matches nothing at all from a source
+  // that publishes no county. An empty list with no explanation is exactly
+  // what that requirement forbids, so the reason is printed beside it.
+  const countiesOnlyAgainstStateOnlySources =
+    configuration.configured &&
+    configuration.serviceAreaStates.length === 0 &&
+    configuration.serviceAreaCounties.length > 0 &&
+    switchedOn.every((source) => !source.publishesCounty);
 
   return (
     <div className="flex flex-col gap-6">
@@ -84,6 +100,8 @@ export default async function OpportunitiesPage({ searchParams }: OpportunitiesP
               <>
                 Retrieved {dateTimeFormatter.format(lastRetrievedAt)} ({relativeTime(lastRetrievedAt)})
               </>
+            ) : nothingSwitchedOn ? (
+              <span className="unfilled text-pencil">No source is switched on</span>
             ) : (
               <span className="unfilled text-pencil">Not retrieved yet</span>
             )}
@@ -131,6 +149,36 @@ export default async function OpportunitiesPage({ searchParams }: OpportunitiesP
             <Link href="/settings/company" className="t-link">
               Open Settings &gt; Company
             </Link>
+          </p>
+        </Notice>
+      )}
+
+      {nothingSwitchedOn && (
+        <Notice tone="stamp" heading="No source is switched on" role="alert">
+          <p className="mb-2">
+            Every approved source is switched off for this company, so pressing Refresh reads nothing at all. This is
+            not an empty result — it is a result nobody asked a source for.
+          </p>
+          <p>
+            The federal extract stays off until its published address has been downloaded once by hand and what came
+            back recorded; docs/known-limitations.md carries that checklist. Anything listed below was read while a
+            source was switched on, and nothing has looked at it since.
+          </p>
+        </Notice>
+      )}
+
+      {countiesOnlyAgainstStateOnlySources && (
+        <Notice tone="stamp" heading="Your service area is counties only" role="alert">
+          <p className="mb-2">
+            The sources switched on publish a city and a state for each solicitation and no county, so a service area
+            written as counties alone matches nothing from them. That is why this list is empty, rather than because
+            nothing was posted.
+          </p>
+          <p>
+            <Link href="/settings/company" className="t-link">
+              Add the states you cover in Settings &gt; Company
+            </Link>
+            .
           </p>
         </Notice>
       )}

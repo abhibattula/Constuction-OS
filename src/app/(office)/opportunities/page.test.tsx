@@ -22,7 +22,7 @@ import type { ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Opportunity } from "@/db/schema/opportunity";
-import type { OpportunityListing, OpportunityListRow } from "@/modules/opportunity";
+import type { OpportunityListing, OpportunityListRow, OpportunitySourceStatus } from "@/modules/opportunity";
 
 const h = vi.hoisted(() => {
   // Declared here rather than inline in the factory so the test can THROW one
@@ -93,6 +93,23 @@ function listRow(overrides: Partial<OpportunityListRow> = {}): OpportunityListRo
   };
 }
 
+function sourceStatus(overrides: Partial<OpportunitySourceStatus> = {}): OpportunitySourceStatus {
+  return {
+    key: "federal_contract_opportunities",
+    name: "Federal contract opportunities (SAM.gov)",
+    accessBasis: "Published daily bulk extract of contract opportunities. No key and no rate limit.",
+    enabled: true,
+    lastAttemptedAt: RETRIEVED_AT,
+    lastSucceededAt: RETRIEVED_AT,
+    lastError: null,
+    // The federal extract publishes a city and a state and no county. FR-033d
+    // lets a service area be counties alone, and against a source like this
+    // one that is a permanently empty list — which the page has to explain.
+    publishesCounty: false,
+    ...overrides,
+  };
+}
+
 function listing(overrides: Partial<OpportunityListing> = {}): OpportunityListing {
   return {
     configuration: {
@@ -102,17 +119,7 @@ function listing(overrides: Partial<OpportunityListing> = {}): OpportunityListin
       missing: [],
       configured: true,
     },
-    sources: [
-      {
-        key: "federal_contract_opportunities",
-        name: "Federal contract opportunities (SAM.gov)",
-        accessBasis: "Published daily bulk extract of contract opportunities. No key and no rate limit.",
-        enabled: true,
-        lastAttemptedAt: RETRIEVED_AT,
-        lastSucceededAt: RETRIEVED_AT,
-        lastError: null,
-      },
-    ],
+    sources: [sourceStatus()],
     lastRetrievedAt: RETRIEVED_AT,
     open: [listRow()],
     history: [],
@@ -161,6 +168,80 @@ describe("FR-033b — when this was retrieved, where it cannot be missed", () =>
     const html = await render();
     expect(html).toContain("Refresh now");
     expect(visibleText(html)).toContain("read only when you press Refresh");
+  });
+
+  it("does NOT say 'not retrieved yet' over a list it is holding, when every source is switched off", async () => {
+    // `lastRetrievedAt` is computed from the ENABLED sources and is null when
+    // there are none; the list itself is not filtered by enablement. So a
+    // company that switched its only source off saw "Not retrieved yet" above
+    // the solicitations it still holds — an FR-033b misstatement in the
+    // opposite direction from the one the oldest-not-newest rule protects
+    // against.
+    h.listOpportunities.mockResolvedValue(
+      listing({ lastRetrievedAt: null, sources: [sourceStatus({ enabled: false, lastError: null })] }),
+    );
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("Not retrieved yet");
+    expect(text).toContain("No source is switched on");
+    expect(text).toContain("This is not an empty result");
+    // ...and the list it is holding is still on the page, said to be what it is.
+    expect(text).toContain("Roof replacement, Building 4207");
+    expect(text).toContain("nothing has looked at it since");
+  });
+
+  it("says why the federal source is off, rather than leaving a dead Refresh button to be discovered", async () => {
+    h.listOpportunities.mockResolvedValue(
+      listing({ lastRetrievedAt: null, open: [], sources: [sourceStatus({ enabled: false })] }),
+    );
+    const text = visibleText(await render());
+    expect(text).toContain("downloaded once by hand");
+    expect(text).toContain("known-limitations");
+  });
+
+  it("draws no switched-off block when a source is on", async () => {
+    expect(visibleText(await render())).not.toContain("No source is switched on");
+  });
+});
+
+describe("FR-033d — a counties-only service area is told why its list is empty", () => {
+  const countiesOnly = {
+    tradeClassificationCodes: ["238160"],
+    serviceAreaStates: [],
+    serviceAreaCounties: ["TX:Bell"],
+    missing: [],
+    configured: true,
+  };
+
+  it("names the reason: the sources switched on publish no county at all", async () => {
+    // "states and/or counties" means counties alone passes the configuration
+    // gate — so the company gets no "Not configured yet" notice and a
+    // permanently empty list instead, which is the outcome FR-033d exists to
+    // forbid, reached through the front door.
+    h.listOpportunities.mockResolvedValue(
+      listing({ configuration: countiesOnly, open: [], retrievedCount: 12, sources: [sourceStatus()] }),
+    );
+    const text = visibleText(await render());
+
+    expect(text).toContain("Your service area is counties only");
+    expect(text).toContain("publish a city and a state for each solicitation and no county");
+    expect(text).toContain("Add the states you cover");
+    // Not the same thing as being unconfigured, and it must not say so.
+    expect(text).not.toContain("Not configured yet");
+  });
+
+  it("says nothing of the sort when the company also covers a state", async () => {
+    const text = visibleText(await render());
+    expect(text).not.toContain("Your service area is counties only");
+  });
+
+  it("says nothing of the sort once a source that publishes counties is switched on", async () => {
+    // Derived from the adapter, so the day a state-portal adapter lands the
+    // sentence stops printing itself without anyone remembering to delete it.
+    h.listOpportunities.mockResolvedValue(
+      listing({ configuration: countiesOnly, open: [], sources: [sourceStatus({ publishesCounty: true })] }),
+    );
+    expect(visibleText(await render())).not.toContain("Your service area is counties only");
   });
 });
 
@@ -269,15 +350,11 @@ describe("T082 — a source that failed is named, and the list is still there", 
     h.listOpportunities.mockResolvedValue(
       listing({
         sources: [
-          {
-            key: "federal_contract_opportunities",
-            name: "Federal contract opportunities (SAM.gov)",
+          sourceStatus({
             accessBasis: "Published daily bulk extract.",
-            enabled: true,
             lastAttemptedAt: new Date("2026-08-20T15:00:00.000Z"),
-            lastSucceededAt: RETRIEVED_AT,
             lastError: "answered 503 for its published extract",
-          },
+          }),
         ],
       }),
     );

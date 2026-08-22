@@ -17,8 +17,14 @@
  */
 import { eq } from "drizzle-orm";
 import { company } from "@/db/schema/company";
+import { opportunitySource } from "@/db/schema/opportunity";
 import { withCompany } from "@/db/tenancy";
-import { FEDERAL_SOURCE_KEY, ROOFING_NAICS_CODE, type OpportunityFetch } from "@/integrations/opportunity-sources";
+import {
+  approvedOpportunitySources,
+  FEDERAL_SOURCE_KEY,
+  ROOFING_NAICS_CODE,
+  type OpportunityFetch,
+} from "@/integrations/opportunity-sources";
 import { createBiddingFixture, type BiddingFixture } from "@/test/bidding-fixtures";
 
 export type OpportunityFixture = BiddingFixture;
@@ -108,9 +114,19 @@ export function fetchFailing(message: string): OpportunityFetch {
 }
 
 /**
- * A company with one seat per role, and a configured trade classification and
+ * A company with one seat per role, a configured trade classification and
  * service area — which `refreshOpportunities` requires before it will retrieve
- * anything at all (FR-033d).
+ * anything at all (FR-033d) — and its approved sources SWITCHED ON.
+ *
+ * The switching-on is explicit because the seeding is not: an adapter whose
+ * endpoint is a documented default rather than a verified one seeds its
+ * registry row `enabled = false` (see `federal.ts`), so a fixture that let the
+ * refresh seed its own row would retrieve nothing and every case below it
+ * would be asserting against a source nobody turned on. This is the operator
+ * action that follows the capture, done up front so each test's premise is
+ * "an enabled approved source" rather than a side effect.
+ *
+ * Pass `{ enableSources: false }` to observe the seeding itself.
  */
 export async function createOpportunityFixture(
   slug: string,
@@ -119,6 +135,7 @@ export async function createOpportunityFixture(
     serviceAreaStates?: string[] | null;
     serviceAreaCounties?: string[] | null;
   } = {},
+  options: { enableSources?: boolean } = {},
 ): Promise<OpportunityFixture> {
   const fixture = await createBiddingFixture(slug);
   await setOpportunityConfiguration(fixture, {
@@ -127,7 +144,42 @@ export async function createOpportunityFixture(
     serviceAreaCounties: null,
     ...configuration,
   });
+  if (options.enableSources !== false) await enableApprovedSources(fixture);
   return fixture;
+}
+
+/**
+ * Give this company an ENABLED registry row for every approved source — what
+ * an operator does once the endpoint has been captured and recorded.
+ *
+ * Written through the same columns `syncApprovedSourcesInTx` writes, so the
+ * row a test works against is the row the product makes; only `enabled`
+ * differs, and that is the thing being said out loud.
+ */
+export async function enableApprovedSources(fixture: OpportunityFixture): Promise<void> {
+  await withCompany(
+    fixture.companyId,
+    async (tx) => {
+      for (const adapter of approvedOpportunitySources()) {
+        await tx
+          .insert(opportunitySource)
+          .values({
+            companyId: fixture.companyId,
+            key: adapter.key,
+            name: adapter.name,
+            accessBasis: adapter.accessBasis,
+            baseUrl: adapter.defaultBaseUrl,
+            enabled: true,
+          })
+          .onConflictDoNothing({ target: [opportunitySource.companyId, opportunitySource.key] });
+        await tx
+          .update(opportunitySource)
+          .set({ enabled: true })
+          .where(eq(opportunitySource.key, adapter.key));
+      }
+    },
+    fixture.testDb.db,
+  );
 }
 
 /** Write the company's matching configuration directly, so a test's premise is what it says rather than what a settings action did. */
