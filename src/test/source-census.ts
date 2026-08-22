@@ -38,10 +38,22 @@
  * extracted, and the copy walk decides which files to read by looking for the
  * vocabulary of the domain in the WHOLE undivided text of a file. Neither
  * lexes anything: the first is handed prose by the parser, and the second
- * reads bytes with nothing removed, so no delimiter can blind it and its only
- * failure direction is to walk a file it did not have to. What is banned --
- * and what broke this guard three times -- is deciding what part of a file is
- * code by matching the file's text.
+ * reads bytes with nothing removed, so NO DELIMITER CAN BLIND EITHER. That is
+ * the only claim these two are entitled to. What is banned -- and what broke
+ * this guard three times -- is deciding what part of a file is code by
+ * matching the file's text.
+ *
+ * AND A SENTENCE HERE USED TO OVERSTATE THAT, so it is corrected rather than
+ * quietly dropped. It said the vocabulary walk's "only failure direction is to
+ * walk a file it did not have to". IT HAS THE OTHER DIRECTION TOO, and that
+ * direction is the one that shipped a green forbidden claim: the vocabulary
+ * decides whether a surface is inspected AT ALL, so a card headed "Live
+ * boards" instead of "Bid boards" is never read, while a card one word
+ * different is. Measured, on the same file: with "Bid boards" the copy
+ * contract fires on two claims; with "Live boards" the file is not opened. A
+ * pattern that selects SUBJECTS fails open, and saying otherwise is the exact
+ * defect -- a comment claiming more than the code does -- that this project
+ * has now been bitten by four times.
  *
  * THIS FILE NAMES NOTHING IT IS LOOKING FOR. There is no list of network
  * primitives here, no host, no credential word, no package name. It reports
@@ -240,7 +252,26 @@ export function elementAccesses(parsed: ParsedSource): { object: string | null; 
 /**
  * Every module specifier written as a literal, in every form that loads one:
  * `import`, `export ... from`, `import type`, `import x = require(...)`,
- * `import("x")`, `require("x")` and the `import("x").T` type.
+ * `import("x")`, `require("x")`, `process.getBuiltinModule("x")` and the
+ * `import("x").T` type.
+ *
+ * `getBuiltinModule` IS ON THIS LIST BECAUSE OF WHAT IT COST. Layer 1's whole
+ * claim -- "the machinery is not on disk and cannot be reached" -- is only
+ * ever true of PACKAGES. A builtin is always installed, so nothing can refuse
+ * one except a census of how it was ACQUIRED, and that census recognised five
+ * node kinds. `process.getBuiltinModule("node:child_process")` is none of
+ * them, so it was not a module load BY THAT DEFINITION: a reviewer used it to
+ * put a raw HTTPS client into two shipped files and to run `execSync` inside a
+ * `.test.ts`, and all three planted attacks passed the full gate at
+ * byte-identical counts. It is one call target and it closes all three.
+ *
+ * Matched on the LAST SEGMENT, so `const p = process; p.getBuiltinModule(...)`
+ * is caught as well as the dotted form. What is still not caught is any OTHER
+ * way of acquiring a builtin -- `module.createRequire(...)("node:https")`,
+ * `Module._load`, an `await import()` of a name computed at runtime -- and the
+ * last of those is refused outright by `computedModuleLoads`, while the first
+ * two need `node:module`, which no zone's builtin allowlist permits. Written
+ * down in `docs/known-limitations.md` 13.2 rather than claimed shut.
  */
 export function moduleSpecifiers(parsed: ParsedSource): string[] {
   const found: string[] = [];
@@ -272,7 +303,9 @@ export function moduleSpecifiers(parsed: ParsedSource): string[] {
 
 function isModuleLoad(node: ts.CallExpression): boolean {
   if (node.expression.kind === ts.SyntaxKind.ImportKeyword) return true;
-  return ts.isIdentifier(node.expression) && node.expression.text === "require";
+  if (ts.isIdentifier(node.expression) && node.expression.text === "require") return true;
+  const path = pathOf(node.expression);
+  return path !== null && path.split(".").pop() === "getBuiltinModule";
 }
 
 /**
@@ -352,22 +385,42 @@ export function flattenTemplate(node: ts.TemplateExpression, placeholder: string
  * search is inside one token, and there is nothing left to mis-lex.
  */
 export function addressesIn(parsed: ParsedSource, schemes: readonly string[]): string[] {
+  return literalSources(parsed).flatMap((raw) => addressesInText(raw, schemes, TERMINATORS));
+}
+
+/**
+ * The same scan, over a piece of text that is NOT a literal the parser handed
+ * over -- a whole stylesheet, say.
+ *
+ * `indexOf` over undivided bytes. It removes nothing and it decides nothing
+ * about which bytes are code, so no delimiter can blind it; what it CAN do is
+ * report an address inside a CSS comment. That direction is harmless, and it
+ * is the only one this has -- a claim earned by never removing anything, which
+ * a pattern that chooses SUBJECTS cannot make. See the note at the top of this
+ * file about the sentence that got that wrong.
+ *
+ * The terminator set is the caller's because it is a property of the syntax
+ * being read, not of the scan: inside a quoted source literal a URL ends at
+ * whitespace or a quote, and inside CSS it also ends at `)` and `;`.
+ */
+export function addressesInText(text: string, schemes: readonly string[], terminators: ReadonlySet<string>): string[] {
   const found: string[] = [];
-  for (const raw of literalSources(parsed)) {
-    for (const scheme of schemes) {
-      let at = raw.indexOf(scheme);
-      while (at !== -1) {
-        let end = at;
-        while (end < raw.length && !TERMINATORS.has(raw[end]!)) end += 1;
-        found.push(raw.slice(at, end));
-        at = raw.indexOf(scheme, end);
-      }
+  for (const scheme of schemes) {
+    let at = text.indexOf(scheme);
+    while (at !== -1) {
+      let end = at;
+      while (end < text.length && !terminators.has(text[end]!)) end += 1;
+      found.push(text.slice(at, end));
+      at = text.indexOf(scheme, end);
     }
   }
   return found;
 }
 
-const TERMINATORS = new Set([" ", "\t", "\r", "\n", '"', "'", "`"]);
+const TERMINATORS: ReadonlySet<string> = new Set([" ", "\t", "\r", "\n", '"', "'", "`"]);
+
+/** A URL inside CSS also ends at the closing paren of `url(...)` and at the statement's semicolon. */
+export const STYLESHEET_TERMINATORS: ReadonlySet<string> = new Set([...TERMINATORS, ")", ";", ","]);
 
 /**
  * Every literal as ONE value, with each template substitution replaced by
@@ -443,7 +496,8 @@ export function syntaxErrorCount(parsed: ParsedSource): number {
 // --- WHAT THIS REPOSITORY RUNS, AND WHERE ------------------------------------------------
 
 /**
- * EVERY ROOT THAT EXECUTES, not `src/` alone.
+ * THE FOUR ZONED CODE ROOTS. Not the whole walk -- see `walkedDirectories()`
+ * directly below, which is.
  *
  * The walks this replaces started at `src/` and stopped there. A reviewer put
  * a harvester in `next.config.ts` -- which node loads at `next build` AND at
@@ -453,31 +507,93 @@ export function syntaxErrorCount(parsed: ParsedSource): number {
  * byte-identical counts, because nothing walked any of them. A leash on a
  * subset of the source tree is not a leash on the process.
  *
- * The repository's own top-level files are READ FROM DISK rather than listed,
- * so a `harvest.mjs` dropped beside `next.config.ts` is walked the day it
- * lands rather than the day somebody remembers to add it here. `package.json`'s
- * `scripts` map is not a module and no walk can see it; it is pinned in
- * `capability.test.ts` instead.
+ * THIS CONSTANT ALSO USED TO CLAIM MORE THAN IT DELIVERED, and the correction
+ * is the reason `walkedDirectories()` exists. It was headed "EVERY ROOT THAT
+ * EXECUTES", and it was four directory names plus the repository root's own
+ * FILES -- so a NEW TOP-LEVEL DIRECTORY was invisible. A reviewer put a beacon
+ * in `public/insights.js`, which Next serves to every browser on every page
+ * load, and nothing in this repository read it: `zoneOf` gave it a zone, and
+ * `everyFileInEveryRoot()` never handed it one. Four names is not "every".
+ *
+ * `package.json`'s `scripts` map is not a module and no walk can see it; it is
+ * pinned in `capability.test.ts` instead, alongside `.npmrc` and the config
+ * files' own property names.
  */
 export const ROOT_DIRECTORIES = ["src/", "scripts/", "evals/", "e2e/"];
+
+/**
+ * What the walk SKIPS at the top level, and why each one.
+ *
+ * `node_modules` is the dependency closure, which `capability.test.ts` pins
+ * from the lockfile rather than from disk -- reading it here would be slow and
+ * would prove nothing the lockfile pin does not. The dot-directories are tool
+ * state: `.git`, `.next` and `.localdev` are machine-dependent and mostly not
+ * even tracked, and a walk that depends on whether somebody has run a build is
+ * a walk that fails differently on two machines.
+ *
+ * THAT IS A HOLE AND IT IS NAMED AS ONE. An executable dropped in `.github/`
+ * or `.claude/` is not walked. What bounds `.github/` is the workflow-step pin
+ * in `capability.test.ts`: a script there has to be INVOKED by a `run:` line
+ * to matter, and every `run:` line is pinned. Nothing bounds the others.
+ * `docs/known-limitations.md` 13.5 carries it.
+ */
+const UNWALKED_TOP_LEVEL = (entry: string): boolean => entry === "node_modules" || entry.startsWith(".");
+
+/**
+ * EVERY TOP-LEVEL DIRECTORY THIS REPOSITORY OWNS, read from disk rather than
+ * listed -- so `public/`, `tools/` or `lib/` is walked the day it lands rather
+ * than the day somebody remembers to add it here.
+ *
+ * The four zoned roots come first and in their declared order, because the
+ * zone model is keyed on those prefixes; everything else follows in
+ * alphabetical order and lands in the `unzoned` zone, which may load nothing
+ * but a production dependency.
+ */
+export function walkedDirectories(): string[] {
+  const extra = readdirSync(REPO_ROOT)
+    .filter((entry) => !UNWALKED_TOP_LEVEL(entry))
+    .filter((entry) => statSync(`${REPO_ROOT}${entry}`).isDirectory())
+    .map((entry) => `${entry}/`)
+    .filter((root) => !ROOT_DIRECTORIES.includes(root))
+    .sort((a, b) => a.localeCompare(b));
+  return [...ROOT_DIRECTORIES, ...extra];
+}
 
 /** The repository root, derived from this file's own location rather than from a working directory. */
 export const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 /**
- * Anything a JavaScript runtime will execute.
+ * Anything a JAVASCRIPT runtime will execute -- and only that.
  *
- * The family is closed by the RUNTIME rather than by imagination, which is the
- * difference between this and a denylist -- and it is a list of suffixes
- * rather than a pattern, so there is no expression here to get subtly wrong.
- * The version of this that kept only `.ts`/`.tsx` made a reviewer's harvester
- * invisible by being saved as `.mjs`: the extension is a property of the file
- * name, and a file name is not a guard.
+ * The family is closed by node and by the bundler rather than by imagination,
+ * which is the difference between this and a denylist, and it is a list of
+ * suffixes rather than a pattern, so there is no expression here to get subtly
+ * wrong. The version of this that kept only `.ts`/`.tsx` made a reviewer's
+ * harvester invisible by being saved as `.mjs`: the extension is a property of
+ * the file name, and a file name is not a guard.
+ *
+ * IT ONCE SAID "closed by the RUNTIME", WHICH WAS TOO BROAD BY ONE RUNTIME.
+ * The browser's style engine is also a runtime, it also executes, and it also
+ * fetches: `@import url(...)` pulls a stylesheet from any host and a tracking
+ * `background-image: url(...)` is a GET on every page load. A reviewer put
+ * both in `src/app/globals.css` and no census in this repository opened the
+ * file, because `.css` is not on this list. It is not added here -- TypeScript
+ * cannot parse CSS and a second lexer is exactly what this module exists to
+ * prevent -- so stylesheets get their own walk and their own census below
+ * (`walkStylesheets`, `stylesheetReferences`), which reads their whole
+ * undivided text and can therefore be blinded by nothing.
  */
 export const EXECUTABLE_EXTENSIONS = [".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"];
 
 export function isExecutable(label: string): boolean {
   return EXECUTABLE_EXTENSIONS.some((extension) => label.endsWith(extension));
+}
+
+/** What a browser's style engine executes. Not parsed here; read whole, by `stylesheetReferences`. */
+export const STYLESHEET_EXTENSIONS = [".css"];
+
+export function isStylesheet(label: string): boolean {
+  return STYLESHEET_EXTENSIONS.some((extension) => label.endsWith(extension));
 }
 
 /** What vitest actually runs (see the include globs in `vitest.config.ts`). */
@@ -493,8 +609,17 @@ export function isVitestFile(label: string): boolean {
  * the code that ships. `e2e` drives a real browser on purpose and may load the
  * test runner -- which is exactly what `src` may not. `config` is
  * `next.config.ts` and its neighbours, which run at build and at server boot.
+ *
+ * `unzoned` IS THE ANSWER TO A DIRECTORY NOBODY HAS THOUGHT ABOUT YET. It used
+ * to be `config`, by falling off the end of this function, which meant a file
+ * in a top-level directory that did not exist when this was written inherited
+ * the permissions of `next.config.ts` -- devDependencies included -- without
+ * anybody deciding that. It gets the empty allowlist instead: a production
+ * dependency and nothing else. Somewhere a `public/`, `tools/` or `lib/` is
+ * SUPPOSED to load something, the zone table is where that is written down and
+ * argued for.
  */
-export type Zone = "src" | "src/test" | "test" | "evals" | "scripts" | "e2e" | "config";
+export type Zone = "src" | "src/test" | "test" | "evals" | "scripts" | "e2e" | "config" | "unzoned";
 
 export function zoneOf(label: string): Zone {
   if (isVitestFile(label)) return "test";
@@ -503,7 +628,7 @@ export function zoneOf(label: string): Zone {
   if (label.startsWith("evals/")) return "evals";
   if (label.startsWith("scripts/")) return "scripts";
   if (label.startsWith("e2e/")) return "e2e";
-  return "config";
+  return label.includes("/") ? "unzoned" : "config";
 }
 
 /** Every file under a directory, whatever it is called -- the extension census needs all of them. */
@@ -519,12 +644,19 @@ export function everyFileUnder(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-/** Every file in every walked root, executable or not, labelled by its path from the repository root. */
+/**
+ * Every file in every walked directory plus the repository root's own files,
+ * executable or not, labelled by its path from the repository root.
+ *
+ * The directories come from `walkedDirectories()` -- read from disk -- rather
+ * than from `ROOT_DIRECTORIES`, which is the four ZONED roots and was, for one
+ * round, mistaken for all of them.
+ */
 export function everyFileInEveryRoot(): string[] {
   const paths = readdirSync(REPO_ROOT)
     .map((entry) => `${REPO_ROOT}${entry}`)
     .filter((full) => !statSync(full).isDirectory());
-  for (const root of ROOT_DIRECTORIES) everyFileUnder(`${REPO_ROOT}${root}`, paths);
+  for (const root of walkedDirectories()) everyFileUnder(`${REPO_ROOT}${root}`, paths);
   return paths.map((full) => full.slice(REPO_ROOT.length).replaceAll("\\", "/")).sort((a, b) => a.localeCompare(b));
 }
 
@@ -563,4 +695,97 @@ export function writtenNames(parsed: ParsedSource): Map<string, number> {
     for (const word of wordsIn(text)) counts.set(word, (counts.get(word) ?? 0) + 1);
   }
   return counts;
+}
+
+/**
+ * EVERY PROPERTY NAME WRITTEN IN AN OBJECT LITERAL, deduplicated and sorted.
+ *
+ * For pinning a CONFIGURATION rather than a program. `next.config.ts` is
+ * loaded by node at `next build` and again at `next start`, and its object is
+ * a set of switches on the server -- so what matters about it is not what it
+ * calls but WHICH KEYS IT SETS. A reviewer added
+ * `images: { remotePatterns: [{ protocol: "https", hostname: "**" }] }` and
+ * every census in this repository stayed green, because the scheme and the
+ * host are separate fields and no literal in the file contains `https://`:
+ * Next's own optimiser will then fetch ANY host, server-side, on an
+ * unauthenticated `/_next/image?url=...`. Four property names is what that
+ * change looks like, and four property names is what this reports.
+ *
+ * A computed key reports `(computed)` rather than being dropped, because
+ * "somebody set a key this cannot name" is the answer a pin wants to show.
+ */
+export function propertyNames(parsed: ParsedSource): string[] {
+  const found = new Set<string>();
+  walk(parsed.file, (node) => {
+    if (!ts.isPropertyAssignment(node) && !ts.isShorthandPropertyAssignment(node) && !ts.isMethodDeclaration(node)) {
+      return;
+    }
+    const name = node.name;
+    if (ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) found.add(name.text);
+    else found.add("(computed)");
+  });
+  return [...found].sort((a, b) => a.localeCompare(b));
+}
+
+/** A stylesheet, read whole. There is no `file` here on purpose: nothing parses CSS in this repository. */
+export interface StyleSheet {
+  readonly label: string;
+  readonly text: string;
+}
+
+let stylesheetCache: StyleSheet[] | null = null;
+
+/**
+ * EVERY STYLESHEET IN EVERY WALKED DIRECTORY, read rather than parsed.
+ *
+ * `.css` is not on `EXECUTABLE_EXTENSIONS` and must not be: TypeScript cannot
+ * lex CSS, and a second lexer is the thing this module exists to prevent. But
+ * a stylesheet IS executed -- by the browser's style engine, on every page
+ * load -- and it fetches: `@import url(...)` pulls a whole stylesheet from any
+ * host, and a `background-image: url(...)` is a GET that carries the referrer.
+ * A reviewer put both in `src/app/globals.css` and nothing in this repository
+ * opened the file.
+ */
+export function walkStylesheets(): StyleSheet[] {
+  stylesheetCache ??= everyFileInEveryRoot()
+    .filter((label) => isStylesheet(label))
+    .map((label) => ({ label, text: readFileSync(`${REPO_ROOT}${label}`, "utf8") }));
+  return stylesheetCache;
+}
+
+/** The two syntaxes a stylesheet reaches the network through, as they are written. */
+const STYLESHEET_FETCHES = ["@import", "url("];
+
+/**
+ * WHAT A STYLESHEET SAYS ABOUT REACHING OUTSIDE ITSELF: every `@import`, every
+ * `url(`, and every absolute address, as raw slices of the file.
+ *
+ * A PIN, NOT A DETECTOR, and the difference is the whole reason it is only
+ * three needles long. CSS has more ways to name a resource than a list closes
+ * -- `image-set()` takes a bare string, `src:` takes a list, a protocol-
+ * relative `//host/x` has no scheme in it at all -- so a detector here would
+ * be the "list of names somebody typed" that this guard keeps being defeated
+ * by. Instead the two syntaxes that account for every fetch this product's
+ * stylesheet could make today are pinned EMPTY-BUT-FOR-ONE in
+ * `approved-sources.test.ts`, so adding any of them is a red test with a
+ * sentence on it, and the residue is written down in
+ * `docs/known-limitations.md` 13.4 rather than claimed shut.
+ *
+ * The scan runs over the file's WHOLE UNDIVIDED TEXT with nothing removed, so
+ * no delimiter can blind it; it will report a `url(` inside a CSS comment,
+ * which is the only failure direction it has.
+ */
+export function stylesheetReferences(sheet: StyleSheet, schemes: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const needle of STYLESHEET_FETCHES) {
+    let at = sheet.text.indexOf(needle);
+    while (at !== -1) {
+      let end = at + needle.length;
+      while (end < sheet.text.length && sheet.text[end] !== ";" && sheet.text[end] !== "\n") end += 1;
+      found.push(sheet.text.slice(at, end).trim());
+      at = sheet.text.indexOf(needle, end);
+    }
+  }
+  found.push(...addressesInText(sheet.text, schemes, STYLESHEET_TERMINATORS));
+  return found;
 }

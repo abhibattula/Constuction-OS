@@ -61,6 +61,23 @@
  * across them passed the whole gate at byte-identical counts. Every root that
  * runs is walked now, and `package.json`'s `scripts` map is pinned beside the
  * two dependency lists.
+ *
+ * AND THE ROOTS ARE READ FROM DISK, not listed -- the correction after that
+ * one. "Every root that runs" meant four directory names plus the repository
+ * root's own FILES, so a NEW TOP-LEVEL DIRECTORY was invisible, and a beacon
+ * in `public/insights.js` that Next serves to every browser passed everything
+ * here. `walkedDirectories()` enumerates them now, and the set of them is
+ * pinned below, so a `public/` or a `tools/` is a red test on the day it
+ * appears rather than on the day somebody remembers this file.
+ *
+ * THE THREE FILES THAT RUN BEFORE ANY MODULE DOES are pinned rather than
+ * walked, because none of them is a module and no parser here can see them:
+ * `package.json`'s `scripts`, every `run:` and `uses:` in CI's workflows, and
+ * `.npmrc` -- one line of which repoints every install at another registry.
+ * The config files' own PROPERTY NAMES are pinned for the fourth reason: a
+ * config is a set of switches on a server, and `images.remotePatterns` with a
+ * `**` hostname turns Next's optimiser into an open server-side fetch of any
+ * host without a single literal in the file containing `https://`.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -71,7 +88,9 @@ import {
   isVitestFile,
   moduleSpecifiers,
   parseSource,
+  propertyNames,
   syntaxErrorCount,
+  walkedDirectories,
   walkRepository,
   writtenNames,
   zoneOf,
@@ -281,7 +300,22 @@ function packageNameOf(specifier: string): string {
  * are simply on no list, which is the difference between a rule and an
  * inventory of things somebody thought of. `node:child_process` is how you
  * shell out to `curl -u <password>`; a builtin is always installed, so the
- * dependency closure cannot refuse one and this is the list that does.
+ * dependency closure cannot refuse one, and THIS IS THE LIST THAT REFUSES
+ * ACQUIRING ONE.
+ *
+ * SAY "ACQUIRING", NOT "HAVING", BECAUSE THE DIFFERENCE WAS MEASURED. This
+ * sentence used to read "this is the list that does" -- as though a builtin
+ * were unreachable here. It is not: the list refuses whatever the ACQUISITION
+ * census in `source-census.ts` recognises as a module load, and nothing else.
+ * A reviewer wrote `process.getBuiltinModule("node:child_process")` in a
+ * `.test.ts`, ran `execSync("whoami")`, POSTed the result, and the planted
+ * case PASSED -- the subprocess really ran -- with this list untouched,
+ * because that call was not one of the five node kinds the census knew.
+ * `getBuiltinModule` is on the census now, matched on its last segment, which
+ * is what makes this sentence true again. What would falsify it a third time
+ * is any OTHER acquisition: `module.createRequire(...)`, `Module._load`. Both
+ * need `node:module`, which no zone permits, and `docs/known-limitations.md`
+ * 13.2 says so rather than leaving it to be discovered.
  *
  * THE `test` ZONE IS HERE ON PURPOSE. A previous round exempted `.test.ts`
  * from this census entirely and said in a docstring that "layer 1 does not
@@ -298,6 +332,11 @@ const PERMITTED_NODE_BUILTINS: Record<Zone, readonly string[]> = {
   scripts: ["node:util"],
   e2e: [],
   config: ["node:url", "path", "url"],
+  // A top-level directory nobody has argued for yet may load a production
+  // dependency and nothing else. Empty is the honest starting position: the
+  // day something belongs in `public/` or `tools/`, this row is where saying
+  // so happens.
+  unzoned: [],
 };
 
 /**
@@ -316,6 +355,11 @@ const DEVDEPENDENCIES_PERMITTED: Record<Zone, boolean> = {
   scripts: true,
   e2e: true,
   config: true,
+  // Same argument as `src`, and for a stronger reason: a file in a directory
+  // nobody has zoned is a file nobody has decided about. It used to inherit
+  // `config`'s answer -- devDependencies and all -- by falling off the end of
+  // `zoneOf`.
+  unzoned: false,
 };
 
 /**
@@ -510,6 +554,95 @@ const PACKAGE_SCRIPTS: Record<string, string> = {
   "inngest:dev": "npx inngest-cli@latest dev",
   "test:e2e": "playwright test --config=e2e/playwright.config.ts",
   evals: "tsx evals/runner.ts",
+};
+
+/**
+ * `.npmrc`, pinned -- the THIRD install-time file, and the one that was left
+ * out when the other two were closed.
+ *
+ * `package.json`'s `scripts` are pinned above and CI's `run:`/`uses:` lines
+ * are pinned below, both on the argument that they run before a test here has
+ * had an opinion. One line of `.npmrc` -- `registry=https://npm.example.net/`
+ * -- resolves EVERY package for every developer and for CI through a host
+ * nobody approved, which is upstream of both, and it reads in a diff as "use
+ * our mirror". A reviewer added exactly that line and the whole gate stayed
+ * green. It is two lines of pin, and the asymmetry with `scripts` was the
+ * whole finding.
+ *
+ * Pinned as TRIMMED NON-EMPTY LINES rather than as bytes, so the line endings
+ * this file happens to carry are not part of the assertion.
+ */
+const NPMRC_LINES: string[] = ["engine-strict=true", "auto-install-peers=true"];
+
+/**
+ * EVERY TOP-LEVEL DIRECTORY THE WALK WILL DESCEND INTO, pinned as a set.
+ *
+ * The walk reads these from disk (`walkedDirectories()`), which is what makes
+ * a harvester in a new one visible at all. This pin is the second half: it
+ * makes the DIRECTORY a review trigger in its own right, before anybody has to
+ * argue about what is inside it. `public/` is the case that matters -- Next
+ * serves every byte of it to every browser, unbundled and unreviewed -- and a
+ * beacon in `public/insights.js` passed the entire gate at byte-identical
+ * counts when the walk was four names plus the root's files.
+ *
+ * `node_modules` and the dot-directories are excluded BY RULE rather than by
+ * being absent from this list; see `UNWALKED_TOP_LEVEL` in
+ * `src/test/source-census.ts` for why each, and `docs/known-limitations.md`
+ * 13.5 for what that leaves open.
+ */
+const WALKED_DIRECTORIES: string[] = ["src/", "scripts/", "evals/", "e2e/", "docs/", "specs/"];
+
+/**
+ * EVERY PROPERTY NAME SET IN EVERY CONFIG FILE, pinned per file.
+ *
+ * A config is not a program; it is a set of switches on a server, and the
+ * censuses that read programs have nothing to say about it. `next.config.ts`
+ * runs at `next build` AND at `next start`, in production, in process --
+ * and adding
+ *
+ *     images: { remotePatterns: [{ protocol: "https", hostname: "**" }] }
+ *
+ * turns Next's own image optimiser into a server-side fetch of ANY host,
+ * triggerable by anyone who can reach `/_next/image?url=...`. A reviewer added
+ * that line and NOTHING here saw it: the scheme and the host are separate
+ * fields, so no literal in the file contains `https://` for the address census
+ * to find, and no network primitive is named for the outbound census. It is
+ * four property names, and four property names is what this pin reports.
+ *
+ * `rewrites`, `redirects`, `headers`, `serverExternalPackages` and
+ * `vitest.config.ts`'s `setupFiles` -- a module that runs before EVERY test
+ * file -- come with it for free, which is the argument for pinning the whole
+ * zone rather than one file.
+ */
+const CONFIG_PROPERTY_NAMES: Record<string, string[]> = {
+  "drizzle.config.ts": ["dbCredentials", "dialect", "out", "schema", "strict", "url", "verbose"],
+  "eslint.config.mjs": [
+    "baseDirectory",
+    "files",
+    "group",
+    "ignores",
+    "message",
+    "no-restricted-imports",
+    "patterns",
+    "rules",
+  ],
+  "next-env.d.ts": [],
+  "next.config.ts": ["reactStrictMode"],
+  "postcss.config.mjs": ["@tailwindcss/postcss", "plugins"],
+  "vitest.config.ts": [
+    "@",
+    "alias",
+    "environment",
+    "globals",
+    "hookTimeout",
+    "include",
+    "passWithNoTests",
+    "plugins",
+    "resolve",
+    "server-only",
+    "test",
+    "testTimeout",
+  ],
 };
 
 const DEV_DEPENDENCIES: Record<string, string> = {
@@ -1419,6 +1552,64 @@ describe("nothing this repository runs can load a module it did not install", ()
     ).toEqual(PACKAGE_SCRIPTS);
   });
 
+  it("pins .npmrc, the third install-time file, so a registry override is a diff", () => {
+    const lines = readFileSync(`${REPO}.npmrc`, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+    expect(
+      lines,
+      "`.npmrc` changed. `registry=` repoints EVERY package this repository installs, for every developer and " +
+        "for CI, at a host nobody approved -- upstream of the `scripts` pin above and of the workflow pin below, " +
+        "both of which were closed on exactly this argument while this file was left open. A reviewer added the " +
+        "line and the whole gate stayed green. Update this deliberately and say what the setting is for.",
+    ).toEqual(NPMRC_LINES);
+  });
+
+  it("pins the set of top-level directories the walk descends into, so a new one is a diff", () => {
+    expect(
+      walkedDirectories(),
+      "a top-level directory appeared or disappeared. This is the pin over the WALK ITSELF rather than over " +
+        "anything in it: `public/` is served byte-for-byte to every browser by Next, unbundled, and a beacon in " +
+        "`public/insights.js` passed this entire gate at byte-identical counts when the walk was four names plus " +
+        "the repository root's own files. Add the row, and add the zone that says what a file in there may load.",
+    ).toEqual(WALKED_DIRECTORIES);
+
+    // Non-vacuity: the zone model has an answer for a directory nobody has
+    // argued for yet, and it is the empty one rather than `config`'s.
+    expect(zoneOf("public/insights.js")).toBe("unzoned");
+    expect(zoneOf("tools/harvest.ts")).toBe("unzoned");
+    expect(zoneOf("next.config.ts"), "a repository-root file is still config").toBe("config");
+    expect(justificationOf("node:https", "unzoned")).toBe("NOT DECLARED ANYWHERE");
+    expect(justificationOf("@playwright/test", "unzoned")).toBe("DEVDEPENDENCY IN SHIPPED CODE");
+  });
+
+  it("pins every property name every config file sets, because a config is switches and not a program", () => {
+    const census: Record<string, string[]> = {};
+    for (const parsed of walked()) {
+      if (zoneOf(parsed.label) !== "config") continue;
+      census[parsed.label] = propertyNames(parsed);
+    }
+    expect(
+      census,
+      "a config file sets a property it did not set before. `next.config.ts` runs at `next build` AND at " +
+        "`next start`, in production, in process. `images.remotePatterns` with a `**` hostname makes Next's own " +
+        "optimiser fetch ANY host server-side on `/_next/image?url=...`, and NOTHING else in this repository can " +
+        "see it: the scheme and the host are separate fields, so no literal contains `https://` and no network " +
+        "primitive is named. Same for `rewrites`, `headers`, `serverExternalPackages`, and for a `setupFiles` " +
+        "entry in `vitest.config.ts` that would run before every test in this suite. Say what the switch is for.",
+    ).toEqual(CONFIG_PROPERTY_NAMES);
+
+    // Non-vacuity: the census can see the exact shape that beat it, with the
+    // host and the scheme in different fields and no `https://` anywhere.
+    const planted = parseSource(
+      "next.config.ts",
+      'const c = { reactStrictMode: true, images: { remotePatterns: [{ protocol: "https", hostname: "**" }] } };',
+    );
+    expect(propertyNames(planted)).toEqual(["hostname", "images", "protocol", "reactStrictMode", "remotePatterns"]);
+    expect(propertyNames(parseSource("c.ts", "const c = { [key]: 1 };"))).toEqual(["(computed)"]);
+  });
+
   it("pins every command and every third-party action CI runs, which run before anything here does", () => {
     expect(
       workflowSteps(),
@@ -1462,6 +1653,18 @@ describe("nothing this repository runs can load a module it did not install", ()
       ["puppeteer", 'import type { Browser } from "puppeteer";'],
       ["puppeteer", 'import puppeteer = require("puppeteer");'],
       ["puppeteer", "let b: import(\"puppeteer\").Browser;"],
+      // THE SIXTH WAY OF ACQUIRING A BUILTIN, and the one that made three
+      // planted attacks survive the finished guard: a raw HTTPS client in two
+      // shipped files, and `execSync("whoami")` in a `.test.ts` that PASSED,
+      // meaning the subprocess really ran. It is none of the five node kinds
+      // the census recognised, so it was not a module load by that definition
+      // -- and layer 1's claim degraded from "the capability is absent" to
+      // "the capability is absent if you spell its acquisition one of five
+      // ways". Matched on the LAST SEGMENT, so aliasing `process` first does
+      // not help either.
+      ["node:https", 'const transport = process.getBuiltinModule("node:https");'],
+      ["node:child_process", 'const p = process; const child = p.getBuiltinModule("node:child_process");'],
+      ["node:net", 'process.getBuiltinModule("node:net").createConnection(1234);'],
     ];
     for (const [specifier, snippet] of planted) {
       expect(specifiersIn(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toContain(specifier);
@@ -1488,6 +1691,8 @@ describe("nothing this repository runs can load a module it did not install", ()
       // module load, however the argument is dressed up.
       'const mod = await import(["node:", "child_process"].join(""));',
       "const mod = await import(NAMES[index]!);",
+      // The sixth acquisition, with its name computed too.
+      "const transport = process.getBuiltinModule(WHICH);",
     ]) {
       expect(computedIn(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toBe(1);
     }
