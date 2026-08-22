@@ -436,6 +436,108 @@ describe("T095 — correcting a document in place", () => {
       ),
     ).rejects.toThrow(/expires on 2026-06-30, before it was issued on 2026-07-01/);
   });
+
+  /**
+   * A DATE THIS PRODUCT CANNOT READ IS REFUSED BY NAME, not by the driver.
+   *
+   * Nothing drove a malformed date through this path, so replacing the
+   * `YYYY-MM-DD` guard with `/^.*$/` passed 40 tests — and with the guard
+   * gone, `expiresOn: "next tuesday"` reaches the `date` column and comes
+   * back as a raw Postgres error through `failOnDomainError`, which rethrows
+   * anything that is not a `ComplianceDomainError`. The contractor sees a
+   * stack trace where a sentence belongs.
+   */
+  it("refuses a date that is not written YYYY-MM-DD, as a domain error rather than a driver error", async () => {
+    const failure = fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL", expiresOn: "next tuesday" },
+      fx.testDb.db,
+    );
+    await expect(failure).rejects.toBeInstanceOf(ComplianceDomainError);
+    await expect(failure).rejects.toThrow(/a date must be written as YYYY-MM-DD/);
+  });
+
+  /**
+   * THE STORAGE-KEY GUARD IS ON ALL THREE WRITES, and this is the one that
+   * had no test. `assertStorageKey` removed from the correction path survived
+   * the whole vault suite: the CHECK constraint still refused a foreign key,
+   * so the boundary held — but the module docstring's "guards every write
+   * here" was true of two writes out of three.
+   */
+  it("checks the tenant prefix when a file reference is CORRECTED, not only when it is filed", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2026-27", storageKey: ownKey("gl.pdf") },
+      fx.testDb.db,
+    );
+
+    await expect(
+      updateComplianceDocument(
+        fx.owner,
+        { complianceDocumentId, storageKey: "00000000-0000-4000-8000-00000000dead/document/theirs.pdf" },
+        fx.testDb.db,
+      ),
+    ).rejects.toThrow(/does not belong to this company/);
+
+    const [row] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(complianceDocument).where(eq(complianceDocument.id, complianceDocumentId)),
+      fx.testDb.db,
+    );
+    expect(row?.storageKey).toBe(ownKey("gl.pdf"));
+  });
+
+  /**
+   * HISTORY IS NOT EDITABLE EITHER — the other half of the argument delete
+   * has always made.
+   *
+   * `deleteComplianceDocument` refuses a superseded row because it "is part
+   * of this company's record of what was in force". Update refused nothing,
+   * so the retired certificate could be given a new kind, a new label and a
+   * 2099 expiry — and because a changed expiry CLEARS that row's notices, the
+   * record of which 60/30/7 warnings were sent about it went with it. Two
+   * guards on one record, and only one of them was there.
+   */
+  it("refuses to correct a document that has already been replaced, and leaves it exactly as it was", async () => {
+    const { complianceDocumentId: retired } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2025-26", issuedOn: "2025-07-01", expiresOn: "2026-06-30" },
+      fx.testDb.db,
+    );
+    await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx.insert(complianceDocumentNotice).values({
+          companyId: fx.companyId,
+          complianceDocumentId: retired,
+          thresholdDays: 60,
+          expiresOn: "2026-06-30",
+        }),
+      fx.testDb.db,
+    );
+    await supersedeComplianceDocument(
+      fx.owner,
+      { supersedesId: retired, kind: "insurance_certificate", label: "GL 2026-27", expiresOn: "2027-06-30" },
+      fx.testDb.db,
+    );
+
+    await expect(
+      updateComplianceDocument(
+        fx.owner,
+        { complianceDocumentId: retired, label: "Never happened", expiresOn: "2099-01-01", kind: "w9" },
+        fx.testDb.db,
+      ),
+    ).rejects.toThrow(/already been replaced/);
+
+    const [row] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(complianceDocument).where(eq(complianceDocument.id, retired)),
+      fx.testDb.db,
+    );
+    expect(row).toMatchObject({ kind: "insurance_certificate", label: "GL 2025-26", expiresOn: "2026-06-30" });
+    // ...and the warning history the expiry change would have erased.
+    expect(await noticeCount(retired)).toBe(1);
+  });
 });
 
 describe("T095 — removing a document", () => {
@@ -537,7 +639,10 @@ describe("T095 / FR-032a — designating what blocks a submission", () => {
       required: true,
       onFile: 1,
       satisfied: false,
-      soonestExpiry: "2026-06-30",
+      // Null rather than "2026-06-30": `soonestExpiry` is what the page
+      // prints as "next expires", and the next expiry of a certificate that
+      // has already lapsed is not a date in the past. See the case below.
+      soonestExpiry: null,
     });
     // Designated and absent. The endorsement is its own kind, so a
     // certificate on file says nothing about it (FR-031).
@@ -545,6 +650,70 @@ describe("T095 / FR-032a — designating what blocks a submission", () => {
     // Not designated, and reported anyway, so the settings page can show the
     // whole list rather than only what is already ticked.
     expect(byKind.w9).toMatchObject({ required: false, onFile: 0 });
+  });
+
+  /**
+   * THE SUMMARY COUNTS WHAT THE GATE COUNTS, WHICH IS LIVE ROWS.
+   *
+   * The docstring on `satisfied` says this is "THE SAME PREDICATE THE SUBMIT
+   * GATE USES, not a third spelling of it". The predicate genuinely is
+   * shared; the ROW SET was not — dropping `isNull(supersededBy)` from this
+   * query, so a retired certificate counts as on file and satisfies a
+   * requirement on its own, survived 40 green tests. That produces exactly
+   * the disagreement the docstring promises cannot happen: the sheet says "1
+   * on file, satisfied" from a certificate the gate has already discounted,
+   * and the submission refuses anyway.
+   */
+  it("counts only LIVE documents, so a replaced certificate never satisfies a requirement here either", async () => {
+    await setBidRequiredDocumentKinds(fx.owner, ["insurance_certificate"], fx.testDb.db);
+    const { complianceDocumentId: retired } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2025-26", expiresOn: "2027-06-30" },
+      fx.testDb.db,
+    );
+    await supersedeComplianceDocument(
+      fx.owner,
+      { supersedesId: retired, kind: "insurance_certificate", label: "GL 2026-27", expiresOn: "2028-06-30" },
+      fx.testDb.db,
+    );
+
+    const status = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    // ONE on file, not two, and the expiry printed is the LIVE document's.
+    // Both halves matter: the count is what the page prints beside the kind,
+    // and the date is what it prints after it.
+    expect(status.find((r) => r.kind === "insurance_certificate")).toMatchObject({
+      onFile: 1,
+      satisfied: true,
+      soonestExpiry: "2028-06-30",
+    });
+  });
+
+  /**
+   * "NEXT EXPIRES" IS A DATE IN THE FUTURE, or it is not next.
+   *
+   * A contractor holding one lapsed certificate and two current ones read
+   * "3 on file · next expires 2025-01-01" — the minimum over every live
+   * document, lapsed ones included — on the surface built to make this
+   * transition legible. Three documents rather than two, because with only
+   * one live expiry left after the filter, "soonest" and "latest" are the
+   * same date and a mutation swapping them survives.
+   */
+  it("reports the soonest expiry that is still ahead, not the soonest of all time", async () => {
+    await setBidRequiredDocumentKinds(fx.owner, ["insurance_certificate"], fx.testDb.db);
+    for (const [label, expiresOn] of [
+      ["GL 2024-25", "2025-01-01"],
+      ["Umbrella 2026-27", "2028-06-30"],
+      ["Auto 2026-27", "2027-06-30"],
+    ] as const) {
+      await fileComplianceDocument(fx.owner, { kind: "insurance_certificate", label, expiresOn }, fx.testDb.db);
+    }
+
+    const status = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    expect(status.find((r) => r.kind === "insurance_certificate")).toMatchObject({
+      onFile: 3,
+      satisfied: true,
+      soonestExpiry: "2027-06-30",
+    });
   });
 
   /**

@@ -40,7 +40,10 @@ import { writeAudit } from "@/modules/audit";
  *      certificate is not stale data to be cleaned up: it is the record of
  *      what cover was in force between its issue and expiry dates, which is
  *      exactly what a general contractor's audit asks about after a claim.
- *      An UPDATE in place answers that question with this year's policy.
+ *      An UPDATE in place answers that question with this year's policy. Once
+ *      a row has been replaced it can be neither edited nor removed — BOTH
+ *      paths refuse it, because a record only one of them protects is not
+ *      protected.
  *
  *   2. OWNER/OFFICE WRITES, ESTIMATOR READS (FR-029g, data-model.md section
  *      8's capability table). An estimator prices the job and assembles the
@@ -349,6 +352,19 @@ export interface UpdateComplianceDocumentParams extends Partial<FileComplianceDo
  * The distinction matters because it is the difference between a record of
  * two policies and a record of one policy with its history erased.
  *
+ * AND IT IS NOT A PATH INTO HISTORY. A document that has been REPLACED is
+ * refused here, in the same words and for the same reason
+ * `deleteComplianceDocument` refuses it: it is this company's record of what
+ * cover was in force between its dates, which is the question a general
+ * contractor's audit asks after a claim, and this module's whole argument is
+ * that the record survives. Guarding delete and leaving update open would
+ * have made that argument false in the cheaper direction -- a retired
+ * certificate could be given a new kind, a new label and a 2099 expiry, and
+ * (because a changed `expiresOn` clears that row's notices) the record of
+ * which 60/30/7 warnings were sent about it would go with it. `audit_log`
+ * keeps the pre-image either way; the primary record is not supposed to need
+ * it.
+ *
  * GUARDED: nothing is written when nothing changed (`isChanged`), so an
  * `audit_log` row whose previousValue equals its newValue never appears, and
  * pressing Save without typing does not restart the expiry warnings.
@@ -370,6 +386,12 @@ export async function updateComplianceDocument(
     session.companyId,
     async (tx) => {
       const existing = await requireComplianceDocumentInTx(tx, complianceDocumentId, { forUpdate: true });
+      if (existing.supersededBy) {
+        throw new ComplianceDomainError(
+          `updateComplianceDocument: "${existing.label}" has already been replaced and is part of this company's record of what was in force — correct the document that replaced it, not this one.`,
+          "invalid_input",
+        );
+      }
       const merged = parseInput("updateComplianceDocument", {
         kind: rest.kind ?? existing.kind,
         label: rest.label ?? existing.label,
@@ -543,7 +565,18 @@ export interface ListComplianceDocumentsOptions {
   asOf?: Date;
 }
 
-/** The vault, in force first and soonest expiry first — what the settings page (T097) reads. Owner/office or estimator. */
+/**
+ * The vault, SOONEST EXPIRY FIRST and a null expiry last — what the settings
+ * page (T097) reads. Owner/office or estimator.
+ *
+ * Which puts anything already lapsed at the TOP, and that is the order this
+ * page wants: a lapsed certificate is the row blocking a submission today,
+ * and a W-9 that never expires is never the most urgent thing on the page.
+ * This sentence used to begin "in force first", which the `order by` has
+ * never done — the half about null expiries was held by a test and the half
+ * about lapsed documents was held by nothing, so it said the opposite of
+ * what shipped.
+ */
 export async function listComplianceDocuments(
   session: Session,
   options: ListComplianceDocumentsOptions = {},
@@ -599,7 +632,17 @@ export interface ComplianceRequirementStatus {
   onFile: number;
   /** True when at least one live document of this kind has not lapsed at `asOf` — i.e. this requirement is satisfied. */
   satisfied: boolean;
-  /** The soonest expiry among the live documents of this kind, or null when none of them expire (or none exist). */
+  /**
+   * The soonest expiry among the live documents of this kind that have NOT
+   * lapsed, or null when none of them expire (or none exist, or the only
+   * ones on file have lapsed).
+   *
+   * THE LAPSED ONES ARE FILTERED OUT because the page prints this as "next
+   * expires {date}", and the minimum over every live document is a date in
+   * the past the moment a company holds one lapsed certificate and one
+   * current one — "2 on file · next expires 2025-01-01", printed on the
+   * surface built to make this transition legible.
+   */
   soonestExpiry: string | null;
 }
 
@@ -640,7 +683,10 @@ export async function getComplianceRequirementStatus(
       const onDay = complianceDay(asOf);
       return COMPLIANCE_DOCUMENT_KINDS.map((kind) => {
         const ofKind = live.filter((doc) => doc.kind === kind);
-        const expiries = ofKind.map((doc) => doc.expiresOn).filter((value): value is string => value !== null).sort();
+        const expiries = ofKind
+          .map((doc) => doc.expiresOn)
+          .filter((value): value is string => value !== null && !complianceHasLapsed(value, onDay))
+          .sort();
         return {
           kind,
           label: complianceKindLabel(kind),
