@@ -881,8 +881,16 @@ async function applyPricedLines(
         // hold only ever pulls confidence DOWN.
         const held = heldByObservation(pricedLine.unapplied, heldFields);
         if (held) {
+          // Counted per SUGGESTION, and only for the fields that can actually
+          // hold a line. A predicate may name a variable this product has no
+          // column for; if the model happened to "observe" that too, it is
+          // recorded as `not_a_measurement_field` and must not accrue a count
+          // for a hold some OTHER field caused.
+          const counted = new Set<string>();
           for (const entry of pricedLine.unapplied) {
             for (const name of entry.missingVars) {
+              if (!heldFields.has(name) || counted.has(name)) continue;
+              counted.add(name);
               const suggestion = suggestionByField.get(name);
               if (suggestion) suggestion.heldLineCount += 1;
             }

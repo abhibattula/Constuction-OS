@@ -1014,6 +1014,22 @@ describe("server authority over the model's advisory output (T101/T102, contract
             appliesToKinds: ["labor"],
             origin: "manual",
           },
+          {
+            // A SECOND band reading the SAME unrecorded field. One line, one
+            // hold — `heldLineCount` counts lines held, not predicates that
+            // could not be read, and with a single layers band the two
+            // numbers coincided and nothing could tell them apart.
+            companyId: authCompanyId,
+            code: "LAYERS_3",
+            name: "Tear-off, three existing layers",
+            category: "layers",
+            target: "labor",
+            factorBps: 3500,
+            applyOrder: 40,
+            condition: { kind: "compare", var: "layer_count", op: "gte", value: 3 },
+            appliesToKinds: ["labor"],
+            origin: "manual",
+          },
         ]);
 
         return { ownerId: owner!.id, propertyId: prop!.id, reportId: mr!.id, laborItemId: labor!.id, materialItemId: material!.id };
@@ -1185,6 +1201,7 @@ describe("server authority over the model's advisory output (T101/T102, contract
     // carries no price and violates no schema.
     expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
     expect(modifiers.map((m) => m.code)).not.toContain("LAYERS_2");
+    expect(modifiers.map((m) => m.code)).not.toContain("LAYERS_3");
     expect(rows[0]!.laborCostCents).toBe(11_000);
     expect(rows[0]!.laborCostCents).not.toBe(13_200);
 
@@ -1200,6 +1217,12 @@ describe("server authority over the model's advisory output (T101/T102, contract
 
     // FR-041's second half: it is presented for confirmation, and the lines
     // it would have affected are held at low confidence until it is.
+    //
+    // ONE line, ONE hold — and that is worth asserting, because TWO bands
+    // (`LAYERS_2` and `LAYERS_3`) failed to read `layer_count` on this single
+    // line. `heldLineCount` counts lines held; counting unreadable predicates
+    // instead would say 2 here, and an estimator reading "2 lines held" on an
+    // estimate with one line has been told something false.
     expect(review.measurementSuggestions).toEqual([
       { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 1 },
     ]);
