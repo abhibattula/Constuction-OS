@@ -1412,41 +1412,62 @@ export async function getBidSubmissionReadinessInTx(
   }
 
   // --- FR-032/FR-032a: designated-required compliance documents ---
-  const requiredKinds = await requiredDocumentKindsFor(tx, pkg.companyId);
-  if (requiredKinds.length > 0) {
-    const verdict = await gate(tx, pkg.companyId, requiredKinds, asOf);
-    if (!verdict.available) {
-      blockers.push({
-        reason: "compliance_unverifiable",
-        subject: requiredKinds.join(", "),
-        detail:
-          `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and the compliance document store could not be read to check them. ` +
-          "Refusing rather than recording a submission that claims a check nobody performed.",
-      });
-    } else {
-      for (const document of verdict.expired) {
+  //
+  // WRAPPED, THE WAY THE ASSEMBLY SIDE IS (getBidAssemblyComplianceWarnings-
+  // InTx). `complianceDocumentGate` turns its own unreadable store into
+  // `available: false`, but the DESIGNATION is read outside it — and an
+  // unreadable `company.bid_required_document_kinds` used to leave this
+  // function throwing a raw driver error with no `blockers` at all, so the
+  // estimator got a Postgres message where the assembly surface would have
+  // named it. The direction was always safe (the transaction aborts and
+  // nothing is written); what was missing is the second half of the promise,
+  // NAMING WHAT COULD NOT BE VERIFIED. Both halves refuse by name now.
+  try {
+    const requiredKinds = await requiredDocumentKindsFor(tx, pkg.companyId);
+    if (requiredKinds.length > 0) {
+      const verdict = await gate(tx, pkg.companyId, requiredKinds, asOf);
+      if (!verdict.available) {
         blockers.push({
-          reason: "compliance_expired",
-          subject: document.kind,
-          // The KIND in human words, then the contractor's own name for the
-          // document when there is one — a company holds several
-          // certificates at once, so "your certificate of insurance expired"
-          // is not enough to act on. The raw enum is deliberately not printed
-          // (contracts/api.md section 2's error contract); it is on the
-          // blocker's `subject` for anything reading the structure.
+          reason: "compliance_unverifiable",
+          subject: requiredKinds.join(", "),
           detail:
-            `The ${document.label}${document.documentLabel ? ` "${document.documentLabel}"` : ""} expired on ` +
-            `${document.expiresOn} and is required to submit a bid.`,
+            `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and the compliance document store could not be read to check them. ` +
+            "Refusing rather than recording a submission that claims a check nobody performed.",
         });
-      }
-      for (const kind of verdict.missing) {
-        blockers.push({
-          reason: "compliance_missing",
-          subject: kind,
-          detail: `No ${complianceKindLabel(kind)} is on file, and it is required to submit a bid.`,
-        });
+      } else {
+        for (const document of verdict.expired) {
+          blockers.push({
+            reason: "compliance_expired",
+            subject: document.kind,
+            // The KIND in human words, then the contractor's own name for the
+            // document when there is one — a company holds several
+            // certificates at once, so "your certificate of insurance expired"
+            // is not enough to act on. The raw enum is deliberately not printed
+            // (contracts/api.md section 2's error contract); it is on the
+            // blocker's `subject` for anything reading the structure.
+            detail:
+              `The ${document.label}${document.documentLabel ? ` "${document.documentLabel}"` : ""} expired on ` +
+              `${document.expiresOn} and is required to submit a bid.`,
+          });
+        }
+        for (const kind of verdict.missing) {
+          blockers.push({
+            reason: "compliance_missing",
+            subject: kind,
+            detail: `No ${complianceKindLabel(kind)} is on file, and it is required to submit a bid.`,
+          });
+        }
       }
     }
+  } catch (error) {
+    captureError(error, { companyId: pkg.companyId, stage: "bid-submission-compliance" });
+    blockers.push({
+      reason: "compliance_unverifiable",
+      subject: "compliance",
+      detail:
+        "This company's compliance documents could not be read, so nothing here says whether they are in force. " +
+        "Refusing rather than recording a submission that claims a check nobody performed.",
+    });
   }
 
   return { ready: blockers.length === 0, blockers };

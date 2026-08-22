@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { check, date, index, integer, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { check, date, index, integer, text, timestamp, uniqueIndex, uuid, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { COMPLIANCE_DOCUMENT_KINDS, COMPLIANCE_EXPIRY_THRESHOLD_DAYS } from "./compliance-kind";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
@@ -82,8 +82,27 @@ export const complianceDocument = tenantTable(
     /** The R2 object, under this company's own prefix. NULL when the contractor has recorded the fact but not yet attached the file -- the vault says so in pencil rather than refusing the record. */
     storageKey: text("storage_key"),
     notes: text("notes"),
-    /** The replacement, once one is filed. Set together with `superseded_at` and never cleared. */
-    supersededBy: uuid("superseded_by"),
+    /**
+     * The replacement, once one is filed. Set together with `superseded_at`
+     * and never cleared.
+     *
+     * A REAL FOREIGN KEY, added in migration 0057. data-model.md section 5
+     * calls this "(nullable self reference)" and 0056 shipped it as a bare
+     * uuid with three CHECKs and an index around it -- so a dangling pointer
+     * inserted cleanly, and the row it was written on then vanished from the
+     * gate, the sweep and the vault (all three exclude `superseded_by is not
+     * null`) while pointing at nothing. The failure mode is a WRONGFUL
+     * REFUSAL: a designated kind reported missing because its only live
+     * document was retired in favour of a document that does not exist. This
+     * chain is more load-bearing than the storage key, whose rule the same
+     * migration header argued belonged in the database because it "covers
+     * every writer nobody has written yet".
+     *
+     * NO CASCADE, deliberately: `deleteComplianceDocument` already refuses
+     * both ends of a chain, and the database refusing it too is the same
+     * answer from the layer that cannot be bypassed.
+     */
+    supersededBy: uuid("superseded_by").references((): AnyPgColumn => complianceDocument.id),
     supersededAt: timestamp("superseded_at", { withTimezone: true }),
     createdBy: uuid("created_by")
       .notNull()
@@ -101,7 +120,16 @@ export const complianceDocument = tenantTable(
     // `sql.raw` for the reason given on the notice table's threshold CHECK.
     // Every kind is a compile-time literal of `[a-z_]+`.
     check("compliance_document_kind_check", sql`${t.kind} in (${sql.raw(COMPLIANCE_DOCUMENT_KINDS.map((kind) => `'${kind}'`).join(", "))})`),
-    check("compliance_document_label_check", sql`length(btrim(${t.label})) > 0`),
+    /**
+     * A label of nothing but whitespace is not a label. `btrim(x)` strips
+     * SPACES ONLY, so the 0056 form of this accepted a tab, and the domain's
+     * `z.string().trim().min(1)` refused it -- a backstop quietly narrower
+     * than the guard in front of it. Corrected in migration 0057 with the
+     * whitespace set spelled out -- as a POSIX class rather than as an escape
+     * string, so the migration file carries no control characters of its own
+     * (src/db/migrations-encoding.test.ts).
+     */
+    check("compliance_document_label_check", sql`${t.label} !~ '^[[:space:]]*$'`),
     /** A document that expired before it was issued is a typo, and it would read as lapsed forever. */
     check(
       "compliance_document_dates_check",
@@ -114,10 +142,24 @@ export const complianceDocument = tenantTable(
     ),
     /** A document cannot supersede itself -- that is an overwrite wearing the vocabulary of a supersession. */
     check("compliance_document_self_supersede_check", sql`${t.supersededBy} is null or ${t.supersededBy} <> ${t.id}`),
-    /** The R2 tenant prefix, enforced at the database. See this table's docstring. */
+    /**
+     * The R2 tenant prefix, enforced at the database. See this table's
+     * docstring.
+     *
+     * THE PREFIX IS NOT THE WHOLE RULE, which is what migration 0057
+     * corrected. `like <company>/document/%` accepted
+     * `<company>/document/` (an empty object name) and
+     * `<company>/document/../../<other company>/document/x` -- a key that
+     * satisfies the prefix and resolves outside it. `assertOwnedStorageKey`
+     * refuses both, so nothing reachable through the product could store
+     * either; what was wrong is that this constraint claimed to cover the
+     * writer nobody has written yet and did not. `_%` demands at least one
+     * character after the prefix, and the four `not like` arms refuse a `..`
+     * or `.` segment anywhere in the remainder.
+     */
     check(
       "compliance_document_storage_key_check",
-      sql`${t.storageKey} is null or ${t.storageKey} like ${t.companyId}::text || '/document/%'`,
+      sql`${t.storageKey} is null or (${t.storageKey} like ${t.companyId}::text || '/document/_%' and ${t.storageKey} not like '%/../%' and ${t.storageKey} not like '%/..' and ${t.storageKey} not like '%/./%' and ${t.storageKey} not like '%/.')`,
     ),
   ],
 );

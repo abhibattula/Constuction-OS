@@ -227,6 +227,97 @@ export function constructedTargets(parsed: ParsedSource): (string | null)[] {
   return found;
 }
 
+/**
+ * Every `new X()` WITH ITS CONTEXT — what it constructs, how many arguments
+ * it was handed, the nearest NAMED function it sits inside, and the
+ * expression it is the fallback for.
+ *
+ * `constructedTargets` above answers "does this file construct a Date at
+ * all", which is the right question for a file that must never read the
+ * clock and the wrong one for a file that legitimately reads it in two
+ * places. The three functions between `submitBid` and the compliance gate
+ * live in a module that constructs nine Dates, and the property worth
+ * holding there is narrower and exact: INSIDE THOSE FUNCTIONS, the only
+ * clock read permitted is the one that defaults an absent parameter.
+ *
+ * The four fields are what that question needs and nothing more:
+ *
+ *   - `argumentCount` separates `new Date()` (the clock) from
+ *     `new Date(ms)` (arithmetic on an instant somebody supplied). `new Date`
+ *     without parentheses reports 0, because it is a clock read too.
+ *   - `enclosingFunction` is the nearest enclosing function that HAS a name,
+ *     so a `new Date()` inside the anonymous `async (tx) => {...}` that
+ *     `withCompany` is handed reports the exported function it was written
+ *     in rather than reporting nothing.
+ *   - `defaultFor` is the left operand when the construction is the right
+ *     side of `??` or `||` -- `options.now ?? new Date()` reports
+ *     `options.now`. That is what makes "defaults a parameter" a shape the
+ *     guard can check rather than a convention it has to trust.
+ */
+export interface ConstructionSite {
+  readonly target: string | null;
+  readonly argumentCount: number;
+  readonly enclosingFunction: string | null;
+  readonly defaultFor: string | null;
+}
+
+/** The name a function-like node is known by, from the node itself or from what it is assigned to. Anonymous callbacks report null. */
+function functionName(node: ts.Node): string | null {
+  if (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) {
+    if (node.name) return node.name.text;
+  }
+  if (ts.isConstructorDeclaration(node)) return "constructor";
+  if (ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) {
+    return ts.isIdentifier(node.name) || ts.isStringLiteralLike(node.name) ? node.name.text : null;
+  }
+  const parent = node.parent as ts.Node | undefined;
+  if (parent && ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+  if (parent && ts.isPropertyAssignment(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+  if (parent && ts.isPropertyDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text;
+  return null;
+}
+
+function isFunctionLike(node: ts.Node): boolean {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+/** The `??`/`||` left operand this expression is the fallback for, or null when it is not one. */
+function defaultedExpression(node: ts.NewExpression): string | null {
+  const parent = node.parent as ts.Node | undefined;
+  if (!parent || !ts.isBinaryExpression(parent) || parent.right !== node) return null;
+  const operator = parent.operatorToken.kind;
+  if (operator !== ts.SyntaxKind.QuestionQuestionToken && operator !== ts.SyntaxKind.BarBarToken) return null;
+  return pathOf(parent.left);
+}
+
+export function constructionSites(parsed: ParsedSource): ConstructionSite[] {
+  const found: ConstructionSite[] = [];
+  const descend = (node: ts.Node, enclosing: string | null): void => {
+    const here = isFunctionLike(node) ? (functionName(node) ?? enclosing) : enclosing;
+    if (ts.isNewExpression(node)) {
+      found.push({
+        target: pathOf(node.expression),
+        argumentCount: node.arguments?.length ?? 0,
+        enclosingFunction: here,
+        defaultFor: defaultedExpression(node),
+      });
+    }
+    ts.forEachChild(node, (child) => {
+      descend(child, here);
+    });
+  };
+  descend(parsed.file, null);
+  return found;
+}
+
 /** Every property path written down, e.g. `process.env`, `globalThis.fetch`. Nested paths report each level. */
 export function memberPaths(parsed: ParsedSource): string[] {
   const found: string[] = [];

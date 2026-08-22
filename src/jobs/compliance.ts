@@ -9,7 +9,7 @@ import {
 } from "@/db/schema/compliance";
 import { appUser } from "@/db/schema/user";
 import { captureError } from "@/lib/observability";
-import { complianceDay } from "@/modules/bidding/compliance";
+import { addComplianceDays, complianceDay } from "@/modules/bidding/compliance";
 import { daysUntil } from "@/modules/compliance";
 import { notify } from "@/modules/notifications";
 import { inngest } from "./client";
@@ -60,8 +60,6 @@ import { inngest } from "./client";
  * still governs every mutation.
  */
 
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-
 /** The widest threshold: nothing further out than this can be warned about, so nothing further out is scanned. */
 const WIDEST_THRESHOLD_DAYS = Math.max(...COMPLIANCE_EXPIRY_THRESHOLD_DAYS);
 
@@ -98,7 +96,7 @@ export interface NotifyExpiringComplianceResult {
   notices: ComplianceExpiryNotice[];
   /**
    * One entry per pair this run SAW and skipped because a previous (or
-   * concurrent) run already owns it.
+   * concurrent) run already owns it, WITH THE INSTANT THAT RUN WARNED AT.
    *
    * REPORTED SEPARATELY, AND THAT IS NOT BOOKKEEPING. "Deduped" and "the
    * insert blew up and was swallowed" both leave `notices` empty, so a test
@@ -106,8 +104,26 @@ export interface NotifyExpiringComplianceResult {
    * deleting `onConflictDoNothing` would pass it. This list is what
    * distinguishes them: a run that skipped a pair says so, and a run that
    * crashed on one does not.
+   *
+   * AND `notifiedAt` IS WHY THE LIST CANNOT BE FAKED. It is read back from
+   * the notice row INSIDE THE SAME TRANSACTION as the insert that did
+   * nothing. A genuine `do nothing` leaves that transaction healthy and the
+   * read returns the owning run's instant; an insert that THREW has aborted
+   * its transaction, so nothing after it can read anything at all. A
+   * regression that removes the on-conflict clause and reports the caught
+   * error as a skip -- which is the exact two-line mutation that survived
+   * this suite once -- has no instant to report and cannot invent the right
+   * one.
    */
-  skipped: { complianceDocumentId: string; thresholdDays: number }[];
+  skipped: { complianceDocumentId: string; thresholdDays: number; notifiedAt: Date }[];
+  /**
+   * One entry per pair this run ERRORED on. Empty is the normal answer and
+   * asserting that it is empty is the point: the per-row catch below exists
+   * so one company's failure cannot stop the sweep, and without this arm a
+   * run in which every row threw is indistinguishable, from the outside,
+   * from a morning on which nothing was due.
+   */
+  failed: { complianceDocumentId: string; thresholdDays: number }[];
 }
 
 /**
@@ -123,7 +139,11 @@ export async function runNotifyExpiringComplianceDocuments(
 ): Promise<NotifyExpiringComplianceResult> {
   const nowDate = now();
   const today = complianceDay(nowDate);
-  const horizon = complianceDay(new Date(Date.parse(`${today}T00:00:00.000Z`) + WIDEST_THRESHOLD_DAYS * MS_PER_DAY));
+  // Day arithmetic on a day string, through the one function that owns it.
+  // This used to read the horizon off an instant (`complianceDay(midnight +
+  // 60 days)`), which is a different operation wearing the same name and
+  // started returning 59 the moment `complianceDay` stopped being plain UTC.
+  const horizon = addComplianceDays(today, WIDEST_THRESHOLD_DAYS);
 
   const rows = await withoutTenant(
     (tx) =>
@@ -151,6 +171,7 @@ export async function runNotifyExpiringComplianceDocuments(
 
   const notices: ComplianceExpiryNotice[] = [];
   const skipped: NotifyExpiringComplianceResult["skipped"] = [];
+  const failed: NotifyExpiringComplianceResult["failed"] = [];
   for (const row of rows) {
     const expiresOn = row.expiresOn!;
     const daysRemaining = daysUntil(expiresOn, nowDate);
@@ -158,7 +179,7 @@ export async function runNotifyExpiringComplianceDocuments(
     if (thresholdDays === null) continue;
 
     try {
-      const notice = await withCompany(
+      const outcome = await withCompany(
         row.companyId,
         async (tx) => {
           // THE CLAIM. `do nothing` against the unique index means a previous
@@ -177,7 +198,22 @@ export async function runNotifyExpiringComplianceDocuments(
               target: [complianceDocumentNotice.complianceDocumentId, complianceDocumentNotice.thresholdDays],
             })
             .returning({ id: complianceDocumentNotice.id });
-          if (claimed.length === 0) return "already-claimed" as const;
+          if (claimed.length === 0) {
+            // WHO OWNS IT, read in the transaction the insert just left
+            // healthy. See `skipped`'s docstring: this read is what a
+            // swallowed crash cannot do.
+            const [owner] = await tx
+              .select({ notifiedAt: complianceDocumentNotice.notifiedAt })
+              .from(complianceDocumentNotice)
+              .where(
+                and(
+                  eq(complianceDocumentNotice.complianceDocumentId, row.id),
+                  eq(complianceDocumentNotice.thresholdDays, thresholdDays),
+                ),
+              )
+              .limit(1);
+            return { claimed: false, notifiedAt: owner!.notifiedAt } as const;
+          }
 
           // A lapsing certificate is a fact about the company, not about
           // whoever happened to upload the PDF -- and the person who uploaded
@@ -202,27 +238,31 @@ export async function runNotifyExpiringComplianceDocuments(
           }
 
           return {
-            complianceDocumentId: row.id,
-            companyId: row.companyId,
-            thresholdDays,
-            expiresOn,
-            daysRemaining,
-            notifiedUserCount: recipients.length,
-          } satisfies ComplianceExpiryNotice;
+            claimed: true,
+            notice: {
+              complianceDocumentId: row.id,
+              companyId: row.companyId,
+              thresholdDays,
+              expiresOn,
+              daysRemaining,
+              notifiedUserCount: recipients.length,
+            } satisfies ComplianceExpiryNotice,
+          } as const;
         },
         db,
       );
-      if (notice === "already-claimed") {
-        skipped.push({ complianceDocumentId: row.id, thresholdDays });
+      if (outcome.claimed) {
+        notices.push(outcome.notice);
       } else {
-        notices.push(notice);
+        skipped.push({ complianceDocumentId: row.id, thresholdDays, notifiedAt: outcome.notifiedAt });
       }
     } catch (error) {
       captureError(error, { complianceDocumentId: row.id, thresholdDays, stage: "compliance-document-expiring" });
+      failed.push({ complianceDocumentId: row.id, thresholdDays });
     }
   }
 
-  return { notices, skipped };
+  return { notices, skipped, failed };
 }
 
 /**
@@ -235,10 +275,19 @@ export const complianceDocumentExpiring = inngest.createFunction(
   { id: "compliance-document-expiring", triggers: [{ cron: "20 13 * * *" }] },
   async ({ logger }) => {
     const result = await runNotifyExpiringComplianceDocuments();
+    // THREE COUNTS, NOT TWO. A sweep that swallowed every row's error used to
+    // log `noticeCount: 0` and nothing else -- the same line it logs on a
+    // morning when nothing was due. `failedCount` is what separates them in
+    // the only place an operator ever sees this run.
     logger.info("compliance-document-expiring: done", {
       noticeCount: result.notices.length,
       skippedCount: result.skipped.length,
+      failedCount: result.failed.length,
     });
-    return { noticeCount: result.notices.length, skippedCount: result.skipped.length };
+    return {
+      noticeCount: result.notices.length,
+      skippedCount: result.skipped.length,
+      failedCount: result.failed.length,
+    };
   },
 );

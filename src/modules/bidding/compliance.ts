@@ -41,21 +41,24 @@ import { captureError } from "@/lib/observability";
  * and a silent pass is the one outcome worse than a refusal a person can
  * read.
  *
- * `asOf` IS PASSED, NEVER READ FROM THE CLOCK, and nothing in this file calls
- * `new Date()`. Expiry is evaluated against the same instant the submission is
- * stamped with, so the record cannot disagree with the check that allowed it,
- * and a test can put a certificate a day either side of the line without
- * sleeping.
+ * `asOf` IS PASSED, NEVER READ FROM THE CLOCK, and nothing in this file
+ * constructs a `Date` from nothing — the two below are arithmetic on an
+ * instant the caller supplied. Expiry is evaluated against the same instant
+ * the submission is stamped with, so the record cannot disagree with the
+ * check that allowed it, and a test can put a certificate a day either side
+ * of the line without sleeping. Held two ways in ./compliance-gate.test.ts:
+ * structurally, over this file and over the three functions in ./index.ts
+ * that carry `asOf` here; and behaviourally, against certificates in 2019 and
+ * 2099 that no reading of a real clock can get right.
  *
- * EVALUATED IN UTC, WHICH FR-032 DOES NOT SAY. The requirement reads
- * "evaluated against the company's configured timezone", and there is no
- * `company.timezone` column in this product — src/db/schema/company.ts's
- * quiet-hours docstring records the same gap for SMS, which interprets its
- * window against UTC for the same reason. A day boundary in the wrong zone
- * moves an expiry by at most one day; adding the column touches quiet hours,
- * every job and every settings surface, and belongs to the change that does
- * that properly rather than to this one. Recorded in docs/known-limitations.md
- * rather than silently rounded off.
+ * NOT EVALUATED IN THE COMPANY'S TIMEZONE, WHICH FR-032 DOES ASK FOR. There
+ * is no `company.timezone` column in this product — src/db/schema/company.ts's
+ * quiet-hours docstring records the same gap for SMS. What this file does
+ * instead is judge the day ten hours behind UTC, so that the residual error
+ * falls on the side of the contractor holding valid cover rather than against
+ * them; the whole argument is on `COMPLIANCE_DAY_OFFSET_HOURS` below, and the
+ * gap is recorded in docs/known-limitations.md 12.1 rather than silently
+ * rounded off.
  */
 
 /**
@@ -117,15 +120,71 @@ export type ComplianceGate = (
   asOf: Date,
 ) => Promise<ComplianceVerdict>;
 
+const MS_PER_HOUR = 60 * 60 * 1000;
+const MS_PER_DAY = 24 * MS_PER_HOUR;
+
 /**
- * The UTC calendar day of an instant, as `YYYY-MM-DD` — the form
+ * HOW FAR BEHIND UTC THIS PRODUCT'S CALENDAR DAY RUNS, until
+ * `company.timezone` exists. Ten hours: Hawaii, the last place in the United
+ * States where it is still yesterday.
+ *
+ * THE ERROR THIS EXISTS TO REMOVE. FR-032 says expiry is "evaluated against
+ * the company's configured timezone" and there is no such column anywhere in
+ * this product. Judging in plain UTC put the whole error on the contractor's
+ * side of the line, every time rather than occasionally: a Denver
+ * subcontractor (UTC-6) pressing Submit at 18:10 on the day their certificate
+ * expires is at 00:10 UTC the following day, so a UTC gate reports the
+ * certificate lapsed and REFUSES A SUBMISSION MADE WITH COVER IN HAND — on a
+ * bid that is very likely due that evening. Every state in the market is west
+ * of UTC, so there is no company for whom the error runs the other way.
+ *
+ * Ten hours is the smallest offset for which that cannot happen to any US
+ * company: a document is in force here until it has lapsed in every US
+ * timezone. The cost is the other direction, bounded and much smaller — an
+ * east-coast contractor can submit against a certificate that lapsed locally
+ * up to fourteen hours earlier, on a document they were warned about at 60,
+ * 30 and 7 days. Between a wrongful refusal on deadline evening and fourteen
+ * hours of grace on a document already warned about three times, this is the
+ * error worth having.
+ *
+ * IT IS A STAND-IN AND IT IS NOT THE ANSWER. The answer is
+ * `company.timezone`, which closes this and `company.quiet_hours_start`/`_end`
+ * together — one column, and this constant deleted. Recorded in
+ * docs/known-limitations.md 12.1.
+ */
+export const COMPLIANCE_DAY_OFFSET_HOURS = 10;
+
+/**
+ * The calendar day of an instant, as `YYYY-MM-DD` — the form
  * `compliance_document.expires_on` is stored and compared in.
  *
- * Derived from the instant it is GIVEN. There is no clock read here, which is
- * what makes the whole gate testable a day either side of a boundary.
+ * ONE FUNCTION, EVERY READER. The gate, the settings page's document list,
+ * its requirement summary and the expiry sweep all ask what day it is
+ * through this and nothing else, which is what makes the offset above a
+ * single decision rather than four.
+ *
+ * Derived from the instant it is GIVEN. `new Date(ms)` here is arithmetic on
+ * the caller's own instant, not a clock read — nothing in this file
+ * constructs a `Date` from nothing, which is what makes the whole gate
+ * testable a day either side of a boundary and is asserted structurally in
+ * ./compliance-gate.test.ts.
  */
 export function complianceDay(asOf: Date): string {
-  return asOf.toISOString().slice(0, 10);
+  return new Date(asOf.getTime() - COMPLIANCE_DAY_OFFSET_HOURS * MS_PER_HOUR).toISOString().slice(0, 10);
+}
+
+/**
+ * N calendar days after a `YYYY-MM-DD`, as `YYYY-MM-DD`.
+ *
+ * HERE RATHER THAN AT THE CALLER because the sweep's scan horizon used to be
+ * `complianceDay(midnight(today) + 60 days)`, and the moment `complianceDay`
+ * stopped being plain UTC that expression started returning 59. Date
+ * arithmetic on a day string is not the same operation as reading a day off
+ * an instant, and keeping them in one file is what stops the second from
+ * being written with the first.
+ */
+export function addComplianceDays(day: string, days: number): string {
+  return new Date(Date.parse(`${day}T00:00:00.000Z`) + days * MS_PER_DAY).toISOString().slice(0, 10);
 }
 
 /**

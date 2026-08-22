@@ -85,6 +85,7 @@ const FEATURE_002_TAGS = [
   "0054_opportunity-source-retrieval-state",
   "0055_empty-array-checks",
   "0056_compliance",
+  "0057_compliance-chain-and-key",
 ];
 
 function migrationStatements(tag: string): string[] {

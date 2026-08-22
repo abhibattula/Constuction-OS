@@ -56,8 +56,21 @@ beforeEach(async () => {
   );
 });
 
-/** An instant, so every case reads as a date rather than as an offset from an unstated today. */
-const at = (day: string): (() => Date) => () => new Date(`${day}T09:00:00.000Z`);
+/**
+ * An instant, so every case reads as a date rather than as an offset from an
+ * unstated today.
+ *
+ * 13:20 UTC IS THE CRON'S OWN HOUR (`20 13 * * *`), and it is the hour on
+ * purpose. `complianceDay` judges the day ten hours behind UTC so that no US
+ * contractor is ever refused with cover in hand — see
+ * COMPLIANCE_DAY_OFFSET_HOURS — which means an instant before 10:00 UTC
+ * belongs to the previous compliance day. A fixture that ran the sweep at
+ * 09:00 would be asking about yesterday, and would say so nowhere.
+ */
+const at = (day: string): (() => Date) => () => new Date(`${day}T13:20:00.000Z`);
+
+/** The instant `at(day)` produces — what a run that CLAIMED a pair stamped its notice row with. */
+const instantOf = (day: string): Date => at(day)();
 
 /** A live document expiring on `expiresOn`. Raw row: a fixture built by calling the code under test cannot fail on that code being wrong. */
 async function fileDocument(expiresOn: string | null, label = "General liability 2026-27"): Promise<string> {
@@ -93,6 +106,20 @@ async function noticesFor(complianceDocumentId: string): Promise<{ thresholdDays
         .where(eq(complianceDocumentNotice.complianceDocumentId, complianceDocumentId)),
     fx.testDb.db,
   );
+}
+
+/** What the owner reads, in order — the title is where `daysRemaining` becomes a sentence. */
+async function notificationTitles(): Promise<string[]> {
+  const rows = await withCompany(
+    fx.companyId,
+    (tx) =>
+      tx
+        .select({ title: notification.title })
+        .from(notification)
+        .where(eq(notification.kind, "compliance_document_expiring")),
+    fx.testDb.db,
+  );
+  return rows.map((row) => row.title);
 }
 
 async function notificationCount(): Promise<number> {
@@ -184,14 +211,25 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
     const first = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
     expect(first.notices).toHaveLength(1);
     expect(first.skipped).toEqual([]);
+    expect(first.failed).toEqual([]);
     expect(await notificationCount()).toBe(1);
 
     for (let run = 0; run < 9; run += 1) {
       const again = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
       expect(again.notices).toEqual([]);
-      // ...and it says it SAW the pair and skipped it. Without this half,
-      // an insert that threw and was swallowed would read identically.
-      expect(again.skipped).toEqual([{ complianceDocumentId: id, thresholdDays: 60 }]);
+      // ...and it says it SAW the pair, skipped it, and READ BACK THE INSTANT
+      // THE OWNING RUN STAMPED. Without the first half, an insert that threw
+      // and was swallowed reads identically; without the second, a mutation
+      // that removes the on-conflict clause and pushes the caught error onto
+      // `skipped` reads identically too — and that one survived this file
+      // once. A transaction whose insert threw cannot read anything at all.
+      expect(again.skipped).toEqual([
+        { complianceDocumentId: id, thresholdDays: 60, notifiedAt: instantOf("2026-09-01") },
+      ]);
+      // NOTHING ERRORED, said out loud. `skipped` is a field the sweep
+      // computes about itself; this is the arm that says the catch below it
+      // never ran.
+      expect(again.failed).toEqual([]);
     }
 
     expect(await noticesFor(id)).toHaveLength(1);
@@ -209,8 +247,9 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
       const result = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at(day));
       expect(result.notices, `${day} re-notified inside the 60-day window`).toEqual([]);
       expect(result.skipped, `${day} did not recognise the pair it was skipping`).toEqual([
-        { complianceDocumentId: id, thresholdDays: 60 },
+        { complianceDocumentId: id, thresholdDays: 60, notifiedAt: instantOf("2026-09-01") },
       ]);
+      expect(result.failed, `${day} errored on a pair it should have skipped`).toEqual([]);
     }
     expect(await noticesFor(id)).toEqual([{ thresholdDays: 60, expiresOn: "2026-10-31" }]);
     expect(await notificationCount()).toBe(1);
@@ -233,6 +272,7 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
   it("sends nothing when another run has already claimed this (document, threshold) pair", async () => {
     const id = await fileDocument("2026-10-31");
 
+    const claimedAt = new Date("2026-09-01T13:19:00.000Z");
     await withCompany(
       fx.companyId,
       (tx) =>
@@ -241,6 +281,7 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
           complianceDocumentId: id,
           thresholdDays: 60,
           expiresOn: "2026-10-31",
+          notifiedAt: claimedAt,
         }),
       fx.testDb.db,
     );
@@ -248,8 +289,13 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
     const result = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
 
     expect(result.notices).toEqual([]);
-    // The pair was recognised as already claimed rather than errored past.
-    expect(result.skipped).toEqual([{ complianceDocumentId: id, thresholdDays: 60 }]);
+    // The pair was recognised as already claimed rather than errored past —
+    // and the instant it reports is the hand-written row's own, read back
+    // inside the transaction the conflicting insert left healthy.
+    expect(result.skipped).toEqual([
+      { complianceDocumentId: id, thresholdDays: 60, notifiedAt: claimedAt },
+    ]);
+    expect(result.failed).toEqual([]);
     expect(await noticesFor(id)).toHaveLength(1);
     expect(await notificationCount()).toBe(0);
   });
@@ -357,6 +403,30 @@ describe("T091 — what the sweep leaves alone", () => {
     expect(recipients.map((row) => row.userId)).not.toContain(fx.salesId);
   });
 
+  /**
+   * THE SENTENCE THE CONTRACTOR ACTUALLY READS.
+   *
+   * `daysRemaining` is asserted all over this file on the structure the sweep
+   * RETURNS, and until this case nothing read the notification itself — so
+   * `expires in ${daysRemaining + 1} days` in the title passed 28 green
+   * tests. The number in the title is the whole content of the warning: "your
+   * certificate expires in 7 days" is an errand, "in 6 days" is a different
+   * errand, and the plural is what makes "1 day" read as English.
+   */
+  it("puts the right number of days, and the right plural, in the words that reach the owner", async () => {
+    await fileDocument("2026-10-31", "General liability 2025-26");
+    await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-10-25"));
+    // Deduplicated: this fixture has picked up a second owner/office seat by
+    // now, and both are told the same sentence.
+    expect([...new Set(await notificationTitles())]).toEqual(["certificate of insurance expires in 6 days"]);
+
+    // ...and the day before it lapses, in the singular.
+    await withCompany(fx.companyId, (tx) => tx.delete(notification), fx.testDb.db);
+    await fileDocument("2026-10-26", "Auto liability 2025-26");
+    await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-10-25"));
+    expect([...new Set(await notificationTitles())]).toEqual(["certificate of insurance expires in 1 day"]);
+  });
+
   it("carries the expiry date it warned about onto the notice row, so the record says what the warning said", async () => {
     const id = await fileDocument("2026-10-31");
     await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
@@ -376,6 +446,6 @@ describe("T091 — what the sweep leaves alone", () => {
       fx.testDb.db,
     );
     expect(notice?.expiresOn).toBe("2026-10-31");
-    expect(notice?.notifiedAt).toEqual(new Date("2026-09-01T09:00:00.000Z"));
+    expect(notice?.notifiedAt).toEqual(instantOf("2026-09-01"));
   });
 });
