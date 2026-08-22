@@ -1156,6 +1156,38 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     });
   });
 
+  it("nothing in src/ writes the source registry except the module that owns it and the vitest fixture", () => {
+    // THE DISCLOSURE, MADE ENFORCEABLE. `docs/known-limitations.md` 11.2 says
+    // `opportunity_source.enabled` and `base_url` "have no interface": there
+    // is no toggle on any page, and switching a source on for a company is a
+    // database write until T126 builds one. That is a deliberate decision --
+    // a per-company source switch is a role-gated, audited write on a tenant
+    // table, and adding one inside a fix round with no task and no audit
+    // design would be exactly the unreviewed capability FR-037 exists to
+    // prevent. But a limitation recorded only in a document rots the first
+    // time somebody adds the toggle and forgets the document.
+    //
+    // So it is a census. Two writers: the module that seeds a company's rows
+    // from the registry, and the fixture that switches one on the way an
+    // operator would so retrieval tests drive the real path. A third means a
+    // surface can now enable a source, and 11.2, launch gate 6.8 and T126 all
+    // need re-reading in the same commit.
+    const writers: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(/\b(?:insert|update)\s*\(\s*(?:\w+\.)?opportunitySource\s*\)/g);
+      if (matches) writers[label] = matches.length;
+    }
+    expect(
+      writers,
+      "something new writes `opportunity_source`. If it is a surface that switches a source on or edits its base " +
+        "URL, that is T126 -- and `docs/known-limitations.md` 11.2 currently says in as many words that no such " +
+        "surface exists. Update the limitation and the launch gate in the same commit, or go through the module.",
+    ).toEqual({
+      "modules/opportunity/index.ts": 4,
+      "test/opportunity-fixtures.ts": 2,
+    });
+  });
+
   it("reaches no private bid network's host, anywhere in src/", () => {
     const offences: string[] = [];
     for (const { label, source } of allSourceFiles()) {
