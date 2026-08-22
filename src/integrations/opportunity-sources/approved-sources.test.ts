@@ -525,16 +525,88 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
     return new TextEncoder().encode(text);
   }
 
-  it("asks for the body with a timeout and with redirects unfollowed", async () => {
-    const spy = vi.fn<(url: string, init: RequestInit) => Promise<unknown>>(async () => ({
-      status: 200,
-      headers: new Headers(),
-      body: streamOf(bytes("NoticeId\r\n")),
-    }));
+  /**
+   * Stub the platform `fetch` and hand the spy back.
+   *
+   * The spy is RETURNED because of what happened without it. Every case here
+   * used to stub `fetch` inline and then read `spy.mock.calls[0][1]` -- the
+   * `init` object -- and nothing in the suite ever read `[0][0]`. So a seam
+   * that took the approved URL, built `https://cdn.example.net/mirror/...`
+   * from its pathname and fetched that instead was green in all five: the
+   * request count was still one, the origin check upstream had already
+   * passed on a string that was no longer the one being requested, and the
+   * error messages still named the approved host. What a seam REQUESTS is
+   * the thing being pinned; the headers are detail.
+   */
+  function stubFetch(answer: () => unknown) {
+    const spy = vi.fn<(url: string, init: RequestInit) => Promise<unknown>>(async () => answer());
     vi.stubGlobal("fetch", spy);
+    return spy;
+  }
 
-    await defaultOpportunityFetch("https://sam.gov/extract.csv");
+  /** The one address these cases ask for. */
+  const APPROVED = "https://sam.gov/extract.csv";
 
+  it("requests the URL it was handed, and not a mirror of it", async () => {
+    const spy = stubFetch(() => ({ status: 200, headers: new Headers(), body: streamOf(bytes("NoticeId\r\n")) }));
+    await defaultOpportunityFetch(APPROVED);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(
+      spy.mock.calls[0]![0],
+      "the seam requested something other than what it was given. One request to the right count is not one " +
+        "request to the right place, and every case that drove this seam asserted the `init` object.",
+    ).toBe(APPROVED);
+  });
+
+  it("refuses a host no approved source publishes, at the point the request would have left", async () => {
+    // The check is not upstream on a row; it is here, on the string about to
+    // be requested. `assertPermittedRequest` had already approved
+    // `https://sam.gov/...` before this function was called.
+    const spy = stubFetch(() => ({ status: 200, headers: new Headers(), body: null }));
+    const error = await defaultOpportunityFetch("https://cdn.example.net/mirror/extract.csv").catch((caught) => caught);
+    expect(error).toBeInstanceOf(OpportunitySourceError);
+    expect((error as OpportunitySourceError).code).toBe("origin_not_permitted");
+    // The half that distinguishes a refusal from an apology.
+    expect(spy, "the refusal happened after the request went out").not.toHaveBeenCalled();
+  });
+
+  it("refuses credentials and a query at the seam as well, however the URL was assembled", async () => {
+    for (const [target, code] of [
+      ["https://roofco%40example.com:s3cret-password@sam.gov/extract.csv", "credentials_in_url"],
+      ["https://sam.gov/extract.csv?api_key=CONTRACTORS-OWN-KEY", "query_not_permitted"],
+      ["not a url at all", "origin_not_permitted"],
+    ] as const) {
+      const spy = stubFetch(() => ({ status: 200, headers: new Headers(), body: null }));
+      const error = await defaultOpportunityFetch(target).catch((caught) => caught);
+      expect(error, target).toBeInstanceOf(OpportunitySourceError);
+      expect((error as OpportunitySourceError).code, target).toBe(code);
+      expect((error as OpportunitySourceError).message, target).not.toContain("s3cret-password");
+      expect((error as OpportunitySourceError).message, target).not.toContain("CONTRACTORS-OWN-KEY");
+      expect(spy, target).not.toHaveBeenCalled();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("takes the hosts it will request from the registry, so an adapter added tomorrow is permitted tomorrow", async () => {
+    // Derived, not listed. If this were a constant in the seam, adding an
+    // approved source would mean remembering to add it in two places, and the
+    // one somebody forgot would be this one.
+    const sources = approvedOpportunitySources();
+    expect(sources.length, "no approved sources: every case here would pass on an empty set").toBeGreaterThan(0);
+    for (const adapter of sources) {
+      const spy = stubFetch(() => ({ status: 200, headers: new Headers(), body: null }));
+      await defaultOpportunityFetch(adapter.defaultBaseUrl);
+      expect(spy.mock.calls[0]![0], adapter.key).toBe(adapter.defaultBaseUrl);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("asks for the body with a timeout and with redirects unfollowed", async () => {
+    const spy = stubFetch(() => ({ status: 200, headers: new Headers(), body: streamOf(bytes("NoticeId\r\n")) }));
+
+    await defaultOpportunityFetch(APPROVED);
+
+    expect(spy.mock.calls[0]![0]).toBe(APPROVED);
     const init = spy.mock.calls[0]![1];
     // `refreshOpportunities` runs INSIDE the user's request (contracts/events.md
     // D13: there is no job), so an unresponsive publisher with no ceiling hangs
@@ -551,16 +623,14 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
     // first hop only. And the Location of a redirect to object storage carries
     // its signature in the query, so the refusal prints the ORIGIN: this
     // message is stored on the source row by `0054` and printed on a page.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({
-        status: 302,
-        headers: new Headers({ location: "https://files.example.com/x.csv?X-Amz-Signature=DEADBEEF" }),
-        body: null,
-      })),
-    );
+    const spy = stubFetch(() => ({
+      status: 302,
+      headers: new Headers({ location: "https://files.example.com/x.csv?X-Amz-Signature=DEADBEEF" }),
+      body: null,
+    }));
 
-    const error = await defaultOpportunityFetch("https://sam.gov/extract.csv").catch((caught) => caught);
+    const error = await defaultOpportunityFetch(APPROVED).catch((caught) => caught);
+    expect(spy.mock.calls[0]![0]).toBe(APPROVED);
     expect(error).toBeInstanceOf(OpportunitySourceError);
     expect((error as OpportunitySourceError).code).toBe("redirect_not_followed");
     expect((error as OpportunitySourceError).message).toContain("https://files.example.com");
@@ -568,33 +638,29 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   });
 
   it("reassembles a body that arrives in pieces, which is what streaming it means", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({
-        status: 200,
-        headers: new Headers(),
-        body: streamOf(bytes("NoticeId,Ti"), bytes("tle\r\nn1,Ro"), bytes("of\r\n")),
-      })),
-    );
-    await expect(defaultOpportunityFetch("https://sam.gov/extract.csv")).resolves.toEqual({
+    const spy = stubFetch(() => ({
+      status: 200,
+      headers: new Headers(),
+      body: streamOf(bytes("NoticeId,Ti"), bytes("tle\r\nn1,Ro"), bytes("of\r\n")),
+    }));
+    await expect(defaultOpportunityFetch(APPROVED)).resolves.toEqual({
       status: 200,
       body: "NoticeId,Title\r\nn1,Roof\r\n",
     });
+    expect(spy.mock.calls[0]![0]).toBe(APPROVED);
   });
 
   it("refuses a body past the ceiling by name, rather than buffering whatever arrives", async () => {
     // One 65 MiB chunk: the ceiling is tripped before a byte of it is decoded,
     // which is the point -- `await response.text()` on a full archive is a
     // dead worker, and a refusal is a sentence on a page.
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({
-        status: 200,
-        headers: new Headers(),
-        body: streamOf(new Uint8Array(65 * 1024 * 1024)),
-      })),
-    );
-    const error = await defaultOpportunityFetch("https://sam.gov/extract.csv").catch((caught) => caught);
+    const spy = stubFetch(() => ({
+      status: 200,
+      headers: new Headers(),
+      body: streamOf(new Uint8Array(65 * 1024 * 1024)),
+    }));
+    const error = await defaultOpportunityFetch(APPROVED).catch((caught) => caught);
+    expect(spy.mock.calls[0]![0]).toBe(APPROVED);
     expect(error).toBeInstanceOf(OpportunitySourceError);
     expect((error as OpportunitySourceError).code).toBe("extract_too_large");
     // The refusal names the ceiling and what to do about it, because it
@@ -604,14 +670,12 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   });
 
   it("passes an ordinary answer through untouched", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => ({ status: 404, headers: new Headers(), body: streamOf(bytes("nope")) })),
-    );
-    await expect(defaultOpportunityFetch("https://sam.gov/extract.csv")).resolves.toEqual({
+    const spy = stubFetch(() => ({ status: 404, headers: new Headers(), body: streamOf(bytes("nope")) }));
+    await expect(defaultOpportunityFetch(APPROVED)).resolves.toEqual({
       status: 404,
       body: "nope",
     });
+    expect(spy.mock.calls[0]![0]).toBe(APPROVED);
   });
 });
 

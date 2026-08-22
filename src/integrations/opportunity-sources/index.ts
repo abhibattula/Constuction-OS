@@ -104,19 +104,101 @@ export function getOpportunityAdapter(key: string): OpportunitySourceAdapter {
 }
 
 /**
- * EVERY OUTBOUND REQUEST, NOT EVERY STORED ROW.
+ * THE REQUEST IS CHECKED TWICE, AND THE TWO CHECKS ANSWER DIFFERENT QUESTIONS.
  *
- * This used to run once, on `source.base_url`, and that made it a check on a
- * row rather than on a request. Two things walked through it. An adapter
- * handed the seam could call it with any string -- a continuation link out of
- * a response body reaches whatever host the response names -- and
- * `new URL(x).origin` DISCARDS both the userinfo and the query, so
+ * `assertPermittedRequest` answers "may THIS ADAPTER ask for this?" -- it
+ * compares against the one origin that adapter is pinned to, and it runs on
+ * every call the adapter makes through the injected seam, so a continuation
+ * link out of a response body is refused before the seam is reached.
+ *
+ * `assertEgressPermitted` answers "may this request LEAVE?" -- it runs inside
+ * the one function that names the platform `fetch`, on the exact string that
+ * is about to be requested, against the origins of every approved source. It
+ * exists because the first check was a claim about an argument somebody passed
+ * upstream, and the seam was free to fetch something else entirely.
+ *
+ * Both share the two refusals that are about the request rather than the host,
+ * because `new URL(x).origin` DISCARDS the userinfo and the query:
  * `https://roofco%40example.com:s3cret-password@sam.gov/x.csv` and
- * `https://sam.gov/x.csv?api_key=...` both compared equal to the pinned
- * origin and were handed straight to `fetch`.
+ * `https://sam.gov/x.csv?api_key=...` both compare equal to a pinned origin.
+ */
+
+/** Read a URL, or refuse by name. A string that is not a URL is not a permitted request. */
+function readRequestUrl(subject: string, target: string): URL {
+  try {
+    return new URL(target);
+  } catch {
+    throw new OpportunitySourceError(
+      `${subject} was asked to read a URL that cannot be read as one, so nothing can be retrieved from it.`,
+      "origin_not_permitted",
+    );
+  }
+}
+
+/**
+ * The two refusals that are about the REQUEST rather than about which host it
+ * names, so they are the same wherever a request is checked.
+ */
+function assertNoCredentialMaterial(subject: string, url: URL): void {
+  if (url.username.length > 0 || url.password.length > 0) {
+    // The URL itself is NEVER echoed back: it is the thing carrying the secret.
+    throw new OpportunitySourceError(
+      `${subject} was asked to read a URL carrying a user name and password. Refused, and the URL is not repeated ` +
+        "here because it is the thing carrying the secret. This product never accesses a third-party service using " +
+        "a contractor's credentials on their behalf (FR-037); remove the credentials from the source's base URL.",
+      "credentials_in_url",
+    );
+  }
+  if (url.search.length > 0) {
+    throw new OpportunitySourceError(
+      `${subject} was asked to read a URL with a query string on it. Refused: the approved source is a published ` +
+        "extract that needs no key and no parameters, so a query here is either a credential or a filter nobody " +
+        "approved. Point the source at the extract's own address.",
+      "query_not_permitted",
+    );
+  }
+}
+
+function assertPermittedRequest(adapter: OpportunitySourceAdapter, target: string): void {
+  const subject = `Opportunity source "${adapter.key}"`;
+  const url = readRequestUrl(subject, target);
+  assertNoCredentialMaterial(subject, url);
+  if (url.origin !== adapter.allowedOrigin) {
+    throw new OpportunitySourceError(
+      `Opportunity source "${adapter.key}" is approved to read ${adapter.allowedOrigin} and was asked to read ` +
+        `${url.origin}. Retrieval refused: ingesting from a source absent from the approved list is what ` +
+        "FR-037 forbids, and editing a URL is not how a source gets approved.",
+      "origin_not_permitted",
+    );
+  }
+}
+
+declare const checkedAtTheChokePoint: unique symbol;
+
+/**
+ * A URL that `assertEgressPermitted` has looked at.
  *
- * So it now refuses four things by name, and it runs on every call the
- * adapter makes (see `retrieveFromSource`), not only on the row:
+ * There is no other way to produce one, and `egress` below -- the single
+ * function in this product that names the platform `fetch` for an opportunity
+ * -- takes nothing else. So a call that skips the check does not merely fail a
+ * test: it fails to typecheck, because it has no permitted request to hand
+ * over. That is the difference between a rule and a habit.
+ */
+type PermittedRequest = URL & { readonly [checkedAtTheChokePoint]: true };
+
+/**
+ * THE CHOKE POINT. Every outbound request for an opportunity is checked HERE,
+ * on the exact string that is about to leave the process.
+ *
+ * Why this exists on top of `assertPermittedRequest`. That function pins what
+ * an ADAPTER may ask for, and it is checked on the argument the adapter hands
+ * the seam. But the seam is a function like any other, and a seam that took
+ * the approved URL and requested a mirror of it instead was green: the check
+ * had already happened, upstream, on a string that was no longer the one being
+ * fetched. Five cases drove that seam and every one of them asserted the
+ * `init` object rather than the URL.
+ *
+ * So the check moved to where the request actually is. It refuses:
  *
  *   1. USERINFO. FR-037's second sentence is "MUST NOT access any third-party
  *      service using a contractor's credentials on their behalf".
@@ -126,53 +208,35 @@ export function getOpportunityAdapter(key: string): OpportunitySourceAdapter {
  *      is the ORDINARY way that column gets filled in, not an exotic attack.
  *   2. A QUERY STRING. Refused deliberately, and it is the arguable one. The
  *      only approved source is a keyless published extract, so no query is
- *      needed to read it -- which means a query on the row is either a
- *      credential (`?api_key=`) or a filter nobody approved, and both are
- *      things FR-037 wants a person to look at. A publisher who one day
- *      requires a query parameter is a code change in the adapter, which is
- *      the same door adding a source uses. (A fragment is not refused: it is
- *      never sent to the server.)
+ *      needed to read it -- which means a query is either a credential
+ *      (`?api_key=`) or a filter nobody approved, and both are things FR-037
+ *      wants a person to look at. A publisher who one day requires a query
+ *      parameter is a code change in the adapter, which is the same door
+ *      adding a source uses. (A fragment is not refused: it is never sent.)
  *   3. A URL THAT IS NOT A URL.
- *   4. ANOTHER ORIGIN, compared exactly -- `origin.includes("sam.gov")` is the
- *      shape somebody reaches for and it passes `sam.gov.evil.example.com`.
+ *   4. ANY ORIGIN THAT IS NOT AN APPROVED SOURCE'S. Derived from the registry
+ *      rather than written down here, so an adapter added tomorrow is
+ *      permitted tomorrow and nothing else ever is. Compared exactly --
+ *      `origin.includes("sam.gov")` is the shape somebody reaches for and it
+ *      passes `sam.gov.evil.example.com`.
+ *
+ * And redirects are refused in `egress` for the same reason: the approved list
+ * names a host a person approved, and a host named by a response is not one.
  */
-function assertPermittedRequest(adapter: OpportunitySourceAdapter, target: string): void {
-  let url: URL;
-  try {
-    url = new URL(target);
-  } catch {
+function assertEgressPermitted(target: string): PermittedRequest {
+  const subject = "The opportunity fetch seam";
+  const url = readRequestUrl(subject, target);
+  assertNoCredentialMaterial(subject, url);
+  const approved = approvedOpportunitySources().map((adapter) => adapter.allowedOrigin);
+  if (!approved.includes(url.origin)) {
     throw new OpportunitySourceError(
-      `Opportunity source "${adapter.key}" was asked to read a URL that cannot be read as one, so nothing can be ` +
-        "retrieved from it.",
+      `${subject} was asked to request ${url.origin}, which is not the origin of any approved source. Refused at ` +
+        "the point the request would have left the process: ingesting from a source absent from the approved list " +
+        "is what FR-037 forbids, and it is forbidden however the URL was assembled.",
       "origin_not_permitted",
     );
   }
-  if (url.username.length > 0 || url.password.length > 0) {
-    // The URL itself is NEVER echoed back: it is the thing carrying the secret.
-    throw new OpportunitySourceError(
-      `Opportunity source "${adapter.key}" was asked to read a URL carrying a user name and password. Refused, and ` +
-        "the URL is not repeated here because it is the thing carrying the secret. This product never accesses a " +
-        "third-party service using a contractor's credentials on their behalf (FR-037); remove the credentials from " +
-        "the source's base URL.",
-      "credentials_in_url",
-    );
-  }
-  if (url.search.length > 0) {
-    throw new OpportunitySourceError(
-      `Opportunity source "${adapter.key}" was asked to read a URL with a query string on it. Refused: the approved ` +
-        "source is a published extract that needs no key and no parameters, so a query here is either a credential " +
-        "or a filter nobody approved. Point the source at the extract's own address.",
-      "query_not_permitted",
-    );
-  }
-  if (url.origin !== adapter.allowedOrigin) {
-    throw new OpportunitySourceError(
-      `Opportunity source "${adapter.key}" is approved to read ${adapter.allowedOrigin} and was asked to read ` +
-        `${url.origin}. Retrieval refused: ingesting from a source absent from the approved list is what ` +
-        "FR-037 forbids, and editing a URL is not how a source gets approved.",
-      "origin_not_permitted",
-    );
-  }
+  return url as PermittedRequest;
 }
 
 /**
@@ -234,6 +298,32 @@ async function readBoundedBody(body: ReadableStream<Uint8Array> | null, origin: 
 }
 
 /**
+ * THE ONE FUNCTION IN THIS PRODUCT THAT NAMES `fetch` FOR AN OPPORTUNITY.
+ *
+ * It takes a `PermittedRequest` and nothing else, so there is no way to reach
+ * it without having gone through `assertEgressPermitted` first: a caller
+ * holding a string, or a `URL` it built itself, has nothing to hand over and
+ * does not compile. That is the structural half of FR-037's "no ad-hoc fetch
+ * path" -- the walk in `approved-sources.test.ts` is the tripwire half, and
+ * this is the one that does not depend on anybody spelling anything a
+ * particular way.
+ *
+ * REDIRECTS ARE NOT FOLLOWED (see the caller). `redirect: "follow"` made the
+ * origin pin a claim about the FIRST hop only: a 302 from the approved origin
+ * lands wherever it points, and nothing revalidated the final URL. The pin is
+ * a statement about a host a person approved, and a host chosen by a response
+ * is not one.
+ */
+function egress(request: PermittedRequest): Promise<Response> {
+  return fetch(request.href, {
+    method: "GET",
+    headers: { accept: "text/csv, text/plain, */*" },
+    redirect: "manual",
+    signal: AbortSignal.timeout(EXTRACT_TIMEOUT_MS),
+  });
+}
+
+/**
  * THE ONLY PLACE IN `src/` THAT REACHES THE NETWORK FOR AN OPPORTUNITY.
  *
  * Injected into every adapter rather than imported by any of them, so tests
@@ -242,27 +332,22 @@ async function readBoundedBody(body: ReadableStream<Uint8Array> | null, origin: 
  * `approved-sources.test.ts` does exactly that, and this is the one hit it
  * expects.
  *
- * REDIRECTS ARE NOT FOLLOWED. `redirect: "follow"` made the origin pin a
- * claim about the FIRST hop only: a 302 from the approved origin lands
- * wherever it points, and nothing revalidated the final URL. The pin is a
- * statement about a host a person approved, and a host chosen by a response
- * is not one. So a 3xx is refused with the origin it wanted -- and only the
- * ORIGIN, because a redirect to object storage carries its signature in the
- * query and that message is printed on a page.
+ * A 3xx is refused with the origin it wanted -- and only the ORIGIN, because a
+ * redirect to object storage carries its signature in the query and that
+ * message is printed on a page.
  */
 export const defaultOpportunityFetch: OpportunityFetch = async (url) => {
-  const response = await fetch(url, {
-    method: "GET",
-    headers: { accept: "text/csv, text/plain, */*" },
-    redirect: "manual",
-    signal: AbortSignal.timeout(EXTRACT_TIMEOUT_MS),
-  });
+  // The check is HERE, on the string this seam is about to request, and its
+  // result is the only thing `egress` accepts. A seam that computed a mirror
+  // of the approved URL and fetched that instead used to be green.
+  const request = assertEgressPermitted(url);
+  const response = await egress(request);
   if (response.status >= 300 && response.status < 400) {
     const location = response.headers.get("location");
     let target = "somewhere it did not name";
     if (location !== null) {
       try {
-        target = new URL(location, url).origin;
+        target = new URL(location, request).origin;
       } catch {
         target = "an address that cannot be read as a URL";
       }
@@ -274,7 +359,7 @@ export const defaultOpportunityFetch: OpportunityFetch = async (url) => {
       "redirect_not_followed",
     );
   }
-  return { status: response.status, body: await readBoundedBody(response.body, new URL(url).origin) };
+  return { status: response.status, body: await readBoundedBody(response.body, request.origin) };
 };
 
 /**
