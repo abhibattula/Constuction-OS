@@ -42,6 +42,7 @@ function pkg(overrides: Partial<BidPackage>): BidPackage {
     updatedAt: new Date("2026-08-01T00:00:00Z"),
     estimateId: null,
     leadId: null,
+    opportunityId: null,
     generalContractorName: "Turner Construction",
     projectName: "Riverside parking structure",
     officialUrl: null,

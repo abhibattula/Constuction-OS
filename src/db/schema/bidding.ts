@@ -2,6 +2,7 @@ import { sql } from "drizzle-orm";
 import { bigint, boolean, check, date, index, integer, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { estimate } from "./estimate";
 import { lead } from "./lead";
+import { opportunity } from "./opportunity";
 import { tenantTable } from "./tenant";
 import { appUser } from "./user";
 
@@ -20,17 +21,18 @@ import { appUser } from "./user";
  * table with a foreign key to it) rather than from a list, so a fifth table
  * added later is covered the day it exists.
  *
- * WHAT IS DELIBERATELY NOT HERE YET:
+ * WHAT ARRIVED LATER, AND WHAT IS STILL NOT HERE:
  *
- *   - `bid_package.opportunity_id` (data-model.md). The `opportunity` table
- *     arrives with migration 0052, and a uuid column pointing at a table that
- *     does not exist is not a reference, it is a hope. The column and its
- *     foreign key land together, in the migration that can declare both.
+ *   - `bid_package.opportunity_id` LANDED in migration 0053 with the
+ *     `opportunity` table itself (group H, T083). It waited because a uuid
+ *     column pointing at a table that does not exist is not a reference, it
+ *     is a hope; the column and its foreign key were declared together, in
+ *     the migration that could declare both.
  *   - The company setting designating which compliance document kinds block a
- *     submission (FR-032a). That is migration 0053's, alongside
- *     `compliance_document` itself; until then the submit gate reads the
- *     default set from code and REFUSES rather than passing a check it cannot
- *     actually perform. See src/modules/bidding/compliance.ts.
+ *     submission (FR-032a) is still outstanding. That is migration 0054's,
+ *     alongside `compliance_document` itself; until then the submit gate
+ *     reads the default set from code and REFUSES rather than passing a check
+ *     it cannot actually perform. See src/modules/bidding/compliance.ts.
  */
 
 /**
@@ -112,6 +114,13 @@ export const bidPackage = tenantTable(
     /** Null until an approved estimate is attached (`attachEstimate`) — the moment the package becomes `priced`. */
     estimateId: uuid("estimate_id").references(() => estimate.id),
     leadId: uuid("lead_id").references(() => lead.id),
+    /**
+     * The public solicitation this package was created from (T083,
+     * data-model.md). Null for a package recorded by hand or created from a
+     * lead. Set by `recordOpportunityDecision`'s `pursue` branch, which
+     * carries `official_url` and `due_at` across with it.
+     */
+    opportunityId: uuid("opportunity_id").references(() => opportunity.id),
     generalContractorName: text("general_contractor_name").notNull(),
     projectName: text("project_name").notNull(),
     /** FR-034's link back to the public posting, carried across when a package is created from an accepted opportunity. */
@@ -137,6 +146,7 @@ export const bidPackage = tenantTable(
     index("bid_package_company_due_idx").on(t.companyId, t.dueAt),
     index("bid_package_estimate_id_idx").on(t.estimateId),
     index("bid_package_lead_id_idx").on(t.leadId),
+    index("bid_package_opportunity_id_idx").on(t.opportunityId),
     index("bid_package_submitted_by_idx").on(t.submittedBy),
     index("bid_package_created_by_idx").on(t.createdBy),
     check(

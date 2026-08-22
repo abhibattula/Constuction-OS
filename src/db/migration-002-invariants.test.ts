@@ -81,6 +81,7 @@ const FEATURE_002_TAGS = [
   "0050_estimate-overhead-profit",
   "0051_bidding",
   "0052_bid-delivery-provider-ref",
+  "0053_opportunity",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1481,9 +1482,9 @@ describe("feature 002's migrations, applied to a database that already has data"
     expect(await sentDocumentFingerprint()).toBe(beforeDrop);
   });
 
-  // --- 0050 and 0051, the two purely additive migrations -----------------
+  // --- 0050 onwards, the purely additive tail ---------------------------
 
-  it("0050 and 0051 apply onto the populated database, change nothing anyone has been sent, and land as real tenant tables", async () => {
+  it("0050 to 0053 apply onto the populated database, change nothing anyone has been sent, and land as real tenant tables", async () => {
     const beforeAdditive = await sentDocumentFingerprint();
     await applyMigrations(client, FEATURE_002_TAGS.slice(13));
     // FR-038c/FR-029c on the two migrations that carry no backfill at all:
@@ -1496,10 +1497,19 @@ describe("feature 002's migrations, applied to a database that already has data"
                       where pol.polrelid = cls.oid and pol.polname = cls.relname || '_tenant_isolation') as has_policy
        from pg_class cls join pg_namespace ns on ns.oid = cls.relnamespace
        where ns.nspname = 'public' and cls.relkind = 'r'
-         and cls.relname in ('bid_package','scope_statement','bid_addendum','bid_delivery')
+         and cls.relname in ('bid_package','scope_statement','bid_addendum','bid_delivery',
+                             'opportunity','opportunity_source','opportunity_decision')
        order by cls.relname`,
     );
-    expect(rows.map((r) => r.relname)).toEqual(["bid_addendum", "bid_delivery", "bid_package", "scope_statement"]);
+    expect(rows.map((r) => r.relname)).toEqual([
+      "bid_addendum",
+      "bid_delivery",
+      "bid_package",
+      "opportunity",
+      "opportunity_decision",
+      "opportunity_source",
+      "scope_statement",
+    ]);
     for (const row of rows) {
       expect(row.relrowsecurity, `${row.relname} has RLS enabled`).toBe(true);
       expect(row.has_policy, `${row.relname} has its tenant-isolation policy`).toBe(true);

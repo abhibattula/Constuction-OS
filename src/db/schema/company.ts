@@ -210,6 +210,33 @@ export const company = pgTable(
     contingencyBps: integer("contingency_bps").notNull().default(0),
     taxBasis: text("tax_basis", { enum: ESTIMATE_TAX_BASES }).notNull().default("full_subtotal"),
 
+    // --- Public bid opportunities (feature 002, migration 0053) -----------
+    //
+    // FR-033d: "System MUST let a company configure its SERVICE AREA as a set
+    // of states and/or counties, and its TRADE CLASSIFICATION. Both are
+    // required before opportunities can be matched; an unconfigured company
+    // MUST be told what to configure rather than shown an empty list with no
+    // explanation."
+    //
+    // NULL means NOT CONFIGURED, and that is a different state from "matches
+    // nothing" - the opportunities view reads the difference and says which of
+    // the two settings is missing. An EMPTY array is refused by CHECK for the
+    // same reason `condition_modifier.applies_to_kinds` refuses one: a list
+    // that shrank to nothing would silently change meaning, and neither "all
+    // states" nor "no states" is what deleting the last entry meant.
+    /** Two-letter USPS state codes, upper case. */
+    serviceAreaStates: text("service_area_states").array(),
+    /**
+     * Counties as `ST:County Name` - the state prefix is not decoration.
+     * "Washington County" exists in thirty states, and a county list without
+     * one would either hide work a contractor could bid or show them work
+     * across the country. Validated at the settings action, which names the
+     * format in its refusal.
+     */
+    serviceAreaCounties: text("service_area_counties").array(),
+    /** NAICS codes the company bids under. Roofing is 238160 (research.md D13). */
+    tradeClassificationCodes: text("trade_classification_codes").array(),
+
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()
@@ -255,5 +282,20 @@ export const company = pgTable(
       sql`${t.overheadRateCentsPerHour} >= 0 and ${t.overheadBps} >= 0 and ${t.profitBps} >= 0 and ${t.contingencyBps} >= 0`,
     ),
     check("company_margin_bound_check", sql`${t.profitMethod} <> 'margin' or ${t.profitBps} < 10000`),
+    // --- Public bid opportunities (migration 0053) -------------------------
+    // Null (not configured) or a genuinely non-empty list. Same shape, and the
+    // same reason, as `condition_modifier_applies_to_kinds_check`.
+    check(
+      "company_service_area_states_check",
+      sql`${t.serviceAreaStates} is null or array_length(${t.serviceAreaStates}, 1) > 0`,
+    ),
+    check(
+      "company_service_area_counties_check",
+      sql`${t.serviceAreaCounties} is null or array_length(${t.serviceAreaCounties}, 1) > 0`,
+    ),
+    check(
+      "company_trade_classification_codes_check",
+      sql`${t.tradeClassificationCodes} is null or array_length(${t.tradeClassificationCodes}, 1) > 0`,
+    ),
   ],
 ).enableRLS();

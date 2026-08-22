@@ -78,6 +78,7 @@ function detailFixture(overrides: {
       updatedAt: new Date("2026-08-01T00:00:00Z"),
       estimateId: "estimate-1",
       leadId: null,
+    opportunityId: null,
       generalContractorName: "Turner Construction",
       projectName: "Riverside parking structure",
       officialUrl: null,

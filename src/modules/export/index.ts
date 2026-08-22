@@ -15,6 +15,7 @@ import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { bidAddendum, bidDelivery, bidPackage, scopeStatement } from "@/db/schema/bidding";
+import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema/opportunity";
 import { contract, signatureRecord } from "@/db/schema/contract";
 import { customer } from "@/db/schema/customer";
 import { EXPORT_JOB_LIVE_UNIQUE_INDEX, EXPORT_JOB_STATUSES, exportJob, type ExportJobStatus } from "@/db/schema/export";
@@ -506,6 +507,19 @@ function exportEntities(): ExportEntitySpec[] {
     simple("scope_statements", scopeStatement),
     simple("bid_addenda", bidAddendum),
     simple("bid_deliveries", bidDelivery),
+    // Feature 002 (T083). The opportunity rows themselves are copies of a
+    // public record and would be dull to carry out on their own; the DECISIONS
+    // are not. FR-033a keeps "a contractor's bidding history reviewable after
+    // a solicitation closes", and a history of what this company chose to
+    // chase and what it walked away from -- with the reason it gave -- is
+    // exactly the sort of thing constitution VII's portability guarantee is
+    // for. The decision rows are meaningless without the solicitations they
+    // point at, so all three travel, registry included: which sources a
+    // company had switched on, and on what basis, is part of the record of
+    // where its work came from.
+    simple("opportunity_sources", opportunitySource),
+    simple("opportunities", opportunity),
+    simple("opportunity_decisions", opportunityDecision),
     simple("payments", payment),
     simple("notifications", notification),
     simple("audit_log", auditLog),
