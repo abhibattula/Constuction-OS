@@ -506,7 +506,31 @@ function exportEntities(): ExportEntitySpec[] {
     // must keep having one answer after the export.
     simple("bid_packages", bidPackage),
     simple("scope_statements", scopeStatement),
-    simple("bid_addenda", bidAddendum),
+    {
+      // THE ADDENDUM'S OWN DOCUMENT, REDACTED LIKE EVERY OTHER STORED FILE
+      // (T106). This was `simple(...)` until a fixture finally seeded
+      // `document_storage_key`, and it shipped the raw
+      // `<companyId>/document/<uuid>-name.pdf` path for every addendum a
+      // general contractor had ever issued — the same defect review N3 found
+      // on `compliance_document`, still live here because no test row carried
+      // the column and the assertion could only inspect what was seeded.
+      // Keys are what the private bucket's tenant prefix protects; the
+      // manifest's opaque ref is what a consumer joins on.
+      ...simple("bid_addenda", bidAddendum),
+      collectMedia: (row, media) => {
+        if (row.documentStorageKey) {
+          media.push(
+            mediaManifestEntry(
+              "bid_addendum",
+              row.id,
+              String(row.documentStorageKey),
+              `Bid addendum ${String(row.number)}`,
+            ),
+          );
+        }
+      },
+      redact: (row) => redactStorageKeyColumn(row, "documentStorageKey"),
+    },
     simple("bid_deliveries", bidDelivery),
     // Feature 002 (T083). The opportunity rows themselves are copies of a
     // public record and would be dull to carry out on their own; the DECISIONS

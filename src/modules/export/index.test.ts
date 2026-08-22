@@ -13,11 +13,16 @@ import { company } from "@/db/schema/company";
 import { contract } from "@/db/schema/contract";
 import { complianceDocument } from "@/db/schema/compliance";
 import { customer } from "@/db/schema/customer";
-import { estimate } from "@/db/schema/estimate";
+import { estimate, estimateLine } from "@/db/schema/estimate";
 import { exportJob } from "@/db/schema/export";
-import { measurementReport } from "@/db/schema/measurement";
+import { measurementFacet, measurementReport } from "@/db/schema/measurement";
 import { notification } from "@/db/schema/notification";
-import { costComponentsForKind, priceBookItem } from "@/db/schema/pricebook";
+import { assembly, assemblyItem, assemblyVariable, costComponentsForKind, crew, priceBookItem } from "@/db/schema/pricebook";
+import { conditionModifier, estimateLineModifier } from "@/db/schema/conditions";
+import { bidAddendum, bidDelivery, bidPackage, scopeStatement } from "@/db/schema/bidding";
+import { complianceDocumentNotice } from "@/db/schema/compliance";
+import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema/opportunity";
+import { lead } from "@/db/schema/lead";
 import { property } from "@/db/schema/property";
 import { proposal } from "@/db/schema/proposal";
 import { appUser } from "@/db/schema/user";
@@ -45,6 +50,11 @@ const MEDIA_KEYS = {
   measurement: (companyId: string) => `${companyId}/document/export-test-measurement.pdf`,
   contract: (companyId: string) => `${companyId}/document/export-test-contract.pdf`,
   compliance: (companyId: string) => `${companyId}/document/export-test-coi.pdf`,
+  // T106: the addendum a general contractor issued. It is a stored document
+  // like every other one here, and until this fixture seeded it, nothing in
+  // the bundle carried a `bid_addendum.document_storage_key` for the
+  // "no raw keys anywhere" assertion to look at.
+  addendum: (companyId: string) => `${companyId}/document/export-test-addendum.pdf`,
 };
 
 beforeAll(async () => {
@@ -78,14 +88,22 @@ beforeAll(async () => {
       // contract.document_url. Without these seeded, a "no raw keys in the
       // bundle" assertion passes vacuously.
       await tx.update(company).set({ logoUrl: MEDIA_KEYS.logo(companyId) }).where(eq(company.id, companyId));
-      await tx.insert(measurementReport).values({
-        companyId,
-        propertyId: prop!.id,
-        provenance: "manual",
-        status: "complete",
-        reportDocumentUrl: MEDIA_KEYS.measurement(companyId),
-        enteredBy: owner!.id,
-      });
+      const [measurementRow] = await tx
+        .insert(measurementReport)
+        .values({
+          companyId,
+          propertyId: prop!.id,
+          provenance: "manual",
+          status: "complete",
+          reportDocumentUrl: MEDIA_KEYS.measurement(companyId),
+          enteredBy: owner!.id,
+        })
+        .returning({ id: measurementReport.id });
+      const measurementReportId = measurementRow!.id;
+      const [leadRow] = await tx
+        .insert(lead)
+        .values({ companyId, customerId: cust!.id, propertyId: prop!.id, source: "referral", stage: "won" })
+        .returning({ id: lead.id });
       const [est] = await tx
         .insert(estimate)
         .values({ companyId, propertyId: prop!.id, createdBy: owner!.id, jobType: "replacement" })
@@ -113,14 +131,327 @@ beforeAll(async () => {
       // product to leak sideways" -- a competitor's carrier, limits, policy
       // number and licence -- and its redaction is asserted below beside
       // every other one.
-      await tx.insert(complianceDocument).values({
+      const [complianceRow] = await tx
+        .insert(complianceDocument)
+        .values({
+          companyId,
+          kind: "insurance_certificate",
+          label: "GL 2026-27",
+          issuer: "Export Test Mutual",
+          reference: "GL-EXPORT-1",
+          issuedOn: "2026-07-01",
+          expiresOn: "2027-06-30",
+          storageKey: MEDIA_KEYS.compliance(companyId),
+          notes: "Additional insured endorsement requested.",
+          createdBy: owner!.id,
+        })
+        .returning({ id: complianceDocument.id });
+
+      // ==== Feature 002's tables, seeded IN FULL (T106) ==================
+      // FR-018 promises a complete export and constitution VII calls it a
+      // contractual guarantee. `coverage.test.ts` proves every tenant table
+      // has a FOLDER; nothing proved a folder had ROWS, and a folder with no
+      // rows makes every content assertion about it vacuously true. Sixteen
+      // tables feature 002 added were in exactly that state.
+      //
+      // EVERY COLUMN CARRIES A VALUE, including the nullable ones. A row
+      // seeded with half its columns null cannot show that the CSV writer,
+      // the JSON writer and the redaction pass handle a jsonb payload, a text
+      // array, a bigint, a date, a numeric or a timestamp — and the guard
+      // below ("no column of an exported folder is null in every row")
+      // depends on it.
+      const [crewRow] = await tx
+        .insert(crew)
+        .values({
+          companyId,
+          name: "Export Test Crew",
+          size: 4,
+          baseHourlyCents: 2800,
+          burdenBps: 4500,
+          hoursPerDay: 8,
+          origin: "manual",
+          baselineLabeled: true,
+          deletedAt: new Date("2026-03-01T00:00:00Z"),
+        })
+        .returning({ id: crew.id });
+
+      const [fullItem] = await tx
+        .insert(priceBookItem)
+        .values({
+          companyId,
+          kind: "labor",
+          name: "Export Test Install Labor",
+          unit: "sq",
+          unitCostCents: 12_000,
+          defaultMarkupBps: 2000,
+          sku: "EXP-LAB-1",
+          origin: "manual",
+          baselineLabeled: false,
+          materialCostCents: 0,
+          laborCostCents: 12_000,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+          laborBasis: "crew_hours",
+          crewId: crewRow!.id,
+          productionRate: 2.5,
+          crewHoursPerUnit: 1.5,
+          laborCostSource: "derived",
+          laborCostRecomputedAt: new Date("2026-02-01T00:00:00Z"),
+          wasteApplies: true,
+          defaultWasteBps: 1000,
+          taxable: false,
+          vendorName: "Export Test Supply Co",
+          effectiveFrom: "2026-01-01",
+          effectiveTo: "2026-12-31",
+          deletedAt: new Date("2026-04-01T00:00:00Z"),
+        })
+        .returning({ id: priceBookItem.id });
+
+      const [assemblyRow] = await tx
+        .insert(assembly)
+        .values({ companyId, name: "Export Test Assembly", jobType: "replacement", description: "Everything a replacement needs." })
+        .returning({ id: assembly.id });
+      await tx.insert(assemblyItem).values({
         companyId,
-        kind: "insurance_certificate",
-        label: "GL 2026-27",
-        expiresOn: "2027-06-30",
-        storageKey: MEDIA_KEYS.compliance(companyId),
-        createdBy: owner!.id,
+        assemblyId: assemblyRow!.id,
+        priceBookItemId: fullItem!.id,
+        quantityFormula: "squares",
+        note: "one square of labour per square of roof",
+        position: 1,
+        optional: true,
+        condition: { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+        wasteBps: 500,
+        lineType: "alternate",
       });
+      await tx.insert(assemblyVariable).values({
+        companyId,
+        assemblyId: assemblyRow!.id,
+        name: "steep_squares",
+        expression: "squares",
+        position: 1,
+        note: "the portion of the roof the steep band applies to",
+      });
+
+      const [conditionRow] = await tx
+        .insert(conditionModifier)
+        .values({
+          companyId,
+          code: "EXPORT_STEEP",
+          name: "Steep slope, 8/12 and above",
+          category: "pitch",
+          target: "labor",
+          factorBps: 2500,
+          applyOrder: 10,
+          condition: { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+          appliesToKinds: ["labor"],
+          origin: "manual",
+          baselineLabeled: true,
+          active: true,
+          deletedAt: new Date("2026-05-01T00:00:00Z"),
+        })
+        .returning({ id: conditionModifier.id });
+
+      await tx.insert(measurementFacet).values({
+        companyId,
+        measurementReportId: measurementReportId,
+        position: 1,
+        label: "South slope",
+        areaSqft: 1200.5,
+        pitchRise: 10,
+        ridgeFt: 40.25,
+        hipFt: 12.5,
+        valleyFt: 8.75,
+        eaveFt: 60.5,
+        rakeFt: 32.25,
+      });
+
+      const [lineRow] = await tx
+        .insert(estimateLine)
+        .values({
+          companyId,
+          estimateId: est!.id,
+          position: 1,
+          description: "Export Test Install Labor",
+          quantity: 21,
+          baseQuantity: 20,
+          wasteBps: 500,
+          unit: "sq",
+          unitCostCents: 15_000,
+          materialCostCents: 0,
+          laborCostCents: 15_000,
+          equipmentCostCents: 0,
+          subCostCents: 0,
+          otherCostCents: 0,
+          costUnclassified: false,
+          laborHours: 31.5,
+          markupBps: 2000,
+          lineType: "alternate",
+          taxable: false,
+          confidence: "medium",
+          source: `price_book:${fullItem!.id}`,
+          priceBookItemId: fullItem!.id,
+          reviewState: "accepted",
+          updatedBy: owner!.id,
+        })
+        .returning({ id: estimateLine.id });
+
+      await tx.insert(estimateLineModifier).values({
+        companyId,
+        estimateLineId: lineRow!.id,
+        conditionModifierId: conditionRow!.id,
+        code: "EXPORT_STEEP",
+        name: "Steep slope, 8/12 and above",
+        target: "labor",
+        factorBps: 2500,
+        applyOrder: 10,
+        basisCents: 12_000,
+        deltaCents: 3000,
+        lineDeltaCents: 63_000,
+        reason: "the roof's predominant pitch is 10/12",
+        source: "auto",
+        baselineLabeled: true,
+      });
+
+      // --- The bidding domain, including the addendum's storage key ------
+      const [opportunitySourceRow] = await tx
+        .insert(opportunitySource)
+        .values({
+          companyId,
+          key: "sam_gov",
+          name: "SAM.gov",
+          accessBasis: "public bulk extract",
+          baseUrl: "https://sam.gov",
+          enabled: true,
+          lastAttemptedAt: new Date("2026-01-02T00:00:00Z"),
+          lastSucceededAt: new Date("2026-01-02T00:00:00Z"),
+          lastError: "a transient 503 on the previous pass",
+        })
+        .returning({ id: opportunitySource.id });
+      void opportunitySourceRow;
+
+      const [opportunityRow] = await tx
+        .insert(opportunity)
+        .values({
+          companyId,
+          sourceKey: "sam_gov",
+          externalId: "export-test-solicitation",
+          title: "Roof replacement, Building 4",
+          agency: "General Services Administration",
+          naicsCode: "238160",
+          placeOfPerformance: "Austin, TX",
+          placeOfPerformanceState: "TX",
+          placeOfPerformanceCounty: "Travis",
+          postedOn: "2026-01-05",
+          dueAt: new Date("2026-02-05T17:00:00Z"),
+          officialUrl: "https://sam.gov/opp/export-test/view",
+          rawPayload: { noticeId: "export-test-solicitation", type: "Solicitation" },
+          retrievedAt: new Date("2026-01-06T00:00:00Z"),
+          withdrawnAt: new Date("2026-02-10T00:00:00Z"),
+          withdrawnObservedAt: new Date("2026-02-11T00:00:00Z"),
+        })
+        .returning({ id: opportunity.id });
+
+      const [bidPackageRow] = await tx
+        .insert(bidPackage)
+        .values({
+          companyId,
+          estimateId: est!.id,
+          leadId: leadRow!.id,
+          opportunityId: opportunityRow!.id,
+          generalContractorName: "Export Test GC",
+          projectName: "Building 4 re-roof",
+          officialUrl: "https://sam.gov/opp/export-test/view",
+          dueAt: new Date("2026-02-05T17:00:00Z"),
+          // `status` and `outcome` are one fact under two names, and
+          // `bid_package_outcome_check` enforces it: an awarded package is
+          // `status: "awarded"`, not `submitted`.
+          status: "awarded",
+          bidNoBidReason: "In our trade and inside the travel radius",
+          submittedAt: new Date("2026-02-04T12:00:00Z"),
+          submittedBy: owner!.id,
+          outcome: "awarded",
+          outcomeRecordedAt: new Date("2026-03-01T00:00:00Z"),
+          subcontractValueCents: 1_250_000,
+          subcontractExecutedOn: "2026-03-15",
+          createdBy: owner!.id,
+        })
+        .returning({ id: bidPackage.id });
+
+      await tx.insert(opportunityDecision).values({
+        companyId,
+        opportunityId: opportunityRow!.id,
+        decision: "pursue",
+        reason: "Inside the travel radius and the right trade",
+        decidedBy: owner!.id,
+        decidedAt: new Date("2026-01-07T00:00:00Z"),
+        bidPackageId: bidPackageRow!.id,
+      });
+
+      await tx.insert(scopeStatement).values({
+        companyId,
+        bidPackageId: bidPackageRow!.id,
+        kind: "exclusion",
+        position: 1,
+        body: "Deck replacement excluded; carried as a unit price.",
+      });
+
+      await tx.insert(bidAddendum).values({
+        companyId,
+        bidPackageId: bidPackageRow!.id,
+        number: "1",
+        issuedOn: "2026-01-20",
+        receivedAt: new Date("2026-01-21T00:00:00Z"),
+        summary: "Deck thickness revised.",
+        // A REAL STORAGE KEY, and the reason this fixture matters: the
+        // "no raw keys anywhere in the bundle" assertion could only check the
+        // columns something had seeded.
+        documentStorageKey: MEDIA_KEYS.addendum(companyId),
+        acknowledgedAt: new Date("2026-01-22T00:00:00Z"),
+        acknowledgedBy: owner!.id,
+        requiresReprice: true,
+        recordedAfterSubmission: false,
+      });
+
+      // TWO deliveries, because `bid_delivery_failure_reason_check` will not
+      // let one row carry both a success and a reason it failed — and a
+      // bundle that never carried a failed attempt could not show it exports
+      // `failure_reason` at all. This is what a re-delivery actually looks
+      // like: the first bounced, the second went.
+      await tx.insert(bidDelivery).values([
+        {
+          companyId,
+          bidPackageId: bidPackageRow!.id,
+          method: "email",
+          recipient: "bids@export-test-gc.example",
+          sentAt: new Date("2026-02-03T12:00:00Z"),
+          documentHash: "sha256:export-test-bid",
+          deliveryStatus: "failed",
+          failureReason: "the general contractor's mailbox was full",
+          sentBy: owner!.id,
+          providerRef: "re_export_test_1",
+        },
+        {
+          companyId,
+          bidPackageId: bidPackageRow!.id,
+          method: "email",
+          recipient: "bids@export-test-gc.example",
+          sentAt: new Date("2026-02-04T12:00:00Z"),
+          documentHash: "sha256:export-test-bid",
+          deliveryStatus: "sent",
+          sentBy: owner!.id,
+          providerRef: "re_export_test_2",
+        },
+      ]);
+
+      await tx.insert(complianceDocumentNotice).values({
+        companyId,
+        complianceDocumentId: complianceRow!.id,
+        thresholdDays: 30,
+        expiresOn: "2027-06-30",
+        notifiedAt: new Date("2027-05-31T00:00:00Z"),
+      });
+
       return { ownerId: owner!.id, salesId: sales!.id };
     },
     testDb.db,
@@ -240,6 +571,7 @@ describe("buildExportBundle", () => {
       MEDIA_KEYS.measurement(session.companyId),
       MEDIA_KEYS.contract(session.companyId),
       MEDIA_KEYS.compliance(session.companyId),
+      MEDIA_KEYS.addendum(session.companyId),
     ];
     for (const entry of entries) {
       const text = entry.data.toString("utf-8");
@@ -302,6 +634,176 @@ describe("buildExportBundle", () => {
     const entries = readZip(zip);
     const customersJson = JSON.parse(entries.find((e) => e.name === "customers/customers.json")!.data.toString("utf-8"));
     expect(customersJson.some((c: { primaryName: string }) => c.primaryName === "Other Company Customer")).toBe(false);
+  });
+});
+
+/**
+ * T106 — THE BUNDLE'S CONTENT, NOT MERELY ITS TABLE OF CONTENTS.
+ *
+ * `coverage.test.ts` proves every tenant table has a FOLDER. Nothing proved a
+ * folder had ROWS, and sixteen of the tables feature 002 added had none in
+ * this fixture — so every assertion anyone wrote about their contents was
+ * vacuously true, and a serialiser that silently dropped a jsonb payload, a
+ * text array or a bigint would have shipped green. FR-018 promises a COMPLETE
+ * export and constitution VII calls it a contractual guarantee; "complete"
+ * has to mean the columns too.
+ *
+ * The first test derives its subjects from `exportedTableNames()` rather than
+ * from a list, so a table added next year is under it the day it gets a
+ * folder. The second is the one the fixture was written for: a column that is
+ * null in EVERY row of a folder is a column nothing in the bundle can be
+ * shown to carry.
+ */
+describe("the bundle carries rows, and rows carry columns (T106, FR-018)", () => {
+  /**
+   * Folders legitimately absent from a bundle built by THIS fixture, each
+   * with the reason it is not seeded. A visible, argued list — adding to it
+   * is a deliberate act, which is the property that keeps the assertion above
+   * it worth anything.
+   */
+  const UNSEEDED_FOLDERS = new Map<string, string>([
+    ["conversations", "messaging is feature 001's, and its own suites drive it"],
+    ["messages", "as above"],
+    ["proposal_options", "option/tier construction is proposal domain, driven in its own suite"],
+    ["proposal_events", "as above"],
+    ["signature_records", "signing is feature 001's, and needs the whole OTP/sign flow to produce one"],
+    ["payments", "Stripe intents need the payment suite's mocks"],
+    ["notifications", "written by the domain functions, not by a fixture row"],
+    ["ai_events", "written by the AI gateway; src/jobs/estimate-draft.test.ts drives it"],
+    ["sms_opt_out_registry", "the opt-out registry is feature 001's, driven in its own suite"],
+    ["import_batches", "an import batch is created by the import pipeline"],
+    ["export_jobs", "created by createExportJob, which the tests below drive separately"],
+    ["audit_log", "written by `writeAudit` inside domain functions; this fixture inserts rows directly, and src/modules/audit/wiring.test.ts is where the trail itself is proven"],
+  ]);
+
+  it("every entity folder either carries at least one row, or is on the argued list of ones this fixture does not seed", async () => {
+    const { entityCounts } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+
+    // Non-vacuity for the check itself: the bundle really does have folders.
+    expect(Object.keys(entityCounts).length).toBeGreaterThan(20);
+
+    const empty = Object.entries(entityCounts)
+      .filter(([, count]) => count === 0)
+      .map(([folder]) => folder);
+    expect(
+      empty.filter((folder) => !UNSEEDED_FOLDERS.has(folder)),
+      "these export folders shipped empty — seed a row in this fixture, or add the folder to UNSEEDED_FOLDERS with its reason",
+    ).toEqual([]);
+
+    // ...and the list cannot rot: every excuse must name a folder that exists
+    // and is genuinely empty.
+    for (const folder of UNSEEDED_FOLDERS.keys()) {
+      expect(entityCounts, `${folder} is excused but is not an export folder`).toHaveProperty(folder);
+      expect(entityCounts[folder], `${folder} is excused but the fixture now seeds it`).toBe(0);
+    }
+  });
+
+  /**
+   * The folders this fixture seeds IN FULL. Feature 002's own tables, plus
+   * `estimate_lines`, which the modifier snapshots hang off.
+   *
+   * Deliberately NOT every folder in the bundle. Feature 001's fixture rows
+   * here are minimal by design, and holding them to this rule would produce a
+   * sixty-line exemption list of columns nobody in this task touched — a list
+   * that rots, and that buries the four or five exemptions which say
+   * something. What T106 owes is that the tables feature 002 ADDED are
+   * genuinely carried, column by column.
+   */
+  const FEATURE_002_FOLDERS = [
+    "crews",
+    "assemblies",
+    "assembly_items",
+    "assembly_variables",
+    "condition_modifiers",
+    "measurement_facets",
+    "estimate_lines",
+    "estimate_line_modifiers",
+    "bid_packages",
+    "scope_statements",
+    "bid_addenda",
+    "bid_deliveries",
+    "opportunity_sources",
+    "opportunities",
+    "opportunity_decisions",
+    "compliance_documents",
+    "compliance_document_notices",
+  ];
+
+  it("no column of a feature 002 folder is null in every row of it", async () => {
+    const { zip } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+    const entries = readZip(zip);
+
+    /**
+     * Columns legitimately null on every row this fixture writes, with the
+     * reason. Each NULL is a real state the product produces, and filling it
+     * in would describe a row that cannot exist.
+     */
+    const ALWAYS_NULL = new Set<string>([
+      // The certificate in the vault is the CURRENT one. Nothing has replaced
+      // it, which is exactly what the supersession chain is for; the
+      // superseded half is driven in the compliance suite.
+      "compliance_documents.supersededBy",
+      "compliance_documents.supersededAt",
+      // A line priced from a catalog row has no AI run behind it.
+      "estimate_lines.aiEventId",
+    ]);
+
+    const byFolder = new Map<string, Record<string, unknown>[]>();
+    for (const folder of FEATURE_002_FOLDERS) {
+      const entry = entries.find((e) => e.name === `${folder}/${folder}.json`);
+      expect(entry, `${folder} is listed as a feature 002 folder but is not in the bundle`).toBeDefined();
+      const rows = JSON.parse(entry!.data.toString("utf-8")) as Record<string, unknown>[];
+      // NON-VACUITY, and the whole reason this fixture grew: an empty folder
+      // makes every claim about its contents true.
+      expect(rows.length, `${folder} shipped with no rows`).toBeGreaterThan(0);
+      byFolder.set(folder, rows);
+    }
+
+    const offenders: string[] = [];
+    for (const [folder, rows] of byFolder) {
+      for (const column of new Set(rows.flatMap((row) => Object.keys(row)))) {
+        if (!rows.every((row) => row[column] === null)) continue;
+        const qualified = `${folder}.${column}`;
+        if (!ALWAYS_NULL.has(qualified)) offenders.push(qualified);
+      }
+    }
+    expect(
+      offenders.sort(),
+      "these exported columns are null in every row of the bundle, so nothing here shows the export carries them — " +
+        "seed them in this fixture, or add them to ALWAYS_NULL with the reason their NULL is the real state",
+    ).toEqual([]);
+
+    // The exemptions cannot outlive the fixture that justified them.
+    for (const qualified of ALWAYS_NULL) {
+      const [folder, column] = qualified.split(".") as [string, string];
+      const rows = byFolder.get(folder);
+      expect(rows, `${qualified} is excused but ${folder} is not a feature 002 folder`).toBeDefined();
+      expect(rows!.some((row) => column in row), `${qualified} is excused but is not an exported column`).toBe(true);
+      expect(rows!.every((row) => row[column] === null), `${qualified} is excused but the fixture now fills it in`).toBe(true);
+    }
+  });
+
+  it("the feature 002 rows really are in the bundle, with their awkward column types intact", async () => {
+    const { zip } = await buildExportBundle(session.companyId, testDb.db, new Date("2026-01-01T00:00:00Z"));
+    const entries = readZip(zip);
+    const json = (folder: string) =>
+      JSON.parse(entries.find((e) => e.name === `${folder}/${folder}.json`)!.data.toString("utf-8")) as Record<string, unknown>[];
+
+    // A jsonb predicate, a text ARRAY, and a bigint — the three shapes a
+    // hand-rolled CSV/JSON writer is most likely to mangle.
+    expect(json("condition_modifiers")[0]!.condition).toEqual({ kind: "compare", var: "pitch_rise", op: "gte", value: 8 });
+    expect(json("condition_modifiers")[0]!.appliesToKinds).toEqual(["labor"]);
+    expect(json("bid_packages")[0]!.subcontractValueCents).toBe(1_250_000);
+    // The snapshot rows that answer "why is this number what it is" — the
+    // basis, the factor and the delta, in cents.
+    expect(json("estimate_line_modifiers")[0]).toMatchObject({ code: "EXPORT_STEEP", basisCents: 12_000, deltaCents: 3000, lineDeltaCents: 63_000 });
+    // A numeric(10,2) facet measurement, as a number rather than a string.
+    expect(json("measurement_facets")[0]!.areaSqft).toBe(1200.5);
+    // And the CSV half of every one of them exists too, with a header row.
+    for (const folder of ["condition_modifiers", "bid_packages", "estimate_line_modifiers", "measurement_facets"]) {
+      const csv = entries.find((e) => e.name === `${folder}/${folder}.csv`)!.data.toString("utf-8");
+      expect(csv.split("\n").length, `${folder}.csv`).toBeGreaterThan(1);
+    }
   });
 });
 
