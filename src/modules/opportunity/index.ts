@@ -3,7 +3,7 @@
 // see vitest.config.ts.
 import "server-only";
 
-import { and, asc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Database, DatabaseTransaction } from "@/db";
 import { withCompany } from "@/db";
@@ -553,9 +553,26 @@ export async function refreshOpportunities(
         // about that row. Widening the classification brings them back under
         // the sweep on the next pass; narrowing it leaves them stored,
         // unwithdrawn and unmatched, which is what they are.
-        const withinThisPassesTrades = inArray(opportunity.naicsCode, [
-          ...configuration.tradeClassificationCodes,
-        ]);
+        // AND A ROW WITH NO TRADE CODE AT ALL IS INSIDE EVERY PASS.
+        //
+        // SQL `IN` is NULL-blind: `NULL IN ('238160')` is NULL, never TRUE, so
+        // a stored row whose `naics_code` is null was invisible to this sweep
+        // FOR EVER -- it could never be withdrawn by anything. Not reachable
+        // through today's adapter, which drops a notice whose NaicsCode is not
+        // in the wanted set before it is ever stored; but the whole argument
+        // for narrowing the sweep is that it has to stay correct for the NEXT
+        // adapter, and the next adapter is exactly the one that publishes a
+        // solicitation with no trade code on it.
+        //
+        // Included rather than excluded, deliberately: an adapter cannot
+        // filter a row by a code the row does not have, so a source that
+        // stored one is a source that returns it while it is published. Its
+        // absence from a pass IS evidence about it, which is the same test
+        // every other row in this sweep is held to.
+        const withinThisPassesTrades = or(
+          isNull(opportunity.naicsCode),
+          inArray(opportunity.naicsCode, [...configuration.tradeClassificationCodes]),
+        );
         const withdrawn = await tx
           .update(opportunity)
           .set({ withdrawnAt: new Date(), withdrawnObservedAt: retrievedAt })

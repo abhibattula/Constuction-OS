@@ -854,6 +854,91 @@ describe("geography is applied on the way to the screen, and FR-036 is why", () 
     await fixture.close();
   });
 
+  it("withdraws a stored row that has no trade code at all, which SQL `IN` could never see", async () => {
+    // `NULL IN ('238160')` is NULL, never TRUE. The clause that narrows this
+    // sweep to the trades a pass asked about therefore made a row with a null
+    // `naics_code` invisible to it FOR EVER: nothing could ever withdraw it.
+    // Not reachable through today's adapter -- it drops a notice with no code
+    // before storing one -- but the entire argument for narrowing the sweep is
+    // that it stays correct for the NEXT adapter, and the next adapter is
+    // exactly the one that publishes a solicitation with no trade code.
+    const fixture = await scenario("opp-null-naics");
+    await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "coded-1", naics: "238160" }])) },
+      fixture.testDb.db,
+    );
+    await withCompany(
+      fixture.companyId,
+      (tx) =>
+        tx.insert(opportunity).values({
+          companyId: fixture.companyId,
+          sourceKey: FEDERAL_SOURCE_KEY,
+          externalId: "uncoded-1",
+          title: "Roof replacement, no trade code published",
+          agency: "DEPT OF DEFENSE",
+          naicsCode: null,
+          officialUrl: "https://sam.gov/opp/uncoded-1/view",
+          retrievedAt: new Date(),
+        }),
+      fixture.testDb.db,
+    );
+    // Non-vacuity: the row is really there, and really has no code.
+    const before = new Map((await storedFor(fixture)).map((row) => [row.externalId, row]));
+    expect(before.get("uncoded-1")!.naicsCode, "the subject must have no trade code").toBeNull();
+    expect(before.get("uncoded-1")!.withdrawnAt).toBeNull();
+
+    // A pass that publishes nothing. Both rows are gone from the source.
+    const after = await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([])) },
+      fixture.testDb.db,
+    );
+
+    expect(after.withdrawnCount, "the coded row and the uncoded one").toBe(2);
+    const stored = new Map((await storedFor(fixture)).map((row) => [row.externalId, row]));
+    expect(stored.get("coded-1")!.withdrawnAt).not.toBeNull();
+    expect(
+      stored.get("uncoded-1")!.withdrawnAt,
+      "a row with no trade code was invisible to the sweep, so nothing could ever withdraw it",
+    ).not.toBeNull();
+    await fixture.close();
+  });
+
+  it("prints publishesCounty from whatever the adapter says, not from the one value it happens to have", async () => {
+    // The case above compares `false` against `false`, which a hard-coded
+    // `false` satisfies exactly as well as the derivation does -- and the
+    // failure this guard exists to prevent is the mirror image: the day a
+    // county-publishing source is registered, a hard-coded `false` keeps
+    // printing "your service area is counties only" at companies for whom it
+    // is no longer true. Proving derivation needs the OTHER value in the
+    // frame, so the adapter is flipped and the status has to follow it.
+    const fixture = await scenario("opp-publishes-county-derived");
+    await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "pcd-1" }])) },
+      fixture.testDb.db,
+    );
+
+    const asShipped = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(asShipped.sources.find((row) => row.key === FEDERAL_SOURCE_KEY)!.publishesCounty).toBe(false);
+
+    const shipped = federalOpportunityAdapter.publishesCounty;
+    try {
+      Object.assign(federalOpportunityAdapter, { publishesCounty: true });
+      const flipped = await listOpportunities(fixture.owner, fixture.testDb.db);
+      expect(
+        flipped.sources.find((row) => row.key === FEDERAL_SOURCE_KEY)!.publishesCounty,
+        "the status did not follow the adapter, so it is a literal wearing a derivation's clothes",
+      ).toBe(true);
+    } finally {
+      Object.assign(federalOpportunityAdapter, { publishesCounty: shipped });
+    }
+    // ...and the adapter is left exactly as it was found.
+    expect(federalOpportunityAdapter.publishesCounty).toBe(false);
+    await fixture.close();
+  });
+
   it("matches a county only with its state prefix, because Washington County is in thirty states", async () => {
     const fixture = await scenario("opp-county", {
       serviceAreaStates: null,
@@ -920,7 +1005,9 @@ function sourceFiles(dir: string, acc: string[] = []): string[] {
       sourceFiles(`${full}/`, acc);
       continue;
     }
-    if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
+    // Every extension a runtime executes, not `.tsx?`: a second writer saved
+    // as `.mjs` was invisible to a walk that kept only TypeScript.
+    if (!/\.[cm]?[jt]sx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
     acc.push(full);
   }
   return acc;
@@ -977,6 +1064,68 @@ describe("the two doors this group opened are watched, not merely documented", (
         "row, and an invited package with no audit row is an invitation nobody can explain.",
     ).toEqual({
       "modules/bidding/index.ts": 1,
+    });
+  });
+
+  /**
+   * ...and the same claim about who can REACH the table, because the two
+   * walkers above still match a spelling.
+   *
+   * `import { bidPackage as packages }` followed by `tx.insert(packages)`
+   * walks past both of them, and so does `import * as schema` followed by
+   * `schema.bidPackage`. Neither is exotic. What a second writer cannot do is
+   * reach the table without importing it, so the durable pin is on the
+   * IMPORTERS -- a set of four files, each of which had a reason -- rather
+   * than on how the identifier is written at the call site.
+   */
+  it("only four files can reach the bid package table at all, however they spell it", () => {
+    // Whole import statements, so a multi-line import block and an aliased
+    // binding are both read: the alias is written `bidPackage as packages`,
+    // and the name is still in the clause.
+    const importers: Record<string, number> = {};
+    const namespaceImports: Record<string, number> = {};
+    for (const full of sourceFiles(SRC)) {
+      const label = full.slice(SRC.length).replaceAll("\\", "/");
+      // Line comments off first: the other order treats the `/*` inside a
+      // `//` comment as an opening delimiter, which is how `db/client.ts` hid
+      // six of its own imports from a sibling census.
+      const code = readFileSync(full, "utf8")
+        .replace(/^[ \t]*\/\/.*$/gm, " ")
+        .replace(/\/\*[\s\S]*?\*\//g, " ");
+      for (const statement of code.matchAll(/^[ \t]*(?:import|export)\b[\s\S]*?from[ \t]*["'][^"'\n]+["']/gm)) {
+        if (/\bbidPackage\b/.test(statement[0])) importers[label] = (importers[label] ?? 0) + 1;
+        // The other way in: a namespace import of the schema, and then a
+        // property access no walker over identifiers would recognise.
+        if (/^[ \t]*import[ \t]+\*[ \t]+as\b/.test(statement[0]) && /db\/schema|\.\/schema/.test(statement[0])) {
+          namespaceImports[label] = (namespaceImports[label] ?? 0) + 1;
+        }
+      }
+    }
+    expect(
+      importers,
+      "a new file imports the `bid_package` table. Writing one goes through `createBidPackage`, which does the " +
+        "role check, the zod parse and the audit row; reading one for a page goes through the bidding module. A " +
+        "new importer is a new path to the table whatever it does with it, which is the point of pinning the " +
+        "IMPORT rather than the call -- an aliased binding defeats a walker over identifiers and does not defeat " +
+        "this.",
+    ).toEqual({
+      // The FK from `opportunity.bid_package_id`, declared on the table.
+      "db/schema/opportunity.ts": 1,
+      // The deadline and delivery jobs, which read packages and never write one.
+      "jobs/bidding.ts": 1,
+      // The module that owns the table.
+      "modules/bidding/index.ts": 2,
+      // The export, which carries packages out for FR-portability.
+      "modules/export/index.ts": 1,
+    });
+    expect(
+      namespaceImports,
+      "a file imports the whole schema namespace. That is a route to every table by property access, which no " +
+        "walker over identifiers can see; the three that do it are the database's own wiring.",
+    ).toEqual({
+      "db/client.ts": 1,
+      "db/seed.ts": 1,
+      "test/db.ts": 1,
     });
   });
 
