@@ -20,6 +20,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema/opportunity";
 import { withCompany } from "@/db/tenancy";
+import { federalOpportunityAdapter } from "@/integrations/opportunity-sources";
 import {
   createOpportunityFixture,
   enableApprovedSources,
@@ -810,6 +811,46 @@ describe("geography is applied on the way to the screen, and FR-036 is why", () 
     const stored = new Map((await storedFor(fixture)).map((row) => [row.externalId, row]));
     expect(stored.get("roof-2")!.withdrawnAt).not.toBeNull();
     expect(stored.get("side-1")!.withdrawnAt, "nobody asked about siding this pass").toBeNull();
+    await fixture.close();
+  });
+
+  it("takes publishesCounty from the ADAPTER, so the page's county sentence is derived and not hard-coded", async () => {
+    // The opportunities page prints "your service area is counties only" from
+    // this flag, and the page's own test stubs `listOpportunities` — so the
+    // derivation itself had no coverage at all, and hard-coding it `true` (in
+    // which case the sentence never prints for anybody) survived every subset.
+    const fixture = await scenario("opp-publishes-county");
+    await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "pc-1" }])) },
+      fixture.testDb.db,
+    );
+
+    const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
+    const federal = listing.sources.find((row) => row.key === FEDERAL_SOURCE_KEY)!;
+    // Compared against the ADAPTER rather than against a literal: the day a
+    // source that publishes counties is registered, this stays true and the
+    // sentence stops printing itself without anybody remembering to delete it.
+    expect(federal.publishesCounty).toBe(federalOpportunityAdapter.publishesCounty);
+    expect(federalOpportunityAdapter.publishesCounty, "the federal extract publishes a city and a state").toBe(false);
+
+    // A registry row whose key has no adapter publishes nothing at all —
+    // an unregistered source is unreachable, so it cannot publish a county.
+    await withCompany(
+      fixture.companyId,
+      (tx) =>
+        tx.insert(opportunitySource).values({
+          companyId: fixture.companyId,
+          key: "retired_state_portal",
+          name: "A source that is no longer registered",
+          accessBasis: "Recorded before the adapter was removed from the approved list in code.",
+          baseUrl: "https://example.gov/extract.csv",
+          enabled: false,
+        }),
+      fixture.testDb.db,
+    );
+    const after = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(after.sources.find((row) => row.key === "retired_state_portal")!.publishesCounty).toBe(false);
     await fixture.close();
   });
 
