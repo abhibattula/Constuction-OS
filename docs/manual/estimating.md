@@ -175,10 +175,10 @@ on every job regardless of what the roof is like.
 **Settings → Crews.** In the page's own words: *a crew is an average burdened cost and a size, not a
 roster.*
 
-Each crew carries a **name**, a **size** (people), **hours per day**, a **base wage** per person per
-hour, and a **burden** percentage over that wage — payroll tax, workers' comp and general liability.
-In roofing the burden is routinely 40% or more, and a wage on its own understates what a day costs
-you badly.
+**Write a new crew** takes five blanks: **Name**, **People**, **Wage ($/hr)** per person,
+**Burden (%)** over that wage, and **Hours/day**. The burden is payroll tax, workers' comp and
+general liability; in roofing it is routinely 40% or more, and a wage on its own understates what a
+day costs you badly. The blank opens at 45% for that reason.
 
 The page prints the arithmetic so you can reproduce it on a calculator:
 

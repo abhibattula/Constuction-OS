@@ -71,20 +71,27 @@ proposals even if someone made a mistake in the code — the database itself ref
 
 ## 3. The settings sheet
 
-Click **Settings**. You get a list headed **Settings** with the note **6 sheets**, under the
+Click **Settings**. You get a list headed **Settings** with the note **9 sheets**, under the
 frame **On the pad**:
 
 | Sheet | What it covers |
 | --- | --- |
-| **Company** | Branding, contract terms, deposits, tax rate, and lead assignment |
+| **Company** | Branding, contract terms, deposits, tax rate, lead assignment — and, if you bid to general contractors, your trade classification and service area |
 | **Messaging** | Lead acknowledgment template, sender number, and quiet hours |
 | **Price book** | Materials, labor, and assemblies used to build estimates |
+| **Crews** | What an hour of your labor actually costs, so a price book item can derive its labor from a crew instead of a typed number |
+| **Site conditions** | The bands that make a steep, two-storey or two-layer roof cost what it actually costs |
+| **Compliance** | Insurance, endorsement, W-9 and licence — and which of them stop a commercial bid submission |
 | **Payments** | Connect Stripe to collect signed-contract deposits |
 | **AI drafting** | Acceptance rollups, the SC-002 gate, and the default-on switch |
 | **Export your data** | Free, complete, structured export of everything you've entered |
 
 Work down them in that order. **AI drafting** and **Export your data** need nothing from you on
 day one — they are covered in [AI and trust](ai-and-trust.md) and [Your data](your-data.md).
+**Crews** and **Site conditions** are covered in
+[Estimating §4](estimating.md#4-the-three-settings-that-make-a-price-yours), and **Compliance** in
+[Bidding §3](bidding.md#3-before-you-can-submit--the-compliance-vault) — skip the last one entirely
+if you only do residential work.
 
 ---
 
@@ -448,7 +455,11 @@ automatically, are exempt anyway.
 | **Deposit type and value** (Settings → Company) | The homeowner cannot finish signing — they are told to contact you |
 | **Stripe: Accepting charges = Enabled** | The homeowner can sign but has no way to pay a deposit |
 | **Your own price book items** | Drafts come back priced from the 15 starter items, which are not your costs |
-| **Any line still priced from an "Industry baseline" item** | That estimate cannot become a proposal until your own unit cost or markup is on that item (a rename or a SKU does not count, and deleting the item does not either) |
+| **Any line still priced from an "Industry baseline" item** | That estimate cannot become a proposal — or a commercial bid — until your own unit cost or markup is on that item (a rename or a SKU does not count, and deleting the item does not either) |
+| **Any line moved by an "Industry baseline" site condition** (Settings → Site conditions) | Same block, different page: the percentage that moved the price is ours until a human decides it. [Estimating §9](estimating.md#9-what-blocks-the-next-step) |
+| **No site conditions at all** | Nothing is blocked, but every line is priced at flat catalog cost whatever the roof is like — no steep, storey or layer charge. [Estimating §4](estimating.md#4-the-three-settings-that-make-a-price-yours) |
+| **A designated compliance document missing or lapsed** (Settings → Compliance) | No commercial bid can be submitted, and the refusal names the document. [Bidding §3](bidding.md#3-before-you-can-submit--the-compliance-vault) |
+| **Trade classification and service area** (Settings → Company) | Nothing is blocked, but the public bid opportunities page matches nothing and tells you which of the two is missing |
 | **Sender number** (Settings → Messaging) | No automatic text to a new lead; every lead is flagged for a manual call |
 | **Verification mode still `stub`** | Signing works, but the homeowner's identity code is the fixed `0000` — beta testing only |
 | **Tax rate** | Nothing is blocked; estimates go out untaxed with a notice on the page |
