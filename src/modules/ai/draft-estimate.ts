@@ -78,7 +78,7 @@ export interface DraftEstimateLinesResult {
  * ungoverned model call — see evals/runner.ts's docstring.
  */
 export async function draftEstimateLines(params: DraftEstimateLinesParams): Promise<DraftEstimateLinesResult> {
-  const { system, contentBlocks } = buildEstimateDraftPrompt({
+  const { system, contentBlocks, sent } = buildEstimateDraftPrompt({
     jobType: params.jobType,
     measurement: params.measurement,
     catalog: params.catalog,
@@ -88,12 +88,13 @@ export async function draftEstimateLines(params: DraftEstimateLinesParams): Prom
   const { aiEventId, output } = await aiCall({
     session: params.session,
     kind: "estimate_draft",
-    input: {
-      jobType: params.jobType,
-      measurement: params.measurement,
-      catalog: params.catalog,
-      assemblies: params.assemblies,
-    },
+    // WHAT WENT OVER, not what came in (review J LOW 2). `aiCall` stores this
+    // as `ai_event.input_refs` — the human-readable half of "what did we ask
+    // the AI" — and it used to be handed the caller's own objects. The prompt
+    // withholds any assembly formula that applies waste itself, so on exactly
+    // the companies where that matters, the record named a formula the model
+    // never saw.
+    input: sent,
     schema: estimateDraftOutputSchema,
     model: ESTIMATE_DRAFT_MODEL,
     system,

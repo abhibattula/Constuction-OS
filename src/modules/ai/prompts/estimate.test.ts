@@ -120,6 +120,80 @@ describe("what the model is SHOWN (T100, contracts/api.md §5.1)", () => {
     ]);
   });
 
+  /**
+   * REVIEW J MEDIUM 2 — THE THIRD SMUGGLING CASE, AND THE ONE WITH A NAMED
+   * HAZARD BEHIND IT.
+   *
+   * The catalog and the assembly items were rebuilt field by field; the
+   * measurement was handed to `JSON.stringify` exactly as it arrived. So the
+   * guarantee this module states — "what the model sees is decided here and not
+   * by whatever a caller's `.map` happened to include" — was true of two of the
+   * prompt's three inputs. The loader's own comment names what is at stake:
+   * `measurement_report` carries `report_document_url`, a private R2 storage
+   * key. The loader projects today, so nothing was leaking; the guarantee was
+   * simply not the module's to make.
+   */
+  it("drops a field a caller glued onto the MEASUREMENT — including a private storage key", () => {
+    const smuggled = {
+      squares: 20,
+      waste_suggested_bps: 1000,
+      report_document_url: "company-uuid/report/9f2c-EagleView.pdf",
+      unit_cost_cents: 3500,
+      entered_by: "user-uuid",
+    } as unknown as BuildEstimateDraftPromptParams["measurement"];
+
+    const { instructionBlock, contentBlocks } = promptFor({ measurement: smuggled });
+
+    expect(Object.keys(instructionBlock.measurement as Record<string, unknown>).sort()).toEqual([
+      "squares",
+      "waste_suggested_bps",
+    ]);
+    // And nowhere in the serialised block either, in any spelling.
+    expect(contentBlocks[1]!.text).not.toContain("EagleView");
+    expect(contentBlocks[1]!.text).not.toContain("3500");
+    expect(contentBlocks[1]!.text).not.toContain("user-uuid");
+    // Non-vacuity: the roof itself did survive.
+    expect((instructionBlock.measurement as Record<string, unknown>).squares).toBe(20);
+  });
+
+  it("keeps an absent measurement field ABSENT rather than turning it into an explicit null", () => {
+    // "Nobody measured this" is a real state, and a missing key is how the
+    // model reads it. A projection that filled every key with `undefined`
+    // would serialise to nothing anyway; one that filled them with `null`
+    // would tell the model a flat roof has no pitch.
+    const { instructionBlock } = promptFor({ measurement: { squares: 20 } });
+    expect(Object.keys(instructionBlock.measurement as Record<string, unknown>)).toEqual(["squares"]);
+  });
+
+  /**
+   * REVIEW J LOW 2 — the governance record of "what we asked the AI" must be
+   * what went over, not what came in. `aiCall` stores `input` as
+   * `ai_event.input_refs`, and the prompt WITHHOLDS any assembly formula that
+   * applies waste itself — so the record named a formula the model never saw,
+   * on exactly the companies where that difference is the 10.6% overcharge.
+   */
+  it("returns what it actually sent, withheld formulas and all", () => {
+    const wasteBearing: EstimateDraftAssembly[] = [
+      {
+        ...ASSEMBLIES[0]!,
+        items: [{ priceBookItemId: "pb-shingle", quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)", note: "old" }],
+      },
+    ];
+    const smuggled = {
+      squares: 20,
+      report_document_url: "company-uuid/report/9f2c-EagleView.pdf",
+    } as unknown as BuildEstimateDraftPromptParams["measurement"];
+
+    const { sent, catalogBlock, instructionBlock } = promptFor({ assemblies: wasteBearing, measurement: smuggled });
+
+    // The record and the model's copy are the same objects, so they cannot
+    // come apart.
+    expect(sent.assemblies[0]!.items[0]!.quantityFormula).toBeNull();
+    expect(catalogBlock.assemblies[0]!.items[0]!.quantityFormula).toBeNull();
+    expect(sent.measurement).toEqual(instructionBlock.measurement);
+    expect(sent.measurement).not.toHaveProperty("report_document_url");
+  });
+
   it("still marks the catalog block as the prompt-cache breakpoint, and the instruction block as not", () => {
     const { contentBlocks, instructionBlock } = promptFor();
     expect(contentBlocks).toHaveLength(2);

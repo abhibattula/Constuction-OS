@@ -1043,6 +1043,47 @@ export interface MeasurementFormulaInput {
   access_rating?: number | null;
 }
 
+/**
+ * Every field of `MeasurementFormulaInput`, as a list something can iterate.
+ *
+ * A TYPE CANNOT BE ENUMERATED AT RUN TIME, and one caller needs to: the
+ * estimate-drafting prompt PROJECTS the measurement onto these fields rather
+ * than serialising whatever object it was handed (review J MEDIUM 2).
+ * TypeScript's excess-property check does not survive a variable, so a caller
+ * passing a `measurement_report` row straight through would type-check and put
+ * `report_document_url` — a private R2 storage key — into a model's context.
+ *
+ * `satisfies` pins it to the interface in one direction: a field REMOVED from
+ * the interface is a compile error here. A field ADDED to the interface and
+ * not added here is simply not shown to the model, which is the safe direction
+ * for a list whose job is to decide what leaves the building.
+ */
+export const MEASUREMENT_FORMULA_INPUT_KEYS = [
+  "total_area_sqft",
+  "squares",
+  "ridge_ft",
+  "hip_ft",
+  "valley_ft",
+  "eave_ft",
+  "rake_ft",
+  "penetrations_count",
+  "waste_suggested_bps",
+  "predominant_pitch",
+  "pitch_rise",
+  "stories",
+  "layer_count",
+  "steep_sqft",
+  "low_slope_sqft",
+  "decking_sqft",
+  "flashing_ft",
+  "step_flashing_ft",
+  "gutter_ft",
+  "downspout_ft",
+  "skylight_count",
+  "chimney_count",
+  "access_rating",
+] as const satisfies readonly (keyof MeasurementFormulaInput)[];
+
 export function buildFormulaValues(measurement: MeasurementFormulaInput): FormulaValues {
   const values: FormulaValues = {};
   if (measurement.total_area_sqft != null) values.total_area_sqft = measurement.total_area_sqft;

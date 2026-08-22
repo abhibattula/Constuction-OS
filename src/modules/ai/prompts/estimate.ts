@@ -71,7 +71,11 @@
  * the model complies.
  */
 import { z } from "zod";
-import { formulaAppliesWasteItself, type MeasurementFormulaInput } from "../../pricebook/formula";
+import {
+  formulaAppliesWasteItself,
+  MEASUREMENT_FORMULA_INPUT_KEYS,
+  type MeasurementFormulaInput,
+} from "../../pricebook/formula";
 
 /**
  * A price_book_item as shown to the model: id, name, kind, unit.
@@ -252,6 +256,32 @@ export interface BuildEstimateDraftPromptParams {
 export interface EstimateDraftPrompt {
   system: string;
   contentBlocks: EstimateDraftPromptContentBlock[];
+  /**
+   * WHAT THE MODEL WAS ACTUALLY SHOWN, after every projection and every
+   * withholding — the governance record's half of the same decision (review J
+   * LOW 2).
+   *
+   * `aiCall` stores its `input` as `ai_event.input_refs`, and the caller used
+   * to hand it the objects it had HANDED IN rather than the ones that went
+   * over. Since `buildEstimateDraftPrompt` withholds any assembly formula that
+   * applies waste itself, the record of "what we asked the AI" contained a
+   * formula the AI never saw — on exactly the companies where the difference
+   * matters. Constitution II's inputs hash stayed deterministic either way; it
+   * was the human-readable half that over-stated.
+   *
+   * Its assembly items carry `quantityFormula: null` for a withheld formula,
+   * exactly as the model's copy does, so the record shows the gap rather than
+   * papering over it.
+   */
+  sent: EstimateDraftPromptSent;
+}
+
+/** The prompt's own view of its inputs — see `EstimateDraftPrompt.sent`. */
+export interface EstimateDraftPromptSent {
+  jobType: EstimateDraftJobType;
+  measurement: EstimateDraftMeasurement;
+  catalog: EstimateDraftCatalogItem[];
+  assemblies: { id: string; name: string; jobType: string; items: PromptAssemblyItem[] }[];
 }
 
 const OUTPUT_SCHEMA_INSTRUCTION =
@@ -272,10 +302,35 @@ const WITHHELD_FORMULA_NOTE =
  * row. `quantityFormula` is null exactly when the contractor's own formula
  * applies waste itself.
  */
-interface PromptAssemblyItem {
+export interface PromptAssemblyItem {
   priceBookItemId: string;
   quantityFormula: string | null;
   note: string | null;
+}
+
+/**
+ * THE MEASUREMENT, PROJECTED (review J MEDIUM 2).
+ *
+ * The catalog and the assembly items were rebuilt field by field and the
+ * measurement was not: `measurement: params.measurement` handed the caller's
+ * object to `JSON.stringify` as it arrived. The excess-property argument this
+ * module makes for the catalog applies here unchanged, and with a named hazard
+ * behind it — `EstimateDraftMeasurement` is `MeasurementFormulaInput`,
+ * TypeScript's excess-property check does not survive a variable, and
+ * `measurement_report` also carries `report_document_url`, a private R2
+ * storage key that has no business in a model's context. The loader projects
+ * today, so the risk was theoretical; the GUARANTEE this module states was not.
+ *
+ * Absent stays absent rather than becoming an explicit `undefined`: "nobody
+ * measured this" is a real state, and a missing key is how the model reads it.
+ */
+function promptMeasurement(measurement: EstimateDraftMeasurement): EstimateDraftMeasurement {
+  const projected: Record<string, unknown> = {};
+  for (const key of MEASUREMENT_FORMULA_INPUT_KEYS) {
+    const value = measurement[key];
+    if (value !== undefined) projected[key] = value;
+  }
+  return projected as EstimateDraftMeasurement;
 }
 
 /**
@@ -331,8 +386,13 @@ function promptAssemblyItem(item: EstimateDraftAssemblyItem): PromptAssemblyItem
  * function's job, not the caller's.
  */
 export function buildEstimateDraftPrompt(params: BuildEstimateDraftPromptParams): EstimateDraftPrompt {
-  const catalogBlockText = JSON.stringify({
-    priceBook: params.catalog.map((item) => ({
+  // Projected ONCE, serialised into the prompt and returned as `sent`, so the
+  // governance record and the model's context cannot come apart: they are the
+  // same objects.
+  const sent: EstimateDraftPromptSent = {
+    jobType: params.jobType,
+    measurement: promptMeasurement(params.measurement),
+    catalog: params.catalog.map((item) => ({
       id: item.id,
       name: item.name,
       kind: item.kind,
@@ -344,10 +404,12 @@ export function buildEstimateDraftPrompt(params: BuildEstimateDraftPromptParams)
       jobType: asm.jobType,
       items: asm.items.map(promptAssemblyItem),
     })),
-  });
+  };
+
+  const catalogBlockText = JSON.stringify({ priceBook: sent.catalog, assemblies: sent.assemblies });
   const instructionBlockText = JSON.stringify({
-    jobType: params.jobType,
-    measurement: params.measurement,
+    jobType: sent.jobType,
+    measurement: sent.measurement,
     instruction: OUTPUT_SCHEMA_INSTRUCTION,
   });
 
@@ -357,5 +419,6 @@ export function buildEstimateDraftPrompt(params: BuildEstimateDraftPromptParams)
       { text: catalogBlockText, cacheControl: true },
       { text: instructionBlockText },
     ],
+    sent,
   };
 }
