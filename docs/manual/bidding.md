@@ -24,8 +24,10 @@ the owner/office role. Everything here is assembled — hand it over."*
 
 ## 1. Record the invitation
 
-Click **Bids** in the left rail. The page lists every package with its number, project, general
-contractor, state, due date and — once you win one — the subcontract value.
+Click **Bids** in the left rail. The columns are **No.**, **Project**, **General contractor**,
+**State**, **Due** and **Subcontract**. *State* here is the package's own state — invited, bidding,
+priced, submitted, awarded — not a US state; a settled one is stamped and anything still in flight
+is a written chip.
 
 Under **Record an invitation**, fill in:
 
