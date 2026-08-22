@@ -159,9 +159,10 @@ describe("every skip link", () => {
  * somebody points the control at it, and the primitive has carried a `hintId`
  * for exactly that since feature 001.
  *
- * Nineteen of the twenty-seven hints in this app did not use it: a screen
- * reader read "Bids due, edit text" and never "the date AND time — commercial
- * bids are due at 2pm". So the association is now a rule rather than a habit.
+ * Eighteen of the twenty-five `Field` hints in this app did not use it: a
+ * screen reader read "Bids due, edit text" and never "the date AND time —
+ * commercial bids are due at 2pm". So the association is now a rule rather
+ * than a habit.
  * Every hint is a condition worth hearing; if one ever is not, the answer is
  * to delete it, not to leave it unattached.
  */

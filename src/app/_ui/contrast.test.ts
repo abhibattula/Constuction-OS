@@ -29,9 +29,9 @@ import { describe, expect, it } from "vitest";
  * per band sufficient.
  *
  * Group K closed the second hole, which was the same shape one level up: the
- * WASHES were enumerated by hand, so six of their eighteen text pairings were
- * measured and twelve were not, and no boundary was ever measured against one
- * at all. The matrix is now a cross product of three named token sets, and
+ * WASHES were enumerated by hand, so six of their twelve text pairings were
+ * measured and six were not, and none of the nine boundary pairings was
+ * measured at all. The matrix is now a cross product of three named token sets, and
  * deriving it turned up a real defect on the first run — `--edge` at 2.81:1
  * against `--canary-wash` in dark, which is the border of every field and
  * button inside a canary block. A pairing this product can render is now
@@ -155,9 +155,9 @@ function pairings(tokens: Record<string, string>): Pairing[] {
   // backgrounds a block body can take — the three grounds plus the three
   // washes, which are exactly `BODY_TONE` in `src/app/_ui/ticket.tsx` — and
   // TEXTS is every ink a child of one may set. The cross product is derived
-  // rather than listed, because the listed version measured six of the
-  // eighteen wash pairings and said nothing about the other twelve: group K
-  // added the bid, compliance and opportunity surfaces, each of which prints
+  // rather than listed, because the listed version measured six of the twelve
+  // text-on-wash pairings and said nothing about the other six: group K added
+  // the bid, compliance and opportunity surfaces, each of which prints
   // ink-soft and pencil inside stamp- and pink-toned blocks.
   for (const sheet of SHEETS) {
     for (const text of TEXTS) {
