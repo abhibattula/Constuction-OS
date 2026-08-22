@@ -113,6 +113,7 @@ const ROLE_SITES: RoleSite[] = [
   { file: "app/(office)/settings/price-book/page.tsx", lines: 2, reason: "requireRole('owner_office') — exact match." },
   { file: "app/api/export/[id]/route.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
   { file: "app/api/export/route.ts", lines: 1, reason: "requireRole('owner_office') — exact match." },
+  { file: "jobs/compliance.ts", lines: 1, reason: "eq(appUser.role, 'owner_office') — the expiry sweep tells the seats that may file a renewal, and FR-029g makes that owner/office only. The second query in the product that selects users BY ROLE; an estimator must not enter it for the same reason they may not write the vault." },
   { file: "db/schema/user.ts", lines: 3, reason: "The role enum and its CHECK constraint — where estimator was ADDED (T068)." },
   { file: "db/seed.ts", lines: 2, reason: "Seeds one owner_office and one sales user; names the literals, decides nothing." },
   { file: "lib/auth.ts", lines: 5, reason: "requireRole (exact match) and seesWholeCompany — where estimator was ADDED (T068). sales falls to the assignment-scoped branch, unchanged." },

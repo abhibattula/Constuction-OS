@@ -51,6 +51,17 @@ export const DOMAIN_EVENTS = {
   bid: {
     packageDeliver: "bid/package.deliver",
   },
+  /**
+   * specs/002-estimating-core-gc-bidding/contracts/events.md:
+   * `compliance/document.expiring` is CRON-TRIGGERED (daily), like
+   * `proposal/expiring.soon` above -- the name is here because the contract
+   * names it and because a consumer that ever wants to be woken by one
+   * should use this constant rather than a second spelling, not because
+   * anything sends it today.
+   */
+  compliance: {
+    documentExpiring: "compliance/document.expiring",
+  },
   proposal: {
     sent: "proposal/sent",
     expiringSoon: "proposal/expiring.soon",

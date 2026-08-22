@@ -7,6 +7,7 @@
  */
 import { serve } from "inngest/next";
 import { bidPackageDeadlinePassed, bidPackageDeliver } from "@/jobs/bidding";
+import { complianceDocumentExpiring } from "@/jobs/compliance";
 import { estimateDraft } from "@/jobs/estimate-draft";
 import { exportBuild } from "@/jobs/export";
 import { geocodeProperty } from "@/jobs/geocode";
@@ -37,5 +38,6 @@ export const { GET, POST, PUT } = serve({
     aiDispositionRollup,
     bidPackageDeliver,
     bidPackageDeadlinePassed,
+    complianceDocumentExpiring,
   ],
 });
