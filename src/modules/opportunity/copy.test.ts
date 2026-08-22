@@ -50,10 +50,12 @@
  * comment claiming more than the code does is the defect that has now bitten
  * this project four times. `docs/known-limitations.md` 13.3 carries it.
  */
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   literalTexts,
   parseSource,
+  REPO_ROOT,
   walkRepository,
   wordsIn,
   zoneOf,
@@ -606,6 +608,164 @@ describe("the copy contract holds on every opportunity surface", () => {
     }
     // Non-vacuity: the page does say it, so this is not passing on an empty set.
     expect(occurrences.length).toBeGreaterThanOrEqual(2);
+    for (const occurrence of occurrences) {
+      expect(/\bprivate bid networks?\s+(are|is)\s+not\b/i.test(occurrence), occurrence).toBe(true);
+    }
+  });
+});
+
+/**
+ * THE MANUAL IS COPY TOO, AND NOTHING WAS READING IT.
+ *
+ * Everything above walks `src/`, `scripts/`, `evals/` and `e2e/` — the roots
+ * `source-census.ts` knows about — so the contractor-facing documentation was
+ * outside every detector in this file. That is the larger surface, not the
+ * smaller one: a sentence in `docs/manual/bidding.md` is read by the person
+ * deciding what to promise a general contractor, and a README is read by
+ * anyone deciding whether to buy this at all. FR-038 constrains what a
+ * contractor READS, and they read these.
+ *
+ * WHAT IS IN SCOPE, and it is derived rather than listed: every file under
+ * `docs/manual/`, plus the front-door README and the release notes. A new
+ * chapter is covered the day it lands.
+ *
+ * WHAT IS DELIBERATELY OUT. `docs/known-limitations.md` and this file quote the
+ * forbidden sentences AS EVIDENCE — "Never miss a job again." is written out in
+ * limitation 13.3 to record the measurement that produced the rule — and a
+ * detector that fired on the argument for a rule is a detector somebody
+ * deletes. `docs/architecture.md` is out for the same reason in a quieter key:
+ * it describes mechanisms to developers, and "the sweep runs hourly" is a true
+ * sentence about a different feature that the background-retrieval pattern
+ * cannot tell apart from a claim.
+ *
+ * SCOPED BY SECTION, not by file, and that is what makes it usable. A bidding
+ * chapter legitimately says "you get a message at 60, 30 and 7 days before a
+ * compliance document lapses", which is true and is about a job that exists.
+ * The same sentence about a solicitation would be a lie. So only the sections
+ * that SPEAK ABOUT public opportunities are inspected — and this inherits the
+ * hole the vocabulary walk has everywhere else in this file: a section that
+ * describes the feature in words this pattern does not know is never opened
+ * (`docs/known-limitations.md` 13.3).
+ */
+const DOCUMENTATION_FILES = (): string[] => {
+  const manual = readdirSync(`${REPO_ROOT}docs/manual`)
+    .filter((entry) => entry.endsWith(".md"))
+    .map((entry) => `docs/manual/${entry}`)
+    .sort((a, b) => a.localeCompare(b));
+  return [...manual, "README.md", "docs/release-notes.md"];
+};
+
+/**
+ * The subject vocabulary for PROSE, which is the code one minus "invitation to
+ * bid".
+ *
+ * In a source file that phrase only ever appears where the feature does. In a
+ * manual it is the ordinary name of the commercial act the whole bidding
+ * chapter is about — "record the invitation to bid" — and letting it pull the
+ * compliance and delivery sections into an opportunity-claims check would
+ * measure true sentences against a rule written for a different subject.
+ */
+const DOCUMENTATION_SUBJECT =
+  /opportunit|solicitation|bid board|bid network|private bid|subscription bid|procurement|public agenc|naics|sam\.gov|trade classification|service area/i;
+
+interface DocumentationSection {
+  file: string;
+  heading: string;
+  text: string;
+}
+
+/** One section per heading: the heading line and everything under it up to the next heading of any level. */
+function sectionsOf(file: string, markdown: string): DocumentationSection[] {
+  const sections: DocumentationSection[] = [];
+  let heading = "(preamble)";
+  let lines: string[] = [];
+  const flush = (): void => {
+    if (lines.length > 0) sections.push({ file, heading, text: lines.join("\n") });
+    lines = [];
+  };
+  for (const line of markdown.split("\n")) {
+    if (/^#{1,6}\s/.test(line)) {
+      flush();
+      heading = line.replace(/^#+\s*/, "").trim();
+      continue;
+    }
+    lines.push(line);
+  }
+  flush();
+  return sections;
+}
+
+function opportunitySections(): DocumentationSection[] {
+  return DOCUMENTATION_FILES().flatMap((file) =>
+    sectionsOf(file, readFileSync(`${REPO_ROOT}${file}`, "utf8")).filter((section) =>
+      DOCUMENTATION_SUBJECT.test(`${section.heading}\n${section.text}`),
+    ),
+  );
+}
+
+/**
+ * Markdown as prose: hard wrapping and blockquote markers removed.
+ *
+ * This manual is wrapped at a hundred columns, so "Private bid networks are
+ * not read" is two lines and the denial that makes it legal sits on the second
+ * one. A reader that took a line at a time reported the sentence as a bare
+ * claim -- the detector firing on the very sentence written to satisfy it.
+ */
+function unwrap(markdown: string): string {
+  return markdown
+    .split("\n")
+    .map((line) => line.replace(/^\s*>\s?/, ""))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+describe("FR-038 / FR-033c — the manual makes no claim the product cannot keep", () => {
+  it("finds documentation sections about public opportunities to inspect at all", () => {
+    const sections = opportunitySections();
+    // Non-vacuity. A walk that silently stops matching would make every
+    // assertion below pass over nothing, which is the exact shape of the two
+    // vacuous assertions this project has already had to repair.
+    expect(sections.length).toBeGreaterThanOrEqual(5);
+    expect([...new Set(sections.map((section) => section.file))]).toEqual(
+      expect.arrayContaining(["docs/manual/bidding.md", "README.md"]),
+    );
+  });
+
+  it("makes none of the six forbidden claims, sentence by sentence", () => {
+    const offences: string[] = [];
+    for (const section of opportunitySections()) {
+      for (const paragraph of section.text.split(/\n{2,}/)) {
+        const prose = unwrap(paragraph);
+        if (prose.length === 0) continue;
+        for (const claim of claimsMadeAnywhereIn(prose)) {
+          offences.push(`${section.file} — "${section.heading}" claims ${claim}: ${JSON.stringify(prose.slice(0, 160))}`);
+        }
+      }
+    }
+    expect(offences, offences.join("\n")).toEqual([]);
+  });
+
+  it("says the two things the bidding chapter must say", () => {
+    const bidding = unwrap(readFileSync(`${REPO_ROOT}docs/manual/bidding.md`, "utf8"));
+    // The boundary of what this feature reads, in the same words the page uses.
+    expect(bidding).toMatch(/private bid networks are not/i);
+    // And that the one approved source ships inert, which is the fact a
+    // contractor is most likely to be surprised by.
+    expect(bidding).toMatch(/switched off/i);
+  });
+
+  it("never contradicts itself in the manual either", () => {
+    const occurrences: string[] = [];
+    for (const file of DOCUMENTATION_FILES()) {
+      // Sentence by sentence over the UNWRAPPED text: the phrase and its
+      // denial routinely straddle a line break in a hard-wrapped manual, and a
+      // line-at-a-time reader would report every one of them as a bare claim.
+      for (const sentence of fragmentsOf(unwrap(readFileSync(`${REPO_ROOT}${file}`, "utf8")))) {
+        if (/\bprivate bid networks?\b/i.test(sentence)) occurrences.push(`${file}: ${sentence.trim()}`);
+      }
+    }
+    expect(occurrences.length).toBeGreaterThanOrEqual(1);
     for (const occurrence of occurrences) {
       expect(/\bprivate bid networks?\s+(are|is)\s+not\b/i.test(occurrence), occurrence).toBe(true);
     }

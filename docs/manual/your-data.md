@@ -220,7 +220,7 @@ matters: an estimate line priced from an industry-baseline item blocks the propo
 human has inked that line** — inking says you checked the quantity, not that the price is yours —
 while a line priced from your imported rates never blocks anything. Bringing your price book in is
 what turns that gate off. The full rule is in
-[Estimating](estimating.md#7-what-blocks-the-next-step).
+[Estimating](estimating.md#9-what-blocks-the-next-step).
 
 That applies to starter rows your file *matches*, too, as long as you pick **Update it in place**
 at the apply step: the row takes your cost and **loses its "industry baseline" mark**, the same way

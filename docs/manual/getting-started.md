@@ -197,7 +197,7 @@ it on this page, by putting your own number on the row:
   leaves that industry-baseline price sitting on the line — it still blocks, on purpose. If you
   would rather delete than reprice, you also have to go to the estimate, strike each affected line,
   and add the work back against your own item.
-  [Estimating §7](estimating.md#7-what-blocks-the-next-step) walks through that.
+  [Estimating §9](estimating.md#9-what-blocks-the-next-step) walks through that.
 
 One more thing worth knowing: **repricing a row does not reprice estimates already built from it.**
 Lines hold the price they were drafted at. The block lifts, but if you want the new number on an
@@ -239,7 +239,7 @@ Two things follow, and they matter on day one:
 - On a replacement job, an AI-drafted line **can** reach **high** confidence, because there is now
   a formula for the software to check the quantity against. On anything that is not a replacement,
   nothing can — so the bulk **Ink every high-confidence line** button appears on replacements and
-  stays away everywhere else. Read [Estimating](estimating.md#6-reading-the-review-sheet) before
+  stays away everywhere else. Read [Estimating](estimating.md#8-reading-the-review-sheet) before
   you use it: the lines it inks are priced from the starter numbers, and those still block the
   proposal.
 

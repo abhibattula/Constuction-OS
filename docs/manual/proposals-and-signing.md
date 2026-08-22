@@ -34,7 +34,7 @@ Go to **Settings** in the left rail, then the **Company** page.
 
 There is a fourth gate, and it lives on the estimate rather than in Settings: no line may still be
 in pencil, and no line may be priced from an industry-baseline price book item. That one is covered
-in [Estimating](estimating.md#7-what-blocks-the-next-step); section 1 below is where you meet it.
+in [Estimating](estimating.md#9-what-blocks-the-next-step); section 1 below is where you meet it.
 
 If terms are missing, the Company page shows a red **Terms not filled in** notice at the
 top: "No contract terms configured — proposals cannot be created or sent until you add
@@ -64,7 +64,7 @@ You start from the estimate, not from the Proposals list.
    those lines first. Note the "or industry-baseline" half of that sentence: a line priced
    from a starter price book item blocks **even after you ink it**, and the count will not
    fall until the item itself is replaced with one of your own. See
-   [Estimating](estimating.md#7-what-blocks-the-next-step).
+   [Estimating](estimating.md#9-what-blocks-the-next-step).
 3. When the estimate is approved and every line is reviewed, a block appears headed **Ready
    for the customer's copy**, with the button **Create proposal**.
 4. Press **Create proposal**. You land on the proposal page, which is where all the shaping
@@ -606,7 +606,7 @@ screen for that record — it comes out in your data export.
 
 - [Getting paid](getting-paid.md) — the deposit: card versus bank transfer, failures, retries,
   refunds, and where the money actually goes.
-- [Estimating](estimating.md#7-what-blocks-the-next-step) — why the **Create proposal** button is
+- [Estimating](estimating.md#9-what-blocks-the-next-step) — why the **Create proposal** button is
   not there yet.
 - [Getting started](getting-started.md#4-company-settings--the-sheet-everything-else-waits-on) —
   contract terms, the deposit figure, and the signature verification mode.

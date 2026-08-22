@@ -52,6 +52,10 @@ somewhere will promise it:
   and will stay out.
 - **No AI changes your price book.** Not a cost, not a markup, not an item name, not a formula.
   Those change when a person changes them.
+- **No AI changes your measurements.** It can say what it thinks it sees; only a person can write a
+  number onto a measurement report.
+- **No AI creates, prices or submits a bid**, and none is anywhere near a bid document, a scope
+  statement or a compliance record.
 
 ---
 
@@ -61,15 +65,18 @@ This is the one that matters most, so here is the actual sequence, step by step.
 
 1. You press **Draft with AI** on the estimate.
 2. The software gathers three things and sends them to the model: the linked measurement report's
-   numbers, your price book items (name, kind, unit, and cost, as context only), and your
-   assemblies with their quantity formulas.
+   numbers, your assemblies with their quantity formulas, and your price book items — **as a list of
+   names, kinds and units, with no cost of any kind on it.** The model is not shown your unit costs,
+   your markups or your components. It used to be, as "context only", and that was the single input
+   that made "never return a price" hard to hold: a model that has been shown the numbers can echo
+   one back, and the resulting line would look exactly like a line the server priced.
 3. The model is instructed — in writing, as a rule it must follow without exception — to **never
    invent, estimate, or return a price, cost, or dollar amount of any kind**. Its job is which items
    and how many, and nothing else.
-4. What comes back is a list of lines, each one an item id from *your* catalog, a quantity, a short
-   reason, and a confidence word. **There is no money anywhere in that answer.** The answer is
-   checked against a strict shape before it is trusted at all; anything malformed is thrown away and
-   the draft fails.
+4. What comes back is a list of lines, each one an item id from *your* catalog, a quantity **before
+   waste**, a short reason, and a confidence word. **There is no money anywhere in that answer.** The
+   answer is checked against a strict shape before it is trusted at all; anything malformed is thrown
+   away and the draft fails.
 5. Our server then prices every line itself. It re-reads your price book fresh, looks up each item,
    and takes the unit cost and markup from your row. Not from the model. Not from a cached copy sent
    earlier — a fresh look, on purpose, so an item you deleted in the last thirty seconds is treated
@@ -87,6 +94,28 @@ This is the one that matters most, so here is the actual sequence, step by step.
 So when you look at a drafted line that reads `Ridge cap · 46 lf · $4.20`, the `46` is the model's
 suggestion and the `$4.20` is your own price book row. Multiply your rate by a quantity you then
 inked, and the number is yours. It was always yours. The model never saw a dollar sign.
+
+### The two things it is allowed to say, and never to do
+
+The model can also volunteer two opinions, and the server treats both as advice it checks for
+itself.
+
+**Which site conditions it thinks apply.** It might say a roof looks steep. The server ignores the
+opinion and evaluates every condition against your own measurement report — applying ones the model
+never mentioned and refusing ones it did. Both directions are recorded and both are shown to you on
+the review sheet, with the server's own reason for each refusal.
+
+**What it thinks it can see on the roof.** It might report two layers where your report records
+none. **The value never reaches a price.** It is not in the measurement the server prices from at
+all, so no site condition can read it, however this software is later changed. What happens instead
+is that every line whose conditions could not be checked without that number is held at low
+confidence, the review sheet says so, and the only route from the model's guess to a charge is you
+going and putting the number on the measurement report — which clears that report's verification and
+is recorded with your name against it.
+
+If your report already records the field, the model's version is filed as "already measured" and
+does nothing. You are never offered a choice between the number you entered and the number a machine
+guessed.
 
 ### What this does behind the scenes
 
@@ -307,7 +336,7 @@ assembly, **high** lines and that bulk button can appear on your very first esti
 the 15 industry-baseline items you also started with. High confidence is a statement about the
 *quantity*, checked against a formula. It says nothing about whether the price is yours, and a
 baseline-priced line blocks the proposal however confidently it was drafted. See
-[Estimating §7](estimating.md#7-what-blocks-the-next-step).
+[Estimating §9](estimating.md#9-what-blocks-the-next-step).
 
 **A second draft wiped out the first one's lines.** Only the pencil ones. Anything you had already
 inked, changed, or written by hand is never touched by a re-draft. The replaced pencil lines are
@@ -347,15 +376,35 @@ spreadsheet.
 
 ---
 
+## What our own testing does and does not prove
+
+Worth knowing if somebody asks how good the drafting is, because the honest answer is narrower than
+people expect.
+
+We run the estimating pipeline against a checked-in set of sample roofs on every change. What that
+set proves is **coherence** — that the formulas, the harness and the expected answers agree with
+each other, and that an obvious composition mistake (a replacement estimate with no underlayment on
+it) is caught. It does not prove **accuracy**: the expected quantities were produced by running the
+formulas themselves, not by a domain expert pricing those roofs independently. The test runner says
+so on every run.
+
+A set of expert-verified roofs is owed before that testing is allowed to gate anything, and it is on
+the launch list. Until then, treat the acceptance rate on Settings → AI drafting — which is your own
+team's review record, not our score — as the number that means something.
+
+---
+
 ## The short version
 
 If someone asks you what the AI in this software does, this is the honest answer:
 
-> It reads my measurements and my price book and suggests which items to put on an estimate and how
-> many. It cannot price anything — my prices are my prices. Every line it writes lands in pencil and
-> counts for zero until I ink it. Nothing goes to a customer until I press send twice. And every
-> single time it runs, it writes down what it was asked, what it said, and what I did about it — in
-> a record that cannot be deleted and that I can download any time I like.
+> It reads my measurements and a list of my item names and suggests which ones to put on an estimate
+> and how many. It is never shown a price, so it cannot echo one back — my prices are my prices. If
+> it thinks it can see something on the roof, that is a question for me to answer on the measurement
+> report, not a charge. Every line it writes lands in pencil and counts for zero until I ink it.
+> Nothing goes to a customer until I press send twice. And every single time it runs, it writes down
+> what it was asked, what it said, what it suggested that we refused, and what I did about it — in a
+> record that cannot be deleted and that I can download any time I like.
 
 ---
 
