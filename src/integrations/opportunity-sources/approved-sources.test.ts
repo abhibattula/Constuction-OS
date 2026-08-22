@@ -526,7 +526,7 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   }
 
   it("asks for the body with a timeout and with redirects unfollowed", async () => {
-    const spy = vi.fn(async (_url: string, _init: RequestInit) => ({
+    const spy = vi.fn<(url: string, init: RequestInit) => Promise<unknown>>(async () => ({
       status: 200,
       headers: new Headers(),
       body: streamOf(bytes("NoticeId\r\n")),
