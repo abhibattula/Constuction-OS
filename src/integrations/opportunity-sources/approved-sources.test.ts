@@ -723,13 +723,27 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
  * row is a REVIEW TRIGGER rather than a verdict, because this product has
  * integrations and they make requests.
  *
- * WHAT IT DOES NOT CATCH, stated rather than discovered by the next reviewer:
- * a global reached through a computed key (`globalThis["fet" + "ch"]`), a host
- * assembled from fragments or read out of the environment, or anything a
- * `.test.ts` file does -- vitest runs those and this walk exempts them,
- * because the planted snippets that prove these detectors fire live in one.
- * None of those three is defended here. Two of them are defended by layer 2,
- * which does not read source text at all.
+ * WHAT IT DOES NOT CATCH, stated rather than left for the next reviewer.
+ * MEASURED, not guessed: three attacks written against this file survived it,
+ * two were closed here, and the third is disclosed rather than papered over.
+ *
+ *   - CLOSED: a global reached through a computed key
+ *     (`globalThis[["fet","ch"].join("")]`). Censused below at zero, because
+ *     this product indexes a global object nowhere.
+ *   - CLOSED, PARTLY: an outbound host read out of the environment rather
+ *     than written down. `process.env` is censused per file, so a new file
+ *     configured by a deployment secret is a diff -- but a target computed
+ *     from a function argument or read out of a database column is still
+ *     invisible here, and for the opportunity path that is exactly what
+ *     `assertEgressPermitted` exists to catch instead.
+ *   - OPEN: anything a `.test.ts` file does. Vitest runs them and this walk
+ *     exempts them, because the planted snippets that prove these detectors
+ *     fire live in one. A harvester written as a test still fails if it needs
+ *     a package -- layer 1 does not exempt anything, and a `.test.ts`
+ *     importing `puppeteer` dies on module resolution -- but one that uses
+ *     only the platform `fetch` runs in CI and nothing here sees it. Test
+ *     files do not ship; CI has a network; that is the residual risk, and it
+ *     is written down rather than closed.
  */
 
 const SRC = fileURLToPath(new URL("../../", import.meta.url));
@@ -919,6 +933,44 @@ const ABSOLUTE_URLS: Record<string, string[]> = {
 };
 
 /**
+ * A GLOBAL REACHED THROUGH A KEY RATHER THAN THROUGH ITS NAME.
+ *
+ * `const KEY = ["fet", "ch"].join(""); globalThis[KEY]` is the one shape that
+ * walks past every census above, because nothing in the file spells the name
+ * of anything. I wrote it as an attack on this file's own guard, it survived,
+ * and it is closed here rather than disclosed -- the census is free, because
+ * this product indexes a global object exactly nowhere.
+ *
+ * `Reflect.get` and `Reflect.apply` are the same door with a different handle.
+ */
+const DYNAMIC_GLOBAL_ACCESS =
+  /\b(?:globalThis|window|self|global)\b(?:\s+as\s+[^\n[]*)?\s*\)*\s*\[|\bReflect\s*\.\s*(?:get|apply)\s*\(/g;
+
+/**
+ * WHERE THIS PRODUCT READS ITS ENVIRONMENT, per file.
+ *
+ * The second attack of my own that got through: the same request to the same
+ * unapproved host, with the host read out of `process.env` instead of written
+ * down, so the address census had no literal to see. This does not close
+ * "an outbound target that is not a literal" in general -- a target computed
+ * from a function argument or read out of a database column is still
+ * invisible to every text census here, and for the opportunity path that is
+ * what `assertEgressPermitted` is for -- but it does make a NEW file whose
+ * behaviour depends on a deployment secret a diff, which is the shape a
+ * quietly-configured second ingestion path takes.
+ *
+ * `lib/env.ts` is the parser everything else goes through; the other four are
+ * the out-of-app scripts and the middleware, which run before it exists.
+ */
+const ENVIRONMENT_READS: Record<string, number> = {
+  "db/migrate.ts": 1,
+  "db/seed.ts": 1,
+  "instrumentation.ts": 1,
+  "lib/env.ts": 1,
+  "middleware.ts": 4,
+};
+
+/**
  * Every extension under `src/`, pinned as a SET.
  *
  * The cheapest possible answer to the `.mjs` escape, and it is orthogonal to
@@ -1072,6 +1124,35 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       "integrations/opportunity-sources/index.ts": 1,
       "integrations/opportunity-sources/federal.ts": 1,
     });
+  });
+
+  it("reaches no global through a computed key, which is how a name stops being spelled at all", () => {
+    const census: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(DYNAMIC_GLOBAL_ACCESS);
+      if (matches) census[label] = matches.length;
+    }
+    expect(
+      census,
+      "something indexes a global object instead of naming what it wants. `globalThis[['fet','ch'].join('')]` " +
+        "walks past every census in this file, because nothing in the file spells the name of anything -- and " +
+        "this product has no reason to reach a global that way. If there is one, say what it is.",
+    ).toEqual({});
+  });
+
+  it("reads its environment in five places, so a new file whose behaviour depends on a secret is a diff", () => {
+    const census: Record<string, number> = {};
+    for (const { label, source } of allSourceFiles()) {
+      const matches = withoutComments(source).match(/\bprocess\s*\.\s*env\b/g);
+      if (matches) census[label] = matches.length;
+    }
+    expect(
+      census,
+      "a new file reads `process.env`. Configuration goes through `lib/env.ts`, which parses and validates it; " +
+        "the exceptions are the out-of-app scripts and the middleware, which run before it exists. This is also " +
+        "the census that catches a second ingestion path whose HOST is a deployment secret rather than a literal, " +
+        "which is how the address census below gets nothing to look at.",
+    ).toEqual(ENVIRONMENT_READS);
   });
 
   it("every absolute address written down in src/ is one somebody wrote down on purpose", () => {
@@ -1289,6 +1370,23 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     expect("await page.type(sel, password);".match(CREDENTIAL_WORD)).toHaveLength(1);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => 'fetch("https://api.planhub.com/bids")'.includes(host))).toBe(true);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => '"https://app.bidnetdirect.com/login"'.includes(host))).toBe(true);
+
+    // The two shapes that survived an attack on THIS file and are closed
+    // above. Both are mine; both are here because a detector added after a
+    // survivor is worth exactly as much as its non-vacuity case.
+    for (const snippet of [
+      'const send = (globalThis as Record<string, unknown>)[["fet", "ch"].join("")];',
+      'const send = window["fetch"];',
+      'const send = Reflect.get(globalThis, "fetch");',
+    ]) {
+      expect(snippet.match(DYNAMIC_GLOBAL_ACCESS), `nothing fired on ${JSON.stringify(snippet)}`).not.toBeNull();
+    }
+    for (const innocent of ["const rows = byCompany[companyId];", "const key = globalThis.crypto.randomUUID();"]) {
+      expect(innocent.match(DYNAMIC_GLOBAL_ACCESS), innocent).toBeNull();
+    }
+    for (const snippet of ['endpoint: process.env.BOARD_ENDPOINT ?? "",', "const target = process . env . FEED;"]) {
+      expect(snippet.match(/\bprocess\s*\.\s*env\b/g), `nothing fired on ${JSON.stringify(snippet)}`).not.toBeNull();
+    }
 
     // THE COMMENT STRIPPER'S ORDER, which is a detector in its own right.
     //
