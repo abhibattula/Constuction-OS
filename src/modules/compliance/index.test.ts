@@ -353,6 +353,59 @@ describe("T095 — the tenant prefix on every storage key", () => {
     }
     expect(errorChain(thrown)).toMatch(/compliance_document_storage_key_check/);
   });
+
+  /**
+   * THE PREFIX IS NOT THE WHOLE RULE — migration 0057, driven with the values
+   * the 0056 form ACCEPTED on a real server.
+   *
+   * `like company_id::text || '/document/%'` took
+   * `<company>/document/` (an empty object name) and
+   * `<company>/document/../../<other>/document/x` — a key that satisfies the
+   * prefix and resolves outside it. `assertOwnedStorageKey` refuses both, so
+   * nothing reachable through the product could store either; what was wrong
+   * is that the migration header claimed this CHECK "covers every writer
+   * nobody has written yet", and for a writer that forgot the domain guard it
+   * did not cover traversal. The label check went the same way: `btrim(x)`
+   * strips SPACES ONLY, so a label of tab-newline passed a constraint whose
+   * whole job is to refuse a blank one.
+   */
+  it("refuses traversal, an empty object name and a whitespace label at the CHECK constraints", async () => {
+    const raw = async (values: { label?: string; storageKey?: string | null }) => {
+      let thrown: unknown;
+      try {
+        await withCompany(
+          fx.companyId,
+          (tx) =>
+            tx.insert(complianceDocument).values({
+              companyId: fx.companyId,
+              kind: "insurance_certificate",
+              label: values.label ?? "Raw insert",
+              storageKey: values.storageKey ?? null,
+              createdBy: fx.ownerId,
+            }),
+          fx.testDb.db,
+        );
+      } catch (error) {
+        thrown = error;
+      }
+      return errorChain(thrown);
+    };
+
+    expect(await raw({ storageKey: `${fx.companyId}/document/` })).toMatch(
+      /compliance_document_storage_key_check/,
+    );
+    expect(
+      await raw({ storageKey: `${fx.companyId}/document/../../00000000-0000-4000-8000-00000000dead/document/x` }),
+    ).toMatch(/compliance_document_storage_key_check/);
+    expect(await raw({ storageKey: `${fx.companyId}/document/./x` })).toMatch(
+      /compliance_document_storage_key_check/,
+    );
+    expect(await raw({ label: String.fromCharCode(9, 10) })).toMatch(/compliance_document_label_check/);
+
+    // ...and the key the uploader actually mints is still accepted, so this
+    // is a constraint and not a wall.
+    expect(await raw({ storageKey: ownKey("11111111-coi.pdf") })).toBe("");
+  });
 });
 
 describe("T095 — correcting a document in place", () => {
