@@ -32,10 +32,23 @@
  * forbidden-claim list matches ENGLISH SENTENCES the parser has already handed
  * over, and the vocabulary below decides which files to read by looking at the
  * WHOLE undivided text of a file with nothing removed. Neither of them lexes
- * anything: the first is given prose, and the second reads every byte, so no
- * delimiter can blind it and its only failure direction is to inspect a file
- * it did not have to. What is banned -- and what broke this walk -- is
+ * anything: the first is given prose, and the second reads every byte, so NO
+ * DELIMITER CAN BLIND EITHER. What is banned -- and what broke this walk -- is
  * deciding which part of a file is code by matching the file's text.
+ *
+ * AND THAT USED TO BE FOLLOWED BY A SENTENCE THAT WAS FALSE. It said the
+ * vocabulary's "only failure direction is to inspect a file it did not have
+ * to". IT HAS THE OTHER DIRECTION, AND IT IS THE SERIOUS ONE, because this
+ * pattern does not decide what to READ inside a file -- it decides whether the
+ * file is OPENED AT ALL. Measured, on one file, one word apart: a dashboard
+ * card headed `<h2>Bid boards</h2>` carrying "Never miss a job again." and
+ * "Now with BidNet Direct and Dodge Construction Network coverage." trips the
+ * contract on both sentences. Change the heading to `<h2>Live boards</h2>` and
+ * `isOpportunitySurface` returns false, the file is never inspected, and both
+ * sentences ship green. The vocabulary is a wide net that catches the honest
+ * case; it is not a boundary, and the difference is written here because a
+ * comment claiming more than the code does is the defect that has now bitten
+ * this project four times. `docs/known-limitations.md` 13.3 carries it.
  */
 import { describe, expect, it } from "vitest";
 import {
@@ -396,6 +409,47 @@ describe("the copy contract holds on every opportunity surface", () => {
     const claims = visibleStrings(planted(card)).flatMap(claimsMadeAnywhereIn);
     expect(claims).toContain("alerting the product cannot deliver (FR-033c)");
     expect(claims).toContain("coverage of private bid networks");
+  });
+
+  it("AND MISSES THE SAME CARD ONE WORD LATER — the limit of a vocabulary, asserted rather than described", () => {
+    // THIS CASE EXISTS TO BE TRUE, NOT TO PASS QUIETLY. The docstring at the
+    // top of this file used to say the vocabulary's "only failure direction is
+    // to inspect a file it did not have to". It has the other direction, and
+    // this is it, measured on one file one word apart: the vocabulary decides
+    // whether a surface is OPENED, so a heading that avoids every word in it
+    // takes the whole file out of the walk with the forbidden sentences still
+    // in the file and still on the screen.
+    //
+    // It is pinned here so that nobody has to rediscover it, so that a future
+    // widening of the vocabulary shows up as this case changing, and so that
+    // the sentence in the docstring can never drift back to the comfortable
+    // version without a test going red.
+    const heading = (word: string): string =>
+      [
+        `<h2>${word} boards</h2>`,
+        "<p>We watch the boards and will notify you the moment a match is posted.</p>",
+        "<p>Now with BidNet Direct and Dodge Construction Network coverage.</p>",
+      ].join("\n");
+    const label = "src/app/(office)/dashboard/board-card.tsx";
+
+    // "Bid boards" -- inspected, and both claims caught.
+    expect(isOpportunitySurface(label, heading("Bid"))).toBe(true);
+    expect(visibleStrings(planted(heading("Bid"))).flatMap(claimsMadeAnywhereIn).length).toBeGreaterThan(0);
+
+    // "Live boards" -- the identical sentences, and the file is never opened.
+    expect(
+      isOpportunitySurface(label, heading("Live")),
+      "the vocabulary has grown to cover this wording; move this case to the one above and say so",
+    ).toBe(false);
+    // The claims are still there. Nothing is inspecting them, and that is the
+    // point: the detectors are fine, the SUBJECT SELECTION is what fails open.
+    expect(visibleStrings(planted(heading("Live"))).flatMap(claimsMadeAnywhereIn)).toContain(
+      "coverage of private bid networks",
+    );
+    // What bounds it is the three directory roots, which are decided by PATH
+    // and cannot be spelled around: the same card under one of them is walked
+    // whatever it is headed.
+    expect(isOpportunitySurface("src/app/(office)/opportunities/board-card.tsx", heading("Live"))).toBe(true);
   });
 
   it("makes no claim this product cannot honour", () => {
