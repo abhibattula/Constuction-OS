@@ -801,6 +801,46 @@ export function writtenNames(parsed: ParsedSource): Map<string, number> {
 }
 
 /**
+ * EVERY JSX ELEMENT A FILE OPENS, as plain data.
+ *
+ * Added for the markup guards (`src/app/_ui/a11y.test.ts`), and added HERE
+ * rather than there for the reason this module exists at all: `capability.test.ts`
+ * pins which zones load which modules, and `typescript` is a devDependency the
+ * census map permits in `src/test` and nowhere else. A guard that reached for
+ * the compiler itself would widen that pin -- so the compiler stays behind this
+ * door and hands out `tag`, `line` and an attribute map of SOURCE TEXT, which
+ * is everything a markup rule needs and carries no `ts.` type across the
+ * boundary.
+ *
+ * An attribute's value is the text as written: `"Bids"`, `{3}`, `{`${x}-hint`}`,
+ * and the empty string for a bare flag. Comparing what two attributes SAY is
+ * exact -- both came out of the same parse -- and it is all these rules ask.
+ */
+export interface JsxElement {
+  readonly tag: string;
+  readonly line: number;
+  readonly attributes: ReadonlyMap<string, string>;
+}
+
+export function jsxElements(parsed: ParsedSource): JsxElement[] {
+  const found: JsxElement[] = [];
+  walk(parsed.file, (node) => {
+    if (!ts.isJsxOpeningElement(node) && !ts.isJsxSelfClosingElement(node)) return;
+    const attributes = new Map<string, string>();
+    for (const property of node.attributes.properties) {
+      if (!ts.isJsxAttribute(property)) continue;
+      attributes.set(property.name.getText(), property.initializer?.getText() ?? "");
+    }
+    found.push({
+      tag: node.tagName.getText(),
+      line: parsed.file.getLineAndCharacterOfPosition(node.getStart()).line + 1,
+      attributes,
+    });
+  });
+  return found;
+}
+
+/**
  * EVERY PROPERTY NAME WRITTEN IN AN OBJECT LITERAL, deduplicated and sorted.
  *
  * For pinning a CONFIGURATION rather than a program. `next.config.ts` is

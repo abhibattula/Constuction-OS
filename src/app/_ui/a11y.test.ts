@@ -1,11 +1,10 @@
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
-import { isVitestFile, walkRepository, type ParsedSource } from "@/test/source-census";
+import { isVitestFile, jsxElements, walkRepository, type JsxElement, type ParsedSource } from "@/test/source-census";
 
 /**
  * T107 — THE TWO MARKUP RULES THAT ARE CHEAP TO BREAK AND INVISIBLE ONCE BROKEN.
  *
- * `contrast.test.ts` measures colour and nothing measures structure, so both
+ * `contrast.test.ts` measures colour and nothing measured structure, so both
  * of the accessibility defects this group inherited were structural and both
  * had shipped green: a panel that opened at `<h4>` under an `<h2>`, and a
  * field hint that was a paragraph beside a control rather than the control's
@@ -13,8 +12,8 @@ import { isVitestFile, walkRepository, type ParsedSource } from "@/test/source-c
  * of the page for somebody navigating it by heading or hearing it read out.
  *
  * So they are asked of the source, by the compiler, the way every other guard
- * in this repository asks its question — `src/test/source-census.ts` parses,
- * this file walks the JSX.
+ * in this repository asks its question — `src/test/source-census.ts` parses
+ * and hands back plain data.
  *
  * WHAT THIS PROVES, AND WHAT IT DOES NOT. It is a PER-FILE rule. It cannot see
  * that `<WhyPanel>` is rendered inside a `<TicketFrame>` two files away, and
@@ -32,65 +31,34 @@ import { isVitestFile, walkRepository, type ParsedSource } from "@/test/source-c
  *
  * The primitives are here because they are how this product draws a heading —
  * `TicketBlock`/`TicketFrame` render their `title` into an `<h2>` or, with
- * `headingLevel={3}`, an `<h3>`; `Masthead` is the page's one `<h1>`; `Tape`
+ * `headingLevel={3}`, an `<h3>`; `Masthead` is the surface's one `<h1>`; `Tape`
  * and `MeasurementPlate` open at `<h2>`. A rule that read only literal `<hN>`
  * tags would be blind to almost every heading in the app.
  *
  * `Notice`'s `heading` prop is deliberately absent: it renders a `<p>`, not a
  * heading, and that is correct — a notice is an aside, not a section.
  */
-function headingLevelOf(tagName: string, attributes: ts.JsxAttributes): number | null {
-  const literal = /^h([1-6])$/.exec(tagName);
+function headingLevelOf(element: JsxElement): number | null {
+  const literal = /^h([1-6])$/.exec(element.tag);
   if (literal) return Number(literal[1]);
 
-  if (tagName === "Masthead") return 1;
-  if (tagName === "Tape" || tagName === "MeasurementPlate") return 2;
-  if (tagName === "TicketBlock" || tagName === "TicketFrame") {
-    if (!attributeNamed(attributes, "title")) return null;
-    const declared = attributeNamed(attributes, "headingLevel");
-    if (!declared) return 2;
-    const initializer = declared.initializer;
-    if (initializer && ts.isJsxExpression(initializer) && initializer.expression && ts.isNumericLiteral(initializer.expression)) {
-      return Number(initializer.expression.text);
-    }
-    // A computed heading level is not decidable here; treat it as both, which
-    // is the safe direction — it can only widen the run, never narrow it.
-    return null;
+  if (element.tag === "Masthead") return 1;
+  if (element.tag === "Tape" || element.tag === "MeasurementPlate") return 2;
+  if (element.tag === "TicketBlock" || element.tag === "TicketFrame") {
+    if (!element.attributes.has("title")) return null;
+    const declared = element.attributes.get("headingLevel");
+    if (declared === undefined) return 2;
+    const numeric = /^\{\s*([1-6])\s*\}$/.exec(declared);
+    // A computed heading level is not decidable here, and reporting nothing is
+    // the safe direction: it can only narrow what this file claims, never
+    // widen it into a claim the parse did not support.
+    return numeric ? Number(numeric[1]) : null;
   }
   return null;
-}
-
-function attributeNamed(attributes: ts.JsxAttributes, name: string): ts.JsxAttribute | null {
-  for (const property of attributes.properties) {
-    if (ts.isJsxAttribute(property) && property.name.getText() === name) return property;
-  }
-  return null;
-}
-
-interface Element {
-  readonly tag: string;
-  readonly attributes: ts.JsxAttributes;
-  readonly line: number;
-}
-
-function elementsIn(parsed: ParsedSource): Element[] {
-  const found: Element[] = [];
-  const visit = (node: ts.Node): void => {
-    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
-      found.push({
-        tag: node.tagName.getText(),
-        attributes: node.attributes,
-        line: parsed.file.getLineAndCharacterOfPosition(node.getStart()).line + 1,
-      });
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(parsed.file);
-  return found;
 }
 
 /** Every shipped `.tsx` under `src/app` — the markup this product renders, tests excluded. */
-const SURFACES = walkRepository().filter(
+const SURFACES: ParsedSource[] = walkRepository().filter(
   (parsed) => parsed.label.startsWith("src/app/") && parsed.label.endsWith(".tsx") && !isVitestFile(parsed.label),
 );
 
@@ -125,15 +93,15 @@ describe("every rendered surface", () => {
   for (const parsed of SURFACES) {
     const levels = [
       ...new Set(
-        elementsIn(parsed)
-          .map((element) => headingLevelOf(element.tag, element.attributes))
+        jsxElements(parsed)
+          .map(headingLevelOf)
           .filter((level): level is number => level !== null),
       ),
     ].sort((a, b) => a - b);
     if (levels.length === 0) continue;
 
     it(`${parsed.label} steps through its heading levels without skipping one`, () => {
-      const contiguous = Array.from({ length: levels[levels.length - 1] - levels[0] + 1 }, (_, i) => levels[0] + i);
+      const contiguous = Array.from({ length: levels[levels.length - 1]! - levels[0]! + 1 }, (_, i) => levels[0]! + i);
       expect(levels, `${parsed.label} emits h${levels.join(", h")} — a heading list would show a gap`).toEqual(
         contiguous,
       );
@@ -161,8 +129,8 @@ describe("every rendered surface", () => {
  */
 describe("every Field hint", () => {
   const hinted = SURFACES.flatMap((parsed) =>
-    elementsIn(parsed)
-      .filter((element) => element.tag === "Field" && attributeNamed(element.attributes, "hint") !== null)
+    jsxElements(parsed)
+      .filter((element) => element.tag === "Field" && element.attributes.has("hint"))
       .map((element) => ({ parsed, element })),
   );
 
@@ -172,19 +140,18 @@ describe("every Field hint", () => {
 
   for (const { parsed, element } of hinted) {
     it(`is described to the control it constrains — ${parsed.label}:${element.line}`, () => {
-      const hintId = attributeNamed(element.attributes, "hintId");
+      const written = element.attributes.get("hintId");
       expect(
-        hintId,
+        written,
         `${parsed.label}:${element.line} renders a Field hint with no hintId, so nothing can point at it`,
-      ).not.toBeNull();
+      ).toBeDefined();
 
       // The id expression as WRITTEN — a literal, or the template the row's
       // own key builds. Comparing source text is enough and is exact: both
       // sides come out of the same parse, so a typo on either is a mismatch.
-      const written = hintId?.initializer?.getText() ?? "";
-      const inner = written.startsWith("{") ? written.slice(1, -1) : written;
-      const described = elementsIn(parsed)
-        .map((candidate) => attributeNamed(candidate.attributes, "aria-describedby")?.initializer?.getText() ?? "")
+      const inner = written!.startsWith("{") ? written!.slice(1, -1) : written!;
+      const described = jsxElements(parsed)
+        .map((candidate) => candidate.attributes.get("aria-describedby") ?? "")
         .filter((text) => text.length > 0);
       expect(
         described.some((text) => text.includes(inner)),
