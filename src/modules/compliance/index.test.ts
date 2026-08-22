@@ -541,6 +541,26 @@ describe("T095 / FR-032a — designating what blocks a submission", () => {
     expect(theDayAfter.find((r) => r.kind === "insurance_certificate")).toMatchObject({ satisfied: false });
   });
 
+  it("agrees with the gate on a MID-MONTH boundary, where a month-granular day would silently pass", async () => {
+    await setBidRequiredDocumentKinds(fx.owner, ["insurance_certificate"], fx.testDb.db);
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL through 15 October", expiresOn: "2026-10-15" },
+      fx.testDb.db,
+    );
+
+    const onTheDay = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-10-15") }, fx.testDb.db);
+    expect(onTheDay.find((r) => r.kind === "insurance_certificate")).toMatchObject({ satisfied: true });
+
+    const theDayAfter = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-10-16") }, fx.testDb.db);
+    expect(theDayAfter.find((r) => r.kind === "insurance_certificate")).toMatchObject({ satisfied: false });
+
+    expect((await listComplianceDocuments(fx.owner, { asOf: asOf("2026-10-16") }, fx.testDb.db))[0]).toMatchObject({
+      expired: true,
+      daysUntilExpiry: -1,
+    });
+  });
+
   it("marks a document expired on the same boundary in the list the page draws", async () => {
     await fileComplianceDocument(
       fx.owner,

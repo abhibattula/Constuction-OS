@@ -136,6 +136,19 @@ describe("T091 / FR-032 — the applicable threshold is the narrowest window a d
     expect(await noticesFor(id)).toEqual([{ thresholdDays: 60, expiresOn: "2026-10-31" }]);
   });
 
+  it("measures the window to the DAY from inside a month, not to the month", async () => {
+    // 2026-12-14 is 60 days after 2026-10-15 and 61 days after 2026-10-14 --
+    // both inside the same month, so a day helper that truncated to `YYYY-MM`
+    // would give the two the same answer.
+    const id = await fileDocument("2026-12-14");
+
+    await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-10-14"));
+    expect(await noticesFor(id)).toEqual([]);
+
+    const result = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-10-15"));
+    expect(result.notices.map((notice) => notice.daysRemaining)).toEqual([60]);
+  });
+
   it("warns again at 30 and again at 7, and at nothing in between", async () => {
     const id = await fileDocument("2026-10-31");
 

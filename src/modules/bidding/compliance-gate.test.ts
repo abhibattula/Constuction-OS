@@ -42,7 +42,12 @@ import {
   getBidSubmissionReadiness,
   submitBid,
 } from "./index";
-import { complianceDocumentGate, requiredDocumentKindsFor, type ComplianceGate } from "./compliance";
+import {
+  complianceDay,
+  complianceDocumentGate,
+  requiredDocumentKindsFor,
+  type ComplianceGate,
+} from "./compliance";
 
 let fx: BiddingFixture;
 
@@ -125,6 +130,35 @@ describe("T093 — the reader over compliance_document", () => {
       ],
       missing: [],
     });
+  });
+
+  /**
+   * THE BOUNDARY, INSIDE A MONTH.
+   *
+   * Every date fixture in the first draft of this file straddled a month end
+   * (31 October / 1 November), and a mutation that truncated `complianceDay`
+   * to `YYYY-MM` passed all of them: "2026-10-31" < "2026-10" is false and
+   * "2026-10-31" < "2026-11" is true, so a month-granular day compares
+   * CORRECTLY across a month end and wrongly everywhere else. Thirty-seven
+   * green tests, one silently month-granular gate.
+   *
+   * So the rule is driven where it can actually break, and `complianceDay` is
+   * asserted directly rather than only through its consequences.
+   */
+  it("judges a mid-month expiry to the DAY, not to the month", async () => {
+    await fileDocument({ expiresOn: "2026-10-15" });
+
+    expect(await verdictAt("2026-10-14")).toEqual({ available: true, expired: [], missing: [] });
+    expect(await verdictAt("2026-10-15")).toEqual({ available: true, expired: [], missing: [] });
+
+    const lapsed = await verdictAt("2026-10-16");
+    expect(lapsed.expired).toEqual([expect.objectContaining({ expiresOn: "2026-10-15" })]);
+  });
+
+  it("reduces an instant to its UTC calendar day, whole", () => {
+    expect(complianceDay(new Date("2026-10-15T00:00:00.000Z"))).toBe("2026-10-15");
+    expect(complianceDay(new Date("2026-10-15T23:59:59.999Z"))).toBe("2026-10-15");
+    expect(complianceDay(new Date("2026-01-02T12:00:00.000Z"))).toBe("2026-01-02");
   });
 
   it("reports a designated kind with nothing on file as MISSING, not as expired — they are different refusals", async () => {
