@@ -15,6 +15,7 @@ import { assembly, assemblyItem, assemblyVariable, crew, priceBookItem } from "@
 import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { bidAddendum, bidDelivery, bidPackage, scopeStatement } from "@/db/schema/bidding";
+import { complianceDocument, complianceDocumentNotice } from "@/db/schema/compliance";
 import { opportunity, opportunityDecision, opportunitySource } from "@/db/schema/opportunity";
 import { contract, signatureRecord } from "@/db/schema/contract";
 import { customer } from "@/db/schema/customer";
@@ -520,6 +521,33 @@ function exportEntities(): ExportEntitySpec[] {
     simple("opportunity_sources", opportunitySource),
     simple("opportunities", opportunity),
     simple("opportunity_decisions", opportunityDecision),
+    // Feature 002 (T093). The compliance vault travels IN FULL, superseded
+    // rows included, which is the whole point of superseding rather than
+    // overwriting: "what cover was in force on the day of the loss" is a
+    // question a general contractor asks after a claim, and a contractor who
+    // leaves this product must take the answer with them. The storage keys
+    // are redacted to the manifest's opaque ref like every other one and the
+    // PDFs themselves are listed in `media/manifest.json`, never inlined.
+    // The notice rows travel too: they are the record of which warnings were
+    // sent about which document and when, and a bundle that carried the
+    // certificates without them would leave "were we told?" unanswerable.
+    {
+      ...simple("compliance_documents", complianceDocument),
+      collectMedia: (row, media) => {
+        if (row.storageKey) {
+          media.push(
+            mediaManifestEntry(
+              "compliance_document",
+              row.id,
+              String(row.storageKey),
+              `Compliance document (${String(row.kind)}: ${String(row.label)})`,
+            ),
+          );
+        }
+      },
+      redact: (row) => redactStorageKeyColumn(row, "storageKey"),
+    },
+    simple("compliance_document_notices", complianceDocumentNotice),
     simple("payments", payment),
     simple("notifications", notification),
     simple("audit_log", auditLog),
@@ -629,9 +657,10 @@ export const EXPORT_DELIBERATELY_OMITTED: ReadonlySet<string> = new Set([
  *     `users` projection below (note `company.clerk_org_id` is NOT dropped
  *     — an inconsistency, recorded rather than silently fixed here).
  *   - Every storage-key column (`company.logo_url`,
- *     `measurement_report.report_document_url`, `contract.document_url`)
- *     is replaced with the manifest's opaque `ref` digest, never the
- *     bucket path — see `redactStorageKeyColumn`.
+ *     `measurement_report.report_document_url`, `contract.document_url`,
+ *     `compliance_document.storage_key`) is replaced with the manifest's
+ *     opaque `ref` digest, never the bucket path — see
+ *     `redactStorageKeyColumn`.
  *   - Media BYTES are never included, only manifest references.
  *
  * Platform secrets are never touched at all: this function never reads

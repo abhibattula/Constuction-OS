@@ -20,6 +20,7 @@ export * from "./conditions";
 export * from "./proposal";
 export * from "./contract";
 export * from "./bidding";
+export * from "./compliance";
 export * from "./opportunity";
 export * from "./payment";
 export * from "./otp";

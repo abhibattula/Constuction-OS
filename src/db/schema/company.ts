@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import { boolean, check, integer, pgPolicy, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import { COMPLIANCE_DOCUMENT_KINDS, DEFAULT_BID_REQUIRED_DOCUMENT_KINDS } from "./compliance-kind";
 import {
   ESTIMATE_OVERHEAD_METHODS,
   ESTIMATE_PRICING_MODES,
@@ -237,6 +238,37 @@ export const company = pgTable(
     /** NAICS codes the company bids under. Roofing is 238160 (research.md D13). */
     tradeClassificationCodes: text("trade_classification_codes").array(),
 
+    // --- The compliance vault (feature 002, migration 0056) ---------------
+    //
+    // FR-032a: "System MUST let a company designate which document kinds are
+    // REQUIRED TO SUBMIT A BID, defaulting to insurance certificate,
+    // additional-insured endorsement, tax identification and licence. Only
+    // designated kinds block a submission; the designation is a company
+    // setting, because what a general contractor demands varies by contractor
+    // and by market."
+    //
+    // AN EMPTY ARRAY IS LEGAL HERE, and that is the opposite of the rule the
+    // three columns above spent migration 0055 enforcing. Read that
+    // difference as the meaning of the column rather than as an
+    // inconsistency: for a service area, `{}` sits between "everywhere" and
+    // "nowhere" with nothing to say which, so it is refused. Here `{}` has
+    // exactly one reading -- this company designates NO document as blocking,
+    // so nothing about compliance stops a submission -- and it is a reading a
+    // contractor is entitled to choose. A residential roofer who bids the
+    // occasional commercial job through a GC who asks for nothing is not
+    // misconfigured.
+    //
+    // NOT NULL WITH A DEFAULT rather than nullable, for the same reason: there
+    // is no third state. FR-032a names a default, so "not configured" and
+    // "configured to the default" are the same fact, and a nullable column
+    // would have put a fallback branch in the one function the submit gate
+    // depends on.
+    /** The document kinds that block a bid submission for this company (FR-032a). Empty means none do. */
+    bidRequiredDocumentKinds: text("bid_required_document_kinds")
+      .array()
+      .notNull()
+      .default([...DEFAULT_BID_REQUIRED_DOCUMENT_KINDS]),
+
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true })
       .defaultNow()
@@ -303,6 +335,28 @@ export const company = pgTable(
     check(
       "company_trade_classification_codes_check",
       sql`${t.tradeClassificationCodes} is null or cardinality(${t.tradeClassificationCodes}) > 0`,
+    ),
+    // --- The compliance vault (migration 0056) -----------------------------
+    // Every designated kind must be a real document kind. NO cardinality
+    // check: `{}` is a legal designation here and means "nothing blocks a
+    // submission" -- see the column's own docstring for why that is not the
+    // rule the three columns above follow.
+    //
+    // `<@` is containment, so it accepts `{}` (the empty set is contained in
+    // everything) and refuses a typo'd kind, which is the pair of answers
+    // this column needs. A kind nobody can spell would designate a
+    // requirement no document could ever satisfy, and every submission would
+    // refuse naming a document that cannot exist.
+    //
+    // `sql.raw`, not interpolated values: drizzle-kit renders an interpolated
+    // value as a BIND PARAMETER, and `<@ array[$1, $2, ...]` in a checked-in
+    // migration is a constraint that constrains nothing. Every kind is a
+    // compile-time literal from ./compliance-kind.ts.
+    check(
+      "company_bid_required_document_kinds_check",
+      sql`${t.bidRequiredDocumentKinds} <@ array[${sql.raw(
+        COMPLIANCE_DOCUMENT_KINDS.map((kind) => `'${kind}'`).join(", "),
+      )}]::text[]`,
     ),
   ],
 ).enableRLS();
