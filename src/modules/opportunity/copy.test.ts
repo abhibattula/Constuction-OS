@@ -40,18 +40,28 @@ function sourceFiles(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-/** Everything a contractor could read about opportunities: the module, the adapters, and the pages. */
+/**
+ * Everything a contractor could read about opportunities.
+ *
+ * DERIVED FROM WHAT A FILE TALKS ABOUT, not from where it lives. The three
+ * directory roots below are kept, because they are the surfaces this feature
+ * owns and dropping one has to go red; but the roots were the WHOLE rule, and
+ * a "Public bid opportunities" block with three paragraphs of prose on
+ * `app/(office)/settings/company/page.tsx` matched none of them and was never
+ * inspected. A page that talks about opportunities is inspected wherever it
+ * lives, which is the only version of this rule that survives the next
+ * surface somebody adds.
+ */
 function surfaceFiles(): { label: string; source: string }[] {
   return sourceFiles(SRC)
-    .filter((full) => {
-      const rel = full.slice(SRC.length).replaceAll("\\", "/");
-      return (
-        rel.startsWith("modules/opportunity/") ||
-        rel.startsWith("integrations/opportunity-sources/") ||
-        rel.includes("/opportunities/")
-      );
-    })
     .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
+    .filter(
+      ({ label, source }) =>
+        label.startsWith("modules/opportunity/") ||
+        label.startsWith("integrations/opportunity-sources/") ||
+        label.includes("/opportunities/") ||
+        /opportunit/i.test(source),
+    )
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
@@ -79,21 +89,40 @@ function visibleStrings(source: string): string[] {
  * Claims this product cannot honour. Each is a sentence somebody would write
  * in good faith, and each is measured against the HomeAdvisor order.
  */
-const FORBIDDEN_CLAIMS: { claim: string; pattern: RegExp }[] = [
+const FORBIDDEN_CLAIMS: { claim: string; pattern: RegExp; unless?: RegExp }[] = [
   {
     // A named network in prose a contractor reads. The prohibition is on
     // implying we cover them; the docstrings that explain why we do NOT are
     // stripped out above, which is the only reason this can be a bare name.
     claim: "coverage of private bid networks",
-    pattern: /\b(buildingconnected|planhub|constructconnect|isqft|smartbidnet|bidclerk|dodge data)\b/i,
+    pattern: /\b(buildingconnected|planhub|constructconnect|isqft|smartbidnet|bidclerk|bidnet|govwin|bidprime|dodge (data|construction|reports))\b/i,
+  },
+  {
+    // THE CATEGORY, not the brands. "We scan private bid networks so you do
+    // not have to" names nobody and was green: the detector above only knew
+    // seven trade names, and a sentence about the category is the more likely
+    // thing for somebody to write. The only permitted use of the phrase is a
+    // denial, and the denial has to attach to the phrase — "so you do not have
+    // to" contains the word "not" and denies nothing.
+    claim: "coverage of private bid networks, in the category's own words",
+    pattern: /\bprivate bid networks?\b/i,
+    unless: /\bprivate bid networks?\s+(are|is)\s+not\b/i,
   },
   {
     claim: "a completeness claim (every / all / nationwide coverage)",
     pattern: /\b(every|all)\s+(bid|solicitation|opportunit|project|invitation)|\bnationwide coverage\b|\bcomplete coverage\b|\bfull coverage\b/i,
   },
   {
+    // The original required the verb to be immediately followed by "you" or
+    // "the contractor", so the PASSIVE voice walked straight through it:
+    // "You will be alerted whenever a new solicitation matches your trade" was
+    // green on the shipped page. So would "Email alerts for new opportunities"
+    // and "Deadline reminders" have been. All three arms are here now, and
+    // they are careful to leave `role="alert"` alone, which is markup rather
+    // than a promise.
     claim: "alerting the product cannot deliver (FR-033c)",
-    pattern: /\b(we'?ll |we will |get )?(alert|notify|notification|remind)\w*\s+(you|the contractor)|\bnever miss\b|\breal[- ]time\b|\bas soon as (it|they|one)\b|\bautomatically (checks|refreshes|updates|watches)\b/i,
+    pattern:
+      /\b(we'?ll |we will |get )?(alert|notify|notification|remind)\w*\s+(you|the contractor)|\b(you|contractors?)\s+(will\s+|'ll\s+|are\s+|get\s+|shall\s+)?(be\s+)?(alerted|notified|reminded|warned|told)\b|\b(email|text|sms|push|deadline|bid|opportunity|solicitation|match)\s+(alerts?|notifications?|reminders?)\b|\b(alerts?|notifications?|reminders?)\s+(for|when|whenever|about|on)\s|\bnever miss\b|\breal[- ]time\b|\bas soon as (it|they|one)\b|\bautomatically (checks|refreshes|updates|watches)\b/i,
   },
   {
     claim: "background retrieval, which does not exist",
@@ -105,11 +134,18 @@ const FORBIDDEN_CLAIMS: { claim: string; pattern: RegExp }[] = [
   },
 ];
 
+/** Which of the forbidden claims this sentence makes. One place, so a case cannot forget the exemptions. */
+function claimsMadeBy(sentence: string): string[] {
+  return FORBIDDEN_CLAIMS.filter(({ pattern, unless }) => pattern.test(sentence) && !(unless && unless.test(sentence))).map(
+    (entry) => entry.claim,
+  );
+}
+
 describe("the copy contract holds on every opportunity surface", () => {
-  it("walks ALL THREE roots of the surface, not just the one with the most prose in it", () => {
+  it("walks every surface that talks about opportunities, not three directories", () => {
     const files = surfaceFiles();
     const labels = files.map((f) => f.label);
-    expect(files.length).toBeGreaterThanOrEqual(4);
+    expect(files.length).toBeGreaterThanOrEqual(8);
 
     // One named file from each root. Asserting only the page passed with the
     // module root dropped from the filter entirely (mutation H48 survived
@@ -123,6 +159,22 @@ describe("the copy contract holds on every opportunity surface", () => {
       expect(labels.filter((label) => label.startsWith(root)).length, root).toBeGreaterThan(0);
     }
 
+    // AND the surfaces outside those roots. The settings page carries a
+    // "Public bid opportunities" block with three paragraphs of prose on it
+    // and matched none of the three roots, so an FR-033c alerting claim
+    // planted in it was green. The nav names the feature too.
+    expect(labels).toContain("app/(office)/settings/company/page.tsx");
+    expect(labels).toContain("app/(office)/layout.tsx");
+    expect(
+      labels.filter(
+        (label) =>
+          !label.startsWith("modules/opportunity/") &&
+          !label.startsWith("integrations/opportunity-sources/") &&
+          !label.includes("/opportunities/"),
+      ).length,
+      "the walk is back to being three directory prefixes",
+    ).toBeGreaterThanOrEqual(3);
+
     // And the strings can actually be read out of the one with the prose on it.
     const page = files.find((f) => f.label === "app/(office)/opportunities/page.tsx")!;
     expect(visibleStrings(page.source).length).toBeGreaterThan(20);
@@ -132,8 +184,8 @@ describe("the copy contract holds on every opportunity surface", () => {
     const offences: string[] = [];
     for (const { label, source } of surfaceFiles()) {
       for (const value of visibleStrings(source)) {
-        for (const { claim, pattern } of FORBIDDEN_CLAIMS) {
-          if (pattern.test(value)) offences.push(`${label}: ${claim} -> ${JSON.stringify(value)}`);
+        for (const claim of claimsMadeBy(value)) {
+          offences.push(`${label}: ${claim} -> ${JSON.stringify(value)}`);
         }
       }
     }
@@ -166,6 +218,21 @@ describe("the copy contract holds on every opportunity surface", () => {
   it("the detectors FIRE on planted sentences, so a green above is not a regex that stopped matching", () => {
     const planted: [string, string][] = [
       ["coverage of private bid networks", "Including opportunities from BuildingConnected and PlanHub."],
+      ["coverage of private bid networks", "Now with BidNet Direct and Dodge Construction Network coverage."],
+      // The two sentences the review brief named. BOTH were green on the
+      // shipped page: the first because the brand list never knew the category
+      // phrase, the second because the passive voice walked past a detector
+      // that required "notify you".
+      [
+        "coverage of private bid networks, in the category's own words",
+        "We scan private bid networks so you do not have to.",
+      ],
+      [
+        "alerting the product cannot deliver (FR-033c)",
+        "You will be alerted whenever a new solicitation matches your trade.",
+      ],
+      ["alerting the product cannot deliver (FR-033c)", "Email alerts for new opportunities."],
+      ["alerting the product cannot deliver (FR-033c)", "Deadline reminders, so nothing slips."],
       ["a completeness claim (every / all / nationwide coverage)", "See every bid opportunity in your area."],
       ["alerting the product cannot deliver (FR-033c)", "We will notify you the moment a match is posted."],
       ["alerting the product cannot deliver (FR-033c)", "Never miss a deadline again."],
@@ -173,8 +240,7 @@ describe("the copy contract holds on every opportunity surface", () => {
       ["acting on a contractor's account with a third party", "We sign in to your account on your behalf."],
     ];
     for (const [claim, sentence] of planted) {
-      const fired = FORBIDDEN_CLAIMS.filter(({ pattern }) => pattern.test(sentence)).map((entry) => entry.claim);
-      expect(fired, `nothing fired on ${JSON.stringify(sentence)}`).toContain(claim);
+      expect(claimsMadeBy(sentence), `nothing fired on ${JSON.stringify(sentence)}`).toContain(claim);
     }
   });
 
@@ -191,10 +257,35 @@ describe("the copy contract holds on every opportunity surface", () => {
       "this product never signs in to any service on your behalf",
       "No public solicitations currently match your trade classification and service area.",
       "Nothing here watches for new solicitations or warns you about a deadline.",
+      "Private bid networks are not read, and this product never signs in to any service on your behalf.",
+      "Every approved source is switched off for this company, so pressing Refresh reads nothing at all.",
+      "The sources switched on publish a city and a state for each solicitation and no county.",
+      // Markup, not a promise. `role="alert"` is a string literal on this page
+      // and an alerting detector wide enough to catch it is one somebody turns
+      // off.
+      "alert",
+      "status",
     ];
     for (const sentence of legitimate) {
-      const fired = FORBIDDEN_CLAIMS.filter(({ pattern }) => pattern.test(sentence)).map((entry) => entry.claim);
-      expect(fired, `a detector fired on legitimate copy: ${JSON.stringify(sentence)}`).toEqual([]);
+      expect(claimsMadeBy(sentence), `a detector fired on legitimate copy: ${JSON.stringify(sentence)}`).toEqual([]);
+    }
+  });
+
+  it("never contradicts itself: the phrase 'private bid networks' appears only inside a denial", () => {
+    // The positive assertions above are `contains`, so a page could keep
+    // "Private bid networks are not included." AND add its contradiction three
+    // paragraphs down and stay green. This says the thing that actually
+    // matters: on every surface, every occurrence of the phrase is a denial.
+    const occurrences: string[] = [];
+    for (const { label, source } of surfaceFiles()) {
+      for (const value of visibleStrings(source)) {
+        if (/\bprivate bid networks?\b/i.test(value)) occurrences.push(`${label}: ${JSON.stringify(value)}`);
+      }
+    }
+    // Non-vacuity: the page does say it, so this is not passing on an empty set.
+    expect(occurrences.length).toBeGreaterThanOrEqual(2);
+    for (const occurrence of occurrences) {
+      expect(/\bprivate bid networks?\s+(are|is)\s+not\b/i.test(occurrence), occurrence).toBe(true);
     }
   });
 });
