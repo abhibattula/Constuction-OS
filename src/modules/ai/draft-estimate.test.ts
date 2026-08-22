@@ -6,7 +6,9 @@
  * this module builds (system prompt, cache_control on the catalog block)
  * and its schema validation against the real `aiCall` gateway.
  */
+import { eq } from "drizzle-orm";
 import { beforeAll, afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { aiEvent } from "@/db/schema/ai";
 import { company } from "@/db/schema/company";
 import { withoutTenant } from "@/db/tenancy";
 import { createTestDb, type TestDb } from "@/test/db";
@@ -145,6 +147,69 @@ describe("draftEstimateLines", () => {
     ]);
     expect(result.modifierCodesSuggested).toEqual([]);
     expect(result.conditionsObserved).toEqual({});
+  });
+
+  /**
+   * REVIEW J LOW 2 — `ai_event.input_refs` IS THE RECORD OF WHAT WE ASKED THE
+   * AI, AND IT MUST BE WHAT WENT OVER.
+   *
+   * `aiCall` stores this module's `input` as `input_refs`. It used to be handed
+   * the caller's own objects, and `buildEstimateDraftPrompt` WITHHOLDS any
+   * assembly formula that applies waste itself — so on exactly the companies
+   * where that difference is the 10.6% overcharge, the governance record named
+   * a formula the model never saw.
+   *
+   * `estimate.test.ts` pins that the prompt builder RETURNS the projection;
+   * only this pins that the gateway is handed it. Mutation showed the gap:
+   * putting `params` back in `input`'s place left that file green at 19.
+   */
+  it("records what went over as `input_refs` — the withheld formula and the projected measurement", async () => {
+    mockEnv.ANTHROPIC_API_KEY = "sk-ant-test";
+    messagesCreate.mockResolvedValue({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            lines: [{ price_book_item_id: "pb-1", base_quantity: 60, rationale: "20 sq x 3 bundles/sq", confidence: "high" }],
+          }),
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 5 },
+    });
+
+    const { aiEventId } = await draftEstimateLines({
+      ...BASE_PARAMS,
+      // The un-migrated company: its own formula multiplies waste in, so the
+      // prompt withholds it. And a caller-supplied measurement carrying a
+      // private R2 storage key, which the projection drops.
+      assemblies: [
+        {
+          ...BASE_PARAMS.assemblies[0]!,
+          items: [{ priceBookItemId: "pb-1", quantityFormula: "ceil(squares * (1 + waste_bps/10000) * 3)", note: null }],
+        },
+      ],
+      measurement: {
+        squares: 20,
+        report_document_url: "company-uuid/report/9f2c-EagleView.pdf",
+      } as unknown as DraftEstimateLinesParams["measurement"],
+      session: sessionFor(),
+      db: testDb.db,
+    });
+
+    const [row] = await withoutTenant(
+      (tx) => tx.select({ inputRefs: aiEvent.inputRefs }).from(aiEvent).where(eq(aiEvent.id, aiEventId)),
+      testDb.db,
+    );
+    const refs = row!.inputRefs as {
+      measurement: Record<string, unknown>;
+      assemblies: { items: { quantityFormula: string | null }[] }[];
+    };
+
+    // The formula the model was NOT shown is null in the record too.
+    expect(refs.assemblies[0]!.items[0]!.quantityFormula).toBeNull();
+    // Non-vacuity: the record is a real record of a real call.
+    expect(refs.measurement.squares).toBe(20);
+    expect(refs.measurement).not.toHaveProperty("report_document_url");
   });
 
   it("rejects a response that fails the output schema (e.g. missing price_book_item_id)", async () => {
