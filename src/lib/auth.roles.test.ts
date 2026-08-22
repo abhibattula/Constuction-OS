@@ -120,6 +120,7 @@ const ROLE_SITES: RoleSite[] = [
   { file: "modules/ai/rollup.ts", lines: 1, reason: "session.role !== 'owner_office' — exact match." },
   { file: "modules/bidding/index.ts", lines: 2, reason: "BID_ASSEMBLY_ROLES (owner_office, estimator) and the owner-only submit guard — this feature's own surface, which sales could never reach because it did not exist." },
   { file: "modules/company/index.ts", lines: 1, reason: "A docstring quoting the requireRole('owner_office') guard that lives in settings/company/actions.ts; no check of its own." },
+  { file: "modules/compliance/index.ts", lines: 2, reason: "COMPLIANCE_READ_ROLES (owner_office, estimator) for reads, and an exact-match owner-only guard for every write — FR-029g's two halves. Group I's own surface, which sales could never reach because it did not exist." },
   { file: "modules/crm/assignment.ts", lines: 2, reason: "Round-robin selects app_user rows WHERE role = 'sales'. An estimator is not a sales rep and must not enter the rotation; driven below." },
   { file: "modules/crm/dedupe.ts", lines: 1, reason: "session.role !== 'owner_office' for a cross-owner merge — exact match." },
   { file: "modules/crm/leads.ts", lines: 1, reason: "isLeadMutable's owner_office branch — the narrower WRITE gate (G1 review, M7). Reads still go through seesWholeCompany; sales is unchanged in both." },
@@ -240,6 +241,12 @@ describe("every role check in the product is accounted for", () => {
       "lib/env.ts",
       // The surface the role exists for.
       "modules/bidding/index.ts",
+      // Group I's sixth. The compliance vault is the one place an estimator
+      // may READ but not write (data-model.md section 8's capability table,
+      // FR-029g): the assembly warning names the certificate that lapsed, and
+      // a surface that names a document the reader may not open would send
+      // them to ask the owner what it said. `sales` is on neither half.
+      "modules/compliance/index.ts",
       // T068's four became five in group H. Public opportunities are the
       // channel that FEEDS a bid package — a pursue decision creates one
       // through the bidding module — so the two roles that may assemble a

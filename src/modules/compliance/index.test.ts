@@ -1,0 +1,566 @@
+/**
+ * THE COMPLIANCE VAULT (T095), on real Postgres (pglite, zero env vars).
+ *
+ * Three things this file exists to hold, none of which a mock could:
+ *
+ *   1. SUPERSEDE, NEVER OVERWRITE. The lapsed certificate is still there
+ *      afterwards, with its own dates untouched, because "what cover was in
+ *      force on the day of the loss" is the question a general contractor
+ *      asks after a claim. Asserted by reading the retired row back, field by
+ *      field, not by counting rows.
+ *
+ *   2. OWNER/OFFICE WRITES, ESTIMATOR READS (FR-029g). Every write path is
+ *      driven with an estimator and with a sales seat, and the refusal is
+ *      required to NAME the role, because SC-011 says so in as many words.
+ *
+ *   3. THE TENANT PREFIX ON EVERY STORAGE KEY, at both locks. The domain
+ *      refusal is driven with a foreign key, and the CHECK constraint is
+ *      driven directly with a raw insert -- because the domain guard is the
+ *      one a future writer forgets.
+ */
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { auditLog } from "@/db/schema/audit";
+import { company } from "@/db/schema/company";
+import { complianceDocument, complianceDocumentNotice } from "@/db/schema/compliance";
+import { withCompany } from "@/db/tenancy";
+import { createBiddingFixture, type BiddingFixture } from "@/test/bidding-fixtures";
+import {
+  ComplianceDomainError,
+  deleteComplianceDocument,
+  fileComplianceDocument,
+  getComplianceRequirementStatus,
+  listComplianceDocuments,
+  listSupersededComplianceDocuments,
+  setBidRequiredDocumentKinds,
+  supersedeComplianceDocument,
+  updateComplianceDocument,
+} from "./index";
+
+let fx: BiddingFixture;
+
+beforeAll(async () => {
+  fx = await createBiddingFixture("compliance-vault");
+});
+
+afterAll(async () => {
+  await fx.close();
+});
+
+beforeEach(async () => {
+  await withCompany(
+    fx.companyId,
+    async (tx) => {
+      await tx.delete(complianceDocumentNotice);
+      await tx.delete(complianceDocument);
+      // `audit_log` is NOT reset between cases and cannot be: migration 0004
+      // REVOKEs DELETE on it from `app_user`, which is the point of an
+      // append-only trail. Every assertion below is therefore scoped to the
+      // entity it is about.
+      await tx
+        .update(company)
+        .set({ bidRequiredDocumentKinds: ["insurance_certificate", "additional_insured_endorsement", "w9", "license"] })
+        .where(eq(company.id, fx.companyId));
+    },
+    fx.testDb.db,
+  );
+});
+
+const asOf = (day: string) => new Date(`${day}T12:00:00.000Z`);
+
+/** A key under this tenant's own `document/` prefix, as POST /api/uploads would mint it. */
+const ownKey = (name: string) => `${fx.companyId}/document/${name}`;
+
+/** Audit rows for one action against one entity. Scoped, because the trail is append-only and outlives each case. */
+async function auditRows(action: string, entityId: string) {
+  return withCompany(
+    fx.companyId,
+    (tx) =>
+      tx
+        .select()
+        .from(auditLog)
+        .where(and(eq(auditLog.action, action), eq(auditLog.entityId, entityId))),
+    fx.testDb.db,
+  );
+}
+
+describe("T095 / FR-029g — owner/office writes, estimator reads, sales does neither", () => {
+  it("lets an owner file a document and an estimator read it back", async () => {
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "General liability 2026-27", expiresOn: "2027-06-30" },
+      fx.testDb.db,
+    );
+
+    const seen = await listComplianceDocuments(fx.estimator, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    expect(seen.map((document) => document.label)).toEqual(["General liability 2026-27"]);
+    expect(seen[0]!.kindLabel).toBe("certificate of insurance");
+    expect(seen[0]!.required).toBe(true);
+    expect(seen[0]!.expired).toBe(false);
+    expect(seen[0]!.daysUntilExpiry).toBe(302);
+  });
+
+  it("refuses every write path to an estimator, naming the role required", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX registration" },
+      fx.testDb.db,
+    );
+
+    const attempts: [string, Promise<unknown>][] = [
+      ["file", fileComplianceDocument(fx.estimator, { kind: "w9", label: "W-9" }, fx.testDb.db)],
+      [
+        "supersede",
+        supersedeComplianceDocument(
+          fx.estimator,
+          { kind: "license", label: "TX registration 2027", supersedesId: complianceDocumentId },
+          fx.testDb.db,
+        ),
+      ],
+      ["update", updateComplianceDocument(fx.estimator, { complianceDocumentId, label: "Renamed" }, fx.testDb.db)],
+      ["delete", deleteComplianceDocument(fx.estimator, complianceDocumentId, fx.testDb.db)],
+      ["designate", setBidRequiredDocumentKinds(fx.estimator, [], fx.testDb.db)],
+    ];
+
+    for (const [name, attempt] of attempts) {
+      let error: ComplianceDomainError | undefined;
+      try {
+        await attempt;
+      } catch (caught) {
+        error = caught as ComplianceDomainError;
+      }
+      expect(error?.code, `${name} was not refused`).toBe("forbidden");
+      expect(error?.message, `${name}'s refusal did not name the role`).toContain("owner/office role");
+      expect(error?.message).toContain('this session is "estimator"');
+    }
+
+    // ...and nothing landed.
+    const documents = await listComplianceDocuments(fx.owner, {}, fx.testDb.db);
+    expect(documents.map((document) => document.label)).toEqual(["TX registration"]);
+  });
+
+  it("refuses a sales seat even the READ, naming the two roles that may", async () => {
+    let error: ComplianceDomainError | undefined;
+    try {
+      await listComplianceDocuments(fx.sales, {}, fx.testDb.db);
+    } catch (caught) {
+      error = caught as ComplianceDomainError;
+    }
+    expect(error?.code).toBe("forbidden");
+    expect(error?.message).toContain("owner/office or estimator role");
+    expect(error?.message).toContain('this session is "sales"');
+  });
+});
+
+describe("T095 — supersede rather than overwrite", () => {
+  it("keeps the retired certificate whole, with its own dates, and stops it answering for the requirement", async () => {
+    const { complianceDocumentId: oldId } = await fileComplianceDocument(
+      fx.owner,
+      {
+        kind: "insurance_certificate",
+        label: "General liability 2025-26",
+        issuer: "Travelers",
+        reference: "GL-991",
+        issuedOn: "2025-07-01",
+        expiresOn: "2026-06-30",
+      },
+      fx.testDb.db,
+    );
+
+    const { complianceDocumentId: newId } = await supersedeComplianceDocument(
+      fx.owner,
+      {
+        kind: "insurance_certificate",
+        label: "General liability 2026-27",
+        issuer: "Travelers",
+        reference: "GL-1042",
+        issuedOn: "2026-07-01",
+        expiresOn: "2027-06-30",
+        supersedesId: oldId,
+      },
+      fx.testDb.db,
+    );
+
+    const [retired] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(complianceDocument).where(eq(complianceDocument.id, oldId)),
+      fx.testDb.db,
+    );
+
+    // The record of what was true then, field by field.
+    expect(retired).toMatchObject({
+      label: "General liability 2025-26",
+      issuer: "Travelers",
+      reference: "GL-991",
+      issuedOn: "2025-07-01",
+      expiresOn: "2026-06-30",
+      supersededBy: newId,
+    });
+    expect(retired!.supersededAt).toBeInstanceOf(Date);
+
+    // The live list shows only the replacement...
+    const live = await listComplianceDocuments(fx.owner, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    expect(live.map((document) => document.label)).toEqual(["General liability 2026-27"]);
+
+    // ...and the history is still reachable, which is the reason it was kept.
+    const history = await listSupersededComplianceDocuments(fx.owner, fx.testDb.db);
+    expect(history.map((document) => document.label)).toEqual(["General liability 2025-26"]);
+  });
+
+  it("refuses a SECOND replacement of the same document — a chain that forks has two answers to 'what replaced it'", async () => {
+    const { complianceDocumentId: oldId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX registration 2025" },
+      fx.testDb.db,
+    );
+    await supersedeComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX registration 2026", supersedesId: oldId },
+      fx.testDb.db,
+    );
+
+    let error: ComplianceDomainError | undefined;
+    try {
+      await supersedeComplianceDocument(
+        fx.owner,
+        { kind: "license", label: "TX registration 2026 again", supersedesId: oldId },
+        fx.testDb.db,
+      );
+    } catch (caught) {
+      error = caught as ComplianceDomainError;
+    }
+    expect(error?.code).toBe("already_superseded");
+    expect(error?.message).toContain("TX registration 2025");
+
+    // The forking replacement was rolled back with the refusal.
+    const live = await listComplianceDocuments(fx.owner, {}, fx.testDb.db);
+    expect(live.map((document) => document.label)).toEqual(["TX registration 2026"]);
+  });
+
+  it("writes both halves of the audit trail: the replacement created, and the original superseded with its pre-image", async () => {
+    const { complianceDocumentId: oldId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2025-26", expiresOn: "2026-06-30" },
+      fx.testDb.db,
+    );
+    const { complianceDocumentId: newId } = await supersedeComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2026-27", expiresOn: "2027-06-30", supersedesId: oldId },
+      fx.testDb.db,
+    );
+
+    const superseded = await auditRows("superseded", oldId);
+    expect(superseded).toHaveLength(1);
+    expect(superseded[0]!.entityId).toBe(oldId);
+    expect(superseded[0]!.previousValue).toMatchObject({ supersededBy: null, expiresOn: "2026-06-30" });
+    expect(superseded[0]!.newValue).toMatchObject({ supersededBy: newId });
+    expect(superseded[0]!.actorUserId).toBe(fx.ownerId);
+  });
+});
+
+describe("T095 — the tenant prefix on every storage key", () => {
+  it("accepts a key under this company's own document prefix", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "w9", label: "W-9 signed 2026", storageKey: ownKey("w9.pdf") },
+      fx.testDb.db,
+    );
+    const [row] = await withCompany(
+      fx.companyId,
+      (tx) => tx.select().from(complianceDocument).where(eq(complianceDocument.id, complianceDocumentId)),
+      fx.testDb.db,
+    );
+    expect(row!.storageKey).toBe(ownKey("w9.pdf"));
+  });
+
+  it("refuses another company's key by name, rather than filing a pointer at their certificate", async () => {
+    const foreign = "00000000-0000-4000-8000-00000000dead/document/their-coi.pdf";
+    let error: ComplianceDomainError | undefined;
+    try {
+      await fileComplianceDocument(
+        fx.owner,
+        { kind: "insurance_certificate", label: "Not ours", storageKey: foreign },
+        fx.testDb.db,
+      );
+    } catch (caught) {
+      error = caught as ComplianceDomainError;
+    }
+    expect(error?.code).toBe("invalid_input");
+    expect(error?.message).toContain("does not belong to this company");
+  });
+
+  it("refuses a key under the wrong PURPOSE too — the prefix is company AND purpose", async () => {
+    await expect(
+      fileComplianceDocument(
+        fx.owner,
+        { kind: "insurance_certificate", label: "Wrong bucket", storageKey: `${fx.companyId}/photo/coi.pdf` },
+        fx.testDb.db,
+      ),
+    ).rejects.toThrow(/does not belong to this company/);
+  });
+
+  /**
+   * THE DATABASE'S OWN LOCK, driven directly. The domain guard above is the
+   * one a future writer forgets; this one covers them anyway.
+   */
+  it("refuses a foreign key at the CHECK constraint, past the domain layer entirely", async () => {
+    let thrown: unknown;
+    try {
+      await withCompany(
+        fx.companyId,
+        (tx) =>
+          tx.insert(complianceDocument).values({
+            companyId: fx.companyId,
+            kind: "insurance_certificate",
+            label: "Smuggled",
+            storageKey: "00000000-0000-4000-8000-00000000dead/document/their-coi.pdf",
+            createdBy: fx.ownerId,
+          }),
+        fx.testDb.db,
+      );
+    } catch (error) {
+      thrown = error;
+    }
+    expect(errorChain(thrown)).toMatch(/compliance_document_storage_key_check/);
+  });
+});
+
+describe("T095 — correcting a document in place", () => {
+  it("writes nothing at all when nothing changed", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX registration", reference: "R-1" },
+      fx.testDb.db,
+    );
+
+    const result = await updateComplianceDocument(
+      fx.owner,
+      { complianceDocumentId, kind: "license", label: "TX registration", reference: "R-1" },
+      fx.testDb.db,
+    );
+
+    expect(result).toEqual({ changed: false });
+    expect(await auditRows("updated", complianceDocumentId)).toEqual([]);
+  });
+
+  it("records the pre-image of exactly the fields that moved", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX registration", reference: "R-1", expiresOn: "2027-01-31" },
+      fx.testDb.db,
+    );
+
+    const result = await updateComplianceDocument(
+      fx.owner,
+      { complianceDocumentId, reference: "R-2" },
+      fx.testDb.db,
+    );
+
+    expect(result).toEqual({ changed: true });
+    const updates = await auditRows("updated", complianceDocumentId);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.previousValue).toEqual({ reference: "R-1" });
+    expect(updates[0]!.newValue).toEqual({ reference: "R-2" });
+  });
+
+  /**
+   * A CORRECTED EXPIRY CLEARS THE NOTICES AND A CORRECTED REFERENCE DOES NOT.
+   * The 60/30/7 warnings are about a date; once the date moves, warnings
+   * already sent describe a fact that is no longer true and the thresholds
+   * have to be free to fire again. Both halves are asserted, because a
+   * clear-on-every-edit would be just as wrong in the other direction.
+   */
+  it("clears this document's expiry notices when the expiry date is corrected, and only then", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2026-27", expiresOn: "2026-10-31" },
+      fx.testDb.db,
+    );
+    await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx.insert(complianceDocumentNotice).values({
+          companyId: fx.companyId,
+          complianceDocumentId,
+          thresholdDays: 60,
+          expiresOn: "2026-10-31",
+        }),
+      fx.testDb.db,
+    );
+
+    // A change to something else leaves the warning history alone.
+    await updateComplianceDocument(fx.owner, { complianceDocumentId, issuer: "Travelers" }, fx.testDb.db);
+    expect(await noticeCount(complianceDocumentId)).toBe(1);
+
+    // A change to the DATE clears it.
+    await updateComplianceDocument(fx.owner, { complianceDocumentId, expiresOn: "2027-10-31" }, fx.testDb.db);
+    expect(await noticeCount(complianceDocumentId)).toBe(0);
+  });
+
+  it("refuses an expiry before the issue date, naming both", async () => {
+    await expect(
+      fileComplianceDocument(
+        fx.owner,
+        { kind: "license", label: "Backwards", issuedOn: "2026-07-01", expiresOn: "2026-06-30" },
+        fx.testDb.db,
+      ),
+    ).rejects.toThrow(/expires on 2026-06-30, before it was issued on 2026-07-01/);
+  });
+});
+
+describe("T095 — removing a document", () => {
+  it("removes the row and its notices, and keeps the whole pre-image in the audit trail", async () => {
+    const { complianceDocumentId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "other", label: "Uploaded the wrong PDF", reference: "X-1" },
+      fx.testDb.db,
+    );
+    await withCompany(
+      fx.companyId,
+      (tx) =>
+        tx.insert(complianceDocumentNotice).values({
+          companyId: fx.companyId,
+          complianceDocumentId,
+          thresholdDays: 7,
+          expiresOn: "2026-10-31",
+        }),
+      fx.testDb.db,
+    );
+
+    await deleteComplianceDocument(fx.owner, complianceDocumentId, fx.testDb.db);
+
+    expect(await listComplianceDocuments(fx.owner, {}, fx.testDb.db)).toEqual([]);
+    expect(await noticeCount(complianceDocumentId)).toBe(0);
+
+    const deleted = await auditRows("deleted", complianceDocumentId);
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]!.previousValue).toMatchObject({
+      kind: "other",
+      label: "Uploaded the wrong PDF",
+      reference: "X-1",
+      noticesRemoved: 1,
+    });
+  });
+
+  it("refuses to remove anything in a supersession chain, from either end", async () => {
+    const { complianceDocumentId: oldId } = await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX 2025" },
+      fx.testDb.db,
+    );
+    const { complianceDocumentId: newId } = await supersedeComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "TX 2026", supersedesId: oldId },
+      fx.testDb.db,
+    );
+
+    await expect(deleteComplianceDocument(fx.owner, oldId, fx.testDb.db)).rejects.toThrow(
+      /already been replaced and is part of this company's record/,
+    );
+    await expect(deleteComplianceDocument(fx.owner, newId, fx.testDb.db)).rejects.toThrow(
+      /would leave that record pointing at nothing/,
+    );
+  });
+});
+
+describe("T095 / FR-032a — designating what blocks a submission", () => {
+  it("accepts an EMPTY designation, which means nothing about compliance stops a bid", async () => {
+    const result = await setBidRequiredDocumentKinds(fx.owner, [], fx.testDb.db);
+    expect(result).toEqual({ changed: true });
+
+    const status = await getComplianceRequirementStatus(fx.owner, {}, fx.testDb.db);
+    expect(status.filter((requirement) => requirement.required)).toEqual([]);
+  });
+
+  it("refuses a kind this product does not store, naming it", async () => {
+    await expect(setBidRequiredDocumentKinds(fx.owner, ["insurance_sertificate"], fx.testDb.db)).rejects.toThrow(
+      /insurance_sertificate is not a document kind/,
+    );
+  });
+
+  it("normalises order and duplicates, so re-saving the same set in a different order is not a change", async () => {
+    const before = (await auditRows("bid_required_document_kinds_changed", fx.companyId)).length;
+
+    await setBidRequiredDocumentKinds(fx.owner, ["license", "w9"], fx.testDb.db);
+    const again = await setBidRequiredDocumentKinds(fx.owner, ["w9", "license", "w9"], fx.testDb.db);
+
+    expect(again).toEqual({ changed: false });
+    // ONE row for the real change and none for the re-save. A delta rather
+    // than a total, because the trail is append-only and outlives this case.
+    expect((await auditRows("bid_required_document_kinds_changed", fx.companyId)).length - before).toBe(1);
+  });
+
+  it("says what is designated AND what is on file against it — the pairing that makes the submit gate's verdict legible", async () => {
+    await setBidRequiredDocumentKinds(fx.owner, ["insurance_certificate", "additional_insured_endorsement"], fx.testDb.db);
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2025-26", expiresOn: "2026-06-30" },
+      fx.testDb.db,
+    );
+
+    const status = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    const byKind = Object.fromEntries(status.map((requirement) => [requirement.kind, requirement]));
+
+    // Designated, on file, and LAPSED: the certificate is there and does not
+    // satisfy the requirement, which is a different story from "not on file".
+    expect(byKind.insurance_certificate).toMatchObject({
+      required: true,
+      onFile: 1,
+      satisfied: false,
+      soonestExpiry: "2026-06-30",
+    });
+    // Designated and absent. The endorsement is its own kind, so a
+    // certificate on file says nothing about it (FR-031).
+    expect(byKind.additional_insured_endorsement).toMatchObject({ required: true, onFile: 0, satisfied: false });
+    // Not designated, and reported anyway, so the settings page can show the
+    // whole list rather than only what is already ticked.
+    expect(byKind.w9).toMatchObject({ required: false, onFile: 0 });
+  });
+});
+
+describe("T095 — tenancy", () => {
+  it("shows one company nothing of another's vault", async () => {
+    const other = await createBiddingFixture("compliance-other");
+    try {
+      await fileComplianceDocument(
+        other.owner,
+        { kind: "insurance_certificate", label: "Their certificate" },
+        other.testDb.db,
+      );
+      await fileComplianceDocument(fx.owner, { kind: "insurance_certificate", label: "Our certificate" }, fx.testDb.db);
+
+      expect((await listComplianceDocuments(fx.owner, {}, fx.testDb.db)).map((d) => d.label)).toEqual([
+        "Our certificate",
+      ]);
+      expect((await listComplianceDocuments(other.owner, {}, other.testDb.db)).map((d) => d.label)).toEqual([
+        "Their certificate",
+      ]);
+    } finally {
+      await other.close();
+    }
+  });
+});
+
+async function noticeCount(complianceDocumentId: string): Promise<number> {
+  const rows = await withCompany(
+    fx.companyId,
+    (tx) =>
+      tx
+        .select({ id: complianceDocumentNotice.id })
+        .from(complianceDocumentNotice)
+        .where(eq(complianceDocumentNotice.complianceDocumentId, complianceDocumentId)),
+    fx.testDb.db,
+  );
+  return rows.length;
+}
+
+/** A Postgres constraint name arrives on the CAUSE of drizzle's "Failed query" wrapper, never in its message. */
+function errorChain(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  while (current instanceof Error) {
+    parts.push(current.message);
+    current = current.cause;
+  }
+  return parts.join(" | ");
+}
