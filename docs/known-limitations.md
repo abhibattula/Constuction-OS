@@ -288,6 +288,21 @@ not, and the section exists so that is never mistaken for the other.
 
 ---
 
+## 12. The compliance vault
+
+Built in feature 002 (T091–T098). `submitBid` refused on every company until migration 0056 landed;
+it now reads `compliance_document` and gives a real verdict. What that verdict cannot yet account
+for is below.
+
+| # | What | Impact | Blocks launch |
+| --- | --- | --- | --- |
+| 12.1 | **Expiry is evaluated in UTC, not in the company's timezone, because there is no `company.timezone` column.** FR-032 says "evaluated against the company's configured timezone". There is no such column anywhere in this product — `company.quiet_hours_start`/`_end` interpret their window against UTC for exactly the same reason (see that column's docstring), so this is the second place the gap shows rather than a new one. The rule itself is one function, `complianceDay`, and every reader goes through it | A day boundary in the wrong zone moves an expiry by at most one day, and only for a company far enough west that its local date differs from UTC's at the moment the check runs. The direction of the error is toward refusing slightly early rather than passing slightly late, which is the safe direction for this gate | No — but adding `company.timezone` should close quiet hours and this together, not one of them |
+| 12.2 | **A document's file is a storage key somebody types, because there is no uploader on this surface.** `POST /api/uploads` mints the key and the vault validates the prefix at the domain layer AND at a CHECK constraint, so nothing unsafe can be filed; what is missing is the browser affordance that fills the box in. A record with no key renders in pencil with "no file attached" beside it rather than being refused | A contractor can record that a certificate exists and expires on a date — which is what the submit gate and the expiry sweep read — without attaching the PDF. The GC still asks for the PDF | No |
+| 12.3 | **An estimator cannot open the vault, though the module lets them read it.** `settings/layout.tsx` is owner/office-only for every route beneath it, and T097 put the page there. The domain read guard (`COMPLIANCE_READ_ROLES`) admits an estimator deliberately, and that is what the bid package's assembly warning uses: an estimator is told BY NAME which document lapsed (T098), on the bid page, which they can open | An estimator sees the warning and the document's name, and asks the owner for the certificate itself. The capability table in data-model.md section 8 says "read", and today that read reaches them through the bid surface rather than through a vault page | No — but a read-only vault view outside `/settings` would honour the table more directly |
+| 12.4 | **A superseded document can never be removed, and a document in a chain cannot be either.** That is the vault's whole argument — "what cover was in force on the day of the loss" is the question a GC asks after a claim — but it means a chain built by mistake has no repair path short of a database write | Filing a replacement against the wrong document is not undoable from the product | No |
+
+---
+
 ## How to use this list
 
 1. Before promising a capability to a design partner, search this document for it.

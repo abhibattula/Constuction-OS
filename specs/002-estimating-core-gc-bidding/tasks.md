@@ -205,17 +205,17 @@ so the eval harness can import them under `tsx`.
 
 ### Tests for User Story 4
 
-- [ ] T091 [P] [US4] Test the 60/30/7-day thresholds and that a re-run does not re-notify for the same threshold
-- [ ] T092 [P] [US4] Test that assembling a bid package with an expired required document warns, naming it
+- [X] T091 [P] [US4] Test the 60/30/7-day thresholds and that a re-run does not re-notify for the same threshold
+- [X] T092 [P] [US4] Test that assembling a bid package with an expired required document warns, naming it
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0056_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
-- [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
-- [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
-- [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
-- [ ] T097 [P] [US4] Compliance settings page at `src/app/(office)/settings/compliance/page.tsx`, including which document kinds are designated required to submit a bid (FR-032a)
-- [ ] T098 [US4] Wire the expired-document warning into bid package assembly in `src/modules/bidding/index.ts`
+- [X] T093 [US4] Migration `0056_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [X] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
+- [X] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
+- [X] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
+- [X] T097 [P] [US4] Compliance settings page at `src/app/(office)/settings/compliance/page.tsx`, including which document kinds are designated required to submit a bid (FR-032a)
+- [X] T098 [US4] Wire the expired-document warning into bid package assembly in `src/modules/bidding/index.ts`
 
 **Checkpoint**: a subcontractor stays on bidder lists.
 
@@ -344,8 +344,11 @@ for attempting this rebuild incrementally rather than as a rewrite.
   `0054_opportunity-source-retrieval-state` records when each approved source was last read and what
   went wrong if it was not — FR-033b cannot be answered from `max(opportunity.retrieved_at)`, because
   a refresh that ran and matched nothing leaves no row to carry a timestamp and the surface would say
-  "never retrieved" about a list it had just refreshed. T093's compliance migration is therefore
-  `0055`. Check `src/db/migrations/meta/_journal.json`, never this list.
+  "never retrieved" about a list it had just refreshed. Group H then spent ONE more on the way out:
+  `0055_empty-array-checks` corrects four CHECK constraints that accepted the exact empty array they
+  were written to refuse (`array_length(x, 1)` is NULL for `{}`, and a CHECK passes on NULL). So
+  T093's compliance migration is `0056`, which is what group I shipped. Check
+  `src/db/migrations/meta/_journal.json`, never this list.
 - No external HTTP inside a database transaction — the rule the 001 polish pass established, and the
   one T074 and T087 must respect.
 
