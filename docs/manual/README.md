@@ -132,9 +132,11 @@ chapters; this is the list in one place.
   exactly one, for replacement jobs. On anything else no drafted line can reach *high* confidence,
   because there is no formula to check its quantity against. Ask us if you want another. (Crews and
   site conditions are different — those you author yourself.)
+- **A crew cannot be retired.** You can create and edit them; there is no control anywhere that
+  takes one off the list, so a crew you have wound up stays there. Nothing lies and no money moves.
 - **The starter crew has nothing pointed at it.** You are given one, but none of the fifteen starter
-  items derives its labour from it, so a baseline estimate reports zero labour hours until you point
-  an item at a crew yourself. That only matters if you use per-labour-hour overhead.
+  items derives its labor from it, so a baseline estimate reports zero labor hours until you point
+  an item at a crew yourself. That only matters if you use per-labor-hour overhead.
 - **A waste factor is silently ignored on a line whose formula already includes waste.** The money
   is right — waste is never charged twice — but nothing on the screen says why your setting did
   nothing.

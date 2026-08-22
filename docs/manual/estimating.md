@@ -100,7 +100,7 @@ Waste is entered in basis points, which is hundredths of a percent: 10% waste is
 **Predominant pitch is one control, and it is the one the money comes off.** Pick it from the list
 (`4/12`, `8/12`, and so on) and the software works the rise out of it. There is no second box for
 the rise, deliberately: two boxes could disagree, and on a walk-on roof that disagreement was worth
-$500 in steep-slope labour.
+$500 in steep-slope labor.
 
 ### Blank is not zero
 
@@ -170,7 +170,7 @@ An estimate is only as good as the catalog behind it. Three sheets in **Settings
 number means before any estimate is written, and a company that skips them gets a flat catalog price
 on every job regardless of what the roof is like.
 
-### Crews — what an hour of your labour actually costs
+### Crews — what an hour of your labor actually costs
 
 **Settings → Crews.** In the page's own words: *a crew is an average burdened cost and a size, not a
 roster.*
@@ -190,16 +190,16 @@ Loaded daily   =  hours per day × loaded hourly
 **A crew is not a list of names and it does not schedule anybody.** It is a cost per hour with a
 size attached, and its only job is to be divided into a production rate.
 
-### Deriving a labour cost instead of typing one
+### Deriving a labor cost instead of typing one
 
-On any price book item, under **Labour basis**, you can point the item at a crew instead of typing a
-labour cost:
+On any price book item, under **Labor basis**, you can point the item at a crew instead of typing a
+labor cost:
 
-- **units per crew-day** — "this crew lays 30 squares of shingle a day"; or
-- **crew-hours per unit** — "this takes 0.4 crew-hours a square".
+- **Units per crew-day** — "this crew lays 30 squares of shingle a day"; or
+- **Crew-hours per unit** — "this takes 0.4 crew-hours a square".
 
 The software divides the crew's loaded cost by the production rate and writes the answer into the
-item's labour component. The row then carries a **Labor from *[crew]*** tag, and the page says
+item's labor component. The row then carries a **Labor from *[crew]*** tag, and the page says
 **Derived from *[crew]*** with the rate beside it.
 
 **A wage rise does not reprice anything by itself.** Change a crew's wage, size, burden or hours and
@@ -213,7 +213,7 @@ customer's kitchen table. Prices change when a person changes them.
 
 **One thing that has no screen yet:** the starter catalog you were given includes a starter crew,
 but none of the fifteen starter items points at it. Until you point an item at a crew yourself, a
-baseline estimate reports zero labour hours — which matters only if you use per-labour-hour overhead
+baseline estimate reports zero labor hours — which matters only if you use per-labor-hour overhead
 (§5).
 
 ### Site conditions — the reason a hard roof costs more
@@ -234,8 +234,8 @@ Each condition carries:
 | **Adjusts** | which part of the cost this moves: material, labor, equipment, sub, other, or every component |
 | **By (%)** | `+25` adds a quarter. A negative number is a discount |
 | **Order** | Low first. Conditions stack multiplicatively, so order decides cents |
-| **When does it apply** | when a measurement compares (`pitch_rise >= 8`), when a measurement is in a band, to every job, or by hand only |
-| **Applies to** | every kind of price book item, or only some kinds |
+| **When does it apply?** | when a measurement compares, when a measurement is in a band, to every job, or by hand only |
+| **Which items does it reach?** | tick the kinds of price book item it may adjust — a pitch band belongs on labor alone, because a steep roof costs more labor and not one cent more shingle |
 
 **Order really does decide cents.** Two bands of +25% applied one after the other are not +50%;
 each one multiplies what the one before it left. The software applies them in the order you set,
@@ -243,7 +243,7 @@ rounds each step against the running cost, and records what it did — which is 
 explanation on the estimate add up exactly (§6).
 
 **If your company has no conditions at all**, the conditions page offers **Add the industry bands**
-— the trade's standard bands, the ones Xactimate carries and NECA's labour-unit manual publishes.
+— the trade's standard bands, the ones Xactimate carries and NECA's labor-unit manual publishes.
 They land in pencil, labelled **Industry baseline**, because the percentages are somebody else's.
 **A line priced with a baseline band blocks a proposal and blocks a bid submission** until a human
 sets the percentage, exactly as a baseline-priced item does (§9). Read the number, decide it is
@@ -281,9 +281,9 @@ Every item's unit cost is the sum of five parts: **Material**, **Labor**, **Equi
 **Entering a cost as a single total is allowed and it costs you two things.** The whole amount lands
 in **Other**, the row is tagged **Cost not split**, and:
 
-- a site condition that adjusts *labour* cannot reach it — there is no labour on that line to
+- a site condition that adjusts *labor* cannot reach it — there is no labor on that line to
   adjust; and
-- per-labour-hour overhead has no basis to work from on that line.
+- per-labor-hour overhead has no basis to work from on that line.
 
 The estimate says so where you meet it: *"This line's cost was entered as a total, so nobody has
 said what part of it is labor. A condition adjusts a PART of a cost — split it below and the ones
@@ -398,7 +398,7 @@ The block prints the buildup, in the order the software actually computes it:
 | --- | --- |
 | **Direct cost** | The sum of the line costs |
 | **Contingency (x%)** | A percentage of direct cost |
-| **Overhead** | **None**, **Per labor hour** (a dollar rate × the estimate's labour hours), or **Percent of cost** |
+| **Overhead** | **None**, **Per labor hour** (a dollar rate × the estimate's labor hours), or **Percent of cost** |
 | **Burdened cost** | Direct + contingency + overhead |
 | **Profit** | **Markup on cost** or **Margin on price**, at the rate you set |
 | **Subtotal** | Burdened cost + profit |
@@ -846,7 +846,7 @@ appearing at all, because there is nothing baseline left to price from.
 the moment a human decides the percentage. After that, every estimate you write charges a steep,
 two-storey, two-layer roof what it actually costs you — with the reason printed beside the money.
 
-**Your crews make your labour honest.** An item whose labour is derived from a crew's loaded cost
+**Your crews make your labor honest.** An item whose labor is derived from a crew's loaded cost
 moves when your wages move — the moment you press **Recompute every stale item**, and not before.
 
 **Your assemblies make the draft sharper.** An assembly is a bundle of items with a quantity formula
@@ -868,8 +868,12 @@ consequences worth knowing on day one:
   every line is reviewed by hand. That is not a temporary state you grow out of; it lasts until we
   build you an assembly for that kind of work.
 
-Crews and site conditions are different: those you can create, edit and retire yourself, and that is
-the difference worth remembering when somebody asks what is configurable.
+Crews and site conditions are different: those you write yourself. A site condition can also be
+**retired** when you stop charging for it — it stops applying to new pricing and every estimate
+already priced keeps its own copy of the factor. **A crew cannot be retired**, though: there is no
+control for it anywhere, so a crew you have wound up stays on the list. Nothing about that is
+dangerous — no money moves and nothing on your price book starts lying — but it is worth knowing
+before you name a crew after somebody who might leave.
 
 **Every decision you make on the review screen is recorded.** Ink, change, strike — each one is
 written against the draft that produced the line, with your name and the time. Once a week those

@@ -432,6 +432,27 @@ describe("the bid package detail page", () => {
     expect(text).toContain("An owner or office user files the renewal");
   });
 
+  /**
+   * THE FOUR SCOPE COLLECTIONS ARE SECTIONS OF THIS PAGE, not subsections of
+   * whatever precedes them (group K's heading sweep).
+   *
+   * They were drawn at `headingLevel={3}` while sitting in a grid at the
+   * page's own level, so a screen reader's heading list filed Inclusions and
+   * Exclusions under "Priced from" — the block that happens to come before
+   * them. `t-label` is the same class at either level, so there is no way to
+   * see this on the screen and the per-file rule in `a11y.test.ts` cannot see
+   * it either: h1, h2, h3 is a contiguous run whatever it means. It takes a
+   * render.
+   */
+  it("draws the scope collections at the page's own heading level", async () => {
+    const html = await render();
+
+    for (const label of ["Inclusions", "Exclusions", "Clarifications", "Assumptions"]) {
+      expect(html, `${label} is not drawn as an h2`).toMatch(new RegExp(`<h2[^>]*>${label}</h2>`));
+    }
+    expect(html).not.toContain("<h3");
+  });
+
   it("says nothing about compliance when nothing has lapsed — a warning nobody needs is one people learn to skip", async () => {
     const text = visibleText(await render());
     expect(text).not.toContain("A required document has lapsed");

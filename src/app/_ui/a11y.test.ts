@@ -114,6 +114,44 @@ describe("every rendered surface", () => {
 });
 
 /**
+ * A SKIP LINK THAT DOES NOT MOVE FOCUS IS A SCROLL, and the difference is
+ * invisible except to the person using it.
+ *
+ * `<main>` is not focusable by default, so Safari follows the fragment, moves
+ * the scroll position, and leaves focus where it was — the next Tab returns
+ * the keyboard user to the top of the nav rail they had just asked to skip.
+ * The fix is one attribute, which is exactly why it was still open two
+ * features later (`docs/known-limitations.md` 9.3) and exactly why it needs
+ * something other than an eye watching it.
+ *
+ * Static and per-file, like everything else here: the link and its target are
+ * in the same layout, so a file that opens a skip link must also close it.
+ */
+describe("every skip link", () => {
+  const skipLinks = SURFACES.flatMap((parsed) =>
+    jsxElements(parsed)
+      .filter((element) => element.tag === "a" && (element.attributes.get("href") ?? "").startsWith('"#'))
+      .map((element) => ({ parsed, element })),
+  );
+
+  it("is a real walk, not an empty one", () => {
+    expect(skipLinks.length).toBeGreaterThanOrEqual(1);
+  });
+
+  for (const { parsed, element } of skipLinks) {
+    it(`points at something that can actually take focus — ${parsed.label}:${element.line}`, () => {
+      const target = (element.attributes.get("href") ?? "").replace(/^"#/, '"');
+      const receiver = jsxElements(parsed).find((candidate) => candidate.attributes.get("id") === target);
+      expect(receiver, `${parsed.label}:${element.line} skips to ${target}, which is not in this file`).toBeDefined();
+      expect(
+        receiver!.attributes.get("tabIndex"),
+        `${parsed.label}: <${receiver!.tag} id=${target}> is a skip-link target with no tabIndex, so following the link moves the scroll and not the focus`,
+      ).toBe("{-1}");
+    });
+  }
+});
+
+/**
  * A `<Field>`'s hint is rendered OUTSIDE the `<label>` on purpose — text
  * inside a wrapping label becomes part of the control's accessible name, which
  * is how a helpful hint turns into an unreadable one. The cost of that
