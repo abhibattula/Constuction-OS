@@ -31,15 +31,28 @@ import { appUser } from "@/db/schema/user";
 import type { Role, Session } from "@/lib/auth";
 import { captureError } from "@/lib/observability";
 import { AiUnavailableError } from "@/modules/ai/client";
+import { aiEvent } from "@/db/schema/ai";
 import { recordDispositionInTx } from "@/modules/ai/events";
 import { draftEstimateLines, type DraftEstimateLinesResult } from "@/modules/ai/draft-estimate";
-import type { EstimateDraftAssembly, EstimateDraftCatalogItem, EstimateDraftMeasurement } from "@/modules/ai/prompts/estimate";
+import {
+  ESTIMATE_DRAFT_LINE_TYPES,
+  type EstimateDraftAssembly,
+  type EstimateDraftCatalogItem,
+  type EstimateDraftLineType,
+  type EstimateDraftMeasurement,
+} from "@/modules/ai/prompts/estimate";
 import { writeAudit } from "@/modules/audit";
 import { assertAccessible, catalogMarkupFor, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
 import { loadLinePricingContext, priceLine, writeLineModifiersInTx } from "@/modules/estimate/line-pricing";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
 import { notify } from "@/modules/notifications";
-import { buildFormulaValues, evaluateFormula, FormulaError, type MeasurementFormulaInput } from "@/modules/pricebook/formula";
+import {
+  buildFormulaValues,
+  evaluateFormula,
+  FormulaError,
+  MEASUREMENT_FORMULA_KEYS,
+  type FormulaValues,
+} from "@/modules/pricebook/formula";
 import { inngest } from "./client";
 import { DOMAIN_EVENTS } from "./events";
 
@@ -64,7 +77,40 @@ const QUANTITY_CLAMP_MULTIPLE = 10;
  */
 const ABSOLUTE_QUANTITY_CAP = 1000;
 
-export type DroppedLineReason = "unknown_item" | "invalid_quantity" | "quantity_exceeds_cap";
+/**
+ * The three `line_type` values a model may assign (contracts/api.md §5.5),
+ * as a set for the writer-side refusal in `priceProposedLines`.
+ *
+ * DERIVED FROM THE PROMPT MODULE'S OWN LIST, not restated. Two copies of
+ * "which line types is the AI allowed to pick" would be two answers the day
+ * one of them changed, and the schema that rejects a real model call and the
+ * check that guards the writer have to agree by construction.
+ */
+const AI_ASSIGNABLE_LINE_TYPES: ReadonlySet<string> = new Set<string>(ESTIMATE_DRAFT_LINE_TYPES);
+
+/**
+ * The measurement identifiers a `conditions_observed` key may name
+ * (contracts/api.md §5.3, T102). Anything else is not a measurement field at
+ * all — it is a word the model invented — and is recorded as a rejected
+ * suggestion rather than silently ignored, because "the AI said something we
+ * could not read" is exactly what FR-042 wants written down.
+ */
+const OBSERVABLE_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set<string>(MEASUREMENT_FORMULA_KEYS);
+
+export type DroppedLineReason =
+  | "unknown_item"
+  | "invalid_quantity"
+  | "quantity_exceeds_cap"
+  /**
+   * contracts/api.md §5.5 (T099): the model returned `allowance`,
+   * `alternate` or `optional`. Those three are human-only — an allowance IS
+   * a dollar figure, and an alternate or an optional decides what sits in the
+   * base bid. `estimateDraftLineSchema` rejects them at the boundary of a
+   * real model call; this is the same refusal at the boundary of the WRITER,
+   * which is the one every other caller (a replayed `ai_event`, a test
+   * double, a future pipeline) actually crosses.
+   */
+  | "line_type_not_ai_assignable";
 
 export interface DroppedLine {
   priceBookItemId: string;
@@ -76,6 +122,14 @@ export interface RunEstimateDraftResult {
   insertedLineIds?: string[];
   droppedItems?: DroppedLine[];
   clampedLineCount?: number;
+  /**
+   * The server's verdict on the model's advisory output (T101, T102), as
+   * written to `ai_event.suggestion_review` in the same transaction.
+   * Returned as well as persisted so the Inngest run log carries it — "the
+   * AI suggested a steep-slope band and we refused it" is the sort of thing
+   * an operator reads once and a contractor reads months later.
+   */
+  suggestionReview?: AiSuggestionReview;
   error?: string;
 }
 
@@ -147,22 +201,24 @@ async function notifyBestEffort(
 interface LoadedContext {
   session: Session;
   jobType: "replacement" | "repair";
-  measurement: EstimateDraftMeasurement;
   /**
-   * The SAME report, in the shape `buildFormulaValues` reads, and carrying
-   * the measurement-detail columns migration 0040 added (T023/T025).
+   * ONE measurement object, shown to the model AND read by the server
+   * (T099). It used to be two: a narrow `measurement` for the prompt and a
+   * wide `formulaMeasurement` for the quantity-sanity clamp, split because
+   * widening what the model sees is a change to AI behaviour and that
+   * belonged to this group rather than to a formula-vocabulary change. This
+   * group has now made it, and it is a widening: `stories`, `layer_count`
+   * and `access_rating` go over with the rest.
    *
-   * Deliberately a SECOND object rather than more fields on `measurement`
-   * above. `measurement` is serialized wholesale into the model's prompt
-   * (`buildEstimateDraftPrompt`), so widening it would change what the model
-   * is shown — a change to AI behaviour, which belongs to the tasks that own
-   * the AI contract (T099-T103) and not to a formula-vocabulary change.
-   * What the SERVER needs is different and uncontroversial: `pitch_rise` and
-   * friends have to reach the quantity-sanity clamp, or a conditional
-   * assembly formula throws here and silently forfeits `hasFormulaBaseline`
-   * for that item.
+   * That is what makes contracts/api.md §5.2 and §5.3 worth complying with
+   * rather than merely complied with. `modifier_codes_suggested` is only
+   * useful if the model can see the fields the conditions read, and
+   * `conditions_observed` means "a fact the report does NOT record", which a
+   * model cannot identify while the recorded fields are hidden from it — it
+   * would report `layer_count` on every roof, including the ones that
+   * already have it.
    */
-  formulaMeasurement: MeasurementFormulaInput;
+  measurement: EstimateDraftMeasurement;
   catalog: EstimateDraftCatalogItem[];
   assemblies: EstimateDraftAssembly[];
   /** price_book_item_id -> quantity_formula, for the quantity-sanity clamp (binding decision 2d): first matching assembly item wins. */
@@ -273,6 +329,11 @@ async function loadContextAndMarkDrafting(
               )
           : [];
 
+      // FIELD BY FIELD, never a spread of the row (T100). Widening this to
+      // the whole measurement vocabulary widened what the model is SHOWN, so
+      // what it is shown has to stay a decision rather than a consequence:
+      // `measurement_report` also carries `report_document_url`, a private
+      // R2 storage key that has no business in a model's context.
       const measurement: EstimateDraftMeasurement = {
         total_area_sqft: measurementRow.totalAreaSqft,
         squares: measurementRow.squares,
@@ -284,10 +345,6 @@ async function loadContextAndMarkDrafting(
         rake_ft: measurementRow.rakeFt,
         penetrations_count: measurementRow.penetrationsCount,
         waste_suggested_bps: measurementRow.wasteSuggestedBps,
-      };
-
-      const formulaMeasurement: MeasurementFormulaInput = {
-        ...measurement,
         pitch_rise: measurementRow.pitchRise,
         stories: measurementRow.stories,
         layer_count: measurementRow.layerCount,
@@ -303,12 +360,15 @@ async function loadContextAndMarkDrafting(
         access_rating: measurementRow.accessRating,
       };
 
+      // T100: `cost: row.unitCostCents` used to ride along here as declared
+      // "context only". It is gone. The server prices every line from its own
+      // lookup of the same row, and the surest way to keep a model from
+      // returning a price is not to show it one.
       const catalog: EstimateDraftCatalogItem[] = catalogRows.map((row) => ({
         id: row.id,
         name: row.name,
         kind: row.kind,
         unit: row.unit,
-        cost: row.unitCostCents,
       }));
 
       const assemblies: EstimateDraftAssembly[] = assemblyRows.map((row) => ({
@@ -337,7 +397,6 @@ async function loadContextAndMarkDrafting(
           session,
           jobType: estimateRow.jobType,
           measurement,
-          formulaMeasurement,
           catalog,
           assemblies,
           formulaByItemId,
@@ -352,7 +411,16 @@ async function loadContextAndMarkDrafting(
 interface PricedLine {
   priceBookItemId: string;
   description: string;
-  quantity: number;
+  /**
+   * PRE-waste (contracts/api.md §5, T103). It was `quantity` — the final,
+   * post-waste figure — because that is what the old prompt asked the model
+   * for; the prompt, the schema and the golden set moved to a pre-waste
+   * `base_quantity` together, and this is that field. `priceLine` applies the
+   * contractor's own waste factor to it, exactly as it does for a formula
+   * result.
+   */
+  baseQuantity: number;
+  lineType: EstimateDraftLineType;
   unit: string;
   unitCostCents: number;
   /**
@@ -380,16 +448,21 @@ interface PricedLine {
 function priceProposedLines(
   lines: DraftEstimateLinesResult["lines"],
   itemById: Map<string, typeof priceBookItem.$inferSelect>,
-  context: Pick<LoadedContext, "formulaByItemId" | "formulaMeasurement" | "companyDefaultMarkupBps">,
+  context: Pick<LoadedContext, "formulaByItemId" | "measurement" | "companyDefaultMarkupBps">,
 ): { priced: PricedLine[]; dropped: DroppedLine[]; clampedLineCount: number } {
   const priced: PricedLine[] = [];
   const dropped: DroppedLine[] = [];
   let clampedLineCount = 0;
 
-  const formulaValues = buildFormulaValues(context.formulaMeasurement);
+  const formulaValues = buildFormulaValues(context.measurement);
 
   for (const line of lines) {
-    if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
+    // EVERY GATE BELOW READS `base_quantity`, THE PRE-WASTE FIGURE (T103,
+    // contracts/api.md §5.6). That is the whole point of the field: with a
+    // post-waste number, a company running a 10% waste factor got 10% less
+    // headroom under the same cap than a company running none, on the same
+    // roof — the waste factor ate the clamp.
+    if (!Number.isFinite(line.base_quantity) || line.base_quantity <= 0) {
       dropped.push({ priceBookItemId: line.price_book_item_id, reason: "invalid_quantity" });
       continue;
     }
@@ -398,8 +471,19 @@ function priceProposedLines(
     // assembly formula exists, since the 10x clamp below is a no-op
     // without one. Dropped, not just downgraded: a quantity this large is
     // never a legitimate single line, formula or not.
-    if (line.quantity > ABSOLUTE_QUANTITY_CAP) {
+    if (line.base_quantity > ABSOLUTE_QUANTITY_CAP) {
       dropped.push({ priceBookItemId: line.price_book_item_id, reason: "quantity_exceeds_cap" });
+      continue;
+    }
+
+    // contracts/api.md §5.5. `estimateDraftLineSchema` already refuses these
+    // for a real model call, and this is the same refusal one layer in — at
+    // the boundary of the thing that WRITES `estimate_line.line_type`, whose
+    // own column check accepts all six values. Dropped rather than coerced to
+    // `standard`: an allowance silently repriced as ordinary work is a dollar
+    // figure turned into billed scope, which is worse than a missing line.
+    if (!AI_ASSIGNABLE_LINE_TYPES.has(line.line_type)) {
+      dropped.push({ priceBookItemId: line.price_book_item_id, reason: "line_type_not_ai_assignable" });
       continue;
     }
 
@@ -422,7 +506,14 @@ function priceProposedLines(
         const formulaQuantity = evaluateFormula(formula, formulaValues);
         if (formulaQuantity > 0) {
           hasFormulaBaseline = true;
-          if (line.quantity > formulaQuantity * QUANTITY_CLAMP_MULTIPLE) {
+          // BOTH SIDES PRE-WASTE (T103). Since T038 an assembly formula no
+          // longer multiplies waste in, so `formulaQuantity` is a base
+          // quantity too — and where a contractor's own formula still does,
+          // `buildEstimateDraftPrompt` withholds it from the model, so the
+          // model's figure is not derived from it either. Comparing a
+          // post-waste proposal against a pre-waste baseline is what used to
+          // make this clamp stricter on some companies than others.
+          if (line.base_quantity > formulaQuantity * QUANTITY_CLAMP_MULTIPLE) {
             confidence = "low";
             clampedLineCount += 1;
           }
@@ -453,7 +544,8 @@ function priceProposedLines(
     priced.push({
       priceBookItemId: item.id,
       description: item.name,
-      quantity: line.quantity,
+      baseQuantity: line.base_quantity,
+      lineType: line.line_type,
       unit: item.unit,
       unitCostCents: item.unitCostCents,
       attribution: lineCostFromCatalogItem(item, item.unitCostCents),
@@ -464,6 +556,123 @@ function priceProposedLines(
   }
 
   return { priced, dropped, clampedLineCount };
+}
+
+// --- The advisory channels the server does not obey (T101, T102) ------------------
+
+/** One suggested condition code and what the server did about it, independently of what the model said. */
+export interface ModifierSuggestionVerdict {
+  code: string;
+  reason: string;
+}
+
+/**
+ * The server's verdict on everything advisory the model returned, written to
+ * `ai_event.suggestion_review` (FR-042, contracts/api.md §5.2-§5.3).
+ *
+ * BOTH DIRECTIONS ARE RECORDED, and that is the half most easily forgotten:
+ * `appliedUnsuggested` is a condition the measurement earned that the model
+ * never named. Without it the record would read as though the model's
+ * suggestions were the universe of conditions considered, which is precisely
+ * the impression §5.2 exists to prevent — the model is advisory in BOTH
+ * directions, and a contractor reading this row must be able to see that the
+ * money moved on the report's evidence rather than on the model's opinion.
+ */
+export interface AiSuggestionReview {
+  modifierCodes: {
+    suggested: string[];
+    /** Suggested AND applied on at least one line, because the predicate held against the report. */
+    accepted: ModifierSuggestionVerdict[];
+    /** Suggested and NOT applied to any line, with the server's own reason. */
+    rejected: ModifierSuggestionVerdict[];
+    /** Applied although the model never suggested it — the other half of §5.2. */
+    appliedUnsuggested: string[];
+  };
+  /**
+   * FR-041 / §5.3. Each model-observed measurement value, as a SUGGESTION
+   * awaiting a human. `status` is always `awaiting_confirmation` for a field
+   * the report leaves empty; a field the report already records is
+   * `already_recorded` and changes nothing at all, and a key that is not a
+   * measurement field is `not_a_measurement_field`.
+   */
+  measurementSuggestions: MeasurementSuggestion[];
+}
+
+export type MeasurementSuggestionStatus = "awaiting_confirmation" | "already_recorded" | "not_a_measurement_field";
+
+export interface MeasurementSuggestion {
+  field: string;
+  value: number;
+  status: MeasurementSuggestionStatus;
+  /**
+   * How many of this run's lines are held at low confidence because a
+   * condition could not be evaluated for want of THIS field. Zero is a real
+   * answer: the model observed something no condition reads.
+   */
+  heldLineCount: number;
+}
+
+/**
+ * THE CONSTITUTIONAL LINE (T102, FR-041, contracts/api.md §5.3).
+ *
+ * A model-supplied measurement value NEVER triggers a condition. Not "is
+ * weighted less", not "is used when the report is silent" — never. The
+ * mechanism that guarantees it is structural rather than careful: the value
+ * is not in `context.measurement`, so it never reaches `buildFormulaValues`,
+ * so `selectConditions` cannot see it, so no predicate can read it. There is
+ * no branch here that could be taken the other way.
+ *
+ * WHY THAT MATTERS MORE THAN IT SOUNDS. A model returning `layer_count: 2`
+ * on a company carrying a two-layer tear-off band adds a fifth to the labour
+ * on every tear-off line — real money, moved by a model, through a channel
+ * the governance does not watch, PRECISELY BECAUSE no price was returned.
+ * The line item would look exactly like one the server priced from the
+ * contractor's own report. FR-039's "the AI must not return a price" is not
+ * the whole rule; this is the rest of it.
+ *
+ * SO WHAT DOES HAPPEN. Two things, both visible:
+ *   1. the observation is recorded as a SUGGESTION on the `ai_event`, for
+ *      the review UI to put to a human. Confirming it means the human edits
+ *      the measurement report themselves, through
+ *      `updateMeasurementQuantities` — which clears `verified_by` and audits
+ *      the change, the existing "editing quantities clears verification"
+ *      path. Nothing here writes a measurement column; if it did, the value
+ *      would arrive carrying the previous verifier's name.
+ *   2. every line whose conditions COULD NOT BE EVALUATED for want of that
+ *      exact field is held at `low` confidence, so
+ *      `acceptAllHighConfidence` can never bulk-admit a line whose price
+ *      turns on a fact only the model asserts.
+ *
+ * The evidence for (2) is `ConditionEvaluation.missingVars`, which is
+ * non-empty ONLY when a predicate's verdict was genuinely unknown (see its
+ * docstring in src/modules/pricebook/conditions.ts). A condition that
+ * definitely did not apply reports nothing, so a line is never held for a
+ * field that could not have changed its price.
+ */
+function heldByObservation(
+  unapplied: readonly { missingVars: readonly string[] }[],
+  observedFields: ReadonlySet<string>,
+): boolean {
+  if (observedFields.size === 0) return false;
+  return unapplied.some((entry) => entry.missingVars.some((name) => observedFields.has(name)));
+}
+
+/**
+ * Which `conditions_observed` keys the server is prepared to treat as a
+ * measurement suggestion at all: a known measurement identifier, a finite
+ * number, and a field this report does NOT already record.
+ *
+ * A FIELD THE REPORT ALREADY CARRIES IS NOT A SUGGESTION. The report's value
+ * is a human's (`measurement_report.entered_by` is NOT NULL) and the
+ * conditions have already been evaluated against it. Offering an estimator a
+ * choice between the number they entered and the number the model guessed,
+ * on a screen headed "the AI observed", is how a verified measurement gets
+ * quietly replaced. It is recorded as `already_recorded` and does nothing.
+ */
+function classifyObservation(field: string, value: unknown, values: FormulaValues): MeasurementSuggestionStatus | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (!OBSERVABLE_MEASUREMENT_FIELDS.has(field)) return "not_a_measurement_field";
+  return values[field] === undefined ? "awaiting_confirmation" : "already_recorded";
 }
 
 /**
@@ -477,8 +686,10 @@ async function applyPricedLines(
   estimateId: string,
   aiEventId: string,
   priced: PricedLine[],
+  /** ADVISORY ONLY — read to be JUDGED and recorded, never to be obeyed (T101, T102). */
+  advisory: { modifierCodesSuggested: readonly string[]; conditionsObserved: Readonly<Record<string, number>> },
   db: Database | undefined,
-): Promise<string[]> {
+): Promise<{ insertedLineIds: string[]; review: AiSuggestionReview }> {
   return withCompany(
     session.companyId,
     async (tx) => {
@@ -548,48 +759,40 @@ async function applyPricedLines(
       // per-labour-hour overhead (FR-005/FR-017) divided by zero hours on
       // exactly the highest-volume path into an estimate.
       //
-      // THE MODEL'S QUANTITY IS POST-WASTE, AND THE FIRST VERSION OF THIS
-      // GOT IT BACKWARDS (review R-1). `contracts/api.md` §5 specifies a
-      // `base_quantity` field that is "PRE-waste" — but that contract is not
-      // built yet, and what the model is ACTUALLY asked for today says the
-      // opposite in five places:
+      // THE MODEL'S QUANTITY IS NOW PRE-WASTE, AND THAT TOOK THREE FILES
+      // MOVING TOGETHER (T099/T103). contracts/api.md §5 has always specified
+      // a `base_quantity` that is "PRE-waste"; what the model was actually
+      // ASKED for said the opposite in five places — rule 3 told it to adjust
+      // for the "waste factor", rule 4's worked example was "40 ridge ft +
+      // 10% waste", the schema field was `quantity`, the assemblies went over
+      // with waste-bearing `quantityFormula`s as the model's "primary guide",
+      // and evals/runner.ts graded the goldens against those same formulas.
+      // Group D implemented the contract against that prompt and applied
+      // waste twice, landing on T038's armed-trap number verbatim: 20 squares
+      // at 1000 bps gave 66 bundles by hand and 73 through the AI, $245.00
+      // over. The double-application guard could not catch it, because that
+      // guard reads a FORMULA and this quantity did not come from one.
       //
-      //   * the system prompt's rule 3 tells it to adjust quantities for the
-      //     "waste factor";
-      //   * rule 4's worked example of a rationale is literally
-      //     "40 ridge ft + 10% waste";
-      //   * the output schema's field is `quantity`, not `base_quantity`;
-      //   * `buildEstimateDraftPrompt` JSON-stringifies the assemblies
-      //     INCLUDING `quantityFormula`, so on an un-migrated company the
-      //     model is shown a formula that multiplies waste in and told to
-      //     use it as its primary guide;
-      //   * `evals/runner.ts` grades the golden set against those same
-      //     post-waste formulas.
-      //
-      // Treating that number as pre-waste applied waste a second time, and
-      // it landed on T038's armed-trap number verbatim: 20 squares at 1000
-      // bps gave 66 bundles by hand and 73 through the AI, $245.00 over.
-      // The double-application guard could not catch it, because that guard
-      // reads a FORMULA and this quantity did not come from one.
-      //
-      // So the model's number is the FINAL quantity, marked as manually
-      // supplied — the same rule FR-014 applies to a figure an estimator
-      // types: `base_quantity = quantity`, `waste_bps = 0`, and no waste on
-      // top of arithmetic somebody else already did.
-      //
-      // THIS IS THE NEAR-TERM FIX, NOT THE END STATE. Moving the prompt, the
-      // output schema and the golden set to a genuinely pre-waste
-      // `base_quantity` is the AI-contract work in the polish phase (T099,
-      // T103), where the prompt is already being rewritten. Doing it here
-      // would change what the model is asked for without touching what it is
-      // graded against.
+      // So all of them moved at once: the prompt asks for `base_quantity` and
+      // says pre-waste in the rule that used to say the opposite, the schema
+      // renamed the field, `buildEstimateDraftPrompt` WITHHOLDS any formula
+      // that applies waste itself, and all ten goldens carry pre-waste
+      // formulas and pre-waste expectations. The line is therefore priced the
+      // way an assembly line is: `manualQuantity` is false, the contractor's
+      // own waste factor resolves from their price book, and 66 bundles comes
+      // out of a proposed 60 rather than out of the model's arithmetic. NONE
+      // of those five may move back alone — any one of them reproduces the
+      // overcharge.
       //
       // CONDITIONS ARE STILL THE SERVER'S (contracts/api.md §5.2). Every
       // predicate is evaluated here against the measurement report's own
-      // values; nothing the model said is consulted. `modifier_codes_
-      // suggested` and `conditions_observed` remain unread — T101/T102 —
-      // and that is exactly right: the authority for anything that moves
-      // money is a human-entered or verified measurement.
+      // values; nothing the model said is consulted. What changed with T101
+      // is that the model's suggestions are now READ — to be judged against
+      // the server's own answer and RECORDED on the `ai_event`, accepted and
+      // rejected alike (FR-042), including the conditions that applied
+      // although the model never named them. The authority for anything that
+      // moves money is still a human-entered or verified measurement, and
+      // `conditions_observed` still reaches no predicate at all (T102).
       const [estimateRow] = await tx
         // `pricing_mode` rides along for FR-021 (review M1): the markup on
         // each line below comes off the price book or the company default —
@@ -600,6 +803,29 @@ async function applyPricedLines(
         .where(eq(estimate.id, estimateId))
         .limit(1);
       const pricingContext = await loadLinePricingContext(tx, estimateRow?.measurementReportId ?? null);
+
+      // T102. `pricingContext.values` is the REPORT's own values — the ones a
+      // human entered or verified — and it is the only thing the predicates
+      // will ever be evaluated against. The observations are classified
+      // AGAINST it and then set aside; the set below is used to decide which
+      // lines to HOLD, never to fill a value in.
+      const measurementSuggestions: MeasurementSuggestion[] = [];
+      const heldFields = new Set<string>();
+      for (const [field, value] of Object.entries(advisory.conditionsObserved)) {
+        const status = classifyObservation(field, value, pricingContext.values);
+        if (status === null) continue;
+        measurementSuggestions.push({ field, value: value as number, status, heldLineCount: 0 });
+        if (status === "awaiting_confirmation") heldFields.add(field);
+      }
+      const suggestionByField = new Map(measurementSuggestions.map((entry) => [entry.field, entry]));
+
+      // T101. Which codes actually applied, and — for a suggested code that
+      // did not — the server's own reason, taken from the FIRST line that
+      // considered it. `selectConditions` reports one per line; the reason is
+      // the same sentence on each, and a contractor asking why a suggestion
+      // was refused wants the sentence, not one copy per line.
+      const appliedCodes = new Set<string>();
+      const refusalReasonByCode = new Map<string, string>();
 
       const itemIds = [...new Set(priced.map((line) => line.priceBookItemId))];
       const itemById = new Map<string, typeof priceBookItem.$inferSelect>();
@@ -620,14 +846,42 @@ async function applyPricedLines(
           {
             item,
             crewRow: item?.crewId ? (crewById.get(item.crewId) ?? null) : null,
-            baseQuantity: line.quantity,
-            manualQuantity: true,
+            // PRE-WASTE (T103). `manualQuantity` is deliberately absent: it
+            // means "this figure IS the billed quantity" (FR-014, what an
+            // estimator types), and forcing it here is what made the model's
+            // number final. The model now returns a base quantity, so waste
+            // resolves from the contractor's own catalog exactly as it does
+            // for an assembly line. `quantityFormula` stays absent too — the
+            // number did not come from one, and claiming otherwise would hand
+            // the double-application guard a formula to read that had nothing
+            // to do with this quantity.
+            baseQuantity: line.baseQuantity,
             unit: line.unit,
             base: line.attribution,
             costUnclassified: line.attribution.costUnclassified,
           },
           pricingContext,
         );
+
+        for (const applied of pricedLine.applied) appliedCodes.add(applied.code);
+        for (const entry of pricedLine.unapplied) {
+          if (!refusalReasonByCode.has(entry.code)) refusalReasonByCode.set(entry.code, entry.reason);
+        }
+
+        // T102: a line whose conditions could not be evaluated for want of a
+        // field only the MODEL claims to know is held at `low`, whatever the
+        // model said about it and whatever the formula clamp concluded. The
+        // hold only ever pulls confidence DOWN.
+        const held = heldByObservation(pricedLine.unapplied, heldFields);
+        if (held) {
+          for (const entry of pricedLine.unapplied) {
+            for (const name of entry.missingVars) {
+              const suggestion = suggestionByField.get(name);
+              if (suggestion) suggestion.heldLineCount += 1;
+            }
+          }
+        }
+        const confidence = held ? "low" : line.confidence;
 
         const position = await nextPosition(tx, estimateId);
         const [inserted] = await tx
@@ -646,7 +900,8 @@ async function applyPricedLines(
             costUnclassified: pricedLine.costUnclassified,
             laborHours: pricedLine.laborHours,
             markupBps: catalogMarkupFor({ pricingMode: estimateRow?.pricingMode ?? "line_markup" }, line.markupBps),
-            confidence: line.confidence,
+            confidence,
+            lineType: line.lineType,
             source: `price_book:${line.priceBookItemId}`,
             priceBookItemId: line.priceBookItemId,
             reviewState: "unreviewed",
@@ -663,6 +918,38 @@ async function applyPricedLines(
 
       await recomputeEstimateTotalsInTx(tx, estimateId);
       await setDraftStatus(tx, estimateId, "ready", null);
+
+      // T101 / FR-042. THE VERDICT IS BUILT FROM WHAT ACTUALLY HAPPENED —
+      // `appliedCodes` is the set of codes that produced an
+      // `estimate_line_modifier` row on this run — rather than from a second
+      // evaluation of the predicates. Two evaluations are two answers, and
+      // the one that is worth recording is the one the money came out of.
+      //
+      // A suggested code with no refusal reason is one this company's
+      // catalog does not contain at all: `selectConditions` only ever reports
+      // rows that exist, so a code that appears in neither list was never a
+      // condition here. Saying so is the honest reason.
+      const suggested = [...new Set(advisory.modifierCodesSuggested)];
+      const suggestedSet = new Set(suggested);
+      const review: AiSuggestionReview = {
+        modifierCodes: {
+          suggested,
+          accepted: suggested
+            .filter((code) => appliedCodes.has(code))
+            .map((code) => ({ code, reason: "the measurement report's own values satisfy this condition" })),
+          rejected: suggested
+            .filter((code) => !appliedCodes.has(code))
+            .map((code) => ({
+              code,
+              reason:
+                refusalReasonByCode.get(code) ??
+                "no active condition with this code exists in this company's catalog",
+            })),
+          appliedUnsuggested: [...appliedCodes].filter((code) => !suggestedSet.has(code)).sort(),
+        },
+        measurementSuggestions,
+      };
+      await tx.update(aiEvent).set({ suggestionReview: review }).where(eq(aiEvent.id, aiEventId));
 
       await writeAudit(tx, {
         companyId: session.companyId,
@@ -682,7 +969,7 @@ async function applyPricedLines(
         href: `/estimates/${estimateId}/review`,
       });
 
-      return insertedLineIds;
+      return { insertedLineIds, review };
     },
     db,
   );
@@ -771,9 +1058,16 @@ export async function runEstimateDraft(data: EstimateDraftRequestedData, db?: Da
 
     const { priced, dropped, clampedLineCount } = priceProposedLines(draft.lines, itemById, context);
 
-    const insertedLineIds = await applyPricedLines(session, data.estimateId, draft.aiEventId, priced, db);
+    const { insertedLineIds, review } = await applyPricedLines(
+      session,
+      data.estimateId,
+      draft.aiEventId,
+      priced,
+      { modifierCodesSuggested: draft.modifierCodesSuggested, conditionsObserved: draft.conditionsObserved },
+      db,
+    );
 
-    return { status: "ready", insertedLineIds, droppedItems: dropped, clampedLineCount };
+    return { status: "ready", insertedLineIds, droppedItems: dropped, clampedLineCount, suggestionReview: review };
   } catch (error) {
     const message = "Pricing the AI-drafted lines failed unexpectedly.";
     captureError(error, { ...data, stage: "estimate-draft-pricing" });

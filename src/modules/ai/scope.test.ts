@@ -35,6 +35,7 @@ import { withCompany, withoutTenant } from "@/db";
 import { createEstimate } from "@/modules/estimate";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { draftResult } from "@/test/ai-draft-fixtures";
 import { runEstimateDraft } from "@/jobs/estimate-draft";
 
 let testDb: TestDb;
@@ -149,7 +150,7 @@ describe("AI drafting pipeline scope enforcement (FR-021)", () => {
     const ownerSession: Session = { userId: repOwnerId, companyId, role: "sales" };
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement", measurementReportId }, testDb.db);
 
-    draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId: "00000000-0000-4000-8000-000000000000", lines: [] });
+    draftEstimateLinesMock.mockResolvedValueOnce(draftResult("00000000-0000-4000-8000-000000000000", []));
 
     const result = await runEstimateDraft(
       { companyId, estimateId, requestedBy: { userId: repOwnerId, role: "sales" } },
@@ -180,7 +181,7 @@ describe("AI drafting pipeline scope enforcement (FR-021)", () => {
       testDb.db,
     );
 
-    draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId: "00000000-0000-4000-8000-000000000000", lines: [] });
+    draftEstimateLinesMock.mockResolvedValueOnce(draftResult("00000000-0000-4000-8000-000000000000", []));
 
     const result = await runEstimateDraft(
       { companyId, estimateId, requestedBy: { userId: ownerOfficeId!, role: "owner_office" } },

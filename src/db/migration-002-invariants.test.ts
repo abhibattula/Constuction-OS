@@ -86,6 +86,7 @@ const FEATURE_002_TAGS = [
   "0055_empty-array-checks",
   "0056_compliance",
   "0057_compliance-chain-and-key",
+  "0058_ai-server-review",
 ];
 
 function migrationStatements(tag: string): string[] {

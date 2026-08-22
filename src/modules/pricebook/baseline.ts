@@ -54,7 +54,7 @@ import { conditionModifier } from "../../db/schema/conditions";
 import { assembly, assemblyItem, costComponentsForKind, crew, priceBookItem } from "../../db/schema/pricebook";
 import type { AssemblyJobType, PriceBookItemKind, PriceBookItemUnit } from "../../db/schema/pricebook";
 import type { ConditionPredicate } from "./conditions";
-import { referencedVariables } from "./formula";
+import { formulaAppliesWasteItself } from "./formula";
 
 /** The one starter assembly. `replacement` because FR-007 scopes AI drafting to replacement jobs. */
 export const BASELINE_ASSEMBLY_NAME = "Standard Asphalt Replacement";
@@ -361,43 +361,17 @@ export const BASELINE_PRICE_BOOK_ITEMS: readonly BaselineCatalogItem[] = [
 /**
  * Does this quantity formula apply a waste factor BY ITSELF?
  *
- * ITS MEANING INVERTED WITH T038, and the rename records that. It began life
- * (as `wasteAppliesToFormula`) answering "does this item take waste?", read
- * off the formula, because before waste had a home on the line the formula
- * was the only place it could be expressed — which is exactly what migration
- * 0037's backfill read. Splitting waste onto the line makes the same fact
- * mean the opposite thing: a formula that still multiplies waste in is a
- * formula that will apply it TWICE, once itself and once at the line.
- *
- * So this is now the DOUBLE-APPLICATION DETECTOR. `applyBaselineCatalog`
- * refuses to seed a formula that trips it, and
- * src/modules/estimate/line-pricing.ts forces the line's waste to zero for
- * any formula that does — which is what protects a contractor's own
- * waste-bearing formula, and any seeded row migration 0046 deliberately
- * declined to rewrite, without either of them needing to be on a list.
- *
- * `referencedVariables` — the UNION — and NOT `requiredVariables` (review
- * N3). This is a CAPABILITY question: "could this formula ever apply a waste
- * factor?" Asking the necessity question instead drops `waste_bps` from a
- * conditional formula like
- * `if(pitch_rise >= 8, ceil(squares*(1+waste_bps/10000)), squares)`, which
- * does take waste on the branch that fires — and applying it twice on that
- * branch is just as wrong as applying it twice unconditionally.
- *
- * A parser rather than a regex: 0037's SQL needed a whole-identifier regex
- * only because SQL has no parser to hand. The two must agree, and
- * src/db/provisioning-invariants.test.ts checks that with an INDEPENDENT
- * regex rather than by calling this function back.
- *
- * EXPORTED so the rule can be tested directly, and that is not tidiness.
- * Every formula in the seed is unconditional, so union and necessity agree on
- * all fifteen — pointing this at the wrong query left the provisioning test
- * green, proved by mutation. The rule has to be pinned on its own terms
- * rather than through whatever the seed happens to contain this week.
+ * THE RULE ITSELF NOW LIVES IN ./formula.ts, next to `referencedVariables`,
+ * which is the only thing it asks (T099). It moved because a THIRD consumer
+ * arrived that must not pay for this module's imports: the estimate-drafting
+ * prompt (src/modules/ai/prompts/estimate.ts) is a pure module that runs
+ * under plain `tsx` in evals/runner.ts, and this file pulls in the Drizzle
+ * table definitions for four schema modules to do its actual job of seeding.
+ * Re-exported here rather than relocated silently, so every existing import
+ * site — and the hazard's own home, the seed below — keeps naming it in the
+ * place the hazard came from.
  */
-export function formulaAppliesWasteItself(quantityFormula: string): boolean {
-  return referencedVariables(quantityFormula).includes("waste_bps");
-}
+export { formulaAppliesWasteItself };
 
 // --- The starter crew and the industry condition bands (T039) --------------------
 

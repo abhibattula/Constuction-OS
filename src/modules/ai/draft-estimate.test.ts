@@ -46,7 +46,8 @@ function sessionFor(overrides: Partial<Session> = {}): Session {
 const BASE_PARAMS: Omit<DraftEstimateLinesParams, "session" | "db"> = {
   jobType: "replacement",
   measurement: { squares: 20, ridge_ft: 40, waste_suggested_bps: 750 },
-  catalog: [{ id: "pb-1", name: "Architectural Shingle Bundle", kind: "material", unit: "bundle", cost: 3500 }],
+  // T100: no cost field — the type no longer has one, and the prompt builder projects the four it does.
+  catalog: [{ id: "pb-1", name: "Architectural Shingle Bundle", kind: "material", unit: "bundle" }],
   assemblies: [
     {
       id: "asm-1",
@@ -91,7 +92,7 @@ describe("draftEstimateLines", () => {
       content: [
         {
           type: "text",
-          text: JSON.stringify({ lines: [{ price_book_item_id: "pb-1", quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" }] }),
+          text: JSON.stringify({ lines: [{ price_book_item_id: "pb-1", base_quantity: 60, rationale: "20 sq x 3 bundles/sq", confidence: "high" }] }),
         },
       ],
       usage: { input_tokens: 100, output_tokens: 20 },
@@ -118,7 +119,7 @@ describe("draftEstimateLines", () => {
         {
           type: "text",
           text: JSON.stringify({
-            lines: [{ price_book_item_id: "pb-1", quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" }],
+            lines: [{ price_book_item_id: "pb-1", base_quantity: 60, rationale: "20 sq x 3 bundles/sq", confidence: "high" }],
           }),
         },
       ],
@@ -128,15 +129,28 @@ describe("draftEstimateLines", () => {
     const result = await draftEstimateLines({ ...BASE_PARAMS, session: sessionFor(), db: testDb.db });
 
     expect(result.aiEventId).toBeTruthy();
+    // The schema fills the fields the model omitted with their documented
+    // defaults, so the caller never has to ask whether `line_type` was absent
+    // or deliberately "standard".
     expect(result.lines).toEqual([
-      { price_book_item_id: "pb-1", quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
+      {
+        price_book_item_id: "pb-1",
+        base_quantity: 60,
+        quantity_basis: "assumption",
+        line_type: "standard",
+        measurement_refs: [],
+        rationale: "20 sq x 3 bundles/sq",
+        confidence: "high",
+      },
     ]);
+    expect(result.modifierCodesSuggested).toEqual([]);
+    expect(result.conditionsObserved).toEqual({});
   });
 
   it("rejects a response that fails the output schema (e.g. missing price_book_item_id)", async () => {
     mockEnv.ANTHROPIC_API_KEY = "sk-ant-test";
     messagesCreate.mockResolvedValue({
-      content: [{ type: "text", text: JSON.stringify({ lines: [{ quantity: 5, rationale: "x", confidence: "high" }] }) }],
+      content: [{ type: "text", text: JSON.stringify({ lines: [{ base_quantity: 5, rationale: "x", confidence: "high" }] }) }],
       usage: { input_tokens: 10, output_tokens: 5 },
     });
 
@@ -150,10 +164,11 @@ describe("draftEstimateLines", () => {
         {
           type: "text",
           // Even if the model tried to smuggle a price in, the output
-          // schema only picks four fields off each line — a `price`/`cost`
-          // key here is simply dropped by z.object's default strip mode.
+          // schema only picks the declared fields off each line — a
+          // `price`/`cost` key here is simply dropped by z.object's default
+          // strip mode.
           text: JSON.stringify({
-            lines: [{ price_book_item_id: "pb-1", quantity: 63, rationale: "x", confidence: "high", price: 999999 }],
+            lines: [{ price_book_item_id: "pb-1", base_quantity: 60, rationale: "x", confidence: "high", price: 999999 }],
           }),
         },
       ],

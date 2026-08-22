@@ -859,6 +859,54 @@ export function referencedVariables(formula: string, options?: FormulaScopeOptio
 }
 
 /**
+ * Does this quantity formula apply a waste factor BY ITSELF?
+ *
+ * ITS MEANING INVERTED WITH T038, and the rename records that. It began life
+ * (as `wasteAppliesToFormula`) answering "does this item take waste?", read
+ * off the formula, because before waste had a home on the line the formula
+ * was the only place it could be expressed — which is exactly what migration
+ * 0037's backfill read. Splitting waste onto the line makes the same fact
+ * mean the opposite thing: a formula that still multiplies waste in is a
+ * formula that will apply it TWICE, once itself and once at the line.
+ *
+ * So this is now the DOUBLE-APPLICATION DETECTOR. `applyBaselineCatalog`
+ * refuses to seed a formula that trips it, and
+ * src/modules/estimate/line-pricing.ts forces the line's waste to zero for
+ * any formula that does — which is what protects a contractor's own
+ * waste-bearing formula, and any seeded row migration 0046 deliberately
+ * declined to rewrite, without either of them needing to be on a list.
+ *
+ * `referencedVariables` — the UNION — and NOT `requiredVariables` (review
+ * N3). This is a CAPABILITY question: "could this formula ever apply a waste
+ * factor?" Asking the necessity question instead drops `waste_bps` from a
+ * conditional formula like
+ * `if(pitch_rise >= 8, ceil(squares*(1+waste_bps/10000)), squares)`, which
+ * does take waste on the branch that fires — and applying it twice on that
+ * branch is just as wrong as applying it twice unconditionally.
+ *
+ * A parser rather than a regex: 0037's SQL needed a whole-identifier regex
+ * only because SQL has no parser to hand. The two must agree, and
+ * src/db/provisioning-invariants.test.ts checks that with an INDEPENDENT
+ * regex rather than by calling this function back.
+ *
+ * IT LIVES HERE, AND ./baseline.ts RE-EXPORTS IT (T099). It asks
+ * `referencedVariables` and nothing else, and its third consumer is the
+ * estimate-drafting prompt — a pure module that must not import a file
+ * carrying four Drizzle schema modules just to ask one question about a
+ * string. The seed that the hazard came from still names it in its own
+ * file, through the re-export.
+ *
+ * EXPORTED so the rule can be tested directly, and that is not tidiness.
+ * Every formula in the seed is unconditional, so union and necessity agree on
+ * all fifteen — pointing this at the wrong query left the provisioning test
+ * green, proved by mutation. The rule has to be pinned on its own terms
+ * rather than through whatever the seed happens to contain this week.
+ */
+export function formulaAppliesWasteItself(quantityFormula: string): boolean {
+  return referencedVariables(quantityFormula).includes("waste_bps");
+}
+
+/**
  * The measurement keys evaluation is GUARANTEED to need — the ones on every
  * path through the formula. Same order and same scope rule as
  * `referencedVariables`; a SUBSET of it, and equal to it for any formula

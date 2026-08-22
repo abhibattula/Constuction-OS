@@ -18,6 +18,7 @@ import {
   type EstimateDraftJobType,
   type EstimateDraftLine,
   type EstimateDraftMeasurement,
+  type EstimateDraftOutput,
 } from "./prompts/estimate";
 
 /** Model used for estimate drafting (group-H-brief.md binding decision 2) — Claude's strongest reasoning tier, for a task with real cost/quantity judgment calls. */
@@ -36,6 +37,25 @@ export interface DraftEstimateLinesParams {
 export interface DraftEstimateLinesResult {
   aiEventId: string;
   lines: EstimateDraftLine[];
+  /**
+   * ADVISORY ONLY (contracts/api.md §5.2). Carried through so the caller can
+   * evaluate every predicate itself and RECORD its verdict; never so it can
+   * be trusted. Handing the caller the model's suggestions is what makes the
+   * refusal auditable — before T101 the pipeline simply did not read them,
+   * which is safe and leaves FR-042 with nothing to record.
+   */
+  modifierCodesSuggested: string[];
+  /**
+   * NEVER FEEDS PRICING (contracts/api.md §5.3, FR-041). A measurement value
+   * the model believes it has observed. The caller turns it into a
+   * suggestion for a human and holds the affected lines at low confidence;
+   * it must never reach `buildFormulaValues`.
+   */
+  conditionsObserved: Record<string, number>;
+  /** The rest of the model's judgement, carried for the ai_event record and the review UI. */
+  scopeNotes: string[];
+  exclusions: string[];
+  unknowns: EstimateDraftOutput["unknowns"];
 }
 
 /**
@@ -43,7 +63,7 @@ export interface DraftEstimateLinesResult {
  * binding decision 6). This is the ONE place estimate-drafting ever calls
  * the model: src/jobs/estimate-draft.ts (the real Inngest pipeline) is its
  * only production caller. It does NOT price anything — every proposed
- * line's `price_book_item_id`/`quantity`/`rationale`/`confidence` is
+ * line's `price_book_item_id`/`base_quantity`/`rationale`/`confidence` is
  * returned exactly as the (schema-validated) model produced it; the caller
  * is entirely responsible for server-side pricing, unknown/deleted-item
  * rejection, and quantity-sanity clamping (constitution II: AI never
@@ -81,5 +101,13 @@ export async function draftEstimateLines(params: DraftEstimateLinesParams): Prom
     db: params.db,
   });
 
-  return { aiEventId, lines: output.lines };
+  return {
+    aiEventId,
+    lines: output.lines,
+    modifierCodesSuggested: output.modifier_codes_suggested,
+    conditionsObserved: output.conditions_observed,
+    scopeNotes: output.scope_notes,
+    exclusions: output.exclusions,
+    unknowns: output.unknowns,
+  };
 }

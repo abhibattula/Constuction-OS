@@ -30,6 +30,7 @@ import { AiUnavailableError } from "@/modules/ai/client";
 import { createEstimate, insertAssembly, setPricingMode } from "@/modules/estimate";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { draftResult, type DraftLineInput, type DraftResultOverrides } from "@/test/ai-draft-fixtures";
 import { inngest } from "./client";
 import { requestAndEnqueueEstimateDraft, runEstimateDraft } from "./estimate-draft";
 
@@ -56,12 +57,19 @@ async function insertAiEventRow(output: unknown): Promise<string> {
   );
 }
 
-/** Wire the mock to resolve with `lines`, backed by a real ai_event row (estimate_line.ai_event_id has a real FK). */
+/**
+ * Wire the mock to resolve with `lines`, backed by a real ai_event row
+ * (estimate_line.ai_event_id has a real FK). `advisory` carries the two
+ * channels the server READS BUT DOES NOT OBEY (T101/T102) — the suggested
+ * condition codes and the model's claimed observations.
+ */
 async function mockDraftResolvesWith(
-  lines: { price_book_item_id: string; quantity: number; rationale: string; confidence: "high" | "medium" | "low" }[],
+  lines: DraftLineInput[],
+  advisory: DraftResultOverrides = {},
 ): Promise<string> {
-  const aiEventId = await insertAiEventRow({ lines });
-  draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId, lines });
+  const result = draftResult("pending", lines, advisory);
+  const aiEventId = await insertAiEventRow({ lines: result.lines });
+  draftEstimateLinesMock.mockResolvedValueOnce({ ...result, aiEventId });
   return aiEventId;
 }
 
@@ -181,8 +189,8 @@ describe("runEstimateDraft — happy path", () => {
   it("prices lines server-side (ignoring any client-trusted price), falls back to company default markup, marks ready, and notifies", async () => {
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([
-      { price_book_item_id: itemAId, quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
-      { price_book_item_id: itemBId, quantity: 5, rationale: "one per hip/ridge run", confidence: "medium" },
+      { price_book_item_id: itemAId, base_quantity: 63, rationale: "20 sq x 3 bundles/sq", confidence: "high" },
+      { price_book_item_id: itemBId, base_quantity: 5, rationale: "one per hip/ridge run", confidence: "medium" },
     ]);
 
     const result = await runEstimateDraft(
@@ -221,8 +229,8 @@ describe("runEstimateDraft — happy path", () => {
     const estimateId = await createDraftableEstimate();
     await setPricingMode(await ownerSession(), { estimateId, pricingMode: "cost_plus" }, testDb.db);
     await mockDraftResolvesWith([
-      { price_book_item_id: itemAId, quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
-      { price_book_item_id: itemBId, quantity: 5, rationale: "one per hip/ridge run", confidence: "medium" },
+      { price_book_item_id: itemAId, base_quantity: 63, rationale: "20 sq x 3 bundles/sq", confidence: "high" },
+      { price_book_item_id: itemBId, base_quantity: 5, rationale: "one per hip/ridge run", confidence: "medium" },
     ]);
 
     const result = await runEstimateDraft(
@@ -253,7 +261,7 @@ describe("runEstimateDraft — happy path", () => {
     // the company's own price book, which is the point (constitution II).
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([
-      { price_book_item_id: itemAId, quantity: 63, rationale: "20 sq x 3 + waste", confidence: "high" },
+      { price_book_item_id: itemAId, base_quantity: 63, rationale: "20 sq x 3 bundles/sq", confidence: "high" },
     ]);
 
     await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
@@ -281,9 +289,9 @@ describe("runEstimateDraft — happy path", () => {
   it("drops lines referencing unknown or soft-deleted price_book_item ids, recording the reason, without dropping valid lines", async () => {
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([
-      { price_book_item_id: itemAId, quantity: 60, rationale: "valid", confidence: "high" },
-      { price_book_item_id: deletedItemId, quantity: 1, rationale: "deleted item", confidence: "medium" },
-      { price_book_item_id: "00000000-0000-4000-8000-000000000000", quantity: 1, rationale: "never existed", confidence: "low" },
+      { price_book_item_id: itemAId, base_quantity: 60, rationale: "valid", confidence: "high" },
+      { price_book_item_id: deletedItemId, base_quantity: 1, rationale: "deleted item", confidence: "medium" },
+      { price_book_item_id: "00000000-0000-4000-8000-000000000000", base_quantity: 1, rationale: "never existed", confidence: "low" },
     ]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
@@ -301,8 +309,8 @@ describe("runEstimateDraft — happy path", () => {
   it("drops lines with a non-finite, zero, or negative quantity", async () => {
     const estimateId = await createDraftableEstimate();
     await mockDraftResolvesWith([
-      { price_book_item_id: itemAId, quantity: 0, rationale: "zero", confidence: "high" },
-      { price_book_item_id: itemBId, quantity: -5, rationale: "negative", confidence: "high" },
+      { price_book_item_id: itemAId, base_quantity: 0, rationale: "zero", confidence: "high" },
+      { price_book_item_id: itemBId, base_quantity: -5, rationale: "negative", confidence: "high" },
     ]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
@@ -320,7 +328,7 @@ describe("runEstimateDraft — happy path", () => {
   it("clamps confidence to 'low' when quantity exceeds 10x the matching assembly's formula-derived value (keeping the line, not dropping it)", async () => {
     const estimateId = await createDraftableEstimate();
     // Matching assembly formula for itemA: squares * 3 = 20 * 3 = 60. 10x = 600. 700 > 600 -> clamp.
-    await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 700, rationale: "way too many", confidence: "high" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemAId, base_quantity: 700, rationale: "way too many", confidence: "high" }]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
@@ -332,7 +340,7 @@ describe("runEstimateDraft — happy path", () => {
 
   it("does NOT clamp a large quantity for an item with no matching assembly formula, but caps its confidence at 'medium' (Finding 4b)", async () => {
     const estimateId = await createDraftableEstimate();
-    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 700, rationale: "no formula to compare against", confidence: "high" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, base_quantity: 700, rationale: "no formula to compare against", confidence: "high" }]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
@@ -343,7 +351,7 @@ describe("runEstimateDraft — happy path", () => {
 
   it("leaves a formula-less item's 'medium'/'low' confidence untouched (the cap only ever pulls 'high' down)", async () => {
     const estimateId = await createDraftableEstimate();
-    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 5, rationale: "no formula", confidence: "low" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, base_quantity: 5, rationale: "no formula", confidence: "low" }]);
 
     await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
@@ -353,7 +361,7 @@ describe("runEstimateDraft — happy path", () => {
 
   it("drops a line whose quantity exceeds the absolute hard cap (Finding 4a), even for an item WITH a matching formula", async () => {
     const estimateId = await createDraftableEstimate();
-    await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 1001, rationale: "way too many", confidence: "high" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemAId, base_quantity: 1001, rationale: "way too many", confidence: "high" }]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
@@ -364,7 +372,7 @@ describe("runEstimateDraft — happy path", () => {
 
   it("keeps a quantity exactly AT the hard cap", async () => {
     const estimateId = await createDraftableEstimate();
-    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 1000, rationale: "at the cap", confidence: "medium" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, base_quantity: 1000, rationale: "at the cap", confidence: "medium" }]);
 
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
@@ -376,7 +384,7 @@ describe("runEstimateDraft — happy path", () => {
 describe("runEstimateDraft — unreviewed-only replacement", () => {
   it("replaces prior UNREVIEWED ai lines, but never touches accepted, edited, or manual lines", async () => {
     const estimateId = await createDraftableEstimate();
-    const firstAiEventId = await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 60, rationale: "first draft", confidence: "high" }]);
+    const firstAiEventId = await mockDraftResolvesWith([{ price_book_item_id: itemAId, base_quantity: 60, rationale: "first draft", confidence: "high" }]);
     await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
     const afterFirst = await getLines(estimateId);
     expect(afterFirst).toHaveLength(1);
@@ -410,7 +418,7 @@ describe("runEstimateDraft — unreviewed-only replacement", () => {
       testDb.db,
     );
 
-    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 5, rationale: "second draft", confidence: "medium" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, base_quantity: 5, rationale: "second draft", confidence: "medium" }]);
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
     expect(result.status).toBe("ready");
@@ -425,14 +433,14 @@ describe("runEstimateDraft — unreviewed-only replacement", () => {
 
   it("a prior run's still-UNREVIEWED ai line is SOFT-rejected on re-draft, never hard-deleted (fix round 1, review finding 2 — the SC-002 denominator must keep it)", async () => {
     const estimateId = await createDraftableEstimate();
-    await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 60, rationale: "first draft", confidence: "high" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemAId, base_quantity: 60, rationale: "first draft", confidence: "high" }]);
     await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
     const afterFirst = await getLines(estimateId);
     expect(afterFirst).toHaveLength(1);
     const staleLineId = afterFirst[0]!.id;
     expect(afterFirst[0]!.reviewState).toBe("unreviewed");
 
-    await mockDraftResolvesWith([{ price_book_item_id: itemBId, quantity: 5, rationale: "second draft", confidence: "medium" }]);
+    await mockDraftResolvesWith([{ price_book_item_id: itemBId, base_quantity: 5, rationale: "second draft", confidence: "medium" }]);
     const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
     expect(result.status).toBe("ready");
 
@@ -474,7 +482,7 @@ describe("runEstimateDraft — unreviewed-only replacement", () => {
         testDb.db,
       );
 
-      await mockDraftResolvesWith([{ price_book_item_id: itemAId, quantity: 60, rationale: "draft", confidence: "high" }]);
+      await mockDraftResolvesWith([{ price_book_item_id: itemAId, base_quantity: 60, rationale: "draft", confidence: "high" }]);
       const result = await runEstimateDraft({ companyId, estimateId, requestedBy: { userId: ownerId, role: "owner_office" } }, testDb.db);
 
       expect(result.status).toBe("ready");
@@ -700,25 +708,25 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
     shingleItemId = setup.shingleItemId;
   });
 
-  async function draftBanded(lines: { price_book_item_id: string; quantity: number }[]) {
+  async function draftBanded(lines: DraftLineInput[], advisory: DraftResultOverrides = {}) {
     const { id: estimateId } = await createEstimate(
       bandedSession,
       { propertyId: bandedPropertyId, jobType: "replacement", measurementReportId: bandedReportId },
       testDb.db,
     );
-    const payload = lines.map((l) => ({ ...l, rationale: "r", confidence: "medium" as const }));
+    const built = draftResult("pending", lines, advisory);
     const aiEventId = await withCompany(
       bandedCompanyId,
       async (tx) => {
         const [row] = await tx
           .insert(aiEvent)
-          .values({ companyId: bandedCompanyId, kind: "estimate_draft", model: "claude-opus-5", inputHash: "banded", output: { lines: payload }, disposition: "pending" })
+          .values({ companyId: bandedCompanyId, kind: "estimate_draft", model: "claude-opus-5", inputHash: "banded", output: { lines: built.lines }, disposition: "pending" })
           .returning({ id: aiEvent.id });
         return row!.id;
       },
       testDb.db,
     );
-    draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId, lines: payload });
+    draftEstimateLinesMock.mockResolvedValueOnce({ ...built, aiEventId });
 
     const result = await runEstimateDraft(
       { companyId: bandedCompanyId, estimateId, requestedBy: { userId: bandedSession.userId, role: "owner_office" } },
@@ -731,11 +739,11 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
       (tx) => tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId)).orderBy(estimateLine.position),
       testDb.db,
     );
-    return { estimateId, rows };
+    return { estimateId, aiEventId, rows, result };
   }
 
   it("applies the conditions the measurement earns, and snapshots them", async () => {
-    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, base_quantity: 20 }]);
     const line = rows[0]!;
 
     // 7500 +1000bps = +750 -> 8250. The band is the server's own reading of
@@ -756,40 +764,46 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
   });
 
   it("records the labour hours per-labour-hour overhead divides by", async () => {
-    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, base_quantity: 20 }]);
     // 20 x 1.5 crew-hours = 30. Zero here is what FR-005/FR-017 would have
     // divided by on the highest-volume path into an estimate.
     expect(rows[0]!.laborHours).toBe(30);
     expect(rows[0]!.laborHours).not.toBe(0);
   });
 
-  it("treats the model's quantity as the FINAL one and does not apply waste on top", async () => {
-    // THIS CASE USED TO PIN THE WRONG READING (review R-1), and it is worth
-    // saying plainly so nobody reverts the fix to get it green again: it
-    // asserted `baseQuantity: 60, wasteBps: 1000, quantity: 66`, i.e. that
-    // the model returns a pre-waste figure. It does not. The system prompt
-    // tells it to adjust for the "waste factor" (rule 3), its worked example
-    // of a rationale is "40 ridge ft + 10% waste" (rule 4), the schema field
-    // is `quantity` rather than `base_quantity`, and the prompt hands it the
-    // assemblies WITH their `quantityFormula` — which on an un-migrated
-    // company multiplies waste in — as its "primary guide".
+  it("applies waste ONCE to the model's pre-waste base_quantity, and lands on the hand-built figure", async () => {
+    // THIS CASE HAS NOW PINNED BOTH READINGS, AND THAT HISTORY IS THE POINT.
     //
-    // Applying waste to that number applied it twice, and landed on T038's
-    // armed-trap number verbatim: 73 bundles where the same roof built by
-    // hand bills 66. $245.00 over on the largest material line, on the
-    // highest-volume path into an estimate.
-    const { rows } = await draftBanded([{ price_book_item_id: shingleItemId, quantity: 66 }]);
+    // It first asserted `baseQuantity: 60, wasteBps: 1000, quantity: 66` —
+    // contracts/api.md §5's pre-waste contract — against a prompt that asked
+    // the model for a POST-waste number in five places. Waste was applied
+    // twice and a 20-square roof billed 73 bundles where 66 is correct:
+    // T038's armed-trap number verbatim, $245.00 over on the largest material
+    // line. So it was inverted (review R-1) to pin the post-waste reading the
+    // prompt actually produced, with a comment saying the real fix was T099.
+    //
+    // T099 is this group. The prompt now asks for `base_quantity` and says
+    // PRE-waste in the rule that used to say the opposite, the schema renamed
+    // the field, `buildEstimateDraftPrompt` withholds any formula that
+    // multiplies waste in, and all ten goldens carry pre-waste formulas and
+    // pre-waste expectations. So the original assertion is correct again —
+    // for the first time, because the thing it describes is now true.
+    //
+    // BOTH FAILURE DIRECTIONS ARE ASSERTED BELOW. 60 would mean waste was
+    // never applied (an under-bill, and `base_quantity` treated as final);
+    // 73 would mean it was applied twice.
+    const { rows } = await draftBanded([{ price_book_item_id: shingleItemId, base_quantity: 60 }]);
     const line = rows[0]!;
+    expect(line.baseQuantity).toBe(60);
+    expect(line.wasteBps).toBe(1000);
+    // 60 x 1.10 = 66 exactly, on a counted unit.
     expect(line.quantity).toBe(66);
-    expect(line.baseQuantity).toBe(66);
-    expect(line.wasteBps).toBe(0);
-    // 66 x 1.10 = 72.6, ceiled to 73 on a counted unit. The number the trap
-    // was armed against.
+    expect(line.quantity).not.toBe(60);
     expect(line.quantity).not.toBe(73);
   });
 
   it("leaves a non-waste-taking item's quantity exactly as proposed", async () => {
-    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, quantity: 20 }]);
+    const { rows } = await draftBanded([{ price_book_item_id: laborItemId, base_quantity: 20 }]);
     expect(rows[0]!.baseQuantity).toBe(20);
     expect(rows[0]!.wasteBps).toBe(0);
     expect(rows[0]!.quantity).toBe(20);
@@ -798,12 +812,17 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
   it("prices an AI-drafted roof the same as the same roof built by hand", async () => {
     // The property the whole finding is about: two prices for one roof,
     // decided by which button was pressed. They must agree.
-    // The model is asked for post-waste quantities, so it supplies what the
-    // hand-built assembly BILLS — 20 squares of labour, and the 66 bundles
-    // `ceil(squares * 3)` plus a 10% waste factor comes to.
+    //
+    // BOTH PATHS NOW SPEAK THE SAME NUMBER (T099). The assembly's formula
+    // produces `ceil(squares * 3) = 60` and the model is asked for the same
+    // pre-waste 60; the line applies the contractor's 1000 bps once, on both
+    // paths, and both bill 66. The AI path used to have to be handed 66 — the
+    // hand-built line's OUTPUT — to make the two agree, which is what a
+    // post-waste prompt costs: the two paths agreed only because the test fed
+    // the model's side the answer.
     const { rows: aiRows } = await draftBanded([
-      { price_book_item_id: laborItemId, quantity: 20 },
-      { price_book_item_id: shingleItemId, quantity: 66 },
+      { price_book_item_id: laborItemId, base_quantity: 20 },
+      { price_book_item_id: shingleItemId, base_quantity: 60 },
     ]);
 
     const { id: manualEstimateId } = await createEstimate(
@@ -835,14 +854,22 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
       testDb.db,
     );
 
-    // THE BILLED NUMBERS MUST AGREE — that is the property the finding is
-    // about, and it is what a customer sees. `base_quantity` and `waste_bps`
-    // legitimately differ: the hand-built line records 60 pre-waste at 1000
-    // bps, while the AI line records 66 as supplied, because nobody can say
-    // what part of a model's figure was waste. Comparing those two columns
-    // would be asserting a provenance the AI path does not have.
+    // EVERY COLUMN AGREES NOW, NOT ONLY THE BILLED ONE. Under the post-waste
+    // prompt this comparison had to be narrowed to `quantity` alone, because
+    // the hand-built line recorded 60 pre-waste at 1000 bps while the AI line
+    // recorded 66 at zero — the same billed figure reached by two different
+    // stories about where it came from, and only one of them true. With a
+    // pre-waste `base_quantity` the provenance matches too, so the wider
+    // comparison is the one worth making: an estimator opening the two lines
+    // side by side sees the same base, the same waste and the same total.
     const billed = (rows: typeof manualRows) =>
-      rows.map((r) => ({ unitCostCents: r.unitCostCents, quantity: r.quantity, laborHours: r.laborHours }));
+      rows.map((r) => ({
+        unitCostCents: r.unitCostCents,
+        quantity: r.quantity,
+        baseQuantity: r.baseQuantity,
+        wasteBps: r.wasteBps,
+        laborHours: r.laborHours,
+      }));
     expect(billed(aiRows)).toEqual(billed(manualRows));
     // And the shingle line really is the one that could have diverged.
     expect(aiRows.find((r) => r.description.startsWith("Shingles"))!.quantity).toBe(66);

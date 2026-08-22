@@ -53,6 +53,7 @@ import { acceptAllHighConfidence, acceptLine, getProposalReadiness } from "@/mod
 import { buildFormulaValues, evaluateFormula } from "@/modules/pricebook/formula";
 import { createProposal } from "@/modules/proposal";
 import { createTestDb, type TestDb } from "@/test/db";
+import { draftResult, type DraftLineInput } from "@/test/ai-draft-fixtures";
 import {
   applyBaselineCatalog,
   BASELINE_ASSEMBLY_DESCRIPTION,
@@ -189,7 +190,7 @@ async function priceBookItemIdByName(companyId: string, name: string): Promise<s
 /** Wire the mock to resolve with `lines`, backed by a real `ai_event` row (`estimate_line.ai_event_id` has a real FK). */
 async function mockDraftResolvesWith(
   companyId: string,
-  lines: { price_book_item_id: string; quantity: number; rationale: string; confidence: "high" | "medium" | "low" }[],
+  lines: DraftLineInput[],
 ): Promise<void> {
   const aiEventId = await withCompany(
     companyId,
@@ -202,12 +203,12 @@ async function mockDraftResolvesWith(
     },
     testDb.db,
   );
-  draftEstimateLinesMock.mockResolvedValueOnce({ aiEventId, lines });
+  draftEstimateLinesMock.mockResolvedValueOnce(draftResult(aiEventId, lines));
 }
 
 async function draftOneLine(
   fx: Fixture,
-  line: { price_book_item_id: string; quantity: number; confidence: "high" | "medium" | "low" },
+  line: DraftLineInput,
 ): Promise<{ estimateId: string; lines: (typeof estimateLine.$inferSelect)[] }> {
   const { id: estimateId } = await createEstimate(
     fx.session,
@@ -366,7 +367,7 @@ describe("the confidence cap a real tenant could never clear", () => {
 
     const { estimateId, lines } = await draftOneLine(fx, {
       price_book_item_id: shingleId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
 
@@ -419,7 +420,7 @@ describe("the confidence cap a real tenant could never clear", () => {
 
     const { estimateId, lines } = await draftOneLine(fx, {
       price_book_item_id: itemId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
 
@@ -438,7 +439,7 @@ describe("seeding formulas does NOT unlock sending (FR-008 / constitution VI)", 
 
     const { estimateId, lines } = await draftOneLine(fx, {
       price_book_item_id: shingleId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
     const lineId = lines[0]!.id;
@@ -487,7 +488,7 @@ describe("seeding formulas does NOT unlock sending (FR-008 / constitution VI)", 
 
     const { estimateId, lines } = await draftOneLine(fx, {
       price_book_item_id: shingleId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
 
@@ -504,7 +505,7 @@ describe("seeding formulas does NOT unlock sending (FR-008 / constitution VI)", 
     const shingleId = await priceBookItemIdByName(fx.companyId, SHINGLE_NAME);
     const { estimateId } = await draftOneLine(fx, {
       price_book_item_id: shingleId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
 
@@ -552,7 +553,7 @@ describe("replacing a seeded price IN THE PRODUCT clears the block (known-limita
   async function approvedEstimateOnSeededShingle(fx: Fixture, shingleId: string): Promise<{ estimateId: string; lineId: string }> {
     const { estimateId, lines } = await draftOneLine(fx, {
       price_book_item_id: shingleId,
-      quantity: SHINGLE_FORMULA_QUANTITY,
+      base_quantity: SHINGLE_FORMULA_QUANTITY,
       confidence: "high",
     });
     const lineId = lines[0]!.id;

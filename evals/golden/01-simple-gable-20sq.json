@@ -139,7 +139,7 @@
       "items": [
         {
           "price_book_item_id": "shingles",
-          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) * 3)"
+          "quantity_formula": "ceil(squares * 3)"
         },
         {
           "price_book_item_id": "ridge_cap",
@@ -147,7 +147,7 @@
         },
         {
           "price_book_item_id": "underlayment",
-          "quantity_formula": "ceil(squares * (1 + waste_bps/10000) / 4)"
+          "quantity_formula": "ceil(squares / 4)"
         },
         {
           "price_book_item_id": "ice_water",
@@ -201,85 +201,85 @@
       {
         "description": "Architectural Shingles (bundle)",
         "price_book_item_ref": "shingles",
-        "quantity": 65,
+        "base_quantity": 60,
         "unit": "bundle"
       },
       {
         "description": "Ridge Cap Shingles",
         "price_book_item_ref": "ridge_cap",
-        "quantity": 40,
+        "base_quantity": 40,
         "unit": "lf"
       },
       {
         "description": "Synthetic Underlayment (roll)",
         "price_book_item_ref": "underlayment",
-        "quantity": 6,
+        "base_quantity": 5,
         "unit": "roll"
       },
       {
         "description": "Ice & Water Shield (roll)",
         "price_book_item_ref": "ice_water",
-        "quantity": 2,
+        "base_quantity": 2,
         "unit": "roll"
       },
       {
         "description": "Drip Edge",
         "price_book_item_ref": "drip_edge",
-        "quantity": 180,
+        "base_quantity": 180,
         "unit": "lf"
       },
       {
         "description": "Starter Strip",
         "price_book_item_ref": "starter",
-        "quantity": 100,
+        "base_quantity": 100,
         "unit": "lf"
       },
       {
         "description": "Roofing Nails (box)",
         "price_book_item_ref": "nails",
-        "quantity": 2,
+        "base_quantity": 2,
         "unit": "ea"
       },
       {
         "description": "Pipe Boot",
         "price_book_item_ref": "pipe_boot",
-        "quantity": 2,
+        "base_quantity": 2,
         "unit": "ea"
       },
       {
         "description": "Ridge Vent",
         "price_book_item_ref": "ridge_vent",
-        "quantity": 40,
+        "base_quantity": 40,
         "unit": "lf"
       },
       {
         "description": "Tear-Off Labor",
         "price_book_item_ref": "tear_off_labor",
-        "quantity": 20,
+        "base_quantity": 20,
         "unit": "sq"
       },
       {
         "description": "Install Labor",
         "price_book_item_ref": "install_labor",
-        "quantity": 20,
+        "base_quantity": 20,
         "unit": "sq"
       },
       {
         "description": "Tear-Off Disposal",
         "price_book_item_ref": "disposal",
-        "quantity": 20,
+        "base_quantity": 20,
         "unit": "sq"
       },
       {
         "description": "Roofing Permit",
         "price_book_item_ref": "permit",
-        "quantity": 1,
+        "base_quantity": 1,
         "unit": "ea"
       },
       {
         "description": "Material Delivery",
         "price_book_item_ref": "delivery",
-        "quantity": 1,
+        "base_quantity": 1,
         "unit": "ea"
       }
     ],

@@ -141,6 +141,7 @@ import { updateCompanySettings } from "@/modules/company";
 import { recordOpportunityDecision, refreshOpportunities } from "@/modules/opportunity";
 import { opportunity } from "@/db/schema/opportunity";
 import { createTestDb, type TestDb } from "@/test/db";
+import { draftResult } from "@/test/ai-draft-fixtures";
 import { enableApprovedSources, federalExtract, fetchReturning } from "@/test/opportunity-fixtures";
 
 let testDb: TestDb;
@@ -531,17 +532,15 @@ beforeAll(async () => {
       );
 
     const run1EventId = await insertAiEventRow("wiring-draft-1");
-    draftEstimateLinesMock.mockResolvedValueOnce({
-      aiEventId: run1EventId,
-      lines: [{ price_book_item_id: ids.priceBookItemId, quantity: 3, rationale: "run 1", confidence: "medium" }],
-    });
+    draftEstimateLinesMock.mockResolvedValueOnce(
+      draftResult(run1EventId, [{ price_book_item_id: ids.priceBookItemId, base_quantity: 3, rationale: "run 1" }]),
+    );
     await runEstimateDraft({ companyId, estimateId: ids.draftEstimateId, requestedBy: { userId: session.userId, role: "owner_office" } }, testDb.db);
 
     const run2EventId = await insertAiEventRow("wiring-draft-2");
-    draftEstimateLinesMock.mockResolvedValueOnce({
-      aiEventId: run2EventId,
-      lines: [{ price_book_item_id: ids.priceBookItemId, quantity: 4, rationale: "run 2", confidence: "medium" }],
-    });
+    draftEstimateLinesMock.mockResolvedValueOnce(
+      draftResult(run2EventId, [{ price_book_item_id: ids.priceBookItemId, base_quantity: 4, rationale: "run 2" }]),
+    );
     await runEstimateDraft({ companyId, estimateId: ids.draftEstimateId, requestedBy: { userId: session.userId, role: "owner_office" } }, testDb.db);
 
     const [run2Line] = await withCompany(

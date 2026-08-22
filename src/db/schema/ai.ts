@@ -49,6 +49,28 @@ export const aiEvent = tenantTable(
     output: jsonb("output"),
     confidenceSummary: text("confidence_summary"),
     sources: jsonb("sources"),
+    /**
+     * FR-042 / contracts/api.md §5.2-§5.3 (T101, T102): the SERVER's verdict
+     * on everything the model returned that is advisory rather than
+     * quantitative — which suggested condition codes it accepted, which it
+     * REJECTED and why, which conditions it applied that the model never
+     * suggested, and which model-observed measurement values became
+     * suggestions awaiting a human.
+     *
+     * A COLUMN OF ITS OWN, not a key merged into `output`. `output` is the
+     * governance record of what the MODEL said (constitution II), and
+     * writing the server's disagreement into it would leave no way to tell
+     * the two apart afterwards — which is the only thing FR-042's "with the
+     * reason, alongside those that were accepted" is asking for. Jsonb
+     * rather than a table because it is written once, read whole, and never
+     * queried by a field; see `AiSuggestionReview` in
+     * src/jobs/estimate-draft.ts for the shape.
+     *
+     * NULL means the pipeline that produced this event has no advisory
+     * channel (or predates one) — deliberately distinct from `{}`, which
+     * would claim the server reviewed nothing.
+     */
+    suggestionReview: jsonb("suggestion_review"),
     disposition: text("disposition", { enum: AI_EVENT_DISPOSITIONS }).notNull().default("pending"),
     dispositionBy: uuid("disposition_by").references(() => appUser.id),
     latencyMs: integer("latency_ms"),

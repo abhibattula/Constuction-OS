@@ -1,0 +1,22 @@
+-- 0058 -- `ai_event.suggestion_review` (T101, T102).
+--
+-- FR-042 promises that "every AI suggestion that was rejected" is recorded
+-- "with the reason, alongside those that were accepted", and
+-- contracts/api.md 5.2 says a suggestion whose predicate fails is recorded
+-- ON THE ai_event. There was nowhere on the row to put it. The estimate
+-- drafting model returns two advisory channels the server does not obey --
+-- `modifier_codes_suggested` and `conditions_observed` -- and until now the
+-- pipeline simply did not read them, which is safe and unaccountable: a
+-- contractor asking "did the AI think this roof was steep, and what did we
+-- do about it" had no answer anywhere.
+--
+-- NOT A KEY INSIDE `output`. That column is the record of what the MODEL
+-- said, and merging the server's disagreement into it would destroy the one
+-- distinction FR-042 is about. A separate column keeps "what it proposed"
+-- and "what we did with it" legible as two facts.
+--
+-- Purely additive and nullable: every existing row keeps NULL, which reads
+-- as "this event has no advisory channel" rather than "the server reviewed
+-- nothing and found nothing", and no backfill can invent a review that
+-- never happened.
+ALTER TABLE "ai_event" ADD COLUMN "suggestion_review" jsonb;
