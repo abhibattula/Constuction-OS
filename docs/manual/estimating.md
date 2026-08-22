@@ -598,7 +598,13 @@ had its say. It is not a probability, and it is not an opinion about your prices
 first.
 
 Click **Why?** under a line to see the reason the model gave for that quantity — something like
-"40 ridge ft + 10% waste". If the reason does not describe your roof, that is your signal.
+"22 squares x 3 bundles a square". The model is asked for the quantity BEFORE waste and your own
+waste factor is added afterwards, so a reason that mentions waste is itself a warning sign. If the
+reason does not describe your roof, that is your signal.
+
+On an estimate drafted before this version of the software, the reason may be gone: the record it
+was stored in has an older shape. The line says so where the reason would be, rather than looking
+like a line the model never explained. Re-draft the estimate to get it back.
 
 ### What the AI suggested, and what the server did
 
@@ -609,12 +615,19 @@ and it says, in its own words: *"None of this priced anything."* Three things ca
 **Measurements the model says it observed.** The model can report something it thinks it can see —
 "this looks like two layers". The software **never prices from it**. What happens instead:
 
-- if your report already records that field, the entry reads **Already measured** and nothing was
-  done with it. The price came off your number, not the model's;
+- if your report already records that field and the model's number matches yours, the entry reads
+  **Already measured** and nothing was done with it. The price came off your number, not the
+  model's;
+- if your report records that field and the model's number is **different**, it reads **Disagrees
+  with your report** and prints both. Nothing was priced from the model's number and there is no
+  button to accept it — but "your report records 1 and the model says it saw 3" is worth knowing
+  before you send a price;
 - if your report leaves it blank, it reads **Not confirmed**, and every line whose site conditions
   could not be checked without it is **held at low confidence**. The block tells you how many, and
   it is the reason those lines read low;
-- if it is not a measurement this product stores at all, it says so and nothing was done with it.
+- if it is not a measurement this product stores at all — or is one the software works out for
+  itself from your other numbers, like the pitch multiplier — it says so and nothing was done with
+  it. You are only ever asked to confirm a number there is a field for.
 
 **This is the front door to that hold, and it is the only one.** If you go and look at the roof and
 the model was right, put the number on the measurement report yourself. The block links you there,
@@ -626,6 +639,12 @@ against it.
 **Site conditions the model named**, each marked **Applied** or **Not applied** with the server's
 own reason — "this report records a pitch rise of 4, and the band starts at 8". The model's opinion
 is advisory in both directions and the server checks every predicate itself.
+
+**Lines the server would not write.** The model can propose a line the server refuses: an item that
+is not in your catalog, a quantity beyond anything a single line can carry, or an allowance or
+alternate, which are yours to decide and not the model's. Each one is named here with the reason.
+The same block says how many lines were kept but marked low confidence because the quantity was more
+than ten times what your own assembly formula produces for this roof.
 
 **Applied without the model asking.** Conditions your measurement earned that the model never
 mentioned. This one exists so the list above cannot be mistaken for the whole set of conditions

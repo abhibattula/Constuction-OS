@@ -113,9 +113,13 @@ confidence, the review sheet says so, and the only route from the model's guess 
 going and putting the number on the measurement report — which clears that report's verification and
 is recorded with your name against it.
 
-If your report already records the field, the model's version is filed as "already measured" and
-does nothing. You are never offered a choice between the number you entered and the number a machine
-guessed.
+If your report already records the field, the model's version is filed and does nothing. You are
+never offered a choice between the number you entered and the number a machine guessed. But the
+review sheet does tell you **which** of two things happened: if the model's number matches yours it
+reads *Already measured*, and if it does not it reads **Disagrees with your report** and prints both
+numbers — "your report records 1 and the model says it saw 3". That changed no price and there is no
+button on it. It is the software telling you something worth knowing and leaving the decision where
+it belongs: with you, on the roof.
 
 ### What this does behind the scenes
 
@@ -315,9 +319,9 @@ software is built to, not a nicety.
 a number, and never locks anything. Ask for another draft or carry on by hand.
 
 **It proposed fewer lines than you expected.** Some were dropped by the server for the reasons
-listed earlier — an item that is not in your catalog, or a quantity outside the sane range. Dropped
-lines are silently absent rather than shown to you, which is a known rough edge: add the missing
-items by hand.
+listed earlier — an item that is not in your catalog, or a quantity outside the sane range. The
+review sheet now names them, under **Lines the server would not write**, with the reason beside each
+one. Add the missing items by hand if they belong on the job.
 
 **A line looks wrong.** Press **Why?** under the line's name to read the reason the model gave for
 that exact quantity. If the reason does not hold up, **Strike** it. Striking is not deletion — the

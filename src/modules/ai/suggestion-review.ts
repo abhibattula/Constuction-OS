@@ -51,6 +51,23 @@ export const measurementSuggestionSchema = z.object({
    * answer: the model observed something no condition reads.
    */
   heldLineCount: z.number(),
+  /**
+   * THE REPORT'S OWN NUMBER, when it has one — the difference between "the AI
+   * agrees with you" and "the AI thinks your report is wrong" (review J, §5
+   * ruling).
+   *
+   * `already_recorded` flattened those two into one word. They are not the
+   * same fact: the second is the single most useful thing this channel can
+   * tell an estimator, and it was being thrown away. Neither prices anything
+   * and neither offers a swap — a choice between the number a human entered
+   * and the number a model guessed, on a screen headed "the AI observed", is
+   * how a verified measurement gets quietly replaced. What changes is that the
+   * disagreement is now SAID.
+   *
+   * NULL for every other status, and for a row written before this field
+   * existed.
+   */
+  recordedValue: z.number().nullable().default(null),
 });
 
 export const modifierSuggestionVerdictSchema = z.object({ code: z.string(), reason: z.string() });
@@ -101,10 +118,13 @@ export const aiSuggestionReviewSchema = z.object({
   }),
   /**
    * FR-041 / §5.3. Each model-observed measurement value, as a SUGGESTION
-   * awaiting a human. `status` is always `awaiting_confirmation` for a field
-   * the report leaves empty; a field the report already records is
-   * `already_recorded` and changes nothing at all, and a key that is not a
-   * measurement field is `not_a_measurement_field`.
+   * awaiting a human. `status` is `awaiting_confirmation` for a field the
+   * report leaves empty; a field the report already records is
+   * `already_recorded` and changes nothing at all — with `recordedValue`
+   * carrying the report's own number, so a contradiction can be SAID rather
+   * than flattened into agreement; a key that is not a measurement field is
+   * `not_a_measurement_field`; and a value that could not be read at all is
+   * `unreadable_value`.
    */
   measurementSuggestions: z.array(measurementSuggestionSchema),
   /**

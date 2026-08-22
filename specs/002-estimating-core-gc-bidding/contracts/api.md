@@ -159,19 +159,47 @@ No wording may imply coverage of private bid networks.
    matching condition the model did not suggest is applied anyway. Both directions land in
    `ai_event.suggestion_review` (migration 0058) — accepted, rejected with the server's own reason,
    and `appliedUnsuggested` — which is what FR-042 asks for.
+   **The recorded reason is the one about the ROOF.** `selectConditions` reports a refusal per LINE,
+   and a band scoped to `labor` is refused on a material line for being scoped to `labor` and on a
+   labour line for the predicate's own verdict. The first is true of a line and false of the
+   estimate, so the verdict records a `roof` reason wherever the run produced one, and the answer
+   does not depend on the order the model listed its lines in.
+   **A line the server REFUSED to write is recorded too** — `droppedLines`, with the reason
+   (`unknown_item`, `invalid_quantity`, `quantity_exceeds_cap`, `line_type_not_ai_assignable`) —
+   along with `clampedLineCount`. FR-042 says *every* rejected suggestion, and a line that never
+   reached the estimate is the plainest one there is.
 3. `conditions_observed` **never** feeds pricing, and the guarantee is structural rather than
    careful: the observed value is not in the measurement object the server builds, so
    `buildFormulaValues` never sees it and no predicate can read it. A model-supplied value for a
    NULL measurement field becomes a measurement *suggestion* requiring human confirmation, routed
    through the existing "editing quantities clears verification" path
    (`updateMeasurementQuantities`), and holds at low confidence every line whose conditions could
-   not be evaluated for want of that exact field. A value the report ALREADY records is recorded as
-   `already_recorded` and does nothing — offering an estimator a choice between the number they
-   entered and the number the model guessed is how a verified measurement gets quietly replaced.
-4. Waste resolution and `waste_applies` ignore the model entirely.
+   not be evaluated for want of that exact field.
+   **FR-041's confirmation route is for the NULL field, and that narrowing is deliberate.** A value
+   the report ALREADY records is recorded as `already_recorded`, holds nothing, and is never offered
+   as a swap — a choice between the number an estimator entered and the number a model guessed, on a
+   screen headed "the AI observed", is how a verified measurement gets quietly replaced.
+   **But agreement and contradiction are different facts and the record says which.** The suggestion
+   carries `recordedValue`, the report's own number, so "the AI agrees with you" and "the AI thinks
+   your report says one layer and it saw three" stop being the same word. The second changes no
+   price and offers no control; it is *said*, and the estimator decides whether to go and measure the
+   roof.
+   **A field a human cannot record is not offered for confirmation at all.** The observable set is
+   the intersection of the formula vocabulary and the quantity columns `updateMeasurementQuantities`
+   writes — so `pitch_multiplier` and `field_squares`, which `buildFormulaValues` DERIVES, and
+   `waste_bps`, which is `waste_suggested_bps` under its formula name, are `not_a_measurement_field`.
+   Offering one of those for confirmation asks for a number with no field to put it in, on a line
+   held until it arrives.
+4. Waste resolution and `waste_applies` ignore the model entirely. **The model is still shown
+   `waste_suggested_bps`** (it is one of the report's numbers, and hiding one field from a model that
+   needs the rest is worse than showing it), so nothing at runtime distinguishes a `base_quantity`
+   that quietly includes waste from one that does not — `docs/known-limitations.md` 1.39.
 5. `allowance`, `alternate` and `optional` line types are human-only — an allowance IS a dollar
    figure, and an alternate or an optional decides what sits in the base bid. The output schema
    admits only the three above; `src/jobs/estimate-draft.ts` refuses the others again at the writer,
    dropping the line rather than repricing an allowance as ordinary work.
 6. Quantity caps and the clamp against a formula baseline run against `base_quantity`, so a waste
-   factor cannot eat the clamp headroom.
+   factor cannot eat the clamp headroom — **on both sides**. Where a contractor's own
+   `quantity_formula` still multiplies waste in (the un-migrated company migration 0046 declines to
+   rewrite), the baseline is evaluated with `waste_bps` at zero, so the threshold is the same
+   multiple of the same kind of number for every company.

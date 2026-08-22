@@ -373,7 +373,7 @@ describe("what the AI suggested, and what the server did", () => {
       {
         ...EMPTY_REVIEW,
         measurementSuggestions: [
-          { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 3 },
+          { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 3, recordedValue: null },
         ],
       },
       { measurementReportId: "report-1" },
@@ -397,7 +397,9 @@ describe("what the AI suggested, and what the server did", () => {
     withReview(
       {
         ...EMPTY_REVIEW,
-        measurementSuggestions: [{ field: "squares", value: 41, status: "already_recorded", heldLineCount: 0 }],
+        measurementSuggestions: [
+          { field: "squares", value: 41, status: "already_recorded", heldLineCount: 0, recordedValue: 41 },
+        ],
       },
       { measurementReportId: "report-1" },
     );
@@ -409,6 +411,33 @@ describe("what the AI suggested, and what the server did", () => {
     expect(text).toContain("The price came off your number, not the model's.");
     // Offering a choice between the number a human entered and the number the
     // model guessed is how a verified measurement gets quietly replaced.
+    expect(html).not.toContain('href="/properties/property-1/measurement"');
+  });
+
+  /**
+   * REVIEW J, THE §5 RULING — "the AI agrees with you" and "the AI thinks your
+   * report is wrong" were the same word, and the second is the most useful
+   * thing this channel can say. Still no swap offered: the disagreement is
+   * SAID, and the number a human entered is still the one that priced the job.
+   */
+  it("says so when the model's observation CONTRADICTS the report, rather than flattening it into agreement", async () => {
+    withReview(
+      {
+        ...EMPTY_REVIEW,
+        measurementSuggestions: [
+          { field: "layer_count", value: 3, status: "already_recorded", heldLineCount: 0, recordedValue: 1 },
+        ],
+      },
+      { measurementReportId: "report-1" },
+    );
+
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(text).toContain("Disagrees with your report");
+    expect(text).toContain("Your report records 1 and the model says it saw 3");
+    expect(text).toContain("The price came off YOUR number");
+    // And still no one-click swap.
     expect(html).not.toContain('href="/properties/property-1/measurement"');
   });
 

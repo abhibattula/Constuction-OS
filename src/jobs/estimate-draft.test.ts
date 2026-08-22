@@ -1304,7 +1304,7 @@ describe("server authority over the model's advisory output (T101/T102, contract
     // instead would say 2 here, and an estimator reading "2 lines held" on an
     // estimate with one line has been told something false.
     expect(review.measurementSuggestions).toEqual([
-      { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 1 },
+      { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 1, recordedValue: null },
     ]);
     expect(rows[0]!.confidence).toBe("low");
   });
@@ -1349,10 +1349,31 @@ describe("server authority over the model's advisory output (T101/T102, contract
     // between the number they entered and the number the model guessed, on a
     // screen headed "the AI observed", is how a verified measurement gets
     // quietly replaced.
+    //
+    // AND `recordedValue` SAYS WHICH OF TWO FACTS THIS IS (review J, the §5
+    // ruling). `already_recorded` flattened "the AI agrees with you" and "the
+    // AI thinks your report is wrong" into one word, and the second is the
+    // single most useful thing this channel can tell an estimator. Nothing is
+    // offered as a swap either way; the disagreement is only said.
     expect(review.measurementSuggestions).toEqual([
-      { field: "stories", value: 5, status: "already_recorded", heldLineCount: 0 },
+      { field: "stories", value: 5, status: "already_recorded", heldLineCount: 0, recordedValue: 2 },
     ]);
     expect(rows[0]!.confidence).toBe("medium");
+    expect(rows[0]!.laborCostCents).toBe(11_000);
+  });
+
+  it("records the report's own number beside an observation that AGREES with it too", async () => {
+    // The other half of the same pair — and the non-vacuity for the case
+    // above, which would pass on a field that simply always echoed the model.
+    const { rows, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20, confidence: "medium" }],
+      { conditionsObserved: { stories: 2 } },
+    );
+
+    expect(review.measurementSuggestions).toEqual([
+      { field: "stories", value: 2, status: "already_recorded", heldLineCount: 0, recordedValue: 2 },
+    ]);
+    // Same price either way: neither agreement nor contradiction moves a cent.
     expect(rows[0]!.laborCostCents).toBe(11_000);
   });
 
@@ -1376,12 +1397,14 @@ describe("server authority over the model's advisory output (T101/T102, contract
       value: 2,
       status: "awaiting_confirmation",
       heldLineCount: 1,
+      recordedValue: null,
     });
     expect(byField.get("roof_vibe")).toEqual({
       field: "roof_vibe",
       value: 7,
       status: "not_a_measurement_field",
       heldLineCount: 0,
+      recordedValue: null,
     });
   });
 
@@ -1392,7 +1415,7 @@ describe("server authority over the model's advisory output (T101/T102, contract
     );
 
     expect(review.measurementSuggestions).toEqual([
-      { field: "roof_vibe", value: 7, status: "not_a_measurement_field", heldLineCount: 0 },
+      { field: "roof_vibe", value: 7, status: "not_a_measurement_field", heldLineCount: 0, recordedValue: null },
     ]);
   });
 
@@ -1673,7 +1696,7 @@ describe("server authority over the model's advisory output (T101/T102, contract
     );
 
     expect(review.measurementSuggestions).toEqual([
-      { field: "layer_count", value: null, status: "unreadable_value", heldLineCount: 0 },
+      { field: "layer_count", value: null, status: "unreadable_value", heldLineCount: 0, recordedValue: null },
     ]);
   });
 });

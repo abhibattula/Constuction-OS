@@ -570,7 +570,12 @@ function SuggestionReviewBlock({
                       {suggestion.value !== null && <span className="t-data">{suggestion.value}</span>}
                     </span>
                     {suggestion.status === "awaiting_confirmation" && <Chip tone="pencil">Not confirmed</Chip>}
-                    {suggestion.status === "already_recorded" && <Chip>Already measured</Chip>}
+                    {suggestion.status === "already_recorded" &&
+                      (suggestion.recordedValue !== null && suggestion.recordedValue !== suggestion.value ? (
+                        <Chip tone="red">Disagrees with your report</Chip>
+                      ) : (
+                        <Chip>Already measured</Chip>
+                      ))}
                     {suggestion.status === "not_a_measurement_field" && <Chip tone="pencil">Not a measurement</Chip>}
                     {suggestion.status === "unreadable_value" && <Chip tone="pencil">Unreadable</Chip>}
                     {suggestion.heldLineCount > 0 && (
@@ -581,7 +586,9 @@ function SuggestionReviewBlock({
                   </span>
                   <span className="max-w-[68ch] text-xs text-ink-soft">
                     {suggestion.status === "already_recorded"
-                      ? "Your report already records this, so nothing was done with it. The price came off your number, not the model's."
+                      ? suggestion.recordedValue !== null && suggestion.recordedValue !== suggestion.value
+                        ? `Your report records ${suggestion.recordedValue} and the model says it saw ${suggestion.value}. The price came off YOUR number — nothing here changed a thing. If the model is right, go and measure the roof; nothing on this screen will do it for you.`
+                        : "Your report already records this, so nothing was done with it. The price came off your number, not the model's."
                       : suggestion.status === "not_a_measurement_field"
                         ? "This is not a measurement this product stores, so nothing could be done with it."
                         : suggestion.status === "unreadable_value"

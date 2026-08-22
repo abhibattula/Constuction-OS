@@ -833,6 +833,7 @@ async function applyPricedLines(
       const heldFields = new Set<string>();
       for (const [field, value] of Object.entries(advisory.conditionsObserved)) {
         const status = classifyObservation(field, value, pricingContext.values);
+        const recorded = pricingContext.values[field];
         measurementSuggestions.push({
           field,
           // A value that could not be read has no number to keep — `Infinity`
@@ -841,6 +842,10 @@ async function applyPricedLines(
           value: status === "unreadable_value" ? null : (value as number),
           status,
           heldLineCount: 0,
+          // The report's own number, so "the AI agrees with you" and "the AI
+          // thinks your report is wrong" stop being the same word. Nothing is
+          // offered as a swap either way; the disagreement is only SAID.
+          recordedValue: status === "already_recorded" && typeof recorded === "number" ? recorded : null,
         });
         // ONLY the fields awaiting confirmation can hold a line, and the test
         // is belt-and-braces rather than load-bearing: a field the report
