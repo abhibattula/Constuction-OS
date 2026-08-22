@@ -482,6 +482,56 @@ describe("what the AI suggested, and what the server did", () => {
     expect(text).not.toContain("STALE_BAND");
   });
 
+  /**
+   * REVIEW J MEDIUM 1 - the lines the server REFUSED to write.
+   *
+   * FR-042 wants every rejected AI suggestion recorded with its reason, and a
+   * line the server would not write is the plainest one there is. It reached
+   * `logger.info` and nothing else, so the model proposed ten lines, nine
+   * landed, and a contractor asking "why is there no decking line" had no
+   * answer at all.
+   */
+  it("names the lines the server refused to write, and why", async () => {
+    withReview({
+      ...EMPTY_REVIEW,
+      droppedLines: [
+        { priceBookItemId: "item-9", reason: "line_type_not_ai_assignable" },
+        { priceBookItemId: "item-404", reason: "unknown_item" },
+      ],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("Lines the server would not write");
+    expect(text).toContain("item-9");
+    expect(text).toContain("allowance, an alternate or an optional");
+    expect(text).toContain("item-404");
+    expect(text).toContain("not in your catalog");
+  });
+
+  it("says how many lines were forced down for a runaway quantity", async () => {
+    withReview({ ...EMPTY_REVIEW, clampedLineCount: 2 });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("Lines the server would not write");
+    expect(text).toContain("2 lines are marked low confidence");
+    expect(text).toContain("more than ten times");
+  });
+
+  it("says a measurement value it could not read was still recorded", async () => {
+    withReview({
+      ...EMPTY_REVIEW,
+      measurementSuggestions: [{ field: "layer_count", value: null, status: "unreadable_value", heldLineCount: 0 }],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("layer count");
+    expect(text).toContain("Unreadable");
+    expect(text).toContain("could not be read");
+  });
+
   it("draws nothing at all when the draft suggested and observed nothing", async () => {
     withReview(EMPTY_REVIEW);
 

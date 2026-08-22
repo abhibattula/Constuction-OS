@@ -16,7 +16,11 @@ import { property } from "@/db/schema/property";
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
+import { measurementFormulaValues } from "@/modules/estimate/line-pricing";
+import { measurementReport } from "@/db/schema/measurement";
+import type { MeasurementQuantities } from "./index";
 import {
+  CONFIRMABLE_MEASUREMENT_FIELDS,
   createMeasurementReport,
   getMeasurementReport,
   updateMeasurementQuantities,
@@ -526,5 +530,83 @@ describe("verified-values rule", () => {
     );
     expect(audits.filter((a) => a.action === "quantities_updated")).toHaveLength(1);
     expect(audits.some((a) => a.action === "quantities_updated_verification_cleared")).toBe(false);
+  });
+});
+
+/**
+ * REVIEW J MEDIUM 3 - EVERY FIELD THE AI PIPELINE OFFERS FOR CONFIRMATION HAS
+ * SOMEWHERE FOR THE ANSWER TO GO.
+ *
+ * `src/jobs/estimate-draft.ts` asks an estimator to confirm a measurement the
+ * model claims to have observed, and holds every line whose conditions turn on
+ * that field until they do. It drew that set from `MEASUREMENT_FORMULA_KEYS` -
+ * the formula vocabulary - and three of those are DERIVED in
+ * `buildFormulaValues` rather than stored, so the estimator was being asked to
+ * confirm a value with no field to put it in, on a line that was held until
+ * they did.
+ *
+ * This is the proof that the set is now the right one, and it is deliberately
+ * not a list: it drives the REAL confirmation path with a number for every
+ * field in the set and asserts that each one comes back out of the report under
+ * the same name a formula and a condition predicate use. A derived key would
+ * fail at the first step (nothing to write) or the last (the value would not be
+ * the one written), whichever way it crept in.
+ */
+describe("every field the AI pipeline offers for confirmation is one a human can actually record", () => {
+  const camel = (field: string) => field.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase());
+
+  it("round-trips through updateMeasurementQuantities and back into the formula vocabulary", async () => {
+    // Non-vacuity, and a floor under it: this is most of the measurement
+    // detail, not one lucky field.
+    expect(CONFIRMABLE_MEASUREMENT_FIELDS.length).toBeGreaterThan(15);
+    expect(CONFIRMABLE_MEASUREMENT_FIELDS).toContain("layer_count");
+
+    // A distinct value per field, so a patch that wrote the right number into
+    // the wrong column could not pass.
+    const quantities: Record<string, number> = {};
+    const expected = new Map<string, number>();
+    CONFIRMABLE_MEASUREMENT_FIELDS.forEach((field, index) => {
+      // `access_rating` is CHECKed to 1-5 and is the one field that cannot
+      // take its position in the list as a value. 1 is below every other
+      // field's, so the values stay distinct.
+      const value = field === "access_rating" ? 1 : index + 2;
+      quantities[camel(field)] = value;
+      expected.set(field, value);
+    });
+
+    const { id } = await createMeasurementReport(session, { propertyId, provenance: "manual" }, testDb.db);
+    await updateMeasurementQuantities(
+      session,
+      { measurementReportId: id, quantities: quantities as MeasurementQuantities },
+      testDb.db,
+    );
+
+    const [row] = await withCompany(
+      session.companyId,
+      (tx) => tx.select().from(measurementReport).where(eq(measurementReport.id, id)),
+      testDb.db,
+    );
+    const values = measurementFormulaValues(row!);
+
+    const wrong: string[] = [];
+    for (const [field, value] of expected) {
+      if (values[field] !== value) wrong.push(`${field}: wrote ${value}, read back ${String(values[field])}`);
+    }
+    expect(
+      wrong,
+      "these fields are offered to an estimator as measurements they can confirm, and confirming one did not " +
+        "put that number on the report under that name. A DERIVED formula identifier (`pitch_multiplier`, " +
+        "`field_squares`) has no column and cannot be confirmed at all - it must not be in this set.",
+    ).toEqual([]);
+  });
+
+  it("excludes the three formula identifiers nobody can put a number into", async () => {
+    // Named individually because each is a different reason, and because the
+    // case above would still pass on a set that had merely lost a field.
+    expect(CONFIRMABLE_MEASUREMENT_FIELDS).not.toContain("pitch_multiplier");
+    expect(CONFIRMABLE_MEASUREMENT_FIELDS).not.toContain("field_squares");
+    // `waste_bps` IS a column (`waste_suggested_bps`), but it is NOT NULL with
+    // a default, so it can never be the empty field an observation is for.
+    expect(CONFIRMABLE_MEASUREMENT_FIELDS).not.toContain("waste_bps");
   });
 });

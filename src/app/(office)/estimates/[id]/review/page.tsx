@@ -10,10 +10,12 @@ import { presignMediaUrl } from "@/integrations/r2";
 import { estimateDraftRationaleSchema } from "@/modules/ai/prompts/estimate";
 import {
   aiSuggestionReviewSchema,
+  droppedLineWords,
   measurementFieldWords,
   suggestionReviewHasContent,
   type AiSuggestionReview,
 } from "@/modules/ai/suggestion-review";
+import { priceBookItem } from "@/db/schema/pricebook";
 import { getWithLines, type EstimateLineWithAmounts } from "@/modules/estimate";
 import { getMeasurementReport } from "@/modules/measurement";
 import { listPropertyPhotos } from "@/modules/measurement/photos";
@@ -164,6 +166,25 @@ async function loadSuggestionReview(
 }
 
 /**
+ * Catalog names for the lines the server REFUSED to write (review J MEDIUM 1).
+ *
+ * A dropped line has no `estimate_line` row to take a description from — that
+ * is what "dropped" means — so the only handle on it is the
+ * `price_book_item_id` the model named. Looked up ONLY when there is something
+ * to look up, and an id with no row behind it is left as the id, which for the
+ * `unknown_item` case is precisely the fact being reported.
+ */
+async function loadDroppedLineNames(session: Session, review: AiSuggestionReview | null): Promise<Map<string, string>> {
+  const ids = [...new Set((review?.droppedLines ?? []).map((line) => line.priceBookItemId))];
+  if (ids.length === 0) return new Map();
+
+  const rows = await withCompany(session.companyId, (tx) =>
+    tx.select({ id: priceBookItem.id, name: priceBookItem.name }).from(priceBookItem).where(inArray(priceBookItem.id, ids)),
+  );
+  return new Map(rows.filter((row) => typeof row.name === "string").map((row) => [row.id, row.name]));
+}
+
+/**
  * The plate's own data, from the reads the measurement page already exports:
  * the linked report's quantities plus the newest property photo, presigned at
  * render time because the bucket is private.
@@ -262,6 +283,7 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
     // fetched when this estimate actually has a measurement linked.
     loadPlate(session, estimate.measurementReportId, estimate.propertyId),
   ]);
+  const droppedLineNames = await loadDroppedLineNames(session, suggestionReview);
 
   const movedFromCents = parseMovedCents(costMovedFrom);
   const movedToCents = parseMovedCents(costMovedTo);
@@ -406,6 +428,7 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
           review={suggestionReview}
           measurementReportId={estimate.measurementReportId}
           propertyId={estimate.propertyId}
+          droppedLineNames={droppedLineNames}
         />
       )}
 
@@ -514,13 +537,17 @@ function SuggestionReviewBlock({
   review,
   measurementReportId,
   propertyId,
+  droppedLineNames,
 }: {
   review: AiSuggestionReview;
   measurementReportId: string | null;
   propertyId: string;
+  /** price_book_item_id -> catalog name, for the lines the server refused to write. */
+  droppedLineNames: Map<string, string>;
 }) {
   const { accepted, rejected, appliedUnsuggested } = review.modifierCodes;
   const observed = review.measurementSuggestions;
+  const dropped = review.droppedLines;
 
   return (
     <TicketBlock title="What the AI suggested, and what the server did" tone="pencil">
@@ -539,11 +566,13 @@ function SuggestionReviewBlock({
                 <li key={suggestion.field} className="flex flex-col gap-0.5 py-1.5">
                   <span className="flex flex-wrap items-center gap-2">
                     <span className="text-sm text-ink">
-                      {measurementFieldWords(suggestion.field)} <span className="t-data">{suggestion.value}</span>
+                      {measurementFieldWords(suggestion.field)}{" "}
+                      {suggestion.value !== null && <span className="t-data">{suggestion.value}</span>}
                     </span>
                     {suggestion.status === "awaiting_confirmation" && <Chip tone="pencil">Not confirmed</Chip>}
                     {suggestion.status === "already_recorded" && <Chip>Already measured</Chip>}
                     {suggestion.status === "not_a_measurement_field" && <Chip tone="pencil">Not a measurement</Chip>}
+                    {suggestion.status === "unreadable_value" && <Chip tone="pencil">Unreadable</Chip>}
                     {suggestion.heldLineCount > 0 && (
                       <Chip tone="red">
                         {suggestion.heldLineCount} line{suggestion.heldLineCount === 1 ? "" : "s"} held
@@ -555,9 +584,11 @@ function SuggestionReviewBlock({
                       ? "Your report already records this, so nothing was done with it. The price came off your number, not the model's."
                       : suggestion.status === "not_a_measurement_field"
                         ? "This is not a measurement this product stores, so nothing could be done with it."
-                        : suggestion.heldLineCount > 0
-                          ? `Nothing was priced from this. ${suggestion.heldLineCount} line${suggestion.heldLineCount === 1 ? " is" : "s are"} held at low confidence because a site condition could not be checked without it — that is why those lines read low, and it does not clear until somebody measures the roof.`
-                          : "Nothing was priced from this. No site condition on your price book reads it, so no line moved either way."}
+                        : suggestion.status === "unreadable_value"
+                          ? "The model named a real measurement field and the value beside it could not be read, so nothing could be done with it."
+                          : suggestion.heldLineCount > 0
+                            ? `Nothing was priced from this. ${suggestion.heldLineCount} line${suggestion.heldLineCount === 1 ? " is" : "s are"} held at low confidence because a site condition could not be checked without it — that is why those lines read low, and it does not clear until somebody measures the roof.`
+                            : "Nothing was priced from this. No site condition on your price book reads it, so no line moved either way."}
                   </span>
                 </li>
               ))}
@@ -598,6 +629,37 @@ function SuggestionReviewBlock({
                 </li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {(dropped.length > 0 || review.clampedLineCount > 0) && (
+          <div className="flex flex-col gap-2">
+            <h3 className="t-label text-ink-soft">Lines the server would not write</h3>
+            {dropped.length > 0 && (
+              <ul className="ruled" data-density="ledger">
+                {dropped.map((line, index) => (
+                  <li key={`${line.priceBookItemId}-${index}`} className="flex flex-col gap-0.5 py-1.5">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm text-pencil">
+                        {droppedLineNames.get(line.priceBookItemId) ?? line.priceBookItemId}
+                      </span>
+                      <Chip tone="pencil">Not written</Chip>
+                    </span>
+                    <span className="max-w-[68ch] text-xs text-ink-soft">
+                      The model proposed this line and the server refused it: {droppedLineWords(line.reason)}.
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {review.clampedLineCount > 0 && (
+              <p className="max-w-[68ch] text-xs text-ink-soft">
+                {review.clampedLineCount === 1 ? "One line is" : `${review.clampedLineCount} lines are`} marked low
+                confidence because the quantity the model gave was more than ten times what your own assembly formula
+                produces for this roof. {review.clampedLineCount === 1 ? "It is" : "They are"} on the estimate — check{" "}
+                {review.clampedLineCount === 1 ? "it" : "them"} before inking.
+              </p>
+            )}
           </div>
         )}
 

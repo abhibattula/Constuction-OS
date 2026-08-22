@@ -43,21 +43,17 @@ import {
 } from "@/modules/ai/prompts/estimate";
 import type {
   AiSuggestionReview,
+  DroppedLine,
   MeasurementSuggestion,
   MeasurementSuggestionStatus,
 } from "@/modules/ai/suggestion-review";
 import { writeAudit } from "@/modules/audit";
 import { assertAccessible, catalogMarkupFor, EstimateDomainError, markAiDraftFailed, nextPosition, requestAiDraft } from "@/modules/estimate";
-import { loadLinePricingContext, priceLine, writeLineModifiersInTx } from "@/modules/estimate/line-pricing";
+import { loadLinePricingContext, priceLine, writeLineModifiersInTx, type UnappliedCondition } from "@/modules/estimate/line-pricing";
 import { recomputeEstimateTotalsInTx } from "@/modules/estimate/totals";
+import { CONFIRMABLE_MEASUREMENT_FIELDS } from "@/modules/measurement";
 import { notify } from "@/modules/notifications";
-import {
-  buildFormulaValues,
-  evaluateFormula,
-  FormulaError,
-  MEASUREMENT_FORMULA_KEYS,
-  type FormulaValues,
-} from "@/modules/pricebook/formula";
+import { buildFormulaValues, evaluateFormula, FormulaError, type FormulaValues } from "@/modules/pricebook/formula";
 import { inngest } from "./client";
 import { DOMAIN_EVENTS } from "./events";
 
@@ -99,28 +95,16 @@ const AI_ASSIGNABLE_LINE_TYPES: ReadonlySet<string> = new Set<string>(ESTIMATE_D
  * all — it is a word the model invented — and is recorded as a rejected
  * suggestion rather than silently ignored, because "the AI said something we
  * could not read" is exactly what FR-042 wants written down.
+ *
+ * DRAWN FROM THE COLUMNS A HUMAN CAN EDIT, not from the formula vocabulary
+ * (review J MEDIUM 3 and LOW 6). It was `MEASUREMENT_FORMULA_KEYS`, three of
+ * which are DERIVED rather than stored — so an observation of `pitch_multiplier`
+ * held a line at low confidence and asked the estimator to confirm a value
+ * that has no field to put it in. §5.3's promise is that an observation is
+ * routed through `updateMeasurementQuantities`; this is the set for which that
+ * is true. `CONFIRMABLE_MEASUREMENT_FIELDS` carries the whole argument.
  */
-const OBSERVABLE_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set<string>(MEASUREMENT_FORMULA_KEYS);
-
-export type DroppedLineReason =
-  | "unknown_item"
-  | "invalid_quantity"
-  | "quantity_exceeds_cap"
-  /**
-   * contracts/api.md §5.5 (T099): the model returned `allowance`,
-   * `alternate` or `optional`. Those three are human-only — an allowance IS
-   * a dollar figure, and an alternate or an optional decides what sits in the
-   * base bid. `estimateDraftLineSchema` rejects them at the boundary of a
-   * real model call; this is the same refusal at the boundary of the WRITER,
-   * which is the one every other caller (a replayed `ai_event`, a test
-   * double, a future pipeline) actually crosses.
-   */
-  | "line_type_not_ai_assignable";
-
-export interface DroppedLine {
-  priceBookItemId: string;
-  reason: DroppedLineReason;
-}
+const OBSERVABLE_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set<string>(CONFIRMABLE_MEASUREMENT_FIELDS);
 
 export interface RunEstimateDraftResult {
   status: "ready" | "failed" | "skipped-not-found";
@@ -615,6 +599,8 @@ function priceProposedLines(
  */
 export type {
   AiSuggestionReview,
+  DroppedLine,
+  DroppedLineReason,
   MeasurementSuggestion,
   MeasurementSuggestionStatus,
   ModifierSuggestionVerdict,
@@ -677,9 +663,15 @@ function heldByObservation(
  * on a screen headed "the AI observed", is how a verified measurement gets
  * quietly replaced. It is recorded as `already_recorded` and does nothing.
  */
-function classifyObservation(field: string, value: unknown, values: FormulaValues): MeasurementSuggestionStatus | null {
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+function classifyObservation(field: string, value: unknown, values: FormulaValues): MeasurementSuggestionStatus {
   if (!OBSERVABLE_MEASUREMENT_FIELDS.has(field)) return "not_a_measurement_field";
+  // Review J LOW 5: this used to `return null` and the caller `continue`d, so a
+  // value the classifier could not read vanished — while a WORD it could not
+  // read was carefully recorded two lines below. Unreachable from a real model
+  // call (`conditions_observed` is typed `Record<string, number>`) and reachable
+  // from a replayed event, which is the same boundary the writer-side
+  // `line_type` check exists for.
+  if (typeof value !== "number" || !Number.isFinite(value)) return "unreadable_value";
   return values[field] === undefined ? "awaiting_confirmation" : "already_recorded";
 }
 
@@ -696,6 +688,8 @@ async function applyPricedLines(
   priced: PricedLine[],
   /** ADVISORY ONLY — read to be JUDGED and recorded, never to be obeyed (T101, T102). */
   advisory: { modifierCodesSuggested: readonly string[]; conditionsObserved: Readonly<Record<string, number>> },
+  /** What `priceProposedLines` refused to write, and what it forced down — recorded, not merely logged (FR-042). */
+  refused: { dropped: readonly DroppedLine[]; clampedLineCount: number },
   /** FR-021: the fallback for a catalog row with no markup of its own — see `catalogMarkupFor`. */
   companyDefaultMarkupBps: number,
   db: Database | undefined,
@@ -823,8 +817,15 @@ async function applyPricedLines(
       const heldFields = new Set<string>();
       for (const [field, value] of Object.entries(advisory.conditionsObserved)) {
         const status = classifyObservation(field, value, pricingContext.values);
-        if (status === null) continue;
-        measurementSuggestions.push({ field, value: value as number, status, heldLineCount: 0 });
+        measurementSuggestions.push({
+          field,
+          // A value that could not be read has no number to keep — `Infinity`
+          // does not survive `JSON.stringify` into the `jsonb` column, and a
+          // non-number never belonged here at all.
+          value: status === "unreadable_value" ? null : (value as number),
+          status,
+          heldLineCount: 0,
+        });
         // ONLY the fields awaiting confirmation can hold a line, and the test
         // is belt-and-braces rather than load-bearing: a field the report
         // already records has a finite value in `pricingContext.values`, so
@@ -837,12 +838,23 @@ async function applyPricedLines(
       const suggestionByField = new Map(measurementSuggestions.map((entry) => [entry.field, entry]));
 
       // T101. Which codes actually applied, and — for a suggested code that
-      // did not — the server's own reason, taken from the FIRST line that
-      // considered it. `selectConditions` reports one per line; the reason is
-      // the same sentence on each, and a contractor asking why a suggestion
-      // was refused wants the sentence, not one copy per line.
+      // did not — the server's own reason. `selectConditions` reports one per
+      // line, and a contractor asking why a suggestion was refused wants the
+      // sentence, not one copy per line.
+      //
+      // THE REASON ABOUT THE ROOF WINS, WHATEVER ORDER THE LINES CAME IN
+      // (review J MEDIUM 4). This used to take the FIRST line's reason and
+      // argue that the reason is the same sentence on each. It is not: a band
+      // scoped to `labor` is refused on a material line with "it applies only
+      // to labor items" and on a labour line with the predicate's own verdict,
+      // so the recorded reason turned on which line the model happened to list
+      // first. The first sentence is true of a LINE and false of the estimate,
+      // and FR-042 records it as the server's own reason for refusing the
+      // model's suggestion. `UnappliedCondition.about` is the fact to branch
+      // on; a `roof` reason is the same on every line that produced one,
+      // because it depends only on the predicate and this estimate's report.
       const appliedCodes = new Set<string>();
-      const refusalReasonByCode = new Map<string, string>();
+      const refusalReasonByCode = new Map<string, { reason: string; about: UnappliedCondition["about"] }>();
 
       const itemIds = [...new Set(priced.map((line) => line.priceBookItemId))];
       const itemById = new Map<string, typeof priceBookItem.$inferSelect>();
@@ -889,7 +901,13 @@ async function applyPricedLines(
 
         for (const applied of pricedLine.applied) appliedCodes.add(applied.code);
         for (const entry of pricedLine.unapplied) {
-          if (!refusalReasonByCode.has(entry.code)) refusalReasonByCode.set(entry.code, entry.reason);
+          const held = refusalReasonByCode.get(entry.code);
+          // First one in, unless a later line offers a reason about the ROOF
+          // where the held one is about the line or the condition. Two `roof`
+          // reasons for one code are the same sentence, so nothing here
+          // depends on the order the lines arrived in.
+          if (held && !(held.about !== "roof" && entry.about === "roof")) continue;
+          refusalReasonByCode.set(entry.code, { reason: entry.reason, about: entry.about });
         }
 
         // T102: a line whose conditions could not be evaluated for want of a
@@ -986,12 +1004,20 @@ async function applyPricedLines(
             .map((code) => ({
               code,
               reason:
-                refusalReasonByCode.get(code) ??
+                refusalReasonByCode.get(code)?.reason ??
                 "no active condition with this code exists in this company's catalog",
             })),
           appliedUnsuggested: [...appliedCodes].filter((code) => !suggestedSet.has(code)).sort(),
         },
         measurementSuggestions,
+        // FR-042's loudest half (review J MEDIUM 1). A line the server REFUSED
+        // to write is the plainest thing there is to record about a model
+        // suggestion, and it reached nothing but `logger.info` in the Inngest
+        // wrapper — not this column, not `audit_log`, not a screen. "Why is
+        // there no decking line" had no answer while "the AI thought this roof
+        // was steep and we disagreed" had one.
+        droppedLines: [...refused.dropped],
+        clampedLineCount: refused.clampedLineCount,
       };
       await tx.update(aiEvent).set({ suggestionReview: review }).where(eq(aiEvent.id, aiEventId));
 
@@ -1001,7 +1027,11 @@ async function applyPricedLines(
         entityId: estimateId,
         action: "ai_draft_applied",
         actorUserId: session.userId,
-        newValue: { aiEventId, insertedLineIds },
+        // What the run WROTE and what it REFUSED to write, in one row. The
+        // `ai_event` carries the same verdict; the audit row is the one a
+        // contractor's own trail keeps, and constitution VII's "what" includes
+        // the lines that are not on the estimate.
+        newValue: { aiEventId, insertedLineIds, droppedLines: refused.dropped, clampedLineCount: refused.clampedLineCount },
       });
 
       await notify(tx, {
@@ -1108,6 +1138,7 @@ export async function runEstimateDraft(data: EstimateDraftRequestedData, db?: Da
       draft.aiEventId,
       priced,
       { modifierCodesSuggested: draft.modifierCodesSuggested, conditionsObserved: draft.conditionsObserved },
+      { dropped, clampedLineCount },
       context.companyDefaultMarkupBps,
       db,
     );

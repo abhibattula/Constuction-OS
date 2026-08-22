@@ -16,6 +16,7 @@ const { draftEstimateLinesMock } = vi.hoisted(() => ({ draftEstimateLinesMock: v
 vi.mock("@/modules/ai/draft-estimate", () => ({ draftEstimateLines: draftEstimateLinesMock }));
 
 import { aiEvent } from "@/db/schema/ai";
+import { auditLog } from "@/db/schema/audit";
 import { company } from "@/db/schema/company";
 import { customer } from "@/db/schema/customer";
 import { estimate, estimateLine } from "@/db/schema/estimate";
@@ -1478,5 +1479,140 @@ describe("server authority over the model's advisory output (T101/T102, contract
 
     expect(rows.find((r) => r.priceBookItemId === authLaborItemId)!.lineType).toBe("unit_price");
     expect(rows.find((r) => r.priceBookItemId === authMaterialItemId)!.lineType).toBe("note");
+  });
+
+  /**
+   * REVIEW J MEDIUM 1 - FR-042'S LOUDEST HALF.
+   *
+   * "System MUST record every AI suggestion that was rejected, with the reason."
+   * The refused CODES had a home from T101. The refused LINES had none: they
+   * reached `RunEstimateDraftResult` and then `logger.info` in the Inngest
+   * wrapper, and no further. So the model proposed a line, the server would not
+   * write it, and nothing durable said which one or why - while "the AI thought
+   * this roof was steep and we disagreed" was on a screen.
+   */
+  it("records the lines it REFUSED to write, with the reason, on the ai_event and in the audit row", async () => {
+    const { review, estimateId } = await draftAuthority([
+      { price_book_item_id: authLaborItemId, base_quantity: 20 },
+      { price_book_item_id: authMaterialItemId, base_quantity: 60, line_type: "allowance" as never },
+      { price_book_item_id: "00000000-0000-4000-8000-000000000042", base_quantity: 5 },
+    ]);
+
+    expect(review.droppedLines).toEqual([
+      { priceBookItemId: authMaterialItemId, reason: "line_type_not_ai_assignable" },
+      { priceBookItemId: "00000000-0000-4000-8000-000000000042", reason: "unknown_item" },
+    ]);
+
+    // The same facts in the contractor's own trail, which is the record that
+    // outlives any `ai_event` retention policy.
+    const applied = await withCompany(
+      authCompanyId,
+      (tx) => tx.select().from(auditLog).where(eq(auditLog.entityId, estimateId)),
+      testDb.db,
+    );
+    const row = applied.find((entry) => entry.action === "ai_draft_applied")!;
+    expect((row.newValue as { droppedLines: unknown[] }).droppedLines).toHaveLength(2);
+  });
+
+  it("records a zero refusal count as a real answer, not as an absence", async () => {
+    // No assembly formula in this company's catalog, so the 10x clamp cannot
+    // fire and the zero is a fact rather than an accident.
+    const quiet = await draftAuthority([{ price_book_item_id: authLaborItemId, base_quantity: 20 }]);
+    expect(quiet.review.clampedLineCount).toBe(0);
+    expect(quiet.review.droppedLines).toEqual([]);
+  });
+
+  /**
+   * REVIEW J MEDIUM 4 - THE RECORDED REASON MUST NOT DEPEND ON WHICH LINE THE
+   * MODEL LISTED FIRST.
+   *
+   * `LAYERS_2` is scoped to `labor` and reads a `layer_count` this report
+   * leaves NULL. On the material line `selectConditions` refuses it with "it
+   * applies only to labor items"; on the labour line, with the predicate's own
+   * verdict about the roof. The reason used to be whichever line came first, so
+   * one estimate had two possible answers to "why did you refuse the model's
+   * suggestion" - and one of them is true of a LINE and false of the estimate.
+   */
+  it("records the reason about the ROOF, in either order the model lists its lines", async () => {
+    const labourFirst = await draftAuthority(
+      [
+        { price_book_item_id: authLaborItemId, base_quantity: 20 },
+        { price_book_item_id: authMaterialItemId, base_quantity: 60 },
+      ],
+      { modifierCodesSuggested: ["LAYERS_2"] },
+    );
+    const materialFirst = await draftAuthority(
+      [
+        { price_book_item_id: authMaterialItemId, base_quantity: 60 },
+        { price_book_item_id: authLaborItemId, base_quantity: 20 },
+      ],
+      { modifierCodesSuggested: ["LAYERS_2"] },
+    );
+
+    const reasonOf = (review: AiSuggestionReview) =>
+      review.modifierCodes.rejected.find((verdict) => verdict.code === "LAYERS_2")!.reason;
+
+    expect(reasonOf(labourFirst.review)).toBe(reasonOf(materialFirst.review));
+    // Non-vacuity: the kind-scoping sentence really was available on one of the
+    // two lines, so this is a choice between two sentences rather than the only
+    // one there was.
+    expect(reasonOf(materialFirst.review)).not.toContain("labor items");
+    expect(reasonOf(materialFirst.review)).toContain("this report records no existing layer count");
+  });
+
+  /**
+   * REVIEW J MEDIUM 3 and LOW 6 - WHAT AN ESTIMATOR CAN ACTUALLY BE ASKED TO
+   * CONFIRM.
+   *
+   * The observable set was the FORMULA vocabulary, and three of those keys are
+   * derived in `buildFormulaValues` rather than stored. `pitch_multiplier` has
+   * no column, no key on `updateMeasurementQuantities`, and no way at all for a
+   * human to confirm it - and an observation of it held a line at low
+   * confidence until they did. `waste_bps` is `waste_suggested_bps` under its
+   * formula name, a NOT NULL column, so it was inert by accident of a
+   * nullability rather than by design.
+   */
+  it("refuses to treat a DERIVED formula identifier as a measurement a human could confirm", async () => {
+    const { review, rows } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { pitch_multiplier: 1.4, field_squares: 18, waste_bps: 2500 } },
+    );
+
+    expect(review.measurementSuggestions.map((entry) => [entry.field, entry.status, entry.heldLineCount])).toEqual([
+      ["pitch_multiplier", "not_a_measurement_field", 0],
+      ["field_squares", "not_a_measurement_field", 0],
+      ["waste_bps", "not_a_measurement_field", 0],
+    ]);
+    // And nothing is held on any of them: a field nobody can confirm must never
+    // hold a line, because the hold would have no way out.
+    expect(rows.every((row) => row.confidence !== "low")).toBe(true);
+  });
+
+  it("still treats a real, human-editable measurement column as confirmable", async () => {
+    // The other side of the same set - non-vacuity for the case above.
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { layer_count: 2 } },
+    );
+
+    expect(review.measurementSuggestions[0]).toMatchObject({ field: "layer_count", status: "awaiting_confirmation" });
+  });
+
+  /**
+   * REVIEW J LOW 5 - a value the classifier cannot read is recorded, exactly as
+   * a word it cannot read already was. Unreachable from a real model call, whose
+   * schema types `conditions_observed` as `Record<string, number>`; reachable
+   * from a replayed event, which is the boundary the writer-side `line_type`
+   * check exists for.
+   */
+  it("records an observation whose VALUE could not be read, rather than dropping it", async () => {
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { layer_count: Number.POSITIVE_INFINITY } },
+    );
+
+    expect(review.measurementSuggestions).toEqual([
+      { field: "layer_count", value: null, status: "unreadable_value", heldLineCount: 0 },
+    ]);
   });
 });

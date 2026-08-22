@@ -18,7 +18,7 @@ import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { assertOwnedStorageKey } from "@/lib/storage-keys";
 import { writeAudit } from "@/modules/audit";
-import { parsePitchRise } from "@/modules/pricebook/formula";
+import { MEASUREMENT_FORMULA_KEYS, parsePitchRise, type MeasurementFormulaKey } from "@/modules/pricebook/formula";
 
 /**
  * The quantity fields data-model.md groups under "Quantities" — a partial
@@ -96,6 +96,40 @@ const QUANTITY_KEYS = [
   "skylightCount",
   "chimneyCount",
 ] as const satisfies readonly (keyof MeasurementQuantities)[];
+
+/**
+ * THE MEASUREMENT FIELDS A HUMAN CAN ACTUALLY PUT A NUMBER INTO, named the way
+ * a formula and a condition predicate name them (review J MEDIUM 3, LOW 6).
+ *
+ * `src/jobs/estimate-draft.ts` offers a model-observed measurement to an
+ * estimator to CONFIRM, and holds every line whose conditions turn on that
+ * field until they do. It drew the set of observable fields from
+ * `MEASUREMENT_FORMULA_KEYS` — the FORMULA vocabulary — and three of those are
+ * derived in `buildFormulaValues` rather than stored:
+ *
+ *   - `pitch_multiplier` and `field_squares` are computed from other columns.
+ *     There is no key a human could pass to `updateMeasurementQuantities` to
+ *     confirm one, so the estimator was being asked to confirm a value that
+ *     has no field, on a line that was held until they did.
+ *   - `waste_bps` is `measurement_report.waste_suggested_bps` under its formula
+ *     name, and that column is NOT NULL with a default — so an observation of
+ *     it was always `already_recorded` and always inert. Inert BY ACCIDENT of a
+ *     column's nullability rather than by design, which is the sort of thing
+ *     that stops being true when a column changes.
+ *
+ * So the set is the INTERSECTION of the two vocabularies, computed rather than
+ * restated: a formula identifier that is also a quantity column a human edits.
+ * A field added to `QUANTITY_KEYS` and to `MEASUREMENT_FORMULA_KEYS` joins it
+ * automatically; a field added to only one of them does not, which is the safe
+ * direction in both cases.
+ */
+const QUANTITY_KEY_FORMULA_NAMES: ReadonlySet<string> = new Set(
+  QUANTITY_KEYS.map((key) => key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`)),
+);
+
+export const CONFIRMABLE_MEASUREMENT_FIELDS: readonly MeasurementFormulaKey[] = MEASUREMENT_FORMULA_KEYS.filter(
+  (key) => QUANTITY_KEY_FORMULA_NAMES.has(key),
+);
 
 /**
  * Thrown when a patch asserts two contradictory facts about the same roof.

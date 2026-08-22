@@ -247,6 +247,7 @@ export async function getConditionExplanations(
               code: row.code,
               name: row.name,
               reason: "this line's cost has not been split into components, so there is nothing for a condition to adjust",
+              about: "line" as const,
               missingVars: [] as readonly string[],
             }))
           : selectConditions(liveConditions, values, kindByItemId.get(line.priceBookItemId ?? "") ?? null).unapplied;

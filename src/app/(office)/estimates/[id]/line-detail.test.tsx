@@ -204,8 +204,8 @@ describe("the why-this-number panel, as it is actually drawn", () => {
       renderDetail({
         explanation: explanation({
           unapplied: [
-            { code: "STEEP_GT", name: "Steep slope", reason: "the pitch rise is 6, which is under 10", missingVars: [] },
-            { code: "ACCESS", name: "Restricted access", reason: "this report records no access rating", missingVars: ["access"] },
+            { code: "STEEP_GT", name: "Steep slope", reason: "the pitch rise is 6, which is under 10", about: "roof" as const, missingVars: [] },
+            { code: "ACCESS", name: "Restricted access", reason: "this report records no access rating", about: "roof" as const, missingVars: ["access"] },
           ],
         }),
       }),
@@ -267,7 +267,7 @@ describe("the why-this-number panel, as it is actually drawn", () => {
   it("opens at h3 under the frame's h2, and steps to h4 for the conditions that did not apply", () => {
     const html = renderDetail({
       explanation: explanation({
-        unapplied: [{ code: "STEEP_GT", name: "Steep slope", reason: "this report records no pitch rise", missingVars: ["pitch_rise"] }],
+        unapplied: [{ code: "STEEP_GT", name: "Steep slope", reason: "this report records no pitch rise", about: "roof" as const, missingVars: ["pitch_rise"] }],
       }),
     });
 

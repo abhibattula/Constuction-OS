@@ -212,6 +212,29 @@ export interface UnappliedCondition {
   name: string;
   reason: string;
   /**
+   * WHAT THE REFUSAL IS A FACT ABOUT — the same thing `reason` says, as
+   * something a caller can branch on instead of matching a sentence (review J
+   * MEDIUM 4).
+   *
+   *   - `line`      — never evaluated: the condition is scoped to other kinds
+   *                   of item, or this line's cost was never split into
+   *                   components. Change the line and the answer changes.
+   *   - `condition` — the condition itself is manual-only or unreadable.
+   *                   Nothing about this roof or this line is involved.
+   *   - `roof`      — it WAS evaluated against this estimate's measurement and
+   *                   the verdict was no, or unknown (`missingVars` says what
+   *                   for). The only one of the three that is a statement
+   *                   about the job.
+   *
+   * `src/jobs/estimate-draft.ts` records the server's reason for refusing a
+   * code the model suggested, and that reason has to be the one about the ROOF
+   * — "this report records no existing layer count" — rather than whichever
+   * line the model happened to list first, which could just as easily produce
+   * "it applies only to labor items". The second is true of a line and false
+   * of the estimate, and FR-042 records it as the server's own reason.
+   */
+  about: "line" | "condition" | "roof";
+  /**
    * Non-empty means the predicate COULD NOT BE EVALUATED rather than did not
    * hold — data-model.md §7: "a NULL field means the condition does not apply
    * AND records that it could not be evaluated." The two must be shown
@@ -256,6 +279,7 @@ export function selectConditions(
           kind === null
             ? "it applies only to particular kinds of item, and this line is not priced from the catalog"
             : `it applies only to ${row.appliesToKinds!.join(", ")} items`,
+        about: "line",
         missingVars: [],
       });
       continue;
@@ -266,7 +290,13 @@ export function selectConditions(
       // from `always`: a factor that silently applied to every job because
       // its author left the predicate blank is the failure that
       // nullability exists to avoid.
-      unapplied.push({ code: row.code, name: row.name, reason: "it is only applied by hand", missingVars: [] });
+      unapplied.push({
+        code: row.code,
+        name: row.name,
+        reason: "it is only applied by hand",
+        about: "condition",
+        missingVars: [],
+      });
       continue;
     }
 
@@ -276,6 +306,7 @@ export function selectConditions(
         code: row.code,
         name: row.name,
         reason: `its condition could not be read (${parsed.error})`,
+        about: "condition",
         missingVars: [],
       });
       continue;
@@ -287,6 +318,7 @@ export function selectConditions(
         code: row.code,
         name: row.name,
         reason: evaluation.reason,
+        about: "roof",
         missingVars: evaluation.missingVars,
       });
       continue;
@@ -474,6 +506,7 @@ export function priceLine(input: PriceLineInput, context: LinePricingContext): P
           code: row.code,
           name: row.name,
           reason: "this line's cost has not been split into components, so there is nothing for a condition to adjust",
+          about: "line" as const,
           missingVars: [] as readonly string[],
         })),
       }
