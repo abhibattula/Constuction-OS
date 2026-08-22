@@ -74,6 +74,26 @@ export const opportunitySource = tenantTable(
     accessBasis: text("access_basis").notNull(),
     baseUrl: text("base_url").notNull(),
     enabled: boolean("enabled").notNull().default(true),
+
+    // --- Per-source retrieval state (migration 0054) -----------------------
+    //
+    // FR-033b says the view must show when the list was last retrieved, "so a
+    // contractor is never misled about how current it is", and the obvious
+    // reading -- `max(opportunity.retrieved_at)` -- lies in exactly the case
+    // that matters. A refresh that ran and matched nothing leaves no row to
+    // carry a timestamp, so the surface would say "never retrieved" about a
+    // list it had just refreshed, and a contractor would refresh again.
+    //
+    // The same three columns are what make T082's per-source failure DURABLE
+    // rather than something only the request that failed could see: the next
+    // page load still says which source is down and since when, instead of
+    // quietly showing a shorter list.
+    /** When a refresh last TRIED this source, whatever came of it. */
+    lastAttemptedAt: timestamp("last_attempted_at", { withTimezone: true }),
+    /** When a refresh last read this source successfully. What the view prints as "last retrieved". */
+    lastSucceededAt: timestamp("last_succeeded_at", { withTimezone: true }),
+    /** Why the last attempt failed, or null when it did not. Cleared on the next success -- it describes the LAST attempt, not the history. */
+    lastError: text("last_error"),
   },
   (t) => [
     index("opportunity_source_company_id_idx").on(t.companyId),
@@ -83,6 +103,12 @@ export const opportunitySource = tenantTable(
     /** FR-037's "each entry states the basis on which access is permitted", as a constraint rather than a hope. */
     check("opportunity_source_access_basis_check", sql`length(btrim(${t.accessBasis})) > 0`),
     check("opportunity_source_base_url_check", sql`${t.baseUrl} like 'https://%'`),
+    /** A recorded failure belongs to an attempt, and a success is an attempt too. */
+    check(
+      "opportunity_source_attempt_check",
+      sql`(${t.lastError} is null or ${t.lastAttemptedAt} is not null)
+          and (${t.lastSucceededAt} is null or ${t.lastAttemptedAt} is not null)`,
+    ),
   ],
 );
 export type OpportunitySource = typeof opportunitySource.$inferSelect;

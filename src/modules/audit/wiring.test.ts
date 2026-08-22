@@ -138,7 +138,10 @@ import { createMeasurementReport, verifyMeasurementReport } from "@/modules/meas
 import { updateConnectStatusFromAccountEvent } from "@/modules/payment/connect";
 import { runDispositionRollup, setAiDraftingDefaultOn } from "@/modules/ai/rollup";
 import { updateCompanySettings } from "@/modules/company";
+import { recordOpportunityDecision, refreshOpportunities } from "@/modules/opportunity";
+import { opportunity } from "@/db/schema/opportunity";
 import { createTestDb, type TestDb } from "@/test/db";
+import { federalExtract, fetchReturning } from "@/test/opportunity-fixtures";
 
 let testDb: TestDb;
 let companyId: string;
@@ -182,6 +185,10 @@ const ids = {
   bidDeliveryId: "",
   systemBidDeliveryId: "",
   scopeStatementId: "",
+  // Group H, T090 — a bid/no-bid decision is a record the company reads
+  // back next quarter, so it is audited and so it is driven here.
+  pursuedDecisionId: "",
+  declinedDecisionId: "",
 };
 
 type AuditRow = typeof auditLog.$inferSelect;
@@ -774,6 +781,69 @@ beforeAll(async () => {
     );
   }
 
+  // --- Public opportunities: the bid/no-bid decision (group H, T090) -----
+  // contracts/events.md lists exactly one audited action for this domain,
+  // `opportunity_decision/recorded`, and this file's own header states the
+  // rule that puts it here: new money/legal mutations get driven in the same
+  // change that adds them. A pursue decision ALSO produces a bid package
+  // through G1's module, so the `bid_package/created` row below is written by
+  // the same code path the bidding block above already covers -- which is the
+  // point of going through the module rather than inserting.
+  {
+    // The company's matching configuration, written directly: it is the
+    // premise of the drive rather than the mutation under test, and the
+    // settings action that owns it writes a `company/settings_updated` row
+    // this block has no business producing a second time.
+    await withCompany(
+      companyId,
+      (tx) =>
+        tx
+          .update(company)
+          .set({ tradeClassificationCodes: ["238160"], serviceAreaStates: ["TX"] })
+          .where(eq(company.id, companyId)),
+      testDb.db,
+    );
+
+    await refreshOpportunities(
+      session,
+      {
+        fetchImpl: fetchReturning(
+          federalExtract([
+            { noticeId: "wiring-pursued", title: "Wiring roof replacement" },
+            { noticeId: "wiring-declined", title: "Wiring reroof, other side of the state" },
+          ]),
+        ),
+      },
+      testDb.db,
+    );
+
+    const retrieved = await withCompany(
+      companyId,
+      (tx) => tx.select().from(opportunity).where(eq(opportunity.companyId, companyId)),
+      testDb.db,
+    );
+    const byExternalId = Object.fromEntries(retrieved.map((row) => [row.externalId, row.id]));
+
+    ids.pursuedDecisionId = (
+      await recordOpportunityDecision(
+        session,
+        { opportunityId: byExternalId["wiring-pursued"]!, decision: "pursue" },
+        testDb.db,
+      )
+    ).decisionId;
+    ids.declinedDecisionId = (
+      await recordOpportunityDecision(
+        session,
+        {
+          opportunityId: byExternalId["wiring-declined"]!,
+          decision: "no_bid",
+          reason: "Outside the crew's travel radius",
+        },
+        testDb.db,
+      )
+    ).decisionId;
+  }
+
   // --- Expiry sweep LAST: by now every other proposal is terminal, so the
   // --- injected future clock expires exactly the one live proposal ---------
   {
@@ -1041,6 +1111,10 @@ const NO_PRE_IMAGE_EXEMPT = new Set([
   // construction: a delivery that later fails is a NEW row.
   "bid_addendum/recorded",
   "bid_delivery/recorded",
+  // An `opportunity_decision` row IS the decision. There is no earlier state
+  // of it: the unique index on `opportunity_id` means a company decides once,
+  // so a pre-image would always be the same absence.
+  "opportunity_decision/recorded",
 ]);
 
 /**
@@ -1099,6 +1173,7 @@ const EXPECTED_AUDIT_SURFACE = [
   "lead/stage_manually_moved",
   "measurement_report/created",
   "measurement_report/verified",
+  "opportunity_decision/recorded",
   "payment/created",
   "payment/failed",
   "payment/processing",
@@ -1202,6 +1277,40 @@ describe("the commercial bid package: every audited mutation of the bidding doma
     expect(cleared.previousValue).toMatchObject({ requiresReprice: true });
     const acknowledged = expectAudit(rows, { entityType: "bid_addendum", action: "acknowledged", actor: USER_ACTOR, previousValueNonNull: true });
     expect(acknowledged.previousValue).toMatchObject({ acknowledgedAt: null, acknowledgedBy: null });
+  });
+
+  it("the bid/no-bid decision: one row per decision, carrying the solicitation as it stood", async () => {
+    const pursued = await rowsFor(ids.pursuedDecisionId);
+    const pursue = expectAudit(pursued, {
+      entityType: "opportunity_decision",
+      action: "recorded",
+      actor: USER_ACTOR,
+    });
+    expect(pursue.newValue).toMatchObject({
+      decision: "pursue",
+      title: "Wiring roof replacement",
+      officialUrl: "https://sam.gov/opp/wiring-pursued/view",
+    });
+    // The package the decision produced is named on the row, and exists.
+    const pursuedPackageId = (pursue.newValue as { bidPackageId: string }).bidPackageId;
+    expect(pursuedPackageId).toBeTruthy();
+    expectAudit(await rowsFor(pursuedPackageId), {
+      entityType: "bid_package",
+      action: "created",
+      actor: USER_ACTOR,
+    });
+
+    const declined = await rowsFor(ids.declinedDecisionId);
+    const noBid = expectAudit(declined, {
+      entityType: "opportunity_decision",
+      action: "recorded",
+      actor: USER_ACTOR,
+    });
+    expect(noBid.newValue).toMatchObject({
+      decision: "no_bid",
+      reason: "Outside the crew's travel radius",
+      bidPackageId: null,
+    });
   });
 
   it("the re-delivery is its own row, because bid_delivery is append-only", async () => {

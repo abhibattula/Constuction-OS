@@ -126,6 +126,7 @@ const ROLE_SITES: RoleSite[] = [
   { file: "modules/estimate/index.ts", lines: 3, reason: "Three owner-only pricing guards (exact match). isAccessible now delegates to seesWholeCompany and names no literal; the sales branch is untouched." },
   { file: "modules/export/index.ts", lines: 1, reason: "session.role !== 'owner_office' — exact match." },
   { file: "modules/import/index.ts", lines: 2, reason: "session.role !== 'owner_office' — exact match." },
+  { file: "modules/opportunity/index.ts", lines: 1, reason: "OPPORTUNITY_ROLES (owner_office, estimator) — one list, read by one guard. Group H's own surface, which sales could never reach because it did not exist; and the two roles are the same two that may assemble a bid package, because a pursue decision creates one." },
   { file: "modules/pricebook/index.ts", lines: 2, reason: "Two owner-only catalog guards — exact match." },
 ];
 
@@ -225,7 +226,7 @@ describe("every role check in the product is accounted for", () => {
     ).toEqual([]);
   });
 
-  it("names `estimator` in exactly the four places T068 was allowed to touch", () => {
+  it("names `estimator` in exactly the places it has been allowed to reach", () => {
     const mentioning = sourceFiles(SRC_DIR)
       .filter((full) => /["']estimator["']/.test(readFileSync(full, "utf8")))
       .map((full) => full.slice(SRC_DIR.length + 1).replace(/\\/g, "/"))
@@ -239,6 +240,13 @@ describe("every role check in the product is accounted for", () => {
       "lib/env.ts",
       // The surface the role exists for.
       "modules/bidding/index.ts",
+      // T068's four became five in group H. Public opportunities are the
+      // channel that FEEDS a bid package — a pursue decision creates one
+      // through the bidding module — so the two roles that may assemble a
+      // package are the two that may work with opportunities, and giving them
+      // a different answer would mean an estimator could build the bid but not
+      // find the job. `sales` is on neither list, unchanged (FR-029h).
+      "modules/opportunity/index.ts",
     ]);
   });
 });

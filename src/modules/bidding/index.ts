@@ -300,13 +300,20 @@ const createBidPackageSchema = z.object({
   dueAt: z.date(),
   leadId: z.string().uuid().nullish(),
   officialUrl: z.string().trim().min(1).nullish(),
+  /**
+   * The public solicitation this package came from (group H, T090). Set only
+   * by `recordOpportunityDecision`'s `pursue` branch, which carries
+   * `official_url` and `due_at` across with it — which is what contracts/api.md
+   * section 3's "from an accepted opportunity" means in full.
+   */
+  opportunityId: z.string().uuid().nullish(),
 });
 export type CreateBidPackageParams = z.input<typeof createBidPackageSchema>;
 
 /**
  * `createBidPackage` (contracts/api.md section 3) — from scratch, from a
- * lead, or (once group H lands `opportunity`) from an accepted public
- * opportunity carrying its `official_url` and `due_at`.
+ * lead, or from an accepted public opportunity carrying its `official_url`
+ * and `due_at`.
  *
  * Starts at `invited`: the invitation is recorded and no decision has been
  * made. No estimate is attached here — `attachEstimate` requires an APPROVED
@@ -317,44 +324,76 @@ export async function createBidPackage(
   params: CreateBidPackageParams,
   db?: Database,
 ): Promise<{ bidPackageId: string }> {
+  return withCompany(session.companyId, (tx) => createBidPackageInTx(tx, session, params), db);
+}
+
+/**
+ * The same creation, inside a transaction the caller already holds.
+ *
+ * EXPORTED FOR ONE CALLER, AND FOR A REASON THE ALTERNATIVES MAKE PLAIN.
+ * `recordOpportunityDecision` writes an `opportunity_decision` row AND the
+ * package that decision produced (T090, FR-035), and those two facts have to
+ * commit together: a package with no decision behind it is an invitation
+ * nobody can explain, and a `pursue` decision whose `bid_package_id` points at
+ * nothing is a promise the surface cannot keep. Calling the public
+ * `createBidPackage` from inside that transaction would open a savepoint and
+ * re-establish tenancy the enclosing transaction already has; writing a second
+ * insert in the opportunity module would be the second package writer this
+ * module exists to prevent, and the brief says so in as many words.
+ *
+ * BEING EXPORTED MAKES IT A DOOR, and the door is watched rather than locked,
+ * the same answer the guarded transition helper above got: the walker in
+ * src/modules/opportunity/refresh.test.ts enumerates every non-test mention of
+ * this name in `src/` and fails when one appears outside this module and the
+ * opportunity module. It is a narrower door than that one — everything it
+ * writes is an `invited` package with an audit row, and it takes no status —
+ * but "narrower" is not "safe", and a guard nobody wrote is how this feature
+ * has been found out before. (Spelling the other helper's name here would have
+ * been counted by ITS walker, which is why this sentence does not.)
+ */
+export async function createBidPackageInTx(
+  tx: DatabaseTransaction,
+  session: Session,
+  params: CreateBidPackageParams,
+): Promise<{ bidPackageId: string }> {
   assertCanAssemble(session, "createBidPackage");
   const parsed = createBidPackageSchema.parse(params);
 
-  return withCompany(
-    session.companyId,
-    async (tx) => {
-      const [row] = await tx
-        .insert(bidPackage)
-        .values({
-          companyId: session.companyId,
-          generalContractorName: parsed.generalContractorName,
-          projectName: parsed.projectName,
-          dueAt: parsed.dueAt,
-          leadId: parsed.leadId ?? null,
-          officialUrl: parsed.officialUrl ?? null,
-          status: "invited",
-          createdBy: session.userId,
-        })
-        .returning({ id: bidPackage.id });
+  const [row] = await tx
+    .insert(bidPackage)
+    .values({
+      companyId: session.companyId,
+      generalContractorName: parsed.generalContractorName,
+      projectName: parsed.projectName,
+      dueAt: parsed.dueAt,
+      leadId: parsed.leadId ?? null,
+      opportunityId: parsed.opportunityId ?? null,
+      officialUrl: parsed.officialUrl ?? null,
+      status: "invited",
+      createdBy: session.userId,
+    })
+    .returning({ id: bidPackage.id });
 
-      await writeAudit(tx, {
-        companyId: session.companyId,
-        entityType: "bid_package",
-        entityId: row!.id,
-        action: "created",
-        actorUserId: session.userId,
-        newValue: {
-          generalContractorName: parsed.generalContractorName,
-          projectName: parsed.projectName,
-          dueAt: parsed.dueAt.toISOString(),
-          status: "invited",
-        },
-      });
-
-      return { bidPackageId: row!.id };
+  await writeAudit(tx, {
+    companyId: session.companyId,
+    entityType: "bid_package",
+    entityId: row!.id,
+    action: "created",
+    actorUserId: session.userId,
+    newValue: {
+      generalContractorName: parsed.generalContractorName,
+      projectName: parsed.projectName,
+      dueAt: parsed.dueAt.toISOString(),
+      status: "invited",
+      // Carried onto the audit row because "where did this package come from"
+      // is the question a public-work bid gets asked, and the answer must not
+      // depend on the opportunity row still being readable.
+      opportunityId: parsed.opportunityId ?? null,
+      officialUrl: parsed.officialUrl ?? null,
     },
-    db,
-  );
+  });
+
+  return { bidPackageId: row!.id };
 }
 
 /**

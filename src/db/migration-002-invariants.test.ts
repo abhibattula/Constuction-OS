@@ -82,6 +82,7 @@ const FEATURE_002_TAGS = [
   "0051_bidding",
   "0052_bid-delivery-provider-ref",
   "0053_opportunity",
+  "0054_opportunity-source-retrieval-state",
 ];
 
 function migrationStatements(tag: string): string[] {
@@ -1484,7 +1485,7 @@ describe("feature 002's migrations, applied to a database that already has data"
 
   // --- 0050 onwards, the purely additive tail ---------------------------
 
-  it("0050 to 0053 apply onto the populated database, change nothing anyone has been sent, and land as real tenant tables", async () => {
+  it("0050 to 0054 apply onto the populated database, change nothing anyone has been sent, and land as real tenant tables", async () => {
     const beforeAdditive = await sentDocumentFingerprint();
     await applyMigrations(client, FEATURE_002_TAGS.slice(13));
     // FR-038c/FR-029c on the two migrations that carry no backfill at all:
