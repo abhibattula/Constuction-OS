@@ -1030,6 +1030,24 @@ describe("server authority over the model's advisory output (T101/T102, contract
             appliesToKinds: ["labor"],
             origin: "manual",
           },
+          {
+            // A BAND ON A VARIABLE THIS PRODUCT HAS NO COLUMN FOR.
+            // `condition_modifier.condition` is jsonb and its schema declares
+            // `var: z.string().min(1)` — no whitelist — so this is a state a
+            // contractor's own catalog can reach. It can never be evaluated,
+            // so it never prices anything; what it CAN do is put a word in a
+            // `missingVars` list, which is what the case below is for.
+            companyId: authCompanyId,
+            code: "VIBE_CHECK",
+            name: "A band naming a field this product does not record",
+            category: "other",
+            target: "labor",
+            factorBps: 500,
+            applyOrder: 50,
+            condition: { kind: "compare", var: "roof_vibe", op: "gte", value: 5 },
+            appliesToKinds: ["labor"],
+            origin: "manual",
+          },
         ]);
 
         return { ownerId: owner!.id, propertyId: prop!.id, reportId: mr!.id, laborItemId: labor!.id, materialItemId: material!.id };
@@ -1274,6 +1292,35 @@ describe("server authority over the model's advisory output (T101/T102, contract
     ]);
     expect(rows[0]!.confidence).toBe("medium");
     expect(rows[0]!.laborCostCents).toBe(11_000);
+  });
+
+  it("does not credit a hold to an observation that could not have caused it", async () => {
+    // `VIBE_CHECK` cannot be evaluated for want of `roof_vibe`, and the model
+    // claims to have observed exactly that word. But `roof_vibe` is not a
+    // measurement field, so confirming it is not a thing a human could do and
+    // it can hold nothing — the hold on this line is `layer_count`'s. A count
+    // that walked every `missingVars` entry on a held line would credit both,
+    // and an estimator would be told a word the product does not record is
+    // keeping a line at low confidence.
+    const { rows, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { layer_count: 2, roof_vibe: 7 } },
+    );
+
+    expect(rows[0]!.confidence).toBe("low"); // held — by layer_count
+    const byField = new Map(review.measurementSuggestions.map((entry) => [entry.field, entry]));
+    expect(byField.get("layer_count")).toEqual({
+      field: "layer_count",
+      value: 2,
+      status: "awaiting_confirmation",
+      heldLineCount: 1,
+    });
+    expect(byField.get("roof_vibe")).toEqual({
+      field: "roof_vibe",
+      value: 7,
+      status: "not_a_measurement_field",
+      heldLineCount: 0,
+    });
   });
 
   it("records an observation that is not a measurement field at all, rather than dropping it (FR-042)", async () => {
