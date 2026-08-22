@@ -102,6 +102,7 @@ company, a real homeowner, or a real dollar. Before it is, read `docs/ops/launch
 | --- | --- |
 | How to use the product | `docs/manual/README.md` |
 | How the system works | `docs/architecture.md` |
+| What changed in this release | `docs/release-notes.md` |
 | What is not built, honestly | `docs/known-limitations.md` |
 | What must be true before launch | `docs/ops/launch-gates.md` |
 | Setting up external services | `docs/ops/services.md` |
