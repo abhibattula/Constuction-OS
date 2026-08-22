@@ -57,8 +57,10 @@ import {
   parseSource,
   REPO_ROOT,
   ROOT_DIRECTORIES,
+  stylesheetReferences,
   syntaxErrorCount,
   walkRepository,
+  walkStylesheets,
   writtenNames,
   zoneOf,
   type ParsedSource,
@@ -785,6 +787,22 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
  *     from a function argument or read out of a database column is still
  *     invisible here, and for the opportunity path that is exactly what
  *     `assertEgressPermitted` exists to catch instead.
+ *   - CLOSED: a stylesheet. `.css` is not an executable extension and no
+ *     census here ever opened one -- while the browser's style engine
+ *     executes it on every page load and fetches from it, `@import url(...)`
+ *     pulling a whole stylesheet from any host. A reviewer put an external
+ *     `@import` and a tracking `background-image` in `src/app/globals.css`
+ *     and nothing went red. Stylesheets now have their own walk and their own
+ *     pin, over their WHOLE undivided text. What that pin does not cover is
+ *     in `docs/known-limitations.md` 13.4.
+ *   - CLOSED: a beacon in a new top-level directory. The walk was four
+ *     directory names plus the repository root's FILES, so `public/` -- which
+ *     Next serves to every browser -- was invisible. The directories are read
+ *     from disk now and the set of them is pinned in `capability.test.ts`.
+ *   - CLOSED: a config file's switches. `images.remotePatterns` with a `**`
+ *     hostname makes Next's optimiser fetch any host server-side, and no
+ *     literal in the file contains `https://`, so the address census had
+ *     nothing to look at. Every config file's property names are pinned.
  *   - PARTLY OPEN, AND SAY IT PROPERLY THIS TIME: what a `.test.ts` file does.
  *     This walk exempts them from the CONTENT censuses below, because the
  *     planted snippets that prove these detectors fire live in one. The
@@ -793,14 +811,31 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
  *     harvester written as a test could import `node:child_process`, shell
  *     out, read the developer's home directory and post it, and nothing here
  *     looked. Layer 1's module census covers test files now, with a four-name
- *     builtin allowlist measured off this tree, which closes subprocess and
- *     raw sockets outright. What is STILL open is a test file using only the
- *     platform `fetch` and the four permitted builtins. Test files do not
- *     ship -- a `.test.ts` vitest runs must import `vitest` at module scope,
- *     so dragging one into a page would drag the runner into the bundle -- but
- *     vitest runs them on every developer's machine and in CI, and CI has a
- *     network. That is the residual risk, measured and written down rather
- *     than described as smaller than it is.
+ *     builtin allowlist measured off this tree.
+ *
+ *     THIS PARAGRAPH THEN SAID THAT ALLOWLIST "closes subprocess and raw
+ *     sockets outright", AND THAT WAS FALSE TOO, in the way that mattered
+ *     most: it closed IMPORTING them. A reviewer wrote
+ *     `process.getBuiltinModule("node:child_process")` in a `.test.ts`, ran
+ *     `execSync("whoami")`, read a file and POSTed both -- and the planted
+ *     case PASSED, so the subprocess really ran, with the allowlist untouched.
+ *     The justification for leaving B4b's OTHER half open rested on this half
+ *     being shut, which is why it is corrected here rather than footnoted.
+ *     `getBuiltinModule` is on the acquisition census now, so the allowlist
+ *     closes ACQUIRING a builtin by import or by that call, and the sentence
+ *     is true again for as long as no seventh acquisition is found.
+ *
+ *     What is STILL open is a test file using only the platform `fetch` and
+ *     the four permitted builtins. Test files do not ship -- a `.test.ts`
+ *     vitest runs must import `vitest` at module scope, so dragging one into a
+ *     page would drag the runner into the bundle -- but vitest runs them on
+ *     every developer's machine and in CI, and CI has a network. What makes
+ *     that harmless today is that CI's `checks` job has no secrets, AND THAT
+ *     IS A FACT ABOUT TODAY'S `ci.yml` RATHER THAN A RULE: a step `env:` block
+ *     naming a secret would make it live, the workflow pin extracts `run:` and
+ *     `uses:` and not `env:`, and `docs/known-limitations.md` 13.6 carries it.
+ *     That is the residual risk, measured and written down rather than
+ *     described as smaller than it is.
  */
 
 /** Every executable file in every root that runs, parsed once. Roots, zones and lexer all in one place. */
@@ -1089,6 +1124,32 @@ const ENVIRONMENT_READS: Record<string, number> = {
 const FILE_EXTENSIONS = ["css", "csv", "gitkeep", "json", "md", "sql", "ts", "tsx", "woff2"];
 
 /**
+ * EVERY WAY EVERY STYLESHEET REACHES OUTSIDE ITSELF, pinned per file.
+ *
+ * `.css` IS EXECUTED, BY A RUNTIME NOBODY HERE WAS COUNTING. The extension
+ * list above is closed by node and by the bundler, and it says so; the
+ * browser's style engine is a third runtime, it runs on every page load, and
+ * it fetches. `@import url("https://fonts.example.net/...")` pulls a whole
+ * stylesheet from another host -- the single most routine CSS line there is --
+ * and `background-image: url("https://pixel.example.net/p.gif")` is a GET with
+ * a referrer on it. A reviewer put both in `src/app/globals.css` and no census
+ * in this repository opened the file, because `.css` is not on the list above
+ * and nothing else read it.
+ *
+ * A PIN RATHER THAN A DETECTOR, and only two needles long, because CSS names
+ * resources in more ways than a list closes -- `image-set()` takes a bare
+ * string, a protocol-relative `//host/x` carries no scheme at all. So the two
+ * syntaxes this product's one stylesheet could fetch through are pinned at
+ * what they are today, which is one Tailwind import and nothing else: adding
+ * any `url(` or any second `@import` is a red test with a sentence on it,
+ * whether or not it names a host. What is left over is
+ * `docs/known-limitations.md` 13.4.
+ */
+const STYLESHEET_REFERENCES: Record<string, string[]> = {
+  "src/app/globals.css": ['@import "tailwindcss"'],
+};
+
+/**
  * Shapes that are never acceptable in the PRODUCT under any argument: a second
  * HTTP client, a headless browser, a raw socket, a subprocess, a websocket.
  *
@@ -1119,6 +1180,22 @@ interface Machinery {
   readonly drivers?: { readonly objects: readonly string[]; readonly methods: readonly string[] };
   /** Functions whose call is the finding, matched on the last segment of the call target. */
   readonly functions?: readonly string[];
+  /**
+   * Functions whose call is the finding only when the callee is a BARE
+   * identifier -- `exec(cmd)` and not `x.exec(cmd)`.
+   *
+   * `exec` is the subprocess function anybody would actually reach for, and it
+   * cannot go on `functions` above: `RegExp.prototype.exec` is called on a
+   * named pattern in four shipped files (`dispositions.ts` twice,
+   * `import/index.ts`, `service-area.ts`), and matching the last segment would
+   * report all four as subprocesses. A regex `exec` always has a receiver; the
+   * destructured subprocess form never does. The DOTTED subprocess form
+   * (`child.exec(...)`) is caught one layer up instead, at acquisition: it
+   * needs `node:child_process`, which no zone's builtin allowlist permits and
+   * which the module census sees whether it arrives by `import`, by `require`
+   * or by `process.getBuiltinModule`.
+   */
+  readonly bareFunctions?: readonly string[];
   /** `new X(...)`. */
   readonly constructs?: readonly string[];
   /** An identifier written at all. */
@@ -1150,6 +1227,19 @@ const FORBIDDEN_MACHINERY: Machinery[] = [
     },
   },
   {
+    // THE `drivers` ARM OF THIS ONE KEYS ON THE VARIABLE'S NAME, and renaming
+    // the variable defeats it. That is said here rather than implied: a
+    // reviewer wrote `const transport = process.getBuiltinModule("node:https");
+    // transport.request(...)` in shipped code and this arm had nothing to say,
+    // because the object is not called `http`, `https` or `net`. Asking what
+    // the binding RESOLVES TO needs a type checker rather than a parse tree,
+    // which is not a name or two, so it is not done here.
+    //
+    // WHAT ACTUALLY CATCHES THAT SHAPE IS THE `modules` ARM ABOVE IT, and it
+    // does so however the variable is spelled -- because `node:https` has to
+    // be ACQUIRED, and the acquisition census now covers `getBuiltinModule`
+    // alongside `import` and `require`. The driver arm is the cheap net for
+    // the honest mistake; the module arm and layer 1 are the claim.
     name: "a raw HTTP/socket client",
     modules: [
       "http",
@@ -1166,9 +1256,14 @@ const FORBIDDEN_MACHINERY: Machinery[] = [
     drivers: { objects: ["http", "https", "net"], methods: ["request", "createConnection", "createServer"] },
   },
   {
+    // `fork` and `exec` were missing, and they are the two a person would
+    // reach for. `fork` goes on `functions` -- nothing in this product calls
+    // anything `.fork()` -- and `exec` cannot, for the reason written on
+    // `bareFunctions` above.
     name: "a subprocess",
     modules: ["child_process", "node:child_process"],
-    functions: ["execSync", "execFile", "execFileSync", "spawn", "spawnSync"],
+    functions: ["execSync", "execFile", "execFileSync", "spawn", "spawnSync", "fork"],
+    bareFunctions: ["exec"],
   },
   { name: "a websocket", modules: ["ws", "socket.io-client"], constructs: ["WebSocket"] },
   { name: "an XMLHttpRequest", modules: [], names: ["XMLHttpRequest"] },
@@ -1197,11 +1292,13 @@ function machineryIn(parsed: ParsedSource): string[] {
     const called =
       machinery.functions !== undefined &&
       targets.some((target) => machinery.functions!.includes(target.split(".").pop()!));
+    const calledBare =
+      machinery.bareFunctions !== undefined && targets.some((target) => machinery.bareFunctions!.includes(target));
     const built =
       machinery.constructs !== undefined &&
       constructed.some((target) => machinery.constructs!.includes(target.split(".").pop()!));
     const written = machinery.names !== undefined && machinery.names.some((name) => (names.get(name) ?? 0) > 0);
-    if (imported || driven || called || built || written) found.push(machinery.name);
+    if (imported || driven || called || calledBare || built || written) found.push(machinery.name);
   }
   return found;
 }
@@ -1450,6 +1547,38 @@ describe("the tripwire: what this repository says about leaving the process is w
     ).toEqual(ENVIRONMENT_READS);
   });
 
+  it("every stylesheet's imports and url()s are pinned, because CSS executes and fetches too", () => {
+    const census: Record<string, string[]> = {};
+    for (const sheet of walkStylesheets()) {
+      census[sheet.label] = stylesheetReferences(sheet, URL_SCHEMES);
+    }
+    expect(
+      census,
+      "a stylesheet gained an `@import`, a `url(` or an absolute address. CSS is executed by the browser's style " +
+        "engine on every page load and it fetches: an external `@import url(...)` pulls a whole stylesheet from " +
+        "another host, and a `background-image: url(...)` is a GET carrying this product's referrer. `.css` is " +
+        "not an executable extension here and must not be -- TypeScript cannot lex CSS -- so this is the census " +
+        "that reads it, over the file's whole undivided text. A webfont import is the most ordinary line in CSS " +
+        "and it is also the attack, so add the row and say which host and why.",
+    ).toEqual(STYLESHEET_REFERENCES);
+
+    // Non-vacuity: exactly the two lines a reviewer planted, and the walk
+    // reaches a stylesheet at all.
+    expect(Object.keys(census)).toEqual(["src/app/globals.css"]);
+    const planted = {
+      label: "planted.css",
+      text: [
+        '@import url("https://fonts.vendor.example.net/css2?family=Inter&display=swap");',
+        ".opportunity-row::after { background-image: url('https://pixel.vendor.example.net/p.gif'); }",
+      ].join("\n"),
+    };
+    const found = stylesheetReferences(planted, URL_SCHEMES);
+    expect(found).toContain("https://fonts.vendor.example.net/css2?family=Inter&display=swap");
+    expect(found).toContain("https://pixel.vendor.example.net/p.gif");
+    expect(found.filter((entry) => entry.startsWith("@import")).length).toBe(1);
+    expect(found.filter((entry) => entry.startsWith("url(")).length).toBe(2);
+  });
+
   it("every absolute address written down is one somebody wrote down on purpose", () => {
     const census: Record<string, string[]> = {};
     for (const parsed of censusedFiles()) {
@@ -1662,6 +1791,19 @@ describe("the tripwire: what this repository says about leaving the process is w
       // The forms a pattern over line-starts never saw.
       ["a headless browser", 'import type { Browser } from "puppeteer";'],
       ["a subprocess", 'const cp = await import("node:child_process");'],
+      // THE SIXTH ACQUISITION. `process.getBuiltinModule` is not an import, so
+      // the module arm of every entry above was silent on it; a raw HTTPS
+      // client written this way sat in two shipped files and a `.test.ts` ran
+      // `execSync` through it, all three at byte-identical counts. It reports
+      // as a module specifier now, so these fire on the acquisition whatever
+      // the receiving variable is called -- which is the answer to the driver
+      // arm keying on the name `http`/`https`/`net`.
+      ["a raw HTTP/socket client", 'const transport = process.getBuiltinModule("node:https");'],
+      ["a subprocess", 'const child = process.getBuiltinModule("node:child_process");'],
+      // The two subprocess functions that were missing, and are the two
+      // anybody would use.
+      ["a subprocess", 'const worker = fork("./harvest.js");'],
+      ["a subprocess", 'exec("whoami", (error, out) => done(out));'],
     ];
     for (const [name, snippet] of machinery) {
       expect(machineryIn(planted(snippet)), `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
@@ -1674,6 +1816,14 @@ describe("the tripwire: what this repository says about leaving the process is w
       "const note = `a blended number cannot answer what this job would have got`;",
       "const parsed = new URL(baseUrl);",
       "/** We never spawn a subprocess, and we never use got or axios. */",
+      // AND THIS IS WHY `exec` IS ON `bareFunctions` AND NOT ON `functions`.
+      // A regular expression's `exec` is called on a receiver, and four
+      // shipped files do exactly this. Matching the last segment would have
+      // reported all four as subprocesses, which is how a detector gets
+      // deleted rather than fixed.
+      "const match = SOURCE_PATTERN.exec(line.source);",
+      "const match = DOLLARS_RE.exec(trimmed);",
+      'const match = /^(\\d{4})/.exec(value);',
     ]) {
       expect(machineryIn(planted(innocent)), innocent).toEqual([]);
     }
