@@ -444,6 +444,44 @@ describe("what the AI suggested, and what the server did", () => {
     expect(text).toContain("Every condition is decided against the report");
   });
 
+  /**
+   * A RE-DRAFT'S VERDICT SUPERSEDES THE ONE BEFORE IT, exactly as its lines do.
+   *
+   * Lines a human already inked keep the `ai_event_id` of the draft that
+   * produced them, so an estimate that has been drafted twice carries two
+   * events on screen at once. Reading the wrong one prints a verdict about a
+   * roof nobody is looking at any more — and with one event in the fixture,
+   * every case above passes whichever one is picked.
+   */
+  it("reads the newest run's verdict when an estimate has been drafted twice", async () => {
+    h.getWithLines.mockResolvedValue({ ...WITH_LINES, lines: [DRAFTED_LINE, { ...DRAFTED_LINE, id: "line-2", aiEventId: "event-0" }] });
+    h.withCompany.mockResolvedValue([
+      {
+        id: "event-0",
+        output: null,
+        createdAt: new Date("2026-08-01T00:00:00Z"),
+        suggestionReview: {
+          ...EMPTY_REVIEW,
+          modifierCodes: { suggested: [], accepted: [], rejected: [], appliedUnsuggested: ["STALE_BAND"] },
+        },
+      },
+      {
+        id: "event-1",
+        output: null,
+        createdAt: new Date("2026-08-02T00:00:00Z"),
+        suggestionReview: {
+          ...EMPTY_REVIEW,
+          modifierCodes: { suggested: [], accepted: [], rejected: [], appliedUnsuggested: ["CURRENT_BAND"] },
+        },
+      },
+    ]);
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("CURRENT_BAND");
+    expect(text).not.toContain("STALE_BAND");
+  });
+
   it("draws nothing at all when the draft suggested and observed nothing", async () => {
     withReview(EMPTY_REVIEW);
 
