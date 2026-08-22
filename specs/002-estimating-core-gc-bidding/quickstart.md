@@ -125,7 +125,16 @@ matches — retrieval is on demand by design, and the page says so rather than l
 Before that: set a trade classification and a service area in Settings > Company. Until you do, the
 opportunities view tells you which of the two is missing rather than showing an empty list (FR-033d).
 Note that the federal source publishes city and state and no county, so a service area of counties
-alone matches nothing from it — the settings field says as much.
+alone matches nothing from it — the settings field says as much, and so does the opportunities page
+beside the empty list.
+
+**And expect nothing to be retrieved.** The federal source is seeded **switched off**
+(`endpointVerified: false` on the adapter), because its base URL was written from the extract's
+published description rather than from a request nobody here could make. Pressing Refresh reads
+nothing and the page says so and why. Four artefacts turn it on — `docs/ops/launch-gates.md` 6.8 and
+task T124 — and until then this step verifies the copy, the configuration gate and the source block,
+not a retrieval. To exercise a retrieval, `src/test/opportunity-fixtures.ts` switches the source on
+the way an operator would.
 
 ---
 
