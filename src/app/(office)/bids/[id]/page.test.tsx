@@ -68,6 +68,7 @@ function detailFixture(overrides: {
   addenda?: BidPackageDetail["addenda"];
   deliveries?: BidPackageDetail["deliveries"];
   submittedAt?: Date | null;
+  complianceWarnings?: BidPackageDetail["complianceWarnings"];
 } = {}): BidPackageDetail {
   const status = overrides.status ?? "priced";
   return {
@@ -118,6 +119,7 @@ function detailFixture(overrides: {
     addenda: overrides.addenda ?? [],
     deliveries: overrides.deliveries ?? [],
     submittedByName: overrides.submittedAt ? "Dana Owner" : null,
+    complianceWarnings: overrides.complianceWarnings ?? [],
   };
 }
 

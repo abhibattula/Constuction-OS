@@ -142,6 +142,28 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
         </Notice>
       )}
 
+      {/* T098 / FR-032: ASSEMBLY WARNS, SUBMISSION REFUSES. Drawn high on
+          the page and only while the package is still being assembled,
+          because the whole value of the warning is that there is still time
+          to call the agent — a subcontractor who learns about a lapsed
+          certificate from the Submit button at 1:58pm has learned nothing.
+          The refusal itself is in the readiness block further down; this one
+          carries the fix. */}
+      {isAssembling && detail.complianceWarnings.length > 0 && (
+        <Notice tone="stamp" heading="A required document has lapsed" role="status">
+          <ul className="flex flex-col gap-1.5">
+            {detail.complianceWarnings.map((warning) => (
+              <li key={`${warning.reason}-${warning.subject}`}>{warning.detail}</li>
+            ))}
+          </ul>
+          <p className="mt-2">
+            <Link href="/settings/compliance" className="t-link">
+              Open the compliance vault
+            </Link>
+          </p>
+        </Notice>
+      )}
+
       {pkg.status === "no_bid" && (
         <TicketBlock title="Declined" tone="pink">
           <p className="text-sm text-ink">No bid: {pkg.bidNoBidReason}</p>

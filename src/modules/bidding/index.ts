@@ -28,13 +28,14 @@ import { estimate } from "@/db/schema/estimate";
 import { appUser } from "@/db/schema/user";
 import { auditLog } from "@/db/schema/audit";
 import type { Session } from "@/lib/auth";
+import { captureError } from "@/lib/observability";
 import { isChanged } from "@/lib/patch";
 import { writeAudit } from "@/modules/audit";
 import { requireEstimate } from "@/modules/estimate";
 import { getProposalReadinessInTx } from "@/modules/estimate/dispositions";
 import {
+  complianceDocumentGate,
   complianceKindLabel,
-  noComplianceStoreYet,
   requiredDocumentKindsFor,
   type ComplianceGate,
 } from "./compliance";
@@ -1319,7 +1320,7 @@ export type BidSubmissionBlockerReason =
   | "compliance_expired"
   /** FR-032a: a designated-required compliance document is not on file. */
   | "compliance_missing"
-  /** There is no compliance document store to consult (group I) — see ./compliance.ts on why this refuses rather than passes. */
+  /** The compliance document store could not be read — see ./compliance.ts on why an unreadable store refuses rather than passes. */
   | "compliance_unverifiable";
 
 export interface BidSubmissionBlocker {
@@ -1350,7 +1351,7 @@ export async function getBidSubmissionReadinessInTx(
   bidPackageId: string,
   options: { complianceGate?: ComplianceGate; asOf?: Date } = {},
 ): Promise<BidSubmissionReadiness> {
-  const gate = options.complianceGate ?? noComplianceStoreYet;
+  const gate = options.complianceGate ?? complianceDocumentGate;
   const asOf = options.asOf ?? new Date();
   const pkg = await requireBidPackage(tx, bidPackageId);
   const blockers: BidSubmissionBlocker[] = [];
@@ -1419,7 +1420,7 @@ export async function getBidSubmissionReadinessInTx(
         reason: "compliance_unverifiable",
         subject: requiredKinds.join(", "),
         detail:
-          `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and there is no compliance document record to check them against. ` +
+          `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and the compliance document store could not be read to check them. ` +
           "Refusing rather than recording a submission that claims a check nobody performed.",
       });
     } else {
@@ -1427,7 +1428,15 @@ export async function getBidSubmissionReadinessInTx(
         blockers.push({
           reason: "compliance_expired",
           subject: document.kind,
-          detail: `The ${document.label} (${document.kind}) expired on ${document.expiresOn} and is required to submit a bid.`,
+          // The KIND in human words, then the contractor's own name for the
+          // document when there is one — a company holds several
+          // certificates at once, so "your certificate of insurance expired"
+          // is not enough to act on. The raw enum is deliberately not printed
+          // (contracts/api.md section 2's error contract); it is on the
+          // blocker's `subject` for anything reading the structure.
+          detail:
+            `The ${document.label}${document.documentLabel ? ` "${document.documentLabel}"` : ""} expired on ` +
+            `${document.expiresOn} and is required to submit a bid.`,
         });
       }
       for (const kind of verdict.missing) {
@@ -1472,9 +1481,16 @@ export interface SubmitBidParams {
 
 export interface SubmitBidOptions {
   /**
-   * THE COMPLIANCE SEAM. Defaults to `noComplianceStoreYet`, which reports
-   * "no store to consult" and therefore REFUSES (see ./compliance.ts). Group
-   * I passes its reader here and nothing else about this function changes.
+   * THE COMPLIANCE SEAM. Defaults to `complianceDocumentGate`, the real
+   * reader over `compliance_document` (migration 0056) — so every caller in
+   * `src/app` gets a real verdict without passing anything, which is the
+   * shape group G1 built the seam for.
+   *
+   * The parameter remains so a test can place a certificate exactly where it
+   * wants one without a database round trip. It is watched: no non-test
+   * caller outside this module may pass one (./submit-gate.test.ts), because
+   * a permissive gate injected here records a `submitted` row asserting a
+   * check nobody performed.
    */
   complianceGate?: ComplianceGate;
   /** The instant the submission is stamped with, and the instant expiry is evaluated against. Injectable so a certificate can be placed a day either side of the line. */
@@ -1504,8 +1520,9 @@ export interface SubmitBidResult {
  *   - any baseline-labelled price or condition on the attached estimate
  *     (FR-010) — the identical check the proposal path makes;
  *   - any designated-required compliance document that has expired or is
- *     missing (FR-032/FR-032a), and, until group I ships the store, the fact
- *     that it cannot be checked at all.
+ *     missing (FR-032/FR-032a), read from `compliance_document` by
+ *     `complianceDocumentGate`, and — if that store cannot be read at all —
+ *     the fact that the check could not be performed.
  */
 export async function submitBid(
   session: Session,
@@ -2005,6 +2022,37 @@ export async function recordSubcontract(
 
 // --- reads ------------------------------------------------------------------------
 
+/**
+ * ASSEMBLY WARNS; SUBMISSION REFUSES (T098, FR-032, US4 acceptance scenario
+ * 2: "Given an expired compliance document, When the sub assembles a bid
+ * package, Then the package warns that a required document has lapsed").
+ *
+ * THE ASYMMETRY IS THE FEATURE, not an inconsistency to be tidied away. The
+ * same facts reach the estimator twice: here, on the page where the package
+ * is being put together and there is still a week to call the agent; and
+ * again at `submitBid`, where they stop it. A product that only refused would
+ * tell a subcontractor about a lapsed certificate at 1:58pm on the day of a
+ * 2pm deadline, which is the same as not telling them. A product that only
+ * warned would let the bid go out anyway.
+ *
+ * The reasons are deliberately the same vocabulary as
+ * `BidSubmissionBlockerReason`'s three compliance arms, because they are the
+ * same three facts. What differs is the sentence: a warning says what to do
+ * about it, a refusal says what it is stopping.
+ */
+export type BidAssemblyWarningReason = Extract<
+  BidSubmissionBlockerReason,
+  "compliance_expired" | "compliance_missing" | "compliance_unverifiable"
+>;
+
+export interface BidAssemblyWarning {
+  reason: BidAssemblyWarningReason;
+  /** The document kind, or the designated set when the store could not be read. */
+  subject: string;
+  /** A sentence naming what has lapsed and what to do about it. */
+  detail: string;
+}
+
 export interface BidPackageDetail {
   package: BidPackage;
   estimate: typeof estimate.$inferSelect | null;
@@ -2012,6 +2060,73 @@ export interface BidPackageDetail {
   addenda: (typeof bidAddendum.$inferSelect)[];
   deliveries: (typeof bidDelivery.$inferSelect)[];
   submittedByName: string | null;
+  /** FR-032's assembly-time half. Empty when every designated-required document is on file and in force — and empty for a company that has designated none. */
+  complianceWarnings: BidAssemblyWarning[];
+}
+
+/**
+ * The compliance facts, worded as warnings (T098).
+ *
+ * NEVER THROWS. Assembly is a read of a page; a compliance store that cannot
+ * be read must not blank the bid package a contractor is trying to finish.
+ * The failure surfaces as a warning that says the check could not be made —
+ * which is the same tri-state the submit gate refuses on, carried to a
+ * surface where refusing would be the wrong response.
+ */
+export async function getBidAssemblyComplianceWarningsInTx(
+  tx: DatabaseTransaction,
+  companyId: string,
+  options: { complianceGate?: ComplianceGate; asOf?: Date } = {},
+): Promise<BidAssemblyWarning[]> {
+  const gate = options.complianceGate ?? complianceDocumentGate;
+  const asOf = options.asOf ?? new Date();
+  try {
+    const requiredKinds = await requiredDocumentKindsFor(tx, companyId);
+    if (requiredKinds.length === 0) return [];
+
+    const verdict = await gate(tx, companyId, requiredKinds, asOf);
+    if (!verdict.available) {
+      return [
+        {
+          reason: "compliance_unverifiable",
+          subject: requiredKinds.join(", "),
+          detail:
+            `This company requires ${requiredKinds.map(complianceKindLabel).join(", ")} to submit a bid, and the compliance ` +
+            "document store could not be read to check them. Submission will refuse until it can.",
+        },
+      ];
+    }
+
+    const warnings: BidAssemblyWarning[] = [];
+    for (const document of verdict.expired) {
+      warnings.push({
+        reason: "compliance_expired",
+        subject: document.kind,
+        detail:
+          `The ${document.label}${document.documentLabel ? ` "${document.documentLabel}"` : ""} lapsed on ` +
+          `${document.expiresOn}. File the renewal in Settings -> Compliance before this bid is submitted.`,
+      });
+    }
+    for (const kind of verdict.missing) {
+      warnings.push({
+        reason: "compliance_missing",
+        subject: kind,
+        detail: `No ${complianceKindLabel(kind)} is on file, and this company requires one to submit a bid. File it in Settings -> Compliance.`,
+      });
+    }
+    return warnings;
+  } catch (error) {
+    captureError(error, { companyId, stage: "bid-assembly-compliance-warnings" });
+    return [
+      {
+        reason: "compliance_unverifiable",
+        subject: "compliance",
+        detail:
+          "This company's compliance documents could not be read, so nothing here says whether they are in force. " +
+          "Submission will refuse until they can be checked.",
+      },
+    ];
+  }
 }
 
 /** Everything the bid detail page (T071) and the document renderer (T069) need, in one tenant transaction so it is a consistent snapshot. */
@@ -2019,6 +2134,7 @@ export async function getBidPackageDetail(
   session: Session,
   bidPackageId: string,
   db?: Database,
+  options: { complianceGate?: ComplianceGate; asOf?: Date } = {},
 ): Promise<BidPackageDetail> {
   assertCanAssemble(session, "getBidPackageDetail");
   return withCompany(
@@ -2064,7 +2180,9 @@ export async function getBidPackageDetail(
         submittedByName = user?.name ?? null;
       }
 
-      return { package: pkg, estimate: estimateRow ?? null, scope, addenda, deliveries, submittedByName };
+      const complianceWarnings = await getBidAssemblyComplianceWarningsInTx(tx, pkg.companyId, options);
+
+      return { package: pkg, estimate: estimateRow ?? null, scope, addenda, deliveries, submittedByName, complianceWarnings };
     },
     db,
   );
@@ -2082,10 +2200,12 @@ export async function listBidPackages(session: Session, db?: Database): Promise<
 
 export {
   DEFAULT_BID_REQUIRED_DOCUMENT_KINDS,
+  complianceDay,
+  complianceDocumentGate,
   complianceKindLabel,
-  noComplianceStoreYet,
   requiredDocumentKindsFor,
   type ComplianceGate,
   type ComplianceVerdict,
+  type ExpiredComplianceDocument,
 } from "./compliance";
 export { BID_DELIVERY_METHODS, BID_DELIVERY_STATUSES, BID_OUTCOMES, SCOPE_STATEMENT_KINDS };

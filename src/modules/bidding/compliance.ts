@@ -3,79 +3,97 @@
 // stub — see vitest.config.ts.
 import "server-only";
 
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import type { DatabaseTransaction } from "@/db";
+import { company } from "@/db/schema/company";
+import { complianceDocument } from "@/db/schema/compliance";
+import {
+  COMPLIANCE_DOCUMENT_KINDS,
+  complianceKindLabel,
+  DEFAULT_BID_REQUIRED_DOCUMENT_KINDS,
+  type ComplianceDocumentKind,
+} from "@/db/schema/compliance-kind";
+import { captureError } from "@/lib/observability";
 
 /**
- * THE COMPLIANCE SEAM (T067, FR-032/FR-032a) — a bid submission has to answer
- * "is this company's insurance still in force?", and the table that would
- * answer it does not exist yet.
+ * THE COMPLIANCE SEAM (T067/T093, FR-032/FR-032a) — a bid submission has to
+ * answer "is this company's insurance still in force?", and until migration
+ * 0056 the table that would answer it did not exist.
  *
- * `compliance_document` and the company setting that designates which of its
- * kinds block a submission are migration 0053's, in group I (tasks.md T093).
- * This module is the shape of the question, so that the moment those land the
- * gate is one function body away, and so that until they land the submit path
- * REFUSES rather than passing a check it cannot perform.
+ * IT EXISTS NOW. `compliance_document` and `company.
+ * bid_required_document_kinds` are migration 0056's (tasks.md T093), the
+ * reader below is the gate, and it is the DEFAULT — `submitBid` and
+ * `getBidSubmissionReadiness` consult a real store on every company that has
+ * designated anything, without a caller passing anything. The seam's shape is
+ * unchanged, which was the point of building it before the table: group I
+ * replaced one function body and one default, and no call site moved.
  *
- * WHY REFUSING IS THE RIGHT DEFAULT, and not merely the cautious one. The
- * alternative — return "nothing expired" while there is nothing to look at —
- * writes a `submitted` row asserting a check happened. A subcontractor whose
- * certificate lapsed in March would be told the product had verified it. A GC
- * who discovers an expired COI after award does not void the bid; they hold
- * the sub to the price and to the requirement, and the sub buys the coverage
- * at whatever it costs that week. That is the money this gate protects, and a
- * silent pass is the one outcome worse than a refusal a person can read.
+ * WHY THE TRI-STATE SURVIVED THE TABLE LANDING. `available: false` was the
+ * shipped default's whole reason to exist ("there is no store to consult"),
+ * and the obvious tidy-up now is to delete it. It is not dead: a store that
+ * THROWS lands there. The alternative — return "nothing expired" while the
+ * query that would have found something failed — writes a `submitted` row
+ * asserting a check that did not happen. A subcontractor whose certificate
+ * lapsed in March would be told the product had verified it. A general
+ * contractor who discovers an expired COI after award does not void the bid;
+ * they hold the sub to the price and to the requirement, and the sub buys the
+ * cover at whatever it costs that week. That is the money this gate protects,
+ * and a silent pass is the one outcome worse than a refusal a person can
+ * read.
+ *
+ * `asOf` IS PASSED, NEVER READ FROM THE CLOCK, and nothing in this file calls
+ * `new Date()`. Expiry is evaluated against the same instant the submission is
+ * stamped with, so the record cannot disagree with the check that allowed it,
+ * and a test can put a certificate a day either side of the line without
+ * sleeping.
+ *
+ * EVALUATED IN UTC, WHICH FR-032 DOES NOT SAY. The requirement reads
+ * "evaluated against the company's configured timezone", and there is no
+ * `company.timezone` column in this product — src/db/schema/company.ts's
+ * quiet-hours docstring records the same gap for SMS, which interprets its
+ * window against UTC for the same reason. A day boundary in the wrong zone
+ * moves an expiry by at most one day; adding the column touches quiet hours,
+ * every job and every settings surface, and belongs to the change that does
+ * that properly rather than to this one. Recorded in docs/known-limitations.md
+ * rather than silently rounded off.
  */
 
 /**
- * FR-032a's default designation: the kinds that block a submission until a
- * company says otherwise. "Only designated kinds block a submission; the
- * designation is a company setting, because what a general contractor demands
- * varies by contractor and by market."
- *
- * `additional_insured_endorsement` is on this list SEPARATELY from the
- * certificate, and that is the point of data-model.md keeping them as two
- * kinds: a certificate of insurance does not itself confer additional-insured
- * status, an endorsement on the underlying policy does, and a GC's
- * subcontract requires the endorsement. Treating them as one field would let
- * a contractor submit believing they are covered when they are not.
+ * Re-exported rather than redeclared: the kinds, the FR-032a default set and
+ * the human wording for each kind all live in `src/db/schema/compliance-kind`,
+ * beside the column they constrain. This module's public surface is unchanged,
+ * so no call site moved when they did -- and a settings page can read the
+ * wording without importing the whole bidding module to get it.
  */
-export const DEFAULT_BID_REQUIRED_DOCUMENT_KINDS = [
-  "insurance_certificate",
-  "additional_insured_endorsement",
-  "w9",
-  "license",
-] as const;
-export type BidRequiredDocumentKind = (typeof DEFAULT_BID_REQUIRED_DOCUMENT_KINDS)[number];
-
-/** Human wording for a refusal. A domain refusal names what is required, never a raw enum (contracts/api.md section 2's error contract). */
-const KIND_LABELS: Record<string, string> = {
-  insurance_certificate: "certificate of insurance",
-  additional_insured_endorsement: "additional-insured endorsement",
-  w9: "tax identification (W-9)",
-  license: "contractor licence",
-  safety_rating: "safety rating",
-  bonding_capacity: "bonding capacity letter",
-};
-
-/** `insurance_certificate` -> "certificate of insurance"; anything unrecognised falls back to the key with its underscores opened out. */
-export function complianceKindLabel(kind: string): string {
-  return KIND_LABELS[kind] ?? kind.replace(/_/g, " ");
-}
+export {
+  DEFAULT_BID_REQUIRED_DOCUMENT_KINDS,
+  complianceKindLabel,
+  type BidRequiredDocumentKind,
+} from "@/db/schema/compliance-kind";
 
 /** One designated-required document kind that is expired, and when it expired. */
 export interface ExpiredComplianceDocument {
   kind: string;
+  /** The KIND in human words — "certificate of insurance". What a refusal prints. */
   label: string;
+  /**
+   * The contractor's own name for the lapsed document ("General liability
+   * 2026-27"), when there is one. A company holds several certificates at
+   * once and "your certificate of insurance expired" is not enough to act on;
+   * this is what says WHICH.
+   */
+  documentLabel?: string;
   /** ISO date, as stored on `compliance_document.expires_on`. */
   expiresOn: string;
 }
 
 export interface ComplianceVerdict {
   /**
-   * Was there a document store to consult AT ALL? False until group I ships
-   * `compliance_document`. Distinct from "consulted it and found nothing
-   * wrong", which is `available: true` with two empty lists — the whole
-   * reason this is a tri-state rather than a boolean.
+   * Was the document store readable AT ALL? Distinct from "consulted it and
+   * found nothing wrong", which is `available: true` with two empty lists —
+   * the whole reason this is a tri-state rather than a boolean. False means
+   * the read failed, and the submit gate refuses on it (see this module's
+   * docstring for why that is the right direction).
    */
   available: boolean;
   /** Designated-required kinds whose document has expired (FR-032). */
@@ -85,12 +103,12 @@ export interface ComplianceVerdict {
 }
 
 /**
- * The seam itself. Group I replaces the default below with a reader over
- * `compliance_document`; the submit gate never changes.
+ * The seam itself: `complianceDocumentGate` is the shipped implementation and
+ * the parameter exists so a test can put a certificate exactly where it wants
+ * one without a database round trip.
  *
- * `asOf` is passed rather than read from the clock so expiry is evaluated
- * against the same instant the submission is stamped with, and so a test can
- * put a certificate a day either side of the line without sleeping.
+ * `asOf` is passed rather than read from the clock — see the module
+ * docstring.
  */
 export type ComplianceGate = (
   tx: DatabaseTransaction,
@@ -100,35 +118,143 @@ export type ComplianceGate = (
 ) => Promise<ComplianceVerdict>;
 
 /**
- * The shipped default until migration 0053: THERE IS NO STORE, and this says
- * so rather than reporting a clean bill of health.
+ * The UTC calendar day of an instant, as `YYYY-MM-DD` — the form
+ * `compliance_document.expires_on` is stored and compared in.
  *
- * `submitBid` turns `available: false` plus a non-empty designated set into a
- * refusal naming the kinds it could not verify. A company that has designated
- * NO required kinds has nothing to verify and is unaffected — which is also
- * how the tests in this group exercise the rest of the gate.
+ * Derived from the instant it is GIVEN. There is no clock read here, which is
+ * what makes the whole gate testable a day either side of a boundary.
  */
-export const noComplianceStoreYet: ComplianceGate = async () => ({
-  available: false,
-  expired: [],
-  missing: [],
-});
+export function complianceDay(asOf: Date): string {
+  return asOf.toISOString().slice(0, 10);
+}
+
+/**
+ * A document is IN FORCE ON its expiry date and lapses the day after.
+ *
+ * A certificate that reads "valid through 1 March" covers the 1st, and a sub
+ * refused on the morning of the 1st would be refused with cover in hand. ISO
+ * dates compare correctly as strings, so this is `expires_on < today` and not
+ * a date-arithmetic exercise; a null expiry (a W-9) never lapses.
+ */
+function hasLapsed(expiresOn: string | null, onDay: string): boolean {
+  return expiresOn !== null && expiresOn < onDay;
+}
+
+/**
+ * THE READER (T093/T095) — the real gate over `compliance_document`.
+ *
+ * A kind is SATISFIED when the company holds at least one live document of
+ * that kind that has not lapsed at `asOf`. Live means not superseded: a
+ * replaced certificate is history and must not answer for the current one,
+ * which is the entire reason supersession exists rather than an UPDATE.
+ *
+ * MULTIPLE LIVE DOCUMENTS OF ONE KIND ARE NORMAL AND ANY ONE OF THEM
+ * SATISFIES IT. A contractor holds general liability, auto and umbrella
+ * certificates all at once, and all three are `insurance_certificate`. What
+ * the requirement asks is "is there a certificate", not "is every certificate
+ * current"; the expiry sweep is what tells them about the auto policy lapsing
+ * while the GL one runs to next year.
+ *
+ * When every document of a kind HAS lapsed, the one reported is the one that
+ * lapsed LAST — the most recent cover they had, which is the date a general
+ * contractor will ask about and the date the renewal is measured from.
+ *
+ * A FAILED READ RETURNS `available: false` RATHER THAN THROWING, and both
+ * refuse. Returning the tri-state's third arm gets the caller a refusal a
+ * person can act on ("could not be checked") instead of a raw driver error
+ * surfacing through a server action; and if the failure was a SQL error
+ * inside the submission's own transaction, that transaction is already
+ * aborted and the write that follows cannot land either. There is no path
+ * here that reports a clean bill of health it did not verify.
+ */
+export const complianceDocumentGate: ComplianceGate = async (tx, companyId, requiredKinds, asOf) => {
+  if (requiredKinds.length === 0) {
+    return { available: true, expired: [], missing: [] };
+  }
+
+  // Narrowed to kinds the table can actually hold. A designated kind outside
+  // the enum cannot match a row, so dropping it from the query changes
+  // nothing except the type: the loop below still walks `requiredKinds` and
+  // reports it MISSING, which is the safe answer for a requirement no
+  // document could ever satisfy. (`company_bid_required_document_kinds_check`
+  // makes it unreachable from the product; this keeps the reader honest if it
+  // is ever called with something else.)
+  const storableKinds = requiredKinds.filter((kind): kind is ComplianceDocumentKind =>
+    (COMPLIANCE_DOCUMENT_KINDS as readonly string[]).includes(kind),
+  );
+
+  let rows: { kind: string; label: string; expiresOn: string | null }[];
+  try {
+    rows =
+      storableKinds.length === 0
+        ? []
+        : await tx
+            .select({
+              kind: complianceDocument.kind,
+              label: complianceDocument.label,
+              expiresOn: complianceDocument.expiresOn,
+            })
+            .from(complianceDocument)
+            .where(
+              and(
+                eq(complianceDocument.companyId, companyId),
+                inArray(complianceDocument.kind, storableKinds),
+                isNull(complianceDocument.supersededBy),
+              ),
+            );
+  } catch (error) {
+    captureError(error, { companyId, stage: "compliance-gate" });
+    return { available: false, expired: [], missing: [] };
+  }
+
+  const onDay = complianceDay(asOf);
+  const expired: ExpiredComplianceDocument[] = [];
+  const missing: string[] = [];
+
+  for (const kind of requiredKinds) {
+    const ofKind = rows.filter((row) => row.kind === kind);
+    if (ofKind.length === 0) {
+      missing.push(kind);
+      continue;
+    }
+    if (ofKind.some((row) => !hasLapsed(row.expiresOn, onDay))) {
+      continue;
+    }
+    // Every one of them has lapsed. Report the latest expiry.
+    const latest = ofKind.reduce((best, row) => ((row.expiresOn ?? "") > (best.expiresOn ?? "") ? row : best));
+    expired.push({
+      kind,
+      label: complianceKindLabel(kind),
+      documentLabel: latest.label,
+      expiresOn: latest.expiresOn!,
+    });
+  }
+
+  return { available: true, expired, missing };
+};
 
 /**
  * Which document kinds block a submission for this company (FR-032a).
  *
- * Reads the code default today. Migration 0053 adds the company column and
- * this function reads it instead — one body, one call site, and the submit
- * gate does not learn a new shape on that day.
+ * ONE BODY, ONE CALL SITE, and as of migration 0056 it reads the company
+ * column rather than a code default — the seam's promise kept. A company that
+ * has designated NONE has nothing to verify and submits freely; that is
+ * FR-032a's own words ("only designated kinds block a submission") and not an
+ * oversight to be tightened into a mandatory list.
  *
- * The `tx`/`companyId` parameters are unused NOW and present deliberately:
- * a signature that already takes what the real implementation needs is what
- * makes "replace the body" true rather than "replace the body and every
- * caller".
+ * A company row that cannot be read falls back to FR-032a's DEFAULT rather
+ * than to the empty set, which is the safe direction: the gate then finds
+ * those kinds missing and refuses, instead of letting an unreadable settings
+ * row wave a submission through.
  */
 export async function requiredDocumentKindsFor(
-  _tx: DatabaseTransaction,
-  _companyId: string,
+  tx: DatabaseTransaction,
+  companyId: string,
 ): Promise<readonly string[]> {
-  return DEFAULT_BID_REQUIRED_DOCUMENT_KINDS;
+  const [row] = await tx
+    .select({ kinds: company.bidRequiredDocumentKinds })
+    .from(company)
+    .where(eq(company.id, companyId))
+    .limit(1);
+  return row?.kinds ?? DEFAULT_BID_REQUIRED_DOCUMENT_KINDS;
 }

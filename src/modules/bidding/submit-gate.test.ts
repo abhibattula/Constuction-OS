@@ -10,8 +10,6 @@
  * the two grounds the bid path has of its own — an unacknowledged addendum
  * (SC-006) and a designated-required compliance document.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { bidDelivery, bidPackage } from "@/db/schema/bidding";
@@ -26,6 +24,13 @@ import {
   type BiddingFixture,
 } from "@/test/bidding-fixtures";
 import {
+  parseSource,
+  syntaxErrorCount,
+  walkRepository,
+  writtenNames,
+  zoneOf,
+} from "@/test/source-census";
+import {
   acknowledgeAddendum,
   attachEstimate,
   beginBidding,
@@ -35,7 +40,14 @@ import {
   recordAddendum,
   submitBid,
 } from "./index";
-import type { ComplianceGate } from "./compliance";
+import { DEFAULT_BID_REQUIRED_DOCUMENT_KINDS, type ComplianceGate } from "./compliance";
+
+/**
+ * The parameter the guard below watches, written ONCE so the guard cannot
+ * accidentally look for a name it no longer has -- and so this file's own
+ * mention of it is data rather than a second spelling to keep in step.
+ */
+const SEAM_PARAMETER = "complianceGate";
 
 let fx: BiddingFixture;
 
@@ -229,11 +241,23 @@ describe("T067a / FR-010 — a baseline-labelled condition or price is refused a
 });
 
 describe("T067 / FR-032a — designated-required compliance documents", () => {
-  it("REFUSES on the shipped default, because there is no document store to check against yet", async () => {
+  /**
+   * THE DEFAULT NOW READS THE VAULT (T093/T095, migration 0056).
+   *
+   * Until group I this case asserted `compliance_unverifiable` — there was no
+   * store, and the seam refused rather than passing a check it could not
+   * perform. The store exists now and the default gate is
+   * `complianceDocumentGate`, so what a company with FR-032a's four default
+   * kinds and an empty vault gets is a REAL verdict: four documents missing,
+   * each named in words a person can act on. The refusal is still a refusal;
+   * what changed is that it is now true of this company rather than of the
+   * product.
+   */
+  it("REFUSES with a real verdict on the shipped default: four designated kinds, none on file", async () => {
     const { estimateId } = await makeEstimate(fx, fx.ownerId, [{ quantity: 12 }]);
-    const bidPackageId = await pricedPackage(estimateId, "No compliance store");
+    const bidPackageId = await pricedPackage(estimateId, "Empty vault");
 
-    // No `complianceGate` supplied: exactly what src/app calls today.
+    // No `complianceGate` supplied: exactly what src/app calls.
     let error: BidDomainError | undefined;
     try {
       await submitBid(fx.owner, { bidPackageId, method: "download", documentHash: "sha256:x" }, fx.testDb.db);
@@ -242,65 +266,107 @@ describe("T067 / FR-032a — designated-required compliance documents", () => {
     }
 
     expect(error?.code).toBe("not_ready");
-    expect(error?.blockers?.map((b) => b.reason)).toEqual(["compliance_unverifiable"]);
-    expect(error?.message).toContain("certificate of insurance");
-    expect(error?.message).toContain("additional-insured endorsement");
-    expect(error?.message).toContain("contractor licence");
-    expect(error?.message).toContain("no compliance document record");
+    expect(error?.blockers?.map((b) => b.reason)).toEqual([
+      "compliance_missing",
+      "compliance_missing",
+      "compliance_missing",
+      "compliance_missing",
+    ]);
+    expect(error?.blockers?.map((b) => b.subject)).toEqual([...DEFAULT_BID_REQUIRED_DOCUMENT_KINDS]);
+    expect(error?.message).toContain("No certificate of insurance is on file");
+    expect(error?.message).toContain("No additional-insured endorsement is on file");
+    expect(error?.message).toContain("No tax identification (W-9) is on file");
+    expect(error?.message).toContain("No contractor licence is on file");
   });
 
   /**
    * THE SEAM IS A PUBLIC PARAMETER, AND THE ONE THING THAT MUST NOT HAPPEN TO
    * IT IS THIS.
    *
-   * `SubmitBidOptions.complianceGate` exists so group I can pass a real reader
-   * over `compliance_document` (tasks.md T093). Until then the shipped default
-   * refuses — deliberately — so the submit button refuses on every company,
-   * and the fastest way to "fix" that while waiting is one line in an action:
+   * `SubmitBidOptions.complianceGate` exists so a test can put a certificate
+   * exactly where it wants one. Its DEFAULT is now `complianceDocumentGate`,
+   * the real reader over `compliance_document` (migration 0056), so no caller
+   * in `src/app` needs to pass anything to get a real verdict -- and the only
+   * reason to pass one from there would be to get a DIFFERENT verdict:
    *
    *   submitBid(session, params, undefined, {
    *     complianceGate: async () => ({ available: true, expired: [], missing: [] }),
    *   });
    *
-   * Nothing in the repository would have gone red, and six test files already
-   * declare exactly that constant ready to be copied (G1 review, M8). The
-   * refusal is safe by default; it is not safe against a hurry.
+   * One line, in an action, on the afternoon a contractor's certificate lapses
+   * and a bid is due at 2pm. Nothing in the repository would go red, and
+   * several test files already declare exactly that constant ready to be
+   * copied (G1 review, M8). The gate is safe by default; it is not safe
+   * against a hurry.
    *
-   * So the seam is watched, the same way the guarded write is: the parameter
-   * may be named in this module and in tests, and nowhere else in `src/`,
-   * until group I passes a real reader through it. THIS TEST DELETES ITSELF
-   * that day — the diff that adds the real gate is the diff that changes the
-   * expectation below, in front of a reviewer, which is the whole point.
+   * WHAT CHANGED WHEN THE STORE LANDED, and why this guard did NOT get
+   * deleted with the stub it was written for. G1 wrote it as a countdown to
+   * migration 0056 -- "until group I passes a real reader through it". But the
+   * hazard was never the stub: it is that an injected verdict writes a
+   * `submitted` row asserting a check nobody performed, and that is exactly as
+   * true now that there is something real to bypass. So the expectation moved
+   * and the guard stayed.
+   *
+   * IT READS THE PARSER, NOT THE TEXT. The version this replaces ran
+   * `readFileSync(file).match(/complianceGate/g)`, which counts the word
+   * wherever it appears -- including in the six docstring mentions that
+   * explain the seam, so writing a sentence about it moved the number. Worse,
+   * it is the shape three rounds of the egress guard were defeated by: a
+   * regular expression cannot lex a language (see src/test/source-census.ts's
+   * docstring). `writtenNames` counts IDENTIFIER OCCURRENCES and words inside
+   * string literals, and a comment is neither -- so this counts places the
+   * parameter is actually NAMED IN CODE.
    */
-  it("no non-test caller anywhere in src/ passes a compliance gate — the seam cannot be made permissive by accident", () => {
-    const SRC = fileURLToPath(new URL("../../", import.meta.url));
-    const walk = (dir: string, acc: string[] = []): string[] => {
-      for (const entry of readdirSync(dir)) {
-        const full = `${dir}/${entry}`;
-        if (statSync(full).isDirectory()) {
-          walk(full, acc);
-          continue;
-        }
-        if (!/\.tsx?$/.test(entry) || /\.test\.tsx?$/.test(entry)) continue;
-        acc.push(full);
-      }
-      return acc;
-    };
-
+  it("no non-test caller anywhere in src/ names the compliance gate parameter -- the seam cannot be made permissive by accident", () => {
     const mentions: Record<string, number> = {};
-    for (const file of walk(SRC)) {
-      const matches = readFileSync(file, "utf8").match(/complianceGate/g);
-      if (!matches) continue;
-      mentions[file.slice(SRC.length).replaceAll("\\", "/").replace(/^\/+/, "")] = matches.length;
+    for (const parsed of walkRepository()) {
+      // `zoneOf` puts every `*.test.ts` in the `test` zone whatever directory
+      // it sits in, so test files exempt themselves structurally rather than
+      // by a pattern on the file name -- and `src/test/` fixtures are their
+      // own zone, excluded for the same reason.
+      if (zoneOf(parsed.label) !== "src") continue;
+      expect(syntaxErrorCount(parsed), `${parsed.label} did not parse`).toBe(0);
+      const count = writtenNames(parsed).get(SEAM_PARAMETER) ?? 0;
+      if (count > 0) mentions[parsed.label] = count;
     }
 
     expect(
       mentions,
-      "somebody outside the bidding module is passing a `complianceGate`. Until migration 0053 ships " +
-        "`compliance_document`, the only gate that exists is a stub, and injecting a permissive one writes " +
-        "a `submitted` row asserting a check nobody performed — a subcontractor whose certificate lapsed in " +
-        "March would be told the product had verified it.",
-    ).toEqual({ "modules/bidding/index.ts": 6 });
+      "somebody outside the bidding module is passing a `complianceGate`. The shipped default reads " +
+        "`compliance_document`; injecting a permissive one writes a `submitted` row asserting a check " +
+        "nobody performed \u2014 a subcontractor whose certificate lapsed in March would be told the product " +
+        "had verified it.",
+    ).toEqual({ "src/modules/bidding/index.ts": 9 });
+  });
+
+  /**
+   * ...AND THE DETECTOR CAN FIRE.
+   *
+   * A census that quietly stopped matching would pass the case above forever,
+   * which is the failure this repository has shipped more than once. So the
+   * same counter is run over a planted file that does the exact thing the
+   * guard forbids, and over a file that only TALKS about it in a comment --
+   * the second one is what the regular expression this replaced got wrong.
+   */
+  it("counts a planted permissive gate, and does not count a comment that merely mentions one", () => {
+    const planted = parseSource(
+      "src/app/(office)/bids/[id]/actions.ts",
+      `import { submitBid } from "@/modules/bidding";\n` +
+        `export async function go(session: never, params: never) {\n` +
+        `  return submitBid(session, params, undefined, {\n` +
+        `    complianceGate: async () => ({ available: true, expired: [], missing: [] }),\n` +
+        `  });\n` +
+        `}\n`,
+    );
+    expect(writtenNames(planted).get(SEAM_PARAMETER) ?? 0).toBe(1);
+
+    const talksAboutIt = parseSource(
+      "src/modules/bidding/notes.ts",
+      `/** Group I replaced the complianceGate default with a real reader. */\n` +
+        `// complianceGate used to default to a stub.\n` +
+        `export const NOTE = "see the compliance seam";\n`,
+    );
+    expect(writtenNames(talksAboutIt).get(SEAM_PARAMETER) ?? 0).toBe(0);
   });
 
   it("refuses an expired designated-required document, naming the document and the date it expired", async () => {
