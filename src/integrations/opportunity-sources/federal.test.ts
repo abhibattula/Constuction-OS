@@ -46,8 +46,8 @@ describe("the fixture is a real-shaped extract, so nothing below passes vacuousl
     expect(EXTRACT).toContain("ResponseDeadLine");
     const rows = parseCsv(EXTRACT);
     expect(rows[0]).toHaveLength(47);
-    // Header plus nine notices, every one of them a different case.
-    expect(rows).toHaveLength(10);
+    // Header plus ten notices, every one of them a different case.
+    expect(rows).toHaveLength(11);
     for (const row of rows) expect(row).toHaveLength(rows[0]!.length);
   });
 });
@@ -82,7 +82,7 @@ describe("parsing the extract, filtered to the roofing trade classification", ()
   const result = parseFederalExtract(EXTRACT, ROOFING);
 
   it("reads every row it was given, and says so — a filter that ate everything must not look like an empty feed", () => {
-    expect(result.rowsRead).toBe(9);
+    expect(result.rowsRead).toBe(10);
   });
 
   it("keeps the four biddable roofing notices and no others", () => {
@@ -94,12 +94,17 @@ describe("parsing the extract, filtered to the roofing trade classification", ()
     ]);
   });
 
-  it("names why it dropped each of the five it dropped", () => {
+  it("names why it dropped each of the six it dropped", () => {
     expect(result.skipped).toEqual({
       other_trade: 1,
       not_active: 1,
       not_biddable: 1,
-      no_official_link: 1,
+      // TWO: one notice with no link at all, and one whose link is `http://`.
+      // The second is the case that separates the two forms of this guard --
+      // a check written as "is the link empty" keeps it, and SC-007 asks for a
+      // WORKING link to an official public source, which an insecure one on a
+      // page a contractor has to trust is not.
+      no_official_link: 2,
       duplicate_notice_id: 1,
     });
   });
@@ -150,11 +155,23 @@ describe("parsing the extract, filtered to the roofing trade classification", ()
     for (const opportunity of result.opportunities) {
       expect(opportunity.officialUrl.startsWith("https://sam.gov/opp/")).toBe(true);
     }
+    // Non-vacuity: the extract really did contain a link this rejects, so the
+    // loop above is a filter that fired rather than a fixture that never
+    // tested it.
+    expect(EXTRACT).toContain("http://sam.gov/opp/");
   });
 
   it("does not filter by trade when no classification is configured — that refusal belongs to the domain, not here", () => {
     const unfiltered = parseFederalExtract(EXTRACT, []);
     expect(unfiltered.opportunities.map((o) => o.naicsCode)).toContain("236220");
+  });
+
+  it("still drops the insecure link when nothing is filtered by trade — SC-007 is not a trade rule", () => {
+    const unfiltered = parseFederalExtract(EXTRACT, []);
+    expect(unfiltered.skipped.no_official_link).toBe(2);
+    for (const opportunity of unfiltered.opportunities) {
+      expect(opportunity.officialUrl.startsWith("https://")).toBe(true);
+    }
   });
 
   it("filters to whatever the company configured, not to a hard-coded roofing code", () => {

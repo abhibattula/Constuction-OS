@@ -7,6 +7,12 @@ import { COMPANY_ASSIGNMENT_RULES, COMPANY_DEPOSIT_TYPES, COMPANY_SIGN_VERIFICAT
 import { AuthError, requireRole } from "@/lib/auth";
 import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
 import { updateCompanySettings } from "@/modules/company";
+import {
+  parseCountyCodes,
+  parseNaicsCodes,
+  parseStateCodes,
+  ServiceAreaFormatError,
+} from "@/modules/opportunity/service-area";
 
 const PATH = "/settings/company";
 
@@ -39,6 +45,16 @@ const settingsFormSchema = z.object({
   assignmentRule: z.enum(COMPANY_ASSIGNMENT_RULES).optional(),
   /** Polish audit C3: the previously-missing write path for `company.sign_verification_mode` — owner_office only (this whole action is). */
   signVerificationMode: z.enum(COMPANY_SIGN_VERIFICATION_MODES).optional(),
+  /**
+   * T089a (FR-033d). Free text out of three boxes, parsed by the shared rules
+   * in `@/modules/opportunity/service-area` so the refusal names the entry
+   * that was wrong rather than saying "check the highlighted fields": a state
+   * typed `TZ` stores cleanly, matches nothing, and leaves a contractor
+   * staring at a blank opportunities page.
+   */
+  serviceAreaStatesInput: z.string().optional(),
+  serviceAreaCountiesInput: z.string().optional(),
+  tradeClassificationInput: z.string().optional(),
 });
 
 /**
@@ -69,6 +85,9 @@ export async function updateSettingsAction(formData: FormData): Promise<void> {
     ackMessageTemplate: formData.get("ackMessageTemplate"),
     assignmentRule: formData.get("assignmentRule") || undefined,
     signVerificationMode: formData.get("signVerificationMode") || undefined,
+    serviceAreaStatesInput: formData.get("serviceAreaStates"),
+    serviceAreaCountiesInput: formData.get("serviceAreaCounties"),
+    tradeClassificationInput: formData.get("tradeClassification"),
   });
   if (!parsed.success) {
     redirect(`${PATH}?error=${encodeURIComponent("Check the highlighted fields and try again.")}`);
@@ -83,6 +102,20 @@ export async function updateSettingsAction(formData: FormData): Promise<void> {
   const depositValue = parsed.data.depositValueInput === undefined ? null : Math.round(parsed.data.depositValueInput * 100);
   const taxRateBps = parsed.data.taxRatePercent === undefined ? null : Math.round(parsed.data.taxRatePercent * 100);
 
+  let serviceAreaStates: string[] | null;
+  let serviceAreaCounties: string[] | null;
+  let tradeClassificationCodes: string[] | null;
+  try {
+    serviceAreaStates = parseStateCodes(parsed.data.serviceAreaStatesInput ?? "");
+    serviceAreaCounties = parseCountyCodes(parsed.data.serviceAreaCountiesInput ?? "");
+    tradeClassificationCodes = parseNaicsCodes(parsed.data.tradeClassificationInput ?? "");
+  } catch (error) {
+    if (error instanceof ServiceAreaFormatError) {
+      redirect(`${PATH}?error=${encodeURIComponent(error.message)}`);
+    }
+    throw error;
+  }
+
   await updateCompanySettings(session, {
     name: parsed.data.name,
     brandColor: parsed.data.brandColor && parsed.data.brandColor.length > 0 ? parsed.data.brandColor : null,
@@ -95,6 +128,9 @@ export async function updateSettingsAction(formData: FormData): Promise<void> {
       parsed.data.ackMessageTemplate && parsed.data.ackMessageTemplate.trim().length > 0 ? parsed.data.ackMessageTemplate : null,
     assignmentRule: parsed.data.assignmentRule ?? null,
     signVerificationMode: parsed.data.signVerificationMode,
+    serviceAreaStates,
+    serviceAreaCounties,
+    tradeClassificationCodes,
   });
 
   revalidatePath(PATH);

@@ -95,6 +95,24 @@ describe("a source absent from the approved list cannot be retrieved from", () =
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it("refuses a LOOKALIKE host, which is what an origin check written as a substring test would allow", async () => {
+    // `origin.includes("sam.gov")` is the shape somebody reaches for, and it
+    // passes all three of these. Only an exact origin comparison refuses them,
+    // and refusing them is the whole job: a registry row is editable by the
+    // company that owns it.
+    for (const baseUrl of [
+      "https://sam.gov.evil.example.com/extract.csv",
+      "https://notsam.gov/extract.csv",
+      "http://sam.gov/extract.csv",
+    ]) {
+      const fetch = spyFetch();
+      await expect(retrieveFromSource({ ...REGISTRY_ROW, baseUrl }, ["238160"], fetch), baseUrl).rejects.toMatchObject({
+        code: "origin_not_permitted",
+      });
+      expect(fetch, baseUrl).not.toHaveBeenCalled();
+    }
+  });
+
   it("refuses a registry row whose base URL is not a URL at all", async () => {
     const fetch = spyFetch();
     await expect(retrieveFromSource({ ...REGISTRY_ROW, baseUrl: "not a url" }, ["238160"], fetch)).rejects.toMatchObject({
@@ -120,7 +138,17 @@ describe("an adapter receives a source registry row, and nothing that belongs to
       return { opportunities: [], rowsRead: 0, skipped: {} };
     });
     try {
-      await retrieveFromSource(REGISTRY_ROW, ["238160"], spyFetch());
+      // The caller's object carries MORE than the four public fields, which is
+      // what a `select()` over a widened `opportunity_source` would hand in one
+      // day. The registration must be BUILT from the four, not forwarded: a
+      // version that passed the caller's object straight through would satisfy
+      // a four-key assertion whenever the caller happened to pass four keys,
+      // and would leak whatever the table grew.
+      await retrieveFromSource(
+        { ...REGISTRY_ROW, apiKey: "sk-live-not-yours", companyId: "company-1" } as never,
+        ["238160"],
+        spyFetch(),
+      );
     } finally {
       spy.mockRestore();
     }
@@ -131,6 +159,7 @@ describe("an adapter receives a source registry row, and nothing that belongs to
     // of a reviewer, rather than a capability nobody noticed arriving.
     expect(Object.keys(input).sort()).toEqual(["fetch", "source", "tradeClassificationCodes"]);
     expect(Object.keys(input.source as object).sort()).toEqual(["accessBasis", "baseUrl", "key", "name"]);
+    expect(JSON.stringify(input)).not.toContain("sk-live-not-yours");
     // And it cannot write back into what it was given.
     expect(Object.isFrozen(input.source)).toBe(true);
   });

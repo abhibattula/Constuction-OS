@@ -25,11 +25,13 @@ eval harness can exercise them under `tsx` and CI needs no secrets to prove the 
 
 ## New environment variables
 
+**None, in the end.** This table used to hold one:
+
 | Variable | Required | Purpose |
 |---|---|---|
-| `OPPORTUNITY_SOURCE_FEDERAL_API_KEY` | No | Raises the federal opportunities API from its unauthenticated ceiling. **Absent is a supported state** — the published daily bulk extract needs no key, and the feature falls back to it |
+| ~~`OPPORTUNITY_SOURCE_FEDERAL_API_KEY`~~ | — | **Not read anywhere in the codebase, as shipped (group H).** It would have raised the federal opportunities API from its unauthenticated ceiling, and the shipped adapter does not use that API at all: it reads the published daily bulk extract, which needs no key, carries no rate limit, and is what the publisher directs high-volume consumers to (research.md D13). An environment variable nothing reads is worse than none, so it was never added. If a future adapter needs the per-request API, the variable belongs in `src/lib/env.ts` in the same change that reads it |
 
-No other variable is added. Bid delivery email reuses the existing mail integration; if it is
+No variable is added. Bid delivery email reuses the existing mail integration; if it is
 unconfigured, the download path still works and the email option reports the integration is off,
 consistent with how every other integration degrades.
 
@@ -56,9 +58,15 @@ pnpm db:migrate
 | 0045 | Opportunity tables; company service area and trade classification |
 | 0046 | `compliance_document`; the required-document designation |
 
-Ten migrations, each its own file. None is ever edited after it is authored — an environment that ran
-an earlier version of an edited migration silently lacks whatever was added to it, which is a mistake
-this project has already made once.
+**THE NUMBERS ABOVE ARE THE PLAN'S, AND THE PLAN WAS OPTIMISTIC.** Every fix round that needed its own
+file spent one, so what actually shipped runs from `0037` to `0054` and is still growing — the bidding
+tables are `0051`, the opportunity tables `0053`, and `compliance_document` is `0055` when it lands.
+`src/db/migrations/meta/_journal.json` is the answer; this table is the shape of the work, not its
+addressing.
+
+Each is its own file. None is ever edited after it is authored — an environment that ran an earlier
+version of an edited migration silently lacks whatever was added to it, which is a mistake this
+project has already made once.
 
 **Every default is neutral.** After migrating and before changing any setting, existing estimates
 must produce byte-identical totals — that is SC-010, and `totals.regression.test.ts` asserts it.
@@ -112,7 +120,12 @@ request, no payment affordance.
 
 **7. Opportunities are honest.** Open the opportunities view. It shows when it was last retrieved.
 Every opportunity links to its official public source. Nothing anywhere claims to alert you to new
-matches — retrieval is on demand by design.
+matches — retrieval is on demand by design, and the page says so rather than leaving you to notice.
+
+Before that: set a trade classification and a service area in Settings > Company. Until you do, the
+opportunities view tells you which of the two is missing rather than showing an empty list (FR-033d).
+Note that the federal source publishes city and state and no county, so a service area of counties
+alone matches nothing from it — the settings field says as much.
 
 ---
 

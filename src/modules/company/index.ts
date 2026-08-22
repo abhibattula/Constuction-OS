@@ -19,6 +19,7 @@ import {
 import { appUser } from "@/db/schema/user";
 import type { Session } from "@/lib/auth";
 import { writeAudit } from "@/modules/audit";
+import { COUNTY_PATTERN, NAICS_PATTERN, US_STATE_CODES } from "@/modules/opportunity/service-area";
 
 /**
  * Company settings module (T088, group-I-brief.md binding decision 4).
@@ -55,6 +56,15 @@ export interface CompanySettings {
   quietHoursStart: string;
   quietHoursEnd: string;
   defaultAssigneeUserId: string | null;
+  /**
+   * T089a (FR-033d) — what this company bids and where, which is what public
+   * opportunities are matched against. NULL means NOT CONFIGURED, and the
+   * opportunities view says which of the two is missing rather than showing an
+   * unexplained empty list.
+   */
+  serviceAreaStates: string[] | null;
+  serviceAreaCounties: string[] | null;
+  tradeClassificationCodes: string[] | null;
 }
 
 export async function getCompanySettings(session: Session, db?: Database): Promise<CompanySettings> {
@@ -82,6 +92,9 @@ export async function getCompanySettings(session: Session, db?: Database): Promi
         quietHoursStart: row.quietHoursStart,
         quietHoursEnd: row.quietHoursEnd,
         defaultAssigneeUserId: row.defaultAssigneeUserId,
+        serviceAreaStates: row.serviceAreaStates,
+        serviceAreaCounties: row.serviceAreaCounties,
+        tradeClassificationCodes: row.tradeClassificationCodes,
       };
     },
     db,
@@ -127,6 +140,23 @@ const updateCompanySettingsSchema = z.object({
   quietHoursStart: hhmm.optional(),
   quietHoursEnd: hhmm.optional(),
   defaultAssigneeUserId: z.string().uuid().nullable().optional(),
+  /**
+   * T089a. Validated HERE and not only at the settings form, the same
+   * reasoning `twilioNumber` above carries: these three lists are the only
+   * thing standing between a contractor and a blank opportunities page, and a
+   * state typed `TZ` stores cleanly, matches nothing, and explains nothing.
+   *
+   * An empty array is refused rather than silently treated as null, because
+   * `company_service_area_states_check` refuses it at the database too and a
+   * caller meaning "not configured" must say so with `null`.
+   */
+  serviceAreaStates: z
+    .array(z.enum(US_STATE_CODES as unknown as [string, ...string[]]))
+    .min(1)
+    .nullable()
+    .optional(),
+  serviceAreaCounties: z.array(z.string().regex(COUNTY_PATTERN)).min(1).nullable().optional(),
+  tradeClassificationCodes: z.array(z.string().regex(NAICS_PATTERN)).min(1).nullable().optional(),
 });
 export type UpdateCompanySettingsInput = z.input<typeof updateCompanySettingsSchema>;
 
@@ -157,6 +187,11 @@ export async function updateCompanySettings(session: Session, patch: UpdateCompa
       if (parsed.twilioNumber !== undefined) changes.twilioNumber = parsed.twilioNumber;
       if (parsed.quietHoursStart !== undefined) changes.quietHoursStart = parsed.quietHoursStart;
       if (parsed.quietHoursEnd !== undefined) changes.quietHoursEnd = parsed.quietHoursEnd;
+      if (parsed.serviceAreaStates !== undefined) changes.serviceAreaStates = parsed.serviceAreaStates;
+      if (parsed.serviceAreaCounties !== undefined) changes.serviceAreaCounties = parsed.serviceAreaCounties;
+      if (parsed.tradeClassificationCodes !== undefined) {
+        changes.tradeClassificationCodes = parsed.tradeClassificationCodes;
+      }
       if (parsed.defaultAssigneeUserId !== undefined) {
         if (parsed.defaultAssigneeUserId !== null) {
           // Bare-uuid column (src/db/schema/company.ts's docstring — no DB

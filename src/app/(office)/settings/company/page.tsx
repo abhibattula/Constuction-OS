@@ -3,6 +3,7 @@ import { AuthError, requireRole } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { presignMediaUrl } from "@/integrations/r2";
 import { getCompanySettings } from "@/modules/company";
+import { formatEntries } from "@/modules/opportunity/service-area";
 import { ErrorNotice } from "@/app/_ui/error-notice";
 import { Blanks, Field, Masthead, Notice, TicketBlock } from "@/app/_ui/ticket";
 import { updateSettingsAction } from "./actions";
@@ -165,6 +166,51 @@ export default async function CompanySettingsPage({ searchParams }: CompanySetti
                 ))}
               </select>
             </Field>
+          </div>
+        </TicketBlock>
+
+        <TicketBlock title="Public bid opportunities">
+          <div className="flex flex-col gap-4">
+            <p className="max-w-[68ch] text-sm text-ink-soft">
+              What you bid and where. Both are required before public bid opportunities can be matched — until they are
+              filled in, the opportunities page tells you so rather than showing an empty list. Nothing here is shared
+              with anyone; it decides which public solicitations are read.
+            </p>
+            <Field
+              label="Trade classification (NAICS)"
+              hint="Roofing contractors are 238160. Separate several with commas."
+            >
+              <input
+                type="text"
+                name="tradeClassification"
+                defaultValue={formatEntries(settings.tradeClassificationCodes)}
+                placeholder="238160"
+                className="t-field"
+              />
+            </Field>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Service area — states" hint="Two-letter codes, separated by commas: TX, OK, NM.">
+                <input
+                  type="text"
+                  name="serviceAreaStates"
+                  defaultValue={formatEntries(settings.serviceAreaStates)}
+                  placeholder="TX"
+                  className="t-field"
+                />
+              </Field>
+              <Field
+                label="Service area — counties"
+                hint="Written STATE:County, as TX:Bell — the state prefix is required, because Washington County exists in thirty states. The federal source publishes city and state and no county, so a county-only service area matches nothing from it."
+              >
+                <input
+                  type="text"
+                  name="serviceAreaCounties"
+                  defaultValue={formatEntries(settings.serviceAreaCounties)}
+                  placeholder="TX:Bell"
+                  className="t-field"
+                />
+              </Field>
+            </div>
           </div>
         </TicketBlock>
 

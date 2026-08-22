@@ -535,6 +535,95 @@ describe("T082 — one source failing does not blank the list, and the failure i
   });
 });
 
+// --- how current the list actually is ------------------------------------------------
+
+describe("FR-033b — a list is only as current as its stalest source", () => {
+  it("reports the OLDEST successful retrieval across the enabled sources, not the newest", async () => {
+    const fixture = await scenario("opp-oldest-wins");
+    await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "s" }])) },
+      fixture.testDb.db,
+    );
+    // A second enabled source, last read a week ago. Printing the NEWEST would
+    // tell a contractor the whole list is minutes old when half of it is a
+    // week old, which is precisely the misleading FR-033b names.
+    const stale = new Date("2026-08-13T09:00:00.000Z");
+    await withCompany(
+      fixture.companyId,
+      (tx) =>
+        tx.insert(opportunitySource).values({
+          companyId: fixture.companyId,
+          key: "second_public_source",
+          name: "A second public source",
+          accessBasis: "public open-data portal",
+          baseUrl: "https://example.gov/feed.csv",
+          enabled: true,
+          lastAttemptedAt: stale,
+          lastSucceededAt: stale,
+        }),
+      fixture.testDb.db,
+    );
+
+    const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(listing.lastRetrievedAt?.toISOString()).toBe(stale.toISOString());
+    await fixture.close();
+  });
+
+  it("claims no retrieval time at all while an enabled source has never succeeded", async () => {
+    const fixture = await scenario("opp-never-succeeded");
+    await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "s" }])) },
+      fixture.testDb.db,
+    );
+    await withCompany(
+      fixture.companyId,
+      (tx) =>
+        tx.insert(opportunitySource).values({
+          companyId: fixture.companyId,
+          key: "never_worked",
+          name: "A source that has never answered",
+          accessBasis: "public open-data portal",
+          baseUrl: "https://example.gov/feed.csv",
+          enabled: true,
+        }),
+      fixture.testDb.db,
+    );
+    expect((await listOpportunities(fixture.owner, fixture.testDb.db)).lastRetrievedAt).toBeNull();
+    await fixture.close();
+  });
+
+  it("ignores a DISABLED source's staleness, because nobody is claiming it is being read", async () => {
+    const fixture = await scenario("opp-disabled-staleness");
+    const at = await refreshOpportunities(
+      fixture.owner,
+      { fetchImpl: fetchReturning(federalExtract([{ noticeId: "s" }])) },
+      fixture.testDb.db,
+    );
+    await withCompany(
+      fixture.companyId,
+      (tx) =>
+        tx.insert(opportunitySource).values({
+          companyId: fixture.companyId,
+          key: "switched_off",
+          name: "A source switched off",
+          accessBasis: "public open-data portal",
+          baseUrl: "https://example.gov/feed.csv",
+          enabled: false,
+        }),
+      fixture.testDb.db,
+    );
+
+    const listing = await listOpportunities(fixture.owner, fixture.testDb.db);
+    expect(listing.lastRetrievedAt?.getTime()).toBe(at.retrievedAt.getTime());
+    // ...and it is still LISTED, because a source somebody switched off is
+    // part of the answer to "why is this list short".
+    expect(listing.sources.map((source) => source.key)).toContain("switched_off");
+    await fixture.close();
+  });
+});
+
 // --- the service-area filter is presentation, and why -------------------------------
 
 describe("geography is applied on the way to the screen, and FR-036 is why", () => {

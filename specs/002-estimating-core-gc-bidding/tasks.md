@@ -176,22 +176,22 @@ so the eval harness can import them under `tsx`.
 
 ### Tests for User Story 3
 
-- [ ] T079 [P] [US3] Test that a source absent from the registry is unreachable — there is no ad-hoc fetch path (FR-037)
-- [ ] T080 [P] [US3] Test that every presented opportunity carries a non-empty official source link (SC-007)
-- [ ] T081 [P] [US3] Test that an opportunity absent on a subsequent retrieval is marked withdrawn, not deleted, and its recorded decision survives (FR-036)
-- [ ] T082 [P] [US3] Test that one source failing does not blank the list, and the failure is reported per source
+- [X] T079 [P] [US3] Test that a source absent from the registry is unreachable — there is no ad-hoc fetch path (FR-037)
+- [X] T080 [P] [US3] Test that every presented opportunity carries a non-empty official source link (SC-007)
+- [X] T081 [P] [US3] Test that an opportunity absent on a subsequent retrieval is marked withdrawn, not deleted, and its recorded decision survives (FR-036)
+- [X] T082 [P] [US3] Test that one source failing does not blank the list, and the failure is reported per source
 
 ### Implementation for User Story 3
 
-- [ ] T083 [US3] Migration `0053_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns, **plus `bid_package.opportunity_id` and its FK** — Group G1 deliberately left that column out because it points at a table that did not exist yet, and it belongs in the migration that creates `opportunity` rather than as a dangling reference (G1 concern 5) (FR-033d)
-- [ ] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
-- [ ] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
-- [ ] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
-- [ ] T087 [US3] Create `src/modules/opportunity/index.ts`: on-demand retrieval, upsert on `(source_key, external_id)`, withdrawal marking, `retrieved_at` recording — no external call inside a transaction
-- [ ] T088 [US3] Implement matching by trade classification and service area in `src/modules/opportunity/index.ts`
-- [ ] T089 [US3] Opportunities view at `src/app/(office)/opportunities/page.tsx`, showing `retrieved_at` prominently and claiming no alerting the product cannot deliver (FR-033b, FR-033c)
-- [ ] T089a [US3] Service-area and trade-classification settings in `src/app/(office)/settings/company/page.tsx`; an unconfigured company is told what to configure rather than shown an empty list (FR-033d)
-- [ ] T090 [US3] Implement bid/no-bid decisions in `src/modules/opportunity/index.ts`, where pursue creates a bid package carrying the source reference and due date
+- [X] T083 [US3] Migration `0053_opportunity.sql`: `opportunity_source`, `opportunity`, `opportunity_decision` with RLS and indexes, plus company service-area and trade-classification columns, **plus `bid_package.opportunity_id` and its FK** — Group G1 deliberately left that column out because it points at a table that did not exist yet, and it belongs in the migration that creates `opportunity` rather than as a dangling reference (G1 concern 5) (FR-033d)
+- [X] T084 [P] [US3] Create `src/db/schema/opportunity.ts`
+- [X] T085 [US3] Create the adapter registry in `src/integrations/opportunity-sources/index.ts` — a source row in, normalised opportunities out, never a contractor's credentials
+- [X] T086 [US3] Implement the federal adapter in `src/integrations/opportunity-sources/federal.ts`, preferring the published bulk extract over the per-request API, filtered to roofing trade classification
+- [X] T087 [US3] Create `src/modules/opportunity/index.ts`: on-demand retrieval, upsert on `(source_key, external_id)`, withdrawal marking, `retrieved_at` recording — no external call inside a transaction
+- [X] T088 [US3] Implement matching by trade classification and service area in `src/modules/opportunity/index.ts`
+- [X] T089 [US3] Opportunities view at `src/app/(office)/opportunities/page.tsx`, showing `retrieved_at` prominently and claiming no alerting the product cannot deliver (FR-033b, FR-033c)
+- [X] T089a [US3] Service-area and trade-classification settings in `src/app/(office)/settings/company/page.tsx`; an unconfigured company is told what to configure rather than shown an empty list (FR-033d)
+- [X] T090 [US3] Implement bid/no-bid decisions in `src/modules/opportunity/index.ts`, where pursue creates a bid package carrying the source reference and due date
 
 **Checkpoint**: a subcontractor can find public work and decide on it.
 
@@ -210,7 +210,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0054_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T093 [US4] Migration `0055_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
 - [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
 - [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
 - [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
@@ -340,7 +340,12 @@ for attempting this rebuild incrementally rather than as a rewrite.
   about. Group D shifted them by TWO more: `0045_condition-modifiers` is T031's, and
   `0046_waste-out-of-the-formula` is T038's cleanup of the armed trap — the seeded shingle formula
   applied waste itself while the item was flagged to take it, so the line would have applied it
-  twice. Check `src/db/migrations/meta/_journal.json`, never this list.
+  twice. Group H spent ONE more: `0053_opportunity` is T083's, and
+  `0054_opportunity-source-retrieval-state` records when each approved source was last read and what
+  went wrong if it was not — FR-033b cannot be answered from `max(opportunity.retrieved_at)`, because
+  a refresh that ran and matched nothing leaves no row to carry a timestamp and the surface would say
+  "never retrieved" about a list it had just refreshed. T093's compliance migration is therefore
+  `0055`. Check `src/db/migrations/meta/_journal.json`, never this list.
 - No external HTTP inside a database transaction — the rule the 001 polish pass established, and the
   one T074 and T087 must respect.
 

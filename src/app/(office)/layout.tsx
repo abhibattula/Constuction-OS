@@ -70,6 +70,11 @@ export default async function OfficeLayout({ children }: { children: ReactNode }
   // predicate is the exported one, never a restated role list.
   const items: NavItem[] = [
     ...NAV_ITEMS,
+    // Opportunities and Bids are drawn for the same roles and by the same
+    // predicate: a pursue decision on a solicitation creates a bid package, so
+    // a seat that can reach one can reach the other. `sales` reaches neither,
+    // and a tab whose every destination refuses is worse than no tab.
+    ...(seesWholeCompany(session.role) ? [{ href: "/opportunities", label: "Opportunities" }] : []),
     ...(seesWholeCompany(session.role) ? [{ href: "/bids", label: "Bids" }] : []),
     ...(isOwner ? [{ href: "/settings", label: "Settings" }] : []),
   ];
