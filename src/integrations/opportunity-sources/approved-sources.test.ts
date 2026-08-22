@@ -251,6 +251,14 @@ describe("every outbound request is checked, not merely the row it started from"
     // is satisfied by an adapter that would have followed one had there been
     // one. So the bait is IN the body, in both shapes, and the assertion is on
     // the URLs rather than on the count.
+    // Non-vacuity FIRST: if the bait is not in the body, this case proves
+    // nothing at all — which is precisely how the shipped version of it
+    // passed while the code followed whatever a response named.
+    expect(CONTINUATION_BAIT, "the bait must be in the body, or this case is vacuous").toContain(
+      "https://bulk.example.com/page2",
+    );
+    expect(CONTINUATION_BAIT.match(/https:\/\/bulk\.example\.com/g), "both bait shapes").toHaveLength(2);
+
     const seen: string[] = [];
     const fetch = vi.fn(async (url: string) => {
       seen.push(url);
