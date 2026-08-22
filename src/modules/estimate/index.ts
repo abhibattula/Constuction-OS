@@ -922,6 +922,23 @@ export async function setCompanyPricingMode(
  * on this estimate. Zero under `cost_plus`, the catalog's own figure
  * otherwise.
  *
+ * AND WHAT HAPPENS WHEN THE CATALOG ROW HAS NO FIGURE — the third argument,
+ * and the open product question review J HIGH 3a asked (fix round). The two
+ * catalog-sourced writers answered it differently: the AI draft fell back to
+ * `company.default_markup_bps` and "Insert assembly" fell back to `0`, so one
+ * $100.00 item billed 14073 through "Draft with AI" and 10825 through "Insert
+ * assembly", on the same roof, from the same row.
+ *
+ * THE ANSWER IS THE COMPANY DEFAULT, and it is recorded here because it is a
+ * decision rather than an alignment. `price_book_item.default_markup_bps` is
+ * NULLABLE and is null for the ordinary case — a row imported from a
+ * supplier's price list with no markup column (`src/modules/import/index.ts`
+ * writes `null` there). A `?? 0` on that row bills the item AT COST, silently,
+ * on the highest-volume path into an estimate; the company default exists in
+ * Settings for exactly this, and it had precisely one reader in the whole
+ * product before this change. A contractor who set 30% in Settings and imported
+ * a price list meant 30%, not free.
+ *
  * `addLine`/`updateLine` REFUSE a markup on a cost-plus estimate, because a
  * human typed that number and being told is better than being corrected.
  * "Insert assembly" and the AI draft are not that: the figure comes off
@@ -940,10 +957,17 @@ export async function setCompanyPricingMode(
  * margin nobody typed.
  *
  * Every writer of `estimate_line.markup_bps` is enumerated in
- * `markup-writers.test.ts`, which fails when a new one appears.
+ * `markup-writers.test.ts`, which fails when a new one appears, and both
+ * catalog-sourced writers are driven over one input and compared column by
+ * column in `line-writers.test.ts`.
  */
-export function catalogMarkupFor(estRow: { pricingMode: EstimatePricingMode }, defaultMarkupBps: number): number {
-  return estRow.pricingMode === "cost_plus" ? 0 : defaultMarkupBps;
+export function catalogMarkupFor(
+  estRow: { pricingMode: EstimatePricingMode },
+  itemDefaultMarkupBps: number | null,
+  companyDefaultMarkupBps: number,
+): number {
+  if (estRow.pricingMode === "cost_plus") return 0;
+  return itemDefaultMarkupBps ?? companyDefaultMarkupBps;
 }
 
 function assertMarkupAllowed(estRow: { id: string; pricingMode: EstimatePricingMode }, markupBps: number): void {
@@ -1792,6 +1816,15 @@ export async function insertAssembly(
       // T036: the conditions, and the measurement they are evaluated
       // against, loaded ONCE for the whole assembly rather than per item.
       const pricingContext: LinePricingContext = await loadLinePricingContext(tx, estRow.measurementReportId);
+      // FR-021, review J HIGH 3a: the fallback for a catalog row with no
+      // markup of its own. Read here so `catalogMarkupFor` gets the same
+      // three arguments on this path as it does on the AI draft's.
+      const [companyRow] = await tx
+        .select({ defaultMarkupBps: company.defaultMarkupBps })
+        .from(company)
+        .where(eq(company.id, session.companyId))
+        .limit(1);
+      const companyDefaultMarkupBps = companyRow?.defaultMarkupBps ?? 0;
       // Every crew behind a derived labour cost on this assembly's items,
       // for `labor_hours` (T036a). Fetched per distinct crew, which for a
       // real assembly is one or two rows.
@@ -1936,8 +1969,11 @@ export async function insertAssembly(
             // FR-021 (review M1): the catalog's default markup, or ZERO on a
             // cost-plus estimate — `catalogMarkupFor` carries the reasoning.
             // This path used to write 3500 bps onto an estimate `addLine`
-            // had just refused it on.
-            markupBps: catalogMarkupFor(estRow, row.priced.defaultMarkupBps ?? 0),
+            // had just refused it on. The `?? 0` that used to sit here is now
+            // inside that function, as `?? companyDefaultMarkupBps` — review J
+            // HIGH 3a: an item with no markup of its own billed at cost here
+            // and at the company default through "Draft with AI".
+            markupBps: catalogMarkupFor(estRow, row.priced.defaultMarkupBps, companyDefaultMarkupBps),
             confidence: null,
             source: `assembly:${params.assemblyId}`,
             // `source` records the ASSEMBLY, which cannot say WHICH of its

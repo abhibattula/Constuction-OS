@@ -226,8 +226,20 @@ interface LoadedContext {
   measurement: EstimateDraftMeasurement;
   catalog: EstimateDraftCatalogItem[];
   assemblies: EstimateDraftAssembly[];
-  /** price_book_item_id -> quantity_formula, for the quantity-sanity clamp (binding decision 2d): first matching assembly item wins. */
-  formulaByItemId: Map<string, string>;
+  /**
+   * price_book_item_id -> the matching assembly item, first one wins.
+   *
+   * THE WHOLE ROW, NOT JUST THE FORMULA (review J HIGH 3b). It was
+   * `Map<string, string>` holding `quantity_formula` alone, for the
+   * quantity-sanity clamp (binding decision 2d) — and `assembly_item.waste_bps`
+   * was sitting right beside it, unread. "Insert assembly" passes that
+   * override into `priceLine` as the FIRST step of the waste resolution order
+   * (`resolveWasteBps`); this path did not, so an assembly item carrying a
+   * deliberate `waste_bps: 0` billed 69 bundles through one button and 80
+   * through the other, on the same roof. Two facts about one assembly item
+   * have to travel together, or they come from different rows.
+   */
+  assemblyItemByItemId: Map<string, { quantityFormula: string; wasteBps: number | null }>;
   companyDefaultMarkupBps: number;
 }
 
@@ -389,10 +401,13 @@ async function loadContextAndMarkDrafting(
           })),
       }));
 
-      const formulaByItemId = new Map<string, string>();
+      const assemblyItemByItemId = new Map<string, { quantityFormula: string; wasteBps: number | null }>();
       for (const ai of assemblyItemRows) {
-        if (!formulaByItemId.has(ai.item.priceBookItemId)) {
-          formulaByItemId.set(ai.item.priceBookItemId, ai.item.quantityFormula);
+        if (!assemblyItemByItemId.has(ai.item.priceBookItemId)) {
+          assemblyItemByItemId.set(ai.item.priceBookItemId, {
+            quantityFormula: ai.item.quantityFormula,
+            wasteBps: ai.item.wasteBps,
+          });
         }
       }
 
@@ -404,7 +419,7 @@ async function loadContextAndMarkDrafting(
           measurement,
           catalog,
           assemblies,
-          formulaByItemId,
+          assemblyItemByItemId,
           companyDefaultMarkupBps: companyRow?.defaultMarkupBps ?? 0,
         },
       };
@@ -436,7 +451,26 @@ interface PricedLine {
    * same as `unitCostCents`.
    */
   attribution: LineCostAttribution;
-  markupBps: number;
+  /**
+   * `price_book_item.default_markup_bps` VERBATIM, nullable — the fallback is
+   * resolved once, at the insert, by `catalogMarkupFor`. It used to be
+   * resolved here (`?? context.companyDefaultMarkupBps`) while
+   * `insertAssembly` resolved its own (`?? 0`), which is how one catalog row
+   * came to bill two markups depending on which button was pressed (review J
+   * HIGH 3a).
+   */
+  itemDefaultMarkupBps: number | null;
+  /**
+   * FR-022, from the catalog row (review J HIGH 1). This writer wrote NO
+   * `taxable` at all and took the column default of `true`, while `addLine`
+   * and `insertAssembly` both propagate the flag — so a contractor's
+   * non-taxable item was taxed on every AI-drafted estimate. On the reviewer's
+   * fixture that was $231.00 of tax on one roof, in the direction that
+   * overcharges the homeowner.
+   */
+  taxable: boolean;
+  /** `assembly_item.waste_bps`, the first step of `resolveWasteBps` — see `LoadedContext.assemblyItemByItemId`. */
+  assemblyWasteBps: number | null;
   confidence: "high" | "medium" | "low";
   rationale: string;
 }
@@ -453,7 +487,7 @@ interface PricedLine {
 function priceProposedLines(
   lines: DraftEstimateLinesResult["lines"],
   itemById: Map<string, typeof priceBookItem.$inferSelect>,
-  context: Pick<LoadedContext, "formulaByItemId" | "measurement" | "companyDefaultMarkupBps">,
+  context: Pick<LoadedContext, "assemblyItemByItemId" | "measurement">,
 ): { priced: PricedLine[]; dropped: DroppedLine[]; clampedLineCount: number } {
   const priced: PricedLine[] = [];
   const dropped: DroppedLine[] = [];
@@ -505,7 +539,8 @@ function priceProposedLines(
     // estimate's measurement, or the formula evaluates to zero (nothing to
     // usefully compare against).
     let hasFormulaBaseline = false;
-    const formula = context.formulaByItemId.get(item.id);
+    const assemblyItemRow = context.assemblyItemByItemId.get(item.id) ?? null;
+    const formula = assemblyItemRow?.quantityFormula;
     if (formula) {
       try {
         const formulaQuantity = evaluateFormula(formula, formulaValues);
@@ -554,7 +589,9 @@ function priceProposedLines(
       unit: item.unit,
       unitCostCents: item.unitCostCents,
       attribution: lineCostFromCatalogItem(item, item.unitCostCents),
-      markupBps: item.defaultMarkupBps ?? context.companyDefaultMarkupBps,
+      itemDefaultMarkupBps: item.defaultMarkupBps,
+      taxable: item.taxable,
+      assemblyWasteBps: assemblyItemRow?.wasteBps ?? null,
       confidence,
       rationale: line.rationale,
     });
@@ -659,6 +696,8 @@ async function applyPricedLines(
   priced: PricedLine[],
   /** ADVISORY ONLY — read to be JUDGED and recorded, never to be obeyed (T101, T102). */
   advisory: { modifierCodesSuggested: readonly string[]; conditionsObserved: Readonly<Record<string, number>> },
+  /** FR-021: the fallback for a catalog row with no markup of its own — see `catalogMarkupFor`. */
+  companyDefaultMarkupBps: number,
   db: Database | undefined,
 ): Promise<{ insertedLineIds: string[]; review: AiSuggestionReview }> {
   return withCompany(
@@ -837,6 +876,13 @@ async function applyPricedLines(
             unit: line.unit,
             base: line.attribution,
             costUnclassified: line.attribution.costUnclassified,
+            // Review J HIGH 3b: `insertAssembly` has always passed this and
+            // this path never did, so the first step of `resolveWasteBps` was
+            // skipped here and the item default was used instead. An assembly
+            // item carrying a deliberate `waste_bps: 0` — the documented
+            // "no waste on this one" — billed 69 bundles one way and 80 the
+            // other, on the same roof.
+            assemblyWasteBps: line.assemblyWasteBps,
           },
           pricingContext,
         );
@@ -885,7 +931,19 @@ async function applyPricedLines(
             ...pricedLine.components,
             costUnclassified: pricedLine.costUnclassified,
             laborHours: pricedLine.laborHours,
-            markupBps: catalogMarkupFor({ pricingMode: estimateRow?.pricingMode ?? "line_markup" }, line.markupBps),
+            markupBps: catalogMarkupFor(
+              { pricingMode: estimateRow?.pricingMode ?? "line_markup" },
+              line.itemDefaultMarkupBps,
+              companyDefaultMarkupBps,
+            ),
+            // FR-022 (review J HIGH 1). This is the THIRD writer that knows
+            // which catalog row a line was priced from, and the only one that
+            // did not carry the flag over — so the column took its default of
+            // `true` and a contractor's non-taxable item was taxed on every
+            // AI-drafted estimate. `conditions.test.ts` states the principle
+            // in its own words: a flag honoured on one path and not the other
+            // is the seam shape every Critical on this project has taken.
+            taxable: line.taxable,
             confidence,
             lineType: line.lineType,
             source: `price_book:${line.priceBookItemId}`,
@@ -1050,6 +1108,7 @@ export async function runEstimateDraft(data: EstimateDraftRequestedData, db?: Da
       draft.aiEventId,
       priced,
       { modifierCodesSuggested: draft.modifierCodesSuggested, conditionsObserved: draft.conditionsObserved },
+      context.companyDefaultMarkupBps,
       db,
     );
 
