@@ -152,6 +152,36 @@ describe("T095 / FR-029g — owner/office writes, estimator reads, sales does ne
   });
 });
 
+describe("T095 — the order the settings page reads", () => {
+  /**
+   * SOONEST EXPIRY FIRST, AND A DOCUMENT THAT NEVER EXPIRES LAST.
+   *
+   * The module's docstring claimed both and nothing held either (mutation
+   * R40: reversing the sort passed 24 green tests). It is not cosmetic —
+   * the page is a list of things that are about to stop being true, and a
+   * W-9 that never lapses is not the most urgent thing on it. `asc` puts
+   * NULLs last in Postgres and `desc` puts them first, so the null case is
+   * the half that catches a reversed sort even when only one date is in
+   * play.
+   */
+  it("lists the soonest expiry first and a never-expiring document last", async () => {
+    await fileComplianceDocument(fx.owner, { kind: "w9", label: "W-9, no expiry", expiresOn: null }, fx.testDb.db);
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "license", label: "Licence 2028", expiresOn: "2028-01-31" },
+      fx.testDb.db,
+    );
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL 2026", expiresOn: "2026-10-15" },
+      fx.testDb.db,
+    );
+
+    const listed = await listComplianceDocuments(fx.owner, { asOf: asOf("2026-09-01") }, fx.testDb.db);
+    expect(listed.map((document) => document.label)).toEqual(["GL 2026", "Licence 2028", "W-9, no expiry"]);
+  });
+});
+
 describe("T095 — supersede rather than overwrite", () => {
   it("keeps the retired certificate whole, with its own dates, and stops it answering for the requirement", async () => {
     const { complianceDocumentId: oldId } = await fileComplianceDocument(
