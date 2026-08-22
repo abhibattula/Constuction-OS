@@ -401,7 +401,7 @@ What the suite is made of:
   exercised for real rather than mocked.
 - **`src/modules/audit/wiring.test.ts`** asserts that every money, legal, and consent mutation
   writes an audit row with a previous value, and fails if a new mutation is added without one.
-- **`src/app/_ui/contrast.test.ts`** parses the shipped `globals.css` and runs 107 assertions
+- **`src/app/_ui/contrast.test.ts`** parses the shipped `globals.css` and runs 108 assertions
   across both themes — a cross product of the sheets, the inks and the control-boundary tokens
   rather than a list, so a pairing is measured because the system can render it. Changing a hex is
   what turns it red.
