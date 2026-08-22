@@ -28,11 +28,12 @@ import { appUser } from "@/db/schema/user";
 import { withCompany, withoutTenant } from "@/db";
 import { AiUnavailableError } from "@/modules/ai/client";
 import { createEstimate, insertAssembly, setPricingMode } from "@/modules/estimate";
+import { updateMeasurementQuantities, verifyMeasurementReport } from "@/modules/measurement";
 import type { Session } from "@/lib/auth";
 import { createTestDb, type TestDb } from "@/test/db";
 import { draftResult, type DraftLineInput, type DraftResultOverrides } from "@/test/ai-draft-fixtures";
 import { inngest } from "./client";
-import { requestAndEnqueueEstimateDraft, runEstimateDraft } from "./estimate-draft";
+import { requestAndEnqueueEstimateDraft, runEstimateDraft, type AiSuggestionReview } from "./estimate-draft";
 
 let testDb: TestDb;
 let companyId: string;
@@ -874,5 +875,514 @@ describe("runEstimateDraft — the pricing contract applies here too (review I-6
     // And the shingle line really is the one that could have diverged.
     expect(aiRows.find((r) => r.description.startsWith("Shingles"))!.quantity).toBe(66);
     expect(manualRows.find((r) => r.description.startsWith("Shingles"))!.quantity).toBe(66);
+  });
+});
+
+/**
+ * THE ADVISORY CHANNELS THE SERVER DOES NOT OBEY (T101, T102, T104).
+ *
+ * contracts/api.md §5.2-§5.3 and FR-040/FR-041/FR-042, on a company built to
+ * put every case on one roof at once:
+ *
+ *   * `STEEP_GT` reads `pitch_rise >= 8` and the report says 6/12, so a
+ *     predicate DEFINITELY fails;
+ *   * `HIGH_2STORY` reads `stories >= 2` and the report says 2, so a
+ *     predicate DEFINITELY holds — whether or not the model mentions it;
+ *   * `LAYERS_2` reads `layer_count` and the report RECORDS NOTHING, so the
+ *     predicate is unevaluable — which is the only state a model-supplied
+ *     value could ever change, and therefore the only one worth guarding.
+ *
+ * SC-008 lives in the third. A model returning `layer_count: 2` on a company
+ * carrying a two-layer band adds a fifth to the labour on every tear-off
+ * line. No price was returned, no schema was violated, and the resulting line
+ * is indistinguishable from one the server priced off the contractor's own
+ * report — which is exactly why "the AI must not return a price" (FR-039) is
+ * not the whole rule.
+ */
+describe("server authority over the model's advisory output (T101/T102, contracts/api.md §5.2-§5.3)", () => {
+  let authCompanyId: string;
+  let authSession: Session;
+  let authPropertyId: string;
+  let authReportId: string;
+  let authLaborItemId: string;
+  let authMaterialItemId: string;
+
+  beforeAll(async () => {
+    authCompanyId = await withoutTenant(async (tx) => {
+      const [row] = await tx
+        .insert(company)
+        .values({ name: "AI Authority Co", slug: "ai-authority-co", defaultMarkupBps: 2000 })
+        .returning({ id: company.id });
+      return row!.id;
+    }, testDb.db);
+
+    const setup = await withCompany(
+      authCompanyId,
+      async (tx) => {
+        const [owner] = await tx
+          .insert(appUser)
+          .values({ companyId: authCompanyId, email: "owner@ai-authority.co", name: "Owner", role: "owner_office" })
+          .returning({ id: appUser.id });
+        const [cust] = await tx
+          .insert(customer)
+          .values({ companyId: authCompanyId, primaryName: "Authority Customer" })
+          .returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({ companyId: authCompanyId, customerId: cust!.id, addressLine1: "1 Authority Rd", city: "Austin", state: "TX", zip: "78704" })
+          .returning({ id: property.id });
+        // 6/12, two storeys, AND NO LAYER COUNT AT ALL. The last of those is
+        // the fixture's whole point: `layer_count` is left NULL so the layers
+        // band is UNEVALUABLE rather than merely unmatched, which is the only
+        // state a model-supplied value could ever change.
+        const [mr] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: authCompanyId,
+            propertyId: prop!.id,
+            provenance: "manual",
+            status: "complete",
+            squares: 20,
+            predominantPitch: "6/12",
+            pitchRise: 6,
+            stories: 2,
+            eaveFt: 100,
+            rakeFt: 80,
+            enteredBy: owner!.id,
+          })
+          .returning({ id: measurementReport.id });
+
+        const [labor] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: authCompanyId,
+            kind: "labor",
+            name: "Install Labor (authority)",
+            unit: "sq",
+            unitCostCents: 10_000,
+            ...costComponentsForKind("labor", 10_000),
+            origin: "manual",
+          })
+          .returning({ id: priceBookItem.id });
+        const [material] = await tx
+          .insert(priceBookItem)
+          .values({
+            companyId: authCompanyId,
+            kind: "material",
+            name: "Shingles (authority)",
+            unit: "bundle",
+            unitCostCents: 3500,
+            ...costComponentsForKind("material", 3500),
+            origin: "manual",
+          })
+          .returning({ id: priceBookItem.id });
+
+        await tx.insert(conditionModifier).values([
+          {
+            companyId: authCompanyId,
+            code: "STEEP_GT",
+            name: "Steep slope, 8/12 and above",
+            category: "pitch",
+            target: "labor",
+            factorBps: 2500,
+            applyOrder: 10,
+            condition: { kind: "compare", var: "pitch_rise", op: "gte", value: 8 },
+            appliesToKinds: ["labor"],
+            origin: "manual",
+          },
+          {
+            companyId: authCompanyId,
+            code: "HIGH_2STORY",
+            name: "Two storeys or more",
+            category: "story",
+            target: "labor",
+            factorBps: 1000,
+            applyOrder: 20,
+            condition: { kind: "compare", var: "stories", op: "gte", value: 2 },
+            appliesToKinds: ["labor"],
+            origin: "manual",
+          },
+          {
+            companyId: authCompanyId,
+            code: "LAYERS_2",
+            name: "Tear-off, two existing layers",
+            category: "layers",
+            target: "labor",
+            factorBps: 2000,
+            applyOrder: 30,
+            condition: { kind: "compare", var: "layer_count", op: "gte", value: 2 },
+            appliesToKinds: ["labor"],
+            origin: "manual",
+          },
+        ]);
+
+        return { ownerId: owner!.id, propertyId: prop!.id, reportId: mr!.id, laborItemId: labor!.id, materialItemId: material!.id };
+      },
+      testDb.db,
+    );
+
+    authSession = { userId: setup.ownerId, companyId: authCompanyId, role: "owner_office" };
+    authPropertyId = setup.propertyId;
+    authReportId = setup.reportId;
+    authLaborItemId = setup.laborItemId;
+    authMaterialItemId = setup.materialItemId;
+  });
+
+  async function draftAuthority(lines: DraftLineInput[], advisory: DraftResultOverrides = {}) {
+    const { id: estimateId } = await createEstimate(
+      authSession,
+      { propertyId: authPropertyId, jobType: "replacement", measurementReportId: authReportId },
+      testDb.db,
+    );
+    const built = draftResult("pending", lines, advisory);
+    const aiEventId = await withCompany(
+      authCompanyId,
+      async (tx) => {
+        const [row] = await tx
+          .insert(aiEvent)
+          .values({
+            companyId: authCompanyId,
+            kind: "estimate_draft",
+            model: "claude-opus-5",
+            inputHash: "authority",
+            output: { lines: built.lines },
+            disposition: "pending",
+          })
+          .returning({ id: aiEvent.id });
+        return row!.id;
+      },
+      testDb.db,
+    );
+    draftEstimateLinesMock.mockResolvedValueOnce({ ...built, aiEventId });
+
+    const result = await runEstimateDraft(
+      { companyId: authCompanyId, estimateId, requestedBy: { userId: authSession.userId, role: "owner_office" } },
+      testDb.db,
+    );
+    expect(result.status).toBe("ready");
+
+    const loaded = await withCompany(
+      authCompanyId,
+      async (tx) => {
+        const lineRows = await tx
+          .select()
+          .from(estimateLine)
+          .where(eq(estimateLine.estimateId, estimateId))
+          .orderBy(estimateLine.position);
+        const modifierRows = await tx
+          .select()
+          .from(estimateLineModifier)
+          .where(eq(estimateLineModifier.companyId, authCompanyId));
+        const [event] = await tx.select().from(aiEvent).where(eq(aiEvent.id, aiEventId));
+        return {
+          rows: lineRows,
+          modifiers: modifierRows.filter((m) => lineRows.some((l) => l.id === m.estimateLineId)),
+          review: event!.suggestionReview as AiSuggestionReview,
+        };
+      },
+      testDb.db,
+    );
+    return { estimateId, aiEventId, result, ...loaded };
+  }
+
+  it("evaluates every predicate itself: a suggested code whose predicate FAILS is recorded as rejected and applied to nothing", async () => {
+    const { rows, modifiers, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { modifierCodesSuggested: ["STEEP_GT"] },
+    );
+
+    // Not applied: no snapshot row, and the labour cost carries the storey
+    // band ONLY (10000 + 10% = 11000). With STEEP_GT's 2500 bps obeyed on top
+    // it would be 13750.
+    expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
+    expect(rows[0]!.laborCostCents).toBe(11_000);
+    expect(rows[0]!.laborCostCents).not.toBe(13_750);
+
+    // Recorded, with the SERVER's own reason rather than a generic refusal.
+    expect(review.modifierCodes.suggested).toEqual(["STEEP_GT"]);
+    expect(review.modifierCodes.accepted).toEqual([]);
+    expect(review.modifierCodes.rejected).toHaveLength(1);
+    expect(review.modifierCodes.rejected[0]!.code).toBe("STEEP_GT");
+    expect(review.modifierCodes.rejected[0]!.reason).toMatch(/pitch/i);
+  });
+
+  it("applies a matching condition the model never suggested — the model is advisory in BOTH directions (§5.2)", async () => {
+    const { rows, modifiers, review } = await draftAuthority([
+      { price_book_item_id: authLaborItemId, base_quantity: 20 },
+    ]);
+
+    expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
+    expect(rows[0]!.laborCostCents).toBe(11_000);
+    // ...and the record says so, rather than leaving the model's suggestions
+    // looking like the universe of conditions considered.
+    expect(review.modifierCodes.appliedUnsuggested).toEqual(["HIGH_2STORY"]);
+    expect(review.modifierCodes.suggested).toEqual([]);
+  });
+
+  it("records a suggestion the report DOES support as accepted, not merely as silence", async () => {
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { modifierCodesSuggested: ["HIGH_2STORY"] },
+    );
+
+    expect(review.modifierCodes.accepted.map((entry) => entry.code)).toEqual(["HIGH_2STORY"]);
+    expect(review.modifierCodes.rejected).toEqual([]);
+    expect(review.modifierCodes.appliedUnsuggested).toEqual([]);
+  });
+
+  it("rejects a suggested code this company has no condition for, saying that is why (FR-042)", async () => {
+    const { modifiers, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { modifierCodesSuggested: ["NO_SUCH_BAND"] },
+    );
+
+    expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
+    expect(review.modifierCodes.rejected).toHaveLength(1);
+    expect(review.modifierCodes.rejected[0]!.code).toBe("NO_SUCH_BAND");
+    expect(review.modifierCodes.rejected[0]!.reason).toMatch(/no active condition with this code/i);
+  });
+
+  it("SC-008: a model-supplied layer_count NEVER produces an applied modifier, and never touches the report", async () => {
+    const before = await withCompany(
+      authCompanyId,
+      (tx) => tx.select().from(measurementReport).where(eq(measurementReport.id, authReportId)),
+      testDb.db,
+    );
+    expect(before[0]!.layerCount).toBeNull(); // non-vacuity: the field really is empty
+
+    const { rows, modifiers, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { layer_count: 2 } },
+    );
+
+    // THE ASSERTION THIS WHOLE GROUP IS FOR. LAYERS_2 is 2000 bps of labour:
+    // obeying the model would price this tear-off at 13200 a square instead
+    // of 11000, on a fact no human ever entered, through a channel that
+    // carries no price and violates no schema.
+    expect(modifiers.map((m) => m.code)).toEqual(["HIGH_2STORY"]);
+    expect(modifiers.map((m) => m.code)).not.toContain("LAYERS_2");
+    expect(rows[0]!.laborCostCents).toBe(11_000);
+    expect(rows[0]!.laborCostCents).not.toBe(13_200);
+
+    // ...and the report is untouched, which is what keeps the confirmation
+    // path (below) the only way a value like this can ever move money.
+    const after = await withCompany(
+      authCompanyId,
+      (tx) => tx.select().from(measurementReport).where(eq(measurementReport.id, authReportId)),
+      testDb.db,
+    );
+    expect(after[0]!.layerCount).toBeNull();
+    expect(after[0]!.updatedAt).toEqual(before[0]!.updatedAt);
+
+    // FR-041's second half: it is presented for confirmation, and the lines
+    // it would have affected are held at low confidence until it is.
+    expect(review.measurementSuggestions).toEqual([
+      { field: "layer_count", value: 2, status: "awaiting_confirmation", heldLineCount: 1 },
+    ]);
+    expect(rows[0]!.confidence).toBe("low");
+  });
+
+  it("holds ONLY the lines whose conditions actually turn on the observed field", async () => {
+    const { rows, review } = await draftAuthority(
+      [
+        { price_book_item_id: authLaborItemId, base_quantity: 20, confidence: "medium" },
+        { price_book_item_id: authMaterialItemId, base_quantity: 60, confidence: "medium" },
+      ],
+      { conditionsObserved: { layer_count: 2 } },
+    );
+
+    const labour = rows.find((r) => r.priceBookItemId === authLaborItemId)!;
+    const material = rows.find((r) => r.priceBookItemId === authMaterialItemId)!;
+    // LAYERS_2 is scoped to `labor` kinds, so on the material line it failed
+    // for a reason that has nothing to do with `layer_count` — its price
+    // could not have moved, so holding it would be noise in the one signal
+    // "Accept all high-confidence" reads.
+    expect(labour.confidence).toBe("low");
+    expect(material.confidence).toBe("medium");
+    expect(review.measurementSuggestions[0]!.heldLineCount).toBe(1);
+  });
+
+  it("changes nothing, and holds nothing, when no measurement was observed at all", async () => {
+    const { rows, review } = await draftAuthority([
+      { price_book_item_id: authLaborItemId, base_quantity: 20, confidence: "medium" },
+    ]);
+
+    expect(rows[0]!.confidence).toBe("medium");
+    expect(review.measurementSuggestions).toEqual([]);
+  });
+
+  it("does not offer to replace a value the report already records (§5.3 is for the NULL field)", async () => {
+    const { rows, review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20, confidence: "medium" }],
+      { conditionsObserved: { stories: 5 } },
+    );
+
+    // `stories` is 2 on the report and the band already fired on it. The
+    // model's 5 is recorded and does nothing — offering an estimator a choice
+    // between the number they entered and the number the model guessed, on a
+    // screen headed "the AI observed", is how a verified measurement gets
+    // quietly replaced.
+    expect(review.measurementSuggestions).toEqual([
+      { field: "stories", value: 5, status: "already_recorded", heldLineCount: 0 },
+    ]);
+    expect(rows[0]!.confidence).toBe("medium");
+    expect(rows[0]!.laborCostCents).toBe(11_000);
+  });
+
+  it("records an observation that is not a measurement field at all, rather than dropping it (FR-042)", async () => {
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { conditionsObserved: { roof_vibe: 7 } },
+    );
+
+    expect(review.measurementSuggestions).toEqual([
+      { field: "roof_vibe", value: 7, status: "not_a_measurement_field", heldLineCount: 0 },
+    ]);
+  });
+
+  it("the ONLY way an observation moves money is a human confirming it, through the path that clears verification", async () => {
+    // A separate property and report, so the shared fixture above keeps its
+    // NULL `layer_count` for every other case in this block.
+    const { propertyId: confirmPropertyId, reportId: confirmReportId } = await withCompany(
+      authCompanyId,
+      async (tx) => {
+        const [cust] = await tx
+          .insert(customer)
+          .values({ companyId: authCompanyId, primaryName: "Confirming Customer" })
+          .returning({ id: customer.id });
+        const [prop] = await tx
+          .insert(property)
+          .values({ companyId: authCompanyId, customerId: cust!.id, addressLine1: "2 Authority Rd", city: "Austin", state: "TX", zip: "78704" })
+          .returning({ id: property.id });
+        const [mr] = await tx
+          .insert(measurementReport)
+          .values({
+            companyId: authCompanyId,
+            propertyId: prop!.id,
+            provenance: "manual",
+            status: "complete",
+            squares: 20,
+            predominantPitch: "6/12",
+            pitchRise: 6,
+            stories: 2,
+            eaveFt: 100,
+            rakeFt: 80,
+            enteredBy: authSession.userId,
+          })
+          .returning({ id: measurementReport.id });
+        return { propertyId: prop!.id, reportId: mr!.id };
+      },
+      testDb.db,
+    );
+
+    // Someone signed off on these numbers.
+    await verifyMeasurementReport(authSession, confirmReportId, testDb.db);
+
+    async function draftAgainstConfirmable(advisory: DraftResultOverrides) {
+      const { id: estimateId } = await createEstimate(
+        authSession,
+        { propertyId: confirmPropertyId, jobType: "replacement", measurementReportId: confirmReportId },
+        testDb.db,
+      );
+      const built = draftResult("pending", [{ price_book_item_id: authLaborItemId, base_quantity: 20 }], advisory);
+      const aiEventId = await withCompany(
+        authCompanyId,
+        async (tx) => {
+          const [row] = await tx
+            .insert(aiEvent)
+            .values({
+              companyId: authCompanyId,
+              kind: "estimate_draft",
+              model: "claude-opus-5",
+              inputHash: "confirmable",
+              output: { lines: built.lines },
+              disposition: "pending",
+            })
+            .returning({ id: aiEvent.id });
+          return row!.id;
+        },
+        testDb.db,
+      );
+      draftEstimateLinesMock.mockResolvedValueOnce({ ...built, aiEventId });
+      const result = await runEstimateDraft(
+        { companyId: authCompanyId, estimateId, requestedBy: { userId: authSession.userId, role: "owner_office" } },
+        testDb.db,
+      );
+      expect(result.status).toBe("ready");
+      return withCompany(
+        authCompanyId,
+        async (tx) => {
+          const lineRows = await tx.select().from(estimateLine).where(eq(estimateLine.estimateId, estimateId));
+          const modifierRows = await tx
+            .select()
+            .from(estimateLineModifier)
+            .where(eq(estimateLineModifier.estimateLineId, lineRows[0]!.id));
+          return { line: lineRows[0]!, codes: modifierRows.map((m) => m.code).sort() };
+        },
+        testDb.db,
+      );
+    }
+
+    // 1. The model asserts it. Nothing moves, and the sign-off survives — the
+    //    AI path writes no measurement column, so there is nothing here that
+    //    could clear a verifier's name behind their back.
+    const asserted = await draftAgainstConfirmable({ conditionsObserved: { layer_count: 2 } });
+    expect(asserted.codes).toEqual(["HIGH_2STORY"]);
+    expect(asserted.line.laborCostCents).toBe(11_000);
+    const stillVerified = await withCompany(
+      authCompanyId,
+      (tx) => tx.select().from(measurementReport).where(eq(measurementReport.id, confirmReportId)),
+      testDb.db,
+    );
+    expect(stillVerified[0]!.verifiedBy).toBe(authSession.userId);
+
+    // 2. A human confirms it, through the existing path — which clears the
+    //    verification, because the numbers are no longer the ones signed off.
+    await updateMeasurementQuantities(
+      authSession,
+      { measurementReportId: confirmReportId, quantities: { layerCount: 2 } },
+      testDb.db,
+    );
+    const afterConfirm = await withCompany(
+      authCompanyId,
+      (tx) => tx.select().from(measurementReport).where(eq(measurementReport.id, confirmReportId)),
+      testDb.db,
+    );
+    expect(afterConfirm[0]!.layerCount).toBe(2);
+    expect(afterConfirm[0]!.verifiedBy).toBeNull();
+
+    // 3. NOW the band applies — on the report's own value, and with the model
+    //    saying nothing at all this time.
+    const confirmed = await draftAgainstConfirmable({});
+    expect(confirmed.codes).toEqual(["HIGH_2STORY", "LAYERS_2"]);
+    // 10000 -> +10% -> 11000 -> +20% -> 13200.
+    expect(confirmed.line.laborCostCents).toBe(13_200);
+  });
+
+  it("refuses a line type the model may not assign, rather than repricing an allowance as ordinary work (§5.5)", async () => {
+    const { rows, result } = await draftAuthority([
+      { price_book_item_id: authLaborItemId, base_quantity: 20 },
+      // `line_type` is typed to the three permitted values, so a fourth can
+      // only arrive from something that is not the schema — a replayed event,
+      // an older payload, a future pipeline. That boundary is what this check
+      // guards, and the cast is how the test reaches it.
+      { price_book_item_id: authMaterialItemId, base_quantity: 60, line_type: "allowance" as never },
+    ]);
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.priceBookItemId).toBe(authLaborItemId);
+    expect(result.droppedItems).toEqual([
+      { priceBookItemId: authMaterialItemId, reason: "line_type_not_ai_assignable" },
+    ]);
+  });
+
+  it("writes through the two line types the model MAY assign besides standard", async () => {
+    const { rows } = await draftAuthority([
+      { price_book_item_id: authLaborItemId, base_quantity: 20, line_type: "unit_price" },
+      { price_book_item_id: authMaterialItemId, base_quantity: 60, line_type: "note" },
+    ]);
+
+    expect(rows.find((r) => r.priceBookItemId === authLaborItemId)!.lineType).toBe("unit_price");
+    expect(rows.find((r) => r.priceBookItemId === authMaterialItemId)!.lineType).toBe("note");
   });
 });
