@@ -1140,6 +1140,30 @@ describe("server authority over the model's advisory output (T101/T102, contract
     expect(review.modifierCodes.rejected).toHaveLength(1);
     expect(review.modifierCodes.rejected[0]!.code).toBe("NO_SUCH_BAND");
     expect(review.modifierCodes.rejected[0]!.reason).toMatch(/no active condition with this code/i);
+    // AND NOT ALSO ACCEPTED. A code with no condition behind it was never
+    // evaluated, and a governance record that lists it as accepted claims a
+    // judgement the server did not make. Asserting only the rejection let a
+    // mutation record it in both lists at once.
+    expect(review.modifierCodes.accepted).toEqual([]);
+  });
+
+  it("every suggested code lands in exactly one of accepted or rejected — the record has no gaps and no double-counting", async () => {
+    // The invariant behind FR-042's "with the reason, alongside those that
+    // were accepted": the two lists PARTITION what the model suggested. A
+    // code in neither is a suggestion the record forgot; a code in both is a
+    // record that says two things about one judgement.
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { modifierCodesSuggested: ["HIGH_2STORY", "STEEP_GT", "NO_SUCH_BAND"] },
+    );
+
+    const accepted = review.modifierCodes.accepted.map((entry) => entry.code);
+    const rejected = review.modifierCodes.rejected.map((entry) => entry.code);
+    expect([...accepted, ...rejected].sort()).toEqual([...review.modifierCodes.suggested].sort());
+    expect(accepted.filter((code) => rejected.includes(code))).toEqual([]);
+    // Non-vacuity: this case really does exercise both sides.
+    expect(accepted).toEqual(["HIGH_2STORY"]);
+    expect(rejected.sort()).toEqual(["NO_SUCH_BAND", "STEEP_GT"]);
   });
 
   it("SC-008: a model-supplied layer_count NEVER produces an applied modifier, and never touches the report", async () => {

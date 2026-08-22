@@ -212,6 +212,7 @@ const ids = {
   derivedLaborItemId: "",
   componentEditedItemId: "",
   conditionModifierId: "",
+  unfiredConditionModifierId: "",
   deactivatedConditionModifierId: "",
   steepMeasurementReportId: "",
   pricingEstimateId: "",
@@ -948,6 +949,31 @@ beforeAll(async () => {
     ).id;
     await updateConditionModifier(session, { conditionModifierId: ids.conditionModifierId, factorBps: 3000 }, testDb.db);
 
+    // A SECOND ACTIVE BAND THAT DOES NOT FIRE ON THIS ROOF, and it is not
+    // decoration. `appliedConditions` is asserted below to be exactly
+    // ["WIRING_STEEP"], and with only one active band in the catalog that
+    // assertion could not tell "the conditions that APPLIED" from "every
+    // condition CONSIDERED" — the two lists coincided, and a mutation that
+    // recorded the second thing passed. This band is considered on the same
+    // line and refused, so they no longer coincide.
+    ids.unfiredConditionModifierId = (
+      await createConditionModifier(
+        session,
+        {
+          code: "WIRING_LOWSLOPE",
+          name: "Low slope, 2/12 and below",
+          category: "pitch",
+          target: "labor",
+          factorBps: 1500,
+          applyOrder: 15,
+          condition: { kind: "compare", var: "pitch_rise", op: "lte", value: 2 },
+          appliesToKinds: ["labor"],
+          origin: "manual",
+        },
+        testDb.db,
+      )
+    ).id;
+
     ids.deactivatedConditionModifierId = (
       await createConditionModifier(
         session,
@@ -1670,10 +1696,12 @@ describe("T105 — feature 002's audited mutations (contracts/events.md)", () =>
     // The steep band fired against this estimate's own 10/12 report. The
     // trail names it — combined with the immutable estimate_line_modifier
     // rows, this is what answers a general contractor months later.
+    // EXACTLY the band that applied. `WIRING_LOWSLOPE` is active, is scoped
+    // to the same `labor` kind, and was CONSIDERED against this very line —
+    // it simply does not hold at 10/12. A row that recorded everything
+    // considered would name it here, and "which conditions moved the money"
+    // would stop being answerable from the trail.
     expect((created.newValue as { appliedConditions: string[] }).appliedConditions).toEqual(["WIRING_STEEP"]);
-    // Non-vacuity: the list really can be empty, so a green assertion here
-    // means the band fired rather than that the field serialises.
-    expect((created.newValue as { appliedConditions: string[] }).appliedConditions).not.toEqual([]);
 
     const updated = expectAudit(rows, { entityType: "estimate_line", action: "updated", actor: USER_ACTOR, previousValueNonNull: true });
     expect(updated.previousValue).toMatchObject({ lineType: "standard", wasteBps: 0 });
