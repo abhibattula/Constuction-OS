@@ -22,8 +22,8 @@
  * a string is exactly the job of a lexer, TypeScript ships one, and it is
  * already a devDependency of this repository. So every guard that used to read
  * source text now asks `ts.createSourceFile` instead, through this module and
- * only through this module -- one implementation, three consumers, so the next
- * bug in it is one bug and not three.
+ * only through this module -- one implementation, FIVE consumers, so the next
+ * bug in it is one bug and not five.
  *
  * AND IT BUYS MORE THAN CORRECTNESS. A parser sees STRUCTURE where a regular
  * expression saw spelling: that `globalThis.fetch` is a property access on a
@@ -66,7 +66,19 @@
  * IT ALSO OWNS THE WALK, for the same reason it owns the lexer: three guards
  * had three copies of "which files are there", and the copies disagreed about
  * extensions, about test files and about whether anything outside `src/`
- * exists at all. One walk, one zone model, three consumers.
+ * exists at all. One walk, one zone model, five consumers.
+ *
+ * FIVE, AND THE NUMBER IS WRITTEN DOWN BECAUSE IT KEEPS GOING UP. When the
+ * three-consumer version of this sentence was written, the fix round said in
+ * as many words that "a fourth consumer would be the moment to give this
+ * module a suite of its own". There are five --
+ * `integrations/opportunity-sources/capability.test.ts` and
+ * `approved-sources.test.ts`, `modules/opportunity/copy.test.ts`, and
+ * `modules/bidding/submit-gate.test.ts` and `compliance-gate.test.ts` -- and
+ * it still has no suite of its own: what proves these extractors work is the
+ * non-vacuity cases inside the guards that use them. That is deliberate, in
+ * that a detector's proof that it fires belongs beside the detector; it is
+ * also a debt, and the moment has passed rather than being approaching.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
