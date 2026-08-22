@@ -16,6 +16,7 @@
  * checked-in file that proves those bytes are the right shape.
  */
 import { eq } from "drizzle-orm";
+import type { Database } from "@/db";
 import { company } from "@/db/schema/company";
 import { opportunitySource } from "@/db/schema/opportunity";
 import { withCompany } from "@/db/tenancy";
@@ -144,7 +145,7 @@ export async function createOpportunityFixture(
     serviceAreaCounties: null,
     ...configuration,
   });
-  if (options.enableSources !== false) await enableApprovedSources(fixture);
+  if (options.enableSources !== false) await enableApprovedSources(fixture.companyId, fixture.testDb.db);
   return fixture;
 }
 
@@ -156,15 +157,15 @@ export async function createOpportunityFixture(
  * row a test works against is the row the product makes; only `enabled`
  * differs, and that is the thing being said out loud.
  */
-export async function enableApprovedSources(fixture: OpportunityFixture): Promise<void> {
+export async function enableApprovedSources(companyId: string, db: Database): Promise<void> {
   await withCompany(
-    fixture.companyId,
+    companyId,
     async (tx) => {
       for (const adapter of approvedOpportunitySources()) {
         await tx
           .insert(opportunitySource)
           .values({
-            companyId: fixture.companyId,
+            companyId,
             key: adapter.key,
             name: adapter.name,
             accessBasis: adapter.accessBasis,
@@ -172,13 +173,10 @@ export async function enableApprovedSources(fixture: OpportunityFixture): Promis
             enabled: true,
           })
           .onConflictDoNothing({ target: [opportunitySource.companyId, opportunitySource.key] });
-        await tx
-          .update(opportunitySource)
-          .set({ enabled: true })
-          .where(eq(opportunitySource.key, adapter.key));
+        await tx.update(opportunitySource).set({ enabled: true }).where(eq(opportunitySource.key, adapter.key));
       }
     },
-    fixture.testDb.db,
+    db,
   );
 }
 

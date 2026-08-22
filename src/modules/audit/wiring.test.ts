@@ -141,7 +141,7 @@ import { updateCompanySettings } from "@/modules/company";
 import { recordOpportunityDecision, refreshOpportunities } from "@/modules/opportunity";
 import { opportunity } from "@/db/schema/opportunity";
 import { createTestDb, type TestDb } from "@/test/db";
-import { federalExtract, fetchReturning } from "@/test/opportunity-fixtures";
+import { enableApprovedSources, federalExtract, fetchReturning } from "@/test/opportunity-fixtures";
 
 let testDb: TestDb;
 let companyId: string;
@@ -803,6 +803,14 @@ beforeAll(async () => {
           .where(eq(company.id, companyId)),
       testDb.db,
     );
+
+    // The approved source is seeded SWITCHED OFF while its endpoint is a
+    // documented default rather than a captured one (see `federal.ts`), so a
+    // drive that let the refresh seed its own row would retrieve nothing and
+    // there would be no opportunity to decide about. This is the operator
+    // action that follows the capture, and it is the premise here rather than
+    // the mutation under test.
+    await enableApprovedSources(companyId, testDb.db);
 
     await refreshOpportunities(
       session,

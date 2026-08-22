@@ -150,7 +150,7 @@ describe("T087 — a refresh reads the registry, stores what came back, and says
 
     // Switched on by an operator -- the step the launch gate ends with -- it
     // retrieves normally. The off switch is a default, not a disablement.
-    await enableApprovedSources(fixture);
+    await enableApprovedSources(fixture.companyId, fixture.testDb.db);
     const second = await refreshOpportunities(fixture.owner, { fetchImpl: fetchReturning(extract) }, fixture.testDb.db);
     expect(second.sources).toHaveLength(1);
     expect(second).toMatchObject({ newCount: 1 });
