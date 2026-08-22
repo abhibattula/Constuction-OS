@@ -210,7 +210,7 @@ so the eval harness can import them under `tsx`.
 
 ### Implementation for User Story 4
 
-- [ ] T093 [US4] Migration `0055_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
+- [ ] T093 [US4] Migration `0056_compliance.sql`: `compliance_document` with RLS and indexes, plus the company setting designating which document kinds are required to submit a bid (FR-032a)
 - [ ] T094 [P] [US4] Create `src/db/schema/compliance.ts`, modelling the additional-insured endorsement as its own document kind
 - [ ] T095 [US4] Create `src/modules/compliance/index.ts`: storage with tenant-prefixed keys, supersede rather than overwrite, owner/office write and estimator read
 - [ ] T096 [US4] Expiry job `compliance/document.expiring` in `src/jobs/compliance.ts`, idempotent per document per threshold
