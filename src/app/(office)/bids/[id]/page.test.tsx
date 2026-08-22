@@ -162,7 +162,7 @@ const UNVERIFIABLE: BidSubmissionReadiness = {
       reason: "compliance_unverifiable",
       subject: "insurance_certificate, additional_insured_endorsement, w9, license",
       detail:
-        "This company requires certificate of insurance, additional-insured endorsement, tax identification (W-9), contractor licence to submit a bid, and there is no compliance document record to check them against. Refusing rather than recording a submission that claims a check nobody performed.",
+        "This company requires certificate of insurance, additional-insured endorsement, tax identification (W-9), contractor licence to submit a bid, and the compliance document store could not be read to check them. Refusing rather than recording a submission that claims a check nobody performed.",
     },
   ],
 };
@@ -193,13 +193,13 @@ async function render(searchParams: Record<string, string> = {}): Promise<string
 }
 
 describe("the bid package detail page", () => {
-  it("surfaces the compliance refusal VERBATIM — the honest reason the submit button refuses until group I ships the store", async () => {
+  it("surfaces the compliance refusal VERBATIM — the honest reason the submit button refuses when the vault cannot be read", async () => {
     h.getBidSubmissionReadiness.mockResolvedValue(UNVERIFIABLE);
 
     const text = visibleText(await render());
 
     expect(text).toContain("Cannot be submitted yet");
-    expect(text).toContain("no compliance document record to check them against");
+    expect(text).toContain("the compliance document store could not be read to check them");
     expect(text).toContain("Refusing rather than recording a submission that claims a check nobody performed");
     // The submit form is still drawn for the owner — the refusal belongs to
     // the domain, and weakening the gate to make the button work is the one
@@ -358,6 +358,62 @@ describe("the bid package detail page", () => {
     // sentence, but this fixture HAS an exclusion, so the plain form shows).
     expect(text).toContain("No inclusions yet.");
     expect(text).toContain("No assumptions yet.");
+  });
+
+  /**
+   * T098 / FR-032 — ASSEMBLY WARNS WHERE SUBMISSION REFUSES.
+   *
+   * The refusal lives further down the page, in the readiness block, and it
+   * arrives at the deadline. This one is drawn high and carries the fix,
+   * because the whole value of the warning is that there is still time to
+   * call the agent.
+   */
+  it("warns high on the page when a required document has lapsed, naming it and linking to the vault", async () => {
+    h.getBidPackageDetail.mockResolvedValue(
+      detailFixture({
+        complianceWarnings: [
+          {
+            reason: "compliance_expired",
+            subject: "insurance_certificate",
+            detail:
+              'The certificate of insurance "General liability 2025-26" lapsed on 2026-06-30. File the renewal in Settings -> Compliance before this bid is submitted.',
+          },
+        ],
+      }),
+    );
+
+    const html = await render();
+    const text = visibleText(html);
+
+    expect(text).toContain("A required document has lapsed");
+    expect(text).toContain("General liability 2025-26");
+    expect(text).toContain("2026-06-30");
+    expect(html).toContain('href="/settings/compliance"');
+  });
+
+  it("says nothing about compliance when nothing has lapsed — a warning nobody needs is one people learn to skip", async () => {
+    const text = visibleText(await render());
+    expect(text).not.toContain("A required document has lapsed");
+  });
+
+  /**
+   * ...AND IT IS AN ASSEMBLY WARNING, so it stops once the package is no
+   * longer being assembled. A submitted bid cannot be fixed by filing a
+   * certificate, and telling somebody to is worse than saying nothing.
+   */
+  it("does not warn on a package that has already been submitted", async () => {
+    h.getBidPackageDetail.mockResolvedValue(
+      detailFixture({
+        status: "submitted",
+        submittedAt: new Date("2026-08-20T10:00:00Z"),
+        complianceWarnings: [
+          { reason: "compliance_missing", subject: "license", detail: "No contractor licence is on file." },
+        ],
+      }),
+    );
+
+    const text = visibleText(await render());
+    expect(text).not.toContain("A required document has lapsed");
   });
 
   it("folds a domain refusal into notFound, so sales and a missing id read the same", async () => {

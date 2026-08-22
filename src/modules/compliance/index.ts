@@ -19,7 +19,7 @@ import {
 import type { Session } from "@/lib/auth";
 import { isChanged } from "@/lib/patch";
 import { assertOwnedStorageKey, StorageKeyError } from "@/lib/storage-keys";
-import { complianceDay } from "@/modules/bidding/compliance";
+import { complianceDay, complianceHasLapsed } from "@/modules/bidding/compliance";
 import { writeAudit } from "@/modules/audit";
 
 /**
@@ -581,7 +581,7 @@ export async function listComplianceDocuments(
         kindLabel: complianceKindLabel(row.kind),
         superseded: row.supersededBy !== null,
         daysUntilExpiry: row.expiresOn === null ? null : daysUntil(row.expiresOn, asOf),
-        expired: row.expiresOn !== null && row.expiresOn < onDay,
+        expired: complianceHasLapsed(row.expiresOn, onDay),
         required: requiredKinds.has(row.kind),
       }));
     },
@@ -646,7 +646,11 @@ export async function getComplianceRequirementStatus(
           label: complianceKindLabel(kind),
           required: required.has(kind),
           onFile: ofKind.length,
-          satisfied: ofKind.some((doc) => doc.expiresOn === null || doc.expiresOn >= onDay),
+          // THE SAME PREDICATE THE SUBMIT GATE USES, not a third spelling of
+          // it: this line is what the settings page prints, and a page that
+          // disagreed with the gate by one day would tell a contractor their
+          // certificate is current on the morning a submission refuses it.
+          satisfied: ofKind.some((doc) => !complianceHasLapsed(doc.expiresOn, onDay)),
           soonestExpiry: expiries[0] ?? null,
         };
       });

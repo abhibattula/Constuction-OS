@@ -170,11 +170,15 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
 
     const first = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
     expect(first.notices).toHaveLength(1);
+    expect(first.skipped).toEqual([]);
     expect(await notificationCount()).toBe(1);
 
     for (let run = 0; run < 9; run += 1) {
       const again = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
       expect(again.notices).toEqual([]);
+      // ...and it says it SAW the pair and skipped it. Without this half,
+      // an insert that threw and was swallowed would read identically.
+      expect(again.skipped).toEqual([{ complianceDocumentId: id, thresholdDays: 60 }]);
     }
 
     expect(await noticesFor(id)).toHaveLength(1);
@@ -191,6 +195,9 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
     for (const day of ["2026-09-02", "2026-09-10", "2026-09-20", "2026-09-30"]) {
       const result = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at(day));
       expect(result.notices, `${day} re-notified inside the 60-day window`).toEqual([]);
+      expect(result.skipped, `${day} did not recognise the pair it was skipping`).toEqual([
+        { complianceDocumentId: id, thresholdDays: 60 },
+      ]);
     }
     expect(await noticesFor(id)).toEqual([{ thresholdDays: 60, expiresOn: "2026-10-31" }]);
     expect(await notificationCount()).toBe(1);
@@ -228,6 +235,8 @@ describe("T091 — a re-run does not re-notify for the same threshold", () => {
     const result = await runNotifyExpiringComplianceDocuments(fx.testDb.db, at("2026-09-01"));
 
     expect(result.notices).toEqual([]);
+    // The pair was recognised as already claimed rather than errored past.
+    expect(result.skipped).toEqual([{ complianceDocumentId: id, thresholdDays: 60 }]);
     expect(await noticesFor(id)).toHaveLength(1);
     expect(await notificationCount()).toBe(0);
   });

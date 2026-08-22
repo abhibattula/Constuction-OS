@@ -516,6 +516,47 @@ describe("T095 / FR-032a — designating what blocks a submission", () => {
     // whole list rather than only what is already ticked.
     expect(byKind.w9).toMatchObject({ required: false, onFile: 0 });
   });
+
+  /**
+   * THE PAGE AND THE GATE MUST AGREE TO THE DAY.
+   *
+   * `satisfied` here and the submit gate's verdict are the same question asked
+   * on two surfaces, and both go through `complianceHasLapsed` for exactly
+   * this reason. Driven from both sides of the boundary: a page that said
+   * "in force" on the morning a submission refused would be the worst possible
+   * disagreement, because the contractor would believe the vault.
+   */
+  it("counts a certificate as satisfied ON its expiry date and not the day after — the same boundary the submit gate uses", async () => {
+    await setBidRequiredDocumentKinds(fx.owner, ["insurance_certificate"], fx.testDb.db);
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL through 30 June", expiresOn: "2026-06-30" },
+      fx.testDb.db,
+    );
+
+    const onTheDay = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-06-30") }, fx.testDb.db);
+    expect(onTheDay.find((r) => r.kind === "insurance_certificate")).toMatchObject({ satisfied: true });
+
+    const theDayAfter = await getComplianceRequirementStatus(fx.owner, { asOf: asOf("2026-07-01") }, fx.testDb.db);
+    expect(theDayAfter.find((r) => r.kind === "insurance_certificate")).toMatchObject({ satisfied: false });
+  });
+
+  it("marks a document expired on the same boundary in the list the page draws", async () => {
+    await fileComplianceDocument(
+      fx.owner,
+      { kind: "insurance_certificate", label: "GL through 30 June", expiresOn: "2026-06-30" },
+      fx.testDb.db,
+    );
+
+    expect((await listComplianceDocuments(fx.owner, { asOf: asOf("2026-06-30") }, fx.testDb.db))[0]).toMatchObject({
+      expired: false,
+      daysUntilExpiry: 0,
+    });
+    expect((await listComplianceDocuments(fx.owner, { asOf: asOf("2026-07-01") }, fx.testDb.db))[0]).toMatchObject({
+      expired: true,
+      daysUntilExpiry: -1,
+    });
+  });
 });
 
 describe("T095 — tenancy", () => {

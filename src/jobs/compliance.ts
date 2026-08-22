@@ -94,8 +94,20 @@ export interface ComplianceExpiryNotice {
 }
 
 export interface NotifyExpiringComplianceResult {
-  /** One entry per (document, threshold) pair this run claimed. A re-run of the same day returns an empty list, which IS the idempotence. */
+  /** One entry per (document, threshold) pair this run CLAIMED and warned about. */
   notices: ComplianceExpiryNotice[];
+  /**
+   * One entry per pair this run SAW and skipped because a previous (or
+   * concurrent) run already owns it.
+   *
+   * REPORTED SEPARATELY, AND THAT IS NOT BOOKKEEPING. "Deduped" and "the
+   * insert blew up and was swallowed" both leave `notices` empty, so a test
+   * asserting only that a re-run is silent cannot tell the two apart -- and
+   * deleting `onConflictDoNothing` would pass it. This list is what
+   * distinguishes them: a run that skipped a pair says so, and a run that
+   * crashed on one does not.
+   */
+  skipped: { complianceDocumentId: string; thresholdDays: number }[];
 }
 
 /**
@@ -138,6 +150,7 @@ export async function runNotifyExpiringComplianceDocuments(
   );
 
   const notices: ComplianceExpiryNotice[] = [];
+  const skipped: NotifyExpiringComplianceResult["skipped"] = [];
   for (const row of rows) {
     const expiresOn = row.expiresOn!;
     const daysRemaining = daysUntil(expiresOn, nowDate);
@@ -164,7 +177,7 @@ export async function runNotifyExpiringComplianceDocuments(
               target: [complianceDocumentNotice.complianceDocumentId, complianceDocumentNotice.thresholdDays],
             })
             .returning({ id: complianceDocumentNotice.id });
-          if (claimed.length === 0) return null;
+          if (claimed.length === 0) return "already-claimed" as const;
 
           // A lapsing certificate is a fact about the company, not about
           // whoever happened to upload the PDF -- and the person who uploaded
@@ -199,13 +212,17 @@ export async function runNotifyExpiringComplianceDocuments(
         },
         db,
       );
-      if (notice) notices.push(notice);
+      if (notice === "already-claimed") {
+        skipped.push({ complianceDocumentId: row.id, thresholdDays });
+      } else {
+        notices.push(notice);
+      }
     } catch (error) {
       captureError(error, { complianceDocumentId: row.id, thresholdDays, stage: "compliance-document-expiring" });
     }
   }
 
-  return { notices };
+  return { notices, skipped };
 }
 
 /**
@@ -218,7 +235,10 @@ export const complianceDocumentExpiring = inngest.createFunction(
   { id: "compliance-document-expiring", triggers: [{ cron: "20 13 * * *" }] },
   async ({ logger }) => {
     const result = await runNotifyExpiringComplianceDocuments();
-    logger.info("compliance-document-expiring: done", { noticeCount: result.notices.length });
-    return { noticeCount: result.notices.length };
+    logger.info("compliance-document-expiring: done", {
+      noticeCount: result.notices.length,
+      skippedCount: result.skipped.length,
+    });
+    return { noticeCount: result.notices.length, skippedCount: result.skipped.length };
   },
 );

@@ -135,8 +135,14 @@ export function complianceDay(asOf: Date): string {
  * refused on the morning of the 1st would be refused with cover in hand. ISO
  * dates compare correctly as strings, so this is `expires_on < today` and not
  * a date-arithmetic exercise; a null expiry (a W-9) never lapses.
+ *
+ * EXPORTED, AND THE ONLY COPY. The submit gate, the settings page's document
+ * list and its requirement summary all have to answer "is this in force?", and
+ * the first draft of this group answered it three times with three
+ * hand-written comparisons. Three copies of an off-by-one is how a page says a
+ * certificate is current on the morning a submission refuses it.
  */
-function hasLapsed(expiresOn: string | null, onDay: string): boolean {
+export function complianceHasLapsed(expiresOn: string | null, onDay: string): boolean {
   return expiresOn !== null && expiresOn < onDay;
 }
 
@@ -217,7 +223,7 @@ export const complianceDocumentGate: ComplianceGate = async (tx, companyId, requ
       missing.push(kind);
       continue;
     }
-    if (ofKind.some((row) => !hasLapsed(row.expiresOn, onDay))) {
+    if (ofKind.some((row) => !complianceHasLapsed(row.expiresOn, onDay))) {
       continue;
     }
     // Every one of them has lapsed. Report the latest expiry.

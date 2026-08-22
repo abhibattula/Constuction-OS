@@ -304,6 +304,26 @@ describe("T093 / FR-032a — the designation comes from the company column", () 
     expect(result.bidDeliveryId).toBeTruthy();
   });
 
+  /**
+   * A COMPANY ROW THAT CANNOT BE READ FALLS BACK TO THE DEFAULT, NOT TO THE
+   * EMPTY SET.
+   *
+   * The empty set is the tempting fallback and it is the wrong direction: it
+   * would let an unreadable settings row wave a submission through. Driven by
+   * asking for a company id RLS will not show this transaction, which is the
+   * shape of every "the row is not there" failure.
+   */
+  it("falls back to FR-032a's default when the company row cannot be read, so the submission still refuses", async () => {
+    const invisible = "00000000-0000-4000-8000-0000000000ff";
+    const kinds = await withCompany(fx.companyId, (tx) => requiredDocumentKindsFor(tx, invisible), fx.testDb.db);
+    expect(kinds).toEqual([
+      "insurance_certificate",
+      "additional_insured_endorsement",
+      "w9",
+      "license",
+    ]);
+  });
+
   it("a company whose designated kinds are all on file and in force submits — the gate is not simply a refusal machine", async () => {
     await fileDocument({ expiresOn: "2027-06-30" });
 
