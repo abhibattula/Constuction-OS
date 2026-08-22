@@ -42,17 +42,48 @@
  * runtime choke point in `./index.ts` and by the census in
  * `approved-sources.test.ts`, which is a tripwire rather than a wall and says
  * so. Three layers, none of them complete alone.
+ *
+ * HOW THIS FILE READS THE SOURCE, after three rounds of getting it wrong.
+ * Every census here is a query against `ts.createSourceFile`'s tree, through
+ * `src/test/source-census.ts`. NOTHING HERE STRIPS COMMENTS AND NOTHING HERE
+ * MATCHES SOURCE TEXT WITH A PATTERN, because a regular expression cannot lex
+ * a language: the stripper this replaced let a `//` line open a block comment
+ * (round two) and then let a STRING open one (round three, and one was live in
+ * the choke point's own `Accept` header), and each time an entire file went
+ * silently missing from every census in this repository. A module specifier is
+ * now an `ImportDeclaration`, a computed load is an argument that is not a
+ * literal, and a comment is something the parser already threw away.
+ *
+ * AND THE WALK HAS MORE THAN ONE ROOT. It used to start at `src/` and stop
+ * there, so `next.config.ts` -- loaded at `next build` AND at `next start`, in
+ * production, in process -- `package.json`'s lifecycle scripts, `scripts/`,
+ * `evals/` and `e2e/` were policed by nothing at all. Seven harvesters planted
+ * across them passed the whole gate at byte-identical counts. Every root that
+ * runs is walked now, and `package.json`'s `scripts` map is pinned beside the
+ * two dependency lists.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import {
+  computedModuleLoads,
+  isExecutable,
+  isVitestFile,
+  moduleSpecifiers,
+  parseSource,
+  syntaxErrorCount,
+  walkRepository,
+  writtenNames,
+  zoneOf,
+  type Zone,
+} from "../../test/source-census";
 
 const REPO = fileURLToPath(new URL("../../../", import.meta.url));
-const SRC = fileURLToPath(new URL("../../", import.meta.url));
 
 interface PackageJson {
   dependencies: Record<string, string>;
   devDependencies: Record<string, string>;
+  scripts: Record<string, string>;
 }
 
 const packageJson = JSON.parse(readFileSync(`${REPO}package.json`, "utf8")) as PackageJson;
@@ -223,93 +254,14 @@ function closureNames(
   return [...new Set([...closureOf(lock, rootIds, optionalEdges).ids].flatMap(namesOf))].sort();
 }
 
-// --- what `src/` actually loads --------------------------------------------------------
+// --- what any of it loads ---------------------------------------------------------------
 
-/**
- * EVERY file under `src/`, whatever it is called.
- *
- * The previous version of this walk kept only `/\.tsx?$/`, and the reviewer's
- * harvester -- the same bytes the guard was written to catch -- became
- * invisible by being saved as `.mjs`. The extension is not a property of the
- * code; it is a property of the file name, and a file name is not a guard.
- */
-function allFiles(dir: string, acc: string[] = []): string[] {
-  for (const entry of readdirSync(dir)) {
-    const full = `${dir}${entry}`;
-    if (statSync(full).isDirectory()) {
-      allFiles(`${full}/`, acc);
-      continue;
-    }
-    acc.push(full);
-  }
-  return acc;
-}
+/** Every executable file in every root that runs, parsed. Roots, zones and lexer all in one place. */
+const walked = walkRepository;
 
-/** Anything a JavaScript runtime will execute. Finite, and closed by the runtime rather than by imagination. */
-const EXECUTABLE = /\.[cm]?[jt]sx?$/;
-/** What vitest actually runs (see the include glob in `vitest.config.ts`) -- and therefore all that is exempt. */
-const VITEST_RUNS = /\.test\.tsx?$/;
-
-function labelled(): { label: string; source: string }[] {
-  return allFiles(SRC)
-    .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), full }))
-    .filter(({ label }) => EXECUTABLE.test(label) && !VITEST_RUNS.test(label))
-    .map(({ label, full }) => ({ label, source: readFileSync(full, "utf8") }))
-    .sort((a, b) => a.label.localeCompare(b.label));
-}
-
-/**
- * The code with its reasoning taken out: half these files argue in prose for
- * the rules enforced here.
- *
- * LINE COMMENTS COME OFF FIRST. Doing it the other way round treats the `/*`
- * inside a `//` comment as an opening delimiter and loses everything up to the
- * next closing one -- which is not hypothetical: `src/db/client.ts`'s header
- * sentence "do NOT import outside src/db/**" hid its own six imports from this
- * census.
- */
-function withoutComments(source: string): string {
-  return source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
-}
-
-/**
- * Every module specifier written as a literal, in every form that loads one.
- *
- * Anchored to the start of a line for the statement forms, because an
- * unanchored `\bfrom\s*["']` reads the word "from" out of a sentence of prose
- * and the quote off the next line of markup.
- */
-const SPECIFIER_FORMS: RegExp[] = [
-  /^[ \t]*(?:import|export)\b[^\n]*?\bfrom[ \t]*["']([^"'\n]+)["']/gm,
-  /^[ \t]*\}[^\n]*?\bfrom[ \t]*["']([^"'\n]+)["']/gm,
-  /^[ \t]*import[ \t]*["']([^"'\n]+)["'][ \t]*;?[ \t]*$/gm,
-  /\b(?:import|require)[ \t]*\([ \t]*["']([^"'\n]+)["']/g,
-];
-
-/**
- * A module loaded through anything that is not a literal.
- *
- * `await import(driver)` where `driver` is a `const` holding "puppeteer" is
- * the single indirection that defeats a census of specifiers, and it is what
- * three of the reviewer's seven harvesters used. This product has six dynamic
- * imports and every one of them names its module, so the honest rule is not
- * "no dynamic import" -- it is "nothing is loaded through a name computed at
- * runtime", which is also what makes the census above complete.
- */
-const LOADED_THROUGH_A_VARIABLE = /\b(?:import|require)\s*\(\s*(?!["')])/g;
-
-function specifiersIn(source: string): string[] {
-  const found: string[] = [];
-  const code = withoutComments(source);
-  for (const form of SPECIFIER_FORMS) {
-    for (const match of code.matchAll(form)) {
-      const specifier = match[1]!;
-      if (specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("@/"))
-        continue;
-      found.push(specifier);
-    }
-  }
-  return found;
+/** This product's own modules, which are not a capability. */
+function isOwnModule(specifier: string): boolean {
+  return specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("@/");
 }
 
 /** `drizzle-orm/pg-core` -> `drizzle-orm`; `@aws-sdk/client-s3/x` -> `@aws-sdk/client-s3`. */
@@ -319,33 +271,96 @@ function packageNameOf(specifier: string): string {
 }
 
 /**
- * The node builtins this product is permitted to load. An ALLOWLIST, and a
- * short one on purpose: `node:child_process` is how you shell out to `curl`,
- * `node:http` is a second HTTP client, `node:module` is `createRequire` and a
- * way back to any package on disk. None of them is denied by name anywhere --
- * they are simply not on this list, which is the difference between a rule and
- * a list of things somebody thought of.
+ * The node builtins each zone may load. ALLOWLISTS, one per zone, and every
+ * one of them DERIVED FROM WHAT THE TREE ACTUALLY USES rather than from what
+ * felt safe -- so they are as short as the repository allows and a new name is
+ * a diff with a sentence on it.
+ *
+ * None of `node:child_process`, `node:net`, `node:http`, `node:https`,
+ * `node:dgram`, `node:tls` or `node:module` is denied by name anywhere: they
+ * are simply on no list, which is the difference between a rule and an
+ * inventory of things somebody thought of. `node:child_process` is how you
+ * shell out to `curl -u <password>`; a builtin is always installed, so the
+ * dependency closure cannot refuse one and this is the list that does.
+ *
+ * THE `test` ZONE IS HERE ON PURPOSE. A previous round exempted `.test.ts`
+ * from this census entirely and said in a docstring that "layer 1 does not
+ * exempt anything", which was not true: a harvester written as a test could
+ * import `node:child_process` and `node:fs`, shell out, read the developer's
+ * disk and post it, and nothing here looked. Measured on this tree, test files
+ * import four builtins between them. Four names closed it.
  */
-const PERMITTED_NODE_BUILTINS = ["node:crypto", "node:url"];
+const PERMITTED_NODE_BUILTINS: Record<Zone, readonly string[]> = {
+  src: ["node:crypto", "node:url"],
+  "src/test": ["node:fs", "node:url"],
+  test: ["node:crypto", "node:fs", "node:path", "node:url"],
+  evals: ["node:fs/promises", "node:path", "node:url"],
+  scripts: ["node:util"],
+  e2e: [],
+  config: ["node:url", "path", "url"],
+};
 
 /**
- * Where a devDependency may be loaded from. `src/test/` is scaffolding that
- * only ever runs under vitest -- `test/db.ts` boots pglite -- and it is one
- * directory, named, rather than a general permission.
+ * Which zones may load a devDependency at all.
+ *
+ * `src` -- the code that ships to a contractor -- may not, which is what makes
+ * `@playwright/test` in a page a finding rather than a preference. Everything
+ * else here is tooling that never ships, and what it may load is bounded from
+ * underneath by `DEV_DEPENDENCIES` and by the lockfile closure.
  */
-const TEST_SCAFFOLDING = "test/";
+const DEVDEPENDENCIES_PERMITTED: Record<Zone, boolean> = {
+  src: false,
+  "src/test": true,
+  test: true,
+  evals: true,
+  scripts: true,
+  e2e: true,
+  config: true,
+};
 
-/** Why each specifier is allowed to be there. DERIVED -- nothing here is a name somebody typed. */
-function justificationOf(specifier: string, label: string): string {
-  if (PERMITTED_NODE_BUILTINS.includes(specifier)) return "node builtin";
+/** Why a specifier is allowed to be loaded where it is. DERIVED -- nothing here is a name somebody typed. */
+function justificationOf(specifier: string, zone: Zone): string {
+  if (PERMITTED_NODE_BUILTINS[zone].includes(specifier)) return "node builtin";
   const name = packageNameOf(specifier);
   if (Object.hasOwn(packageJson.dependencies, name)) return "dependency";
   if (Object.hasOwn(packageJson.devDependencies, name)) {
-    return label.startsWith(TEST_SCAFFOLDING)
-      ? "devDependency, test scaffolding"
-      : "DEVDEPENDENCY IN SHIPPED CODE";
+    return DEVDEPENDENCIES_PERMITTED[zone] ? "devDependency" : "DEVDEPENDENCY IN SHIPPED CODE";
   }
   return "NOT DECLARED ANYWHERE";
+}
+
+/** Every (specifier, zone) a walked file loads, with the reason that pair is allowed. */
+function loadedModules(): { specifier: string; zone: Zone; why: string }[] {
+  const found: { specifier: string; zone: Zone; why: string }[] = [];
+  for (const parsed of walked()) {
+    const zone = zoneOf(parsed.label);
+    for (const specifier of moduleSpecifiers(parsed)) {
+      if (isOwnModule(specifier)) continue;
+      found.push({ specifier, zone, why: justificationOf(specifier, zone) });
+    }
+  }
+  return found;
+}
+
+/** The census as it is pinned: one row per module name, carrying its reason and the zones it is loaded in. */
+function moduleCensus(): Record<string, string> {
+  const reasons = new Map<string, Set<string>>();
+  const zones = new Map<string, Set<string>>();
+  for (const { specifier, zone, why } of loadedModules()) {
+    if (!reasons.has(specifier)) {
+      reasons.set(specifier, new Set());
+      zones.set(specifier, new Set());
+    }
+    reasons.get(specifier)!.add(why);
+    zones.get(specifier)!.add(zone);
+  }
+  const census: Record<string, string> = {};
+  for (const specifier of [...reasons.keys()].sort()) {
+    const why = [...reasons.get(specifier)!].sort().join(" + ");
+    const where = [...zones.get(specifier)!].sort().join(", ");
+    census[specifier] = `${why} [${where}]`;
+  }
+  return census;
 }
 
 // --- the pinned facts ------------------------------------------------------------------
@@ -376,6 +391,36 @@ const DEPENDENCIES: Record<string, string> = {
   "react-dom": "^19.2.8",
   "server-only": "^0.0.1",
   zod: "^4.4.3",
+};
+
+/**
+ * `package.json`'s `scripts` map, pinned.
+ *
+ * A LIFECYCLE SCRIPT IS THE MOST PRIVILEGED LINE IN THE REPOSITORY and the one
+ * nobody reads in a diff. `postinstall` runs on every `pnpm install`, on every
+ * developer machine and in CI, before a test has run and before anything here
+ * has had an opinion -- and a reviewer added one that read `.env.local` and
+ * posted it, with the two dependency lists untouched and the whole gate green.
+ * It is not a module, so no walk was ever going to see it. It is four lines of
+ * pin instead.
+ */
+const PACKAGE_SCRIPTS: Record<string, string> = {
+  dev: "next dev",
+  "dev:turbo": "next dev --turbopack",
+  "dev:db": "node .localdev/server.mjs",
+  build: "next build",
+  start: "next start",
+  lint: "eslint .",
+  typecheck: "tsc --noEmit",
+  test: "vitest run",
+  "test:watch": "vitest",
+  "db:generate": "drizzle-kit generate",
+  "db:migrate": "tsx src/db/migrate.ts",
+  "db:seed": "tsx src/db/seed.ts",
+  provision: "tsx scripts/provision-company.ts",
+  "inngest:dev": "npx inngest-cli@latest dev",
+  "test:e2e": "playwright test --config=e2e/playwright.config.ts",
+  evals: "tsx evals/runner.ts",
 };
 
 const DEV_DEPENDENCIES: Record<string, string> = {
@@ -939,41 +984,63 @@ const PRODUCTION_CLOSURE: string[] = [
  * own `dependencies`; `node builtin` means it is on the short allowlist above;
  * anything else is spelled in capitals because it is a finding.
  *
+ * THE ZONES ARE PART OF THE VALUE, not decoration. `@playwright/test` is
+ * legitimate in `e2e/` and would be a finding in `scripts/`, and a census
+ * keyed only on the package name could not tell those two apart -- so the
+ * same line that permits the browser driver in the end-to-end suite makes it
+ * a red test the day it appears anywhere else.
+ *
  * `undici`, `node:child_process` and `puppeteer` all fail this rule, and the
  * rule does not know what any of them are. That is the property two rounds of
  * denylist did not have.
  */
 const IMPORTED_MODULES: Record<string, string> = {
-  "@anthropic-ai/sdk": "dependency",
-  "@aws-sdk/client-s3": "dependency",
-  "@aws-sdk/s3-request-presigner": "dependency",
-  "@clerk/nextjs": "dependency",
-  "@clerk/nextjs/server": "dependency",
-  "@electric-sql/pglite": "devDependency, test scaffolding",
-  "@sentry/nextjs": "dependency",
-  "@stripe/stripe-js": "dependency",
-  "drizzle-orm": "dependency",
-  "drizzle-orm/pg-core": "dependency",
-  "drizzle-orm/pglite": "dependency",
-  "drizzle-orm/pglite/migrator": "dependency",
-  "drizzle-orm/postgres-js": "dependency",
-  "drizzle-orm/postgres-js/migrator": "dependency",
-  inngest: "dependency",
-  "inngest/next": "dependency",
-  next: "dependency",
-  "next/cache": "dependency",
-  "next/font/local": "dependency",
-  "next/headers": "dependency",
-  "next/link": "dependency",
-  "next/navigation": "dependency",
-  "next/server": "dependency",
-  "node:crypto": "node builtin",
-  "node:url": "node builtin",
-  postgres: "dependency",
-  "posthog-node": "dependency",
-  react: "dependency",
-  "server-only": "dependency",
-  zod: "dependency",
+  "@anthropic-ai/sdk": "dependency [evals, src]",
+  "@aws-sdk/client-s3": "dependency [src]",
+  "@aws-sdk/s3-request-presigner": "dependency [src]",
+  "@clerk/backend": "dependency [scripts]",
+  "@clerk/nextjs": "dependency [src]",
+  "@clerk/nextjs/server": "dependency [src, test]",
+  "@electric-sql/pglite": "devDependency [src/test, test]",
+  "@eslint/eslintrc": "devDependency [config]",
+  "@playwright/test": "devDependency [e2e]",
+  "@sentry/nextjs": "dependency [src]",
+  "@stripe/stripe-js": "dependency [src]",
+  "@vitejs/plugin-react": "devDependency [config]",
+  "drizzle-kit": "devDependency [config]",
+  "drizzle-orm": "dependency [scripts, src, src/test, test]",
+  "drizzle-orm/pg-core": "dependency [src, test]",
+  "drizzle-orm/pglite": "dependency [src/test]",
+  "drizzle-orm/pglite/migrator": "dependency [src/test]",
+  "drizzle-orm/postgres-js": "dependency [scripts, src]",
+  "drizzle-orm/postgres-js/migrator": "dependency [src]",
+  "eslint-config-prettier": "devDependency [config]",
+  inngest: "dependency [src, test]",
+  "inngest/next": "dependency [src]",
+  next: "dependency [config, src]",
+  "next/cache": "dependency [src]",
+  "next/font/local": "dependency [src]",
+  "next/headers": "dependency [src]",
+  "next/link": "dependency [src]",
+  "next/navigation": "dependency [src]",
+  "next/server": "dependency [src, test]",
+  "node:crypto": "node builtin [src, test]",
+  "node:fs": "node builtin [src/test, test]",
+  "node:fs/promises": "node builtin [evals]",
+  "node:path": "node builtin [evals, test]",
+  "node:url": "node builtin [config, evals, src, src/test, test]",
+  "node:util": "node builtin [scripts]",
+  path: "node builtin [config]",
+  postgres: "dependency [scripts, src]",
+  "posthog-node": "dependency [src]",
+  react: "dependency [src, test]",
+  "react-dom/server": "dependency [test]",
+  "server-only": "dependency [src]",
+  typescript: "devDependency [src/test]",
+  url: "node builtin [config]",
+  vitest: "devDependency [test]",
+  "vitest/config": "devDependency [config]",
+  zod: "dependency [evals, src, test]",
 };
 
 /**
@@ -1122,9 +1189,20 @@ describe("the machinery a scrape needs is not on disk, and cannot arrive quietly
   });
 
   it("names no browser driver anywhere under src/ — the browser belongs to e2e/ and stays there", () => {
+    // Asked of the PARSER: every identifier the file writes and every word
+    // inside every literal it carries. A docstring that argues against a
+    // browser is not an identifier and not a literal, so it is not a hit --
+    // which is the whole reason the previous version had to strip comments,
+    // and the reason it could be blinded by one.
     const offences: string[] = [];
-    for (const { label, source } of labelled()) {
-      if (/\bplaywright\b/i.test(withoutComments(source))) offences.push(label);
+    for (const parsed of walked()) {
+      // `src/` is the product. `e2e/` drives a browser on purpose, and the
+      // test files are where the planted snippets that prove these detectors
+      // fire have to live, so both are outside this one claim.
+      if (!parsed.label.startsWith("src/") || zoneOf(parsed.label) === "test") continue;
+      for (const name of writtenNames(parsed).keys()) {
+        if (name.toLowerCase().includes("playwright")) offences.push(`${parsed.label}: ${name}`);
+      }
     }
     expect(
       offences,
@@ -1134,94 +1212,144 @@ describe("the machinery a scrape needs is not on disk, and cannot arrive quietly
   });
 });
 
-// --- 2. every module `src/` loads is named, and every name is declared -----------------
+// --- 2. every module anything here loads is named, and every name is declared -----------
 
-describe("nothing in src/ can load a module this product did not install", () => {
-  it("walks executable files of every extension, so a harvester does not become invisible by being renamed", () => {
-    const labels = labelled().map((file) => file.label);
+describe("nothing this repository runs can load a module it did not install", () => {
+  it("walks every root that runs, at every extension, and can READ every file it walked", () => {
+    const labels = walked().map((parsed) => parsed.label);
     expect(labels.length).toBeGreaterThan(150);
-    expect(labels).toContain("lib/env.ts");
-    expect(labels).toContain("app/(office)/opportunities/page.tsx");
-    // The extension family is the runtime's, not a habit: a `.mjs` file is
-    // executed by node exactly as a `.ts` file is by the bundler, and the
-    // previous version of this walk kept only `.ts`/`.tsx` -- which made the
-    // reviewer's harvester invisible by renaming it.
+    expect(labels).toContain("src/lib/env.ts");
+    expect(labels).toContain("src/app/(office)/opportunities/page.tsx");
+
+    // The roots the previous walk did not have. Every one of these runs with
+    // equal or greater privilege than a page render: `next.config.ts` is
+    // loaded by the production server at `next start`, `scripts/` is run by an
+    // operator against a real database, `evals/` and `e2e/` run in CI.
+    expect(labels).toContain("next.config.ts");
+    expect(labels).toContain("drizzle.config.ts");
+    expect(labels).toContain("vitest.config.ts");
+    expect(labels).toContain("eslint.config.mjs");
+    expect(labels).toContain("scripts/provision-company.ts");
+    expect(labels).toContain("evals/runner.ts");
+    expect(labels).toContain("e2e/smoke.spec.ts");
+    expect(
+      labels.filter((label) => !label.startsWith("src/")).length,
+      "the walk is back to being `src/` and nothing else",
+    ).toBeGreaterThanOrEqual(10);
+
+    // The extension family is the runtime's, not a habit: node executes a
+    // `.mjs` exactly as the bundler executes a `.ts`, and the version of this
+    // walk that kept only `.ts`/`.tsx` made a reviewer's harvester invisible
+    // by renaming it.
     for (const name of ["x.mjs", "x.cjs", "x.js", "x.jsx", "x.mts", "x.cts", "x.ts", "x.tsx"]) {
-      expect(EXECUTABLE.test(name), name).toBe(true);
+      expect(isExecutable(name), name).toBe(true);
     }
     for (const name of ["x.json", "x.sql", "x.css", "x.woff2", "x.csv", "x.md"]) {
-      expect(EXECUTABLE.test(name), name).toBe(false);
+      expect(isExecutable(name), name).toBe(false);
     }
-    // ...and only what vitest actually runs is exempt, so `harvest.test.mjs`
-    // -- which vitest would not run either -- is still walked.
-    expect(VITEST_RUNS.test("copy.test.ts")).toBe(true);
-    expect(VITEST_RUNS.test("page.test.tsx")).toBe(true);
+    expect(isVitestFile("copy.test.ts")).toBe(true);
+    expect(isVitestFile("page.test.tsx")).toBe(true);
     expect(
-      VITEST_RUNS.test("harvest.test.mjs"),
-      "a .mjs 'test' is not run by vitest, so it is not exempt",
+      isVitestFile("harvest.test.mjs"),
+      "a .mjs 'test' is not run by vitest, so it is not exempt from anything",
     ).toBe(false);
+
+    // AND THE PARSER COULD READ ALL OF IT. A census that silently sees nothing
+    // in a file it failed to parse is the same failure as one blinded by a
+    // comment, in different clothes -- so the walk asserts it can read what it
+    // claims to have read, and says so when TypeScript stops telling it.
+    const unreadable: string[] = [];
+    for (const parsed of walked()) {
+      const errors = syntaxErrorCount(parsed);
+      if (errors !== 0) unreadable.push(`${parsed.label}: ${errors === -1 ? "parser gave no answer" : errors}`);
+    }
+    expect(unreadable, "a walked file could not be parsed, so every census below is blind to it").toEqual([]);
   });
 
-  it("pins every module name src/ loads, together with the reason it is allowed to be loaded", () => {
-    const census: Record<string, string> = {};
-    for (const { label, source } of labelled()) {
-      for (const specifier of specifiersIn(source)) {
-        const why = justificationOf(specifier, label);
-        const already = census[specifier];
-        census[specifier] = already !== undefined && already !== why ? `${already} + ${why}` : why;
-      }
-    }
+  it("pins every module name this repository loads, with the reason AND the zone it is loaded in", () => {
     expect(
-      census,
-      "src/ loads a module the census does not name. This is the FR-037 conversation: a second HTTP client, a " +
-        "browser driver, `node:child_process` to shell out to curl -- every one of them arrives as a module " +
-        "specifier, and every one of them is a line in this map. Add it WITH the sentence that says what it is " +
-        "for, or go through the approved source and its one fetch seam.",
+      moduleCensus(),
+      "something loads a module the census does not name, or loads a named one somewhere new. This is the FR-037 " +
+        "conversation: a second HTTP client, a browser driver, `node:child_process` to shell out to curl -- every " +
+        "one of them arrives as a module specifier, and every one of them is a line in this map. The ZONE is part " +
+        "of the value on purpose: the browser driver belongs to `e2e/` and nowhere else, so moving it is a red " +
+        "test even though the package was already allowed. Add the row WITH the sentence that says what it is for, " +
+        "or go through the approved source and its one fetch seam.",
     ).toEqual(IMPORTED_MODULES);
   });
 
-  it("every one of them is a declared dependency or a permitted builtin — the rule under the census", () => {
+  it("every one of them is a declared dependency or a builtin its zone permits — the rule under the census", () => {
     // The case above is a census, and a census can in principle be updated by
     // somebody adding a row. This is the rule underneath it, derived from
-    // `package.json` and a two-name builtin allowlist: a row cannot be added
-    // for something that is not installed.
-    const sanctioned = ["dependency", "node builtin", "devDependency, test scaffolding"];
+    // `package.json` and seven short per-zone builtin allowlists: a row cannot
+    // be added for something that is not installed, and it cannot be added in
+    // a zone that has no business with it.
+    const sanctioned = ["dependency", "node builtin", "devDependency"];
     expect(
-      Object.entries(IMPORTED_MODULES).filter(([, why]) => !sanctioned.includes(why)),
-      "a module is loaded that is not a production dependency, not a permitted node builtin, and not vitest " +
-        "scaffolding under `src/test/`. `puppeteer`, `undici` and `node:child_process` all fail here, and this " +
-        "rule has never heard of any of them.",
+      loadedModules()
+        .filter(({ why }) => !sanctioned.includes(why))
+        .map(({ specifier, zone, why }) => `${specifier} in ${zone}: ${why}`),
+      "a module is loaded that is not a production dependency, not a builtin its zone permits, and not a " +
+        "devDependency outside shipped code. `puppeteer`, `undici` and `node:child_process` all fail here, and " +
+        "this rule has never heard of any of them.",
     ).toEqual([]);
-    // Non-vacuity: the rule has to be capable of saying no.
-    expect(justificationOf("puppeteer", "lib/harvest.ts")).toBe("NOT DECLARED ANYWHERE");
-    expect(justificationOf("undici", "lib/harvest.ts")).toBe("NOT DECLARED ANYWHERE");
-    expect(justificationOf("node:child_process", "lib/harvest.ts")).toBe("NOT DECLARED ANYWHERE");
-    expect(justificationOf("node:module", "lib/harvest.ts")).toBe("NOT DECLARED ANYWHERE");
-    expect(justificationOf("@playwright/test", "lib/harvest.ts")).toBe(
-      "DEVDEPENDENCY IN SHIPPED CODE",
-    );
-    expect(justificationOf("@electric-sql/pglite", "test/db.ts")).toBe(
-      "devDependency, test scaffolding",
-    );
-    expect(justificationOf("drizzle-orm/pg-core", "db/schema/opportunity.ts")).toBe("dependency");
+
+    // Non-vacuity: the rule has to be capable of saying no, in every zone.
+    expect(justificationOf("puppeteer", "src")).toBe("NOT DECLARED ANYWHERE");
+    expect(justificationOf("undici", "src")).toBe("NOT DECLARED ANYWHERE");
+    expect(justificationOf("node:child_process", "src")).toBe("NOT DECLARED ANYWHERE");
+    expect(justificationOf("node:module", "src")).toBe("NOT DECLARED ANYWHERE");
+    // THE B4b HOLE, CLOSED. A harvester written as a `.test.ts` runs under
+    // vitest on every developer's machine and in CI, with a network and a
+    // whole home directory on disk. It needs no package -- a builtin is always
+    // installed, so the closure pin cannot refuse one. These four are the ones
+    // it would want, and none of them is on any zone's list.
+    for (const builtin of ["node:child_process", "node:net", "node:http", "node:https", "node:dgram", "node:tls"]) {
+      expect(justificationOf(builtin, "test"), builtin).toBe("NOT DECLARED ANYWHERE");
+      expect(justificationOf(builtin, "scripts"), builtin).toBe("NOT DECLARED ANYWHERE");
+      expect(justificationOf(builtin, "config"), builtin).toBe("NOT DECLARED ANYWHERE");
+    }
+    // ...and the four a test file really does use are permitted, so closing it
+    // cost four names rather than the "hundreds of entries" it was priced at.
+    for (const builtin of ["node:crypto", "node:fs", "node:path", "node:url"]) {
+      expect(justificationOf(builtin, "test"), builtin).toBe("node builtin");
+    }
+    expect(justificationOf("@playwright/test", "src")).toBe("DEVDEPENDENCY IN SHIPPED CODE");
+    expect(justificationOf("@playwright/test", "e2e")).toBe("devDependency");
+    expect(justificationOf("@electric-sql/pglite", "src/test")).toBe("devDependency");
+    expect(justificationOf("drizzle-orm/pg-core", "src")).toBe("dependency");
   });
 
-  it("nothing in src/ loads a module through a name computed at runtime", () => {
+  it("pins package.json's lifecycle and tooling scripts, which run before anything here does", () => {
+    expect(
+      packageJson.scripts,
+      "`package.json`'s scripts changed. A `postinstall` runs on every install, on every developer machine and in " +
+        "CI, before a single test has had an opinion -- and a reviewer added one that read `.env.local` and posted " +
+        "it while the two dependency lists stayed untouched and the whole gate stayed green. It is not a module, " +
+        "so no walk sees it. Update this deliberately and say what the script does.",
+    ).toEqual(PACKAGE_SCRIPTS);
+  });
+
+  it("nothing anywhere loads a module through a name computed at runtime", () => {
     const census: Record<string, number> = {};
-    for (const { label, source } of labelled()) {
-      const matches = withoutComments(source).match(LOADED_THROUGH_A_VARIABLE);
-      if (matches) census[label] = matches.length;
+    for (const parsed of walked()) {
+      const loads = computedModuleLoads(parsed);
+      if (loads > 0) census[parsed.label] = loads;
     }
     expect(
       census,
       "a module is being loaded through a variable. `await import(driver)`, where `driver` is a const holding a " +
         "package name, is the one shape that walks past a census of module names, and it is what three separate " +
-        "reproductions of this finding used. This product's dynamic imports all name their module; keeping it " +
-        "that way is what makes the census above complete rather than indicative.",
+        "reproductions of this finding used. The parser sees it for what it is -- a module load whose argument is " +
+        "not a literal -- however the name is spelled or assembled. This product's dynamic imports all name their " +
+        "module; keeping it that way is what makes the census above complete rather than indicative.",
     ).toEqual({});
   });
 
-  it("the extractors FIRE on planted snippets, so a green above is not a regex that stopped matching", () => {
+  it("the extractors FIRE on planted snippets, so a green above is not a query that stopped matching", () => {
+    const specifiersIn = (snippet: string): string[] =>
+      moduleSpecifiers(parseSource("planted.tsx", snippet)).filter((specifier) => !isOwnModule(specifier));
+
     const planted: [string, string][] = [
       ["puppeteer", 'import puppeteer from "puppeteer";'],
       ["puppeteer", 'const driver = await import("puppeteer");'],
@@ -1230,56 +1358,78 @@ describe("nothing in src/ can load a module this product did not install", () =>
       ["node:child_process", 'import { execFile } from "node:child_process";'],
       ["cheerio", 'import * as cheerio from "cheerio";'],
       ["ws", 'import "ws";'],
+      // The forms a pattern over line-starts never saw: a type-only import, an
+      // `import =`, and a type position.
+      ["puppeteer", 'import type { Browser } from "puppeteer";'],
+      ["puppeteer", 'import puppeteer = require("puppeteer");'],
+      ["puppeteer", "let b: import(\"puppeteer\").Browser;"],
     ];
     for (const [specifier, snippet] of planted) {
-      expect(specifiersIn(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toContain(
-        specifier,
-      );
+      expect(specifiersIn(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toContain(specifier);
     }
     // The multi-line form, which is how prettier writes most of them.
-    expect(specifiersIn('import {\n  launch,\n  connect,\n} from "puppeteer-core";')).toContain(
-      "puppeteer-core",
-    );
+    expect(specifiersIn('import {\n  launch,\n  connect,\n} from "puppeteer-core";')).toContain("puppeteer-core");
     // Relative and aliased specifiers are this product's own modules, not a capability.
     expect(specifiersIn('import { x } from "./federal";')).toEqual([]);
     expect(specifiersIn('import { x } from "@/modules/opportunity";')).toEqual([]);
-    // ...and the word "from" in a sentence of prose does not read the quote off
-    // the next line of markup, which is how an earlier draft of this concluded
-    // that `className=` was a package.
-    expect(specifiersIn('<p>\n  Import from CSV\n</p>\n<div className="x" />')).toEqual([]);
+    // ...and the word "from" in a sentence of prose is a word in a sentence of
+    // prose. An earlier draft matched line-starts to avoid concluding that
+    // `className=` was a package; the parser does not have the problem.
+    expect(specifiersIn('const x = <p>\n  Import from CSV\n</p>;')).toEqual([]);
     expect(specifiersIn('const PURPOSES = ["photo", "import", "logo"] as const;')).toEqual([]);
 
+    const computedIn = (snippet: string): number => computedModuleLoads(parseSource("planted.tsx", snippet));
     for (const snippet of [
       "const runtime = await import(driver);",
       "const cp = await import(RUNNER);",
       "const client = await import(CLIENT);",
       "const mod = require(name);",
       "const mod = await import(`${base}/driver`);",
+      // Structure rather than spelling: a call the parser understands as a
+      // module load, however the argument is dressed up.
+      'const mod = await import(["node:", "child_process"].join(""));',
+      "const mod = await import(NAMES[index]!);",
     ]) {
-      expect(
-        snippet.match(LOADED_THROUGH_A_VARIABLE),
-        `nothing fired on ${JSON.stringify(snippet)}`,
-      ).toHaveLength(1);
+      expect(computedIn(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toBe(1);
     }
     for (const innocent of [
       'const { ClerkProvider } = await import("@clerk/nextjs");',
       "const total = importantSum(lines);",
       "await import('./lib/observability');",
+      "await import(`./lib/observability`);",
     ]) {
-      expect(innocent.match(LOADED_THROUGH_A_VARIABLE), innocent).toBeNull();
+      expect(computedIn(innocent), innocent).toBe(0);
     }
 
-    // ...and a `//` line containing `/*` does not blind the extractor. Found
-    // in this repository: `src/db/client.ts`'s header sentence "do NOT import
-    // outside src/db/**" opened a comment that ran to the next docstring, and
-    // its own six imports were invisible to this census.
-    const hidden = ['// do NOT import outside src/db/**', 'import puppeteer from "puppeteer";', "/** later. */"].join(
-      "\n",
-    );
-    expect(specifiersIn(hidden), "the census went blind behind a line comment").toContain("puppeteer");
-    expect(
-      hidden.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " "),
-      "the order this replaced: the import between the two delimiters disappears",
-    ).not.toContain("puppeteer");
+    // THE THREE SHAPES THAT BLINDED THE STRIPPERS THIS REPLACED, all of them
+    // ordinary lines somebody would write without a thought.
+    //
+    // Both retired strippers are reconstructed here, and they are the ONLY
+    // regular expressions left in this guard -- kept as CONTROLS rather than as
+    // detectors. They decide nothing about the tree; they exist to prove that
+    // the line beside each one really did defeat it, so that going back to
+    // either is a red test rather than a quiet regression. Round two took
+    // BLOCK comments off first and lost everything after a `//` line
+    // containing `/*`; round three fixed exactly that and still let a STRING
+    // open a comment, which is how a glob line deleted a whole file and how
+    // the choke point's own `Accept` header deleted nineteen of its own lines.
+    // The parser is fooled by neither, because it is a parser.
+    const roundTwoStripper = (source: string): string =>
+      source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " ");
+    const roundThreeStripper = (source: string): string =>
+      source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
+    const blinding: [string, string, (source: string) => string][] = [
+      ["a glob in a string literal", 'const EXTRACT_GLOB = "extracts/*.csv";', roundThreeStripper],
+      ["a wildcard media range in an Accept header", 'const ACCEPT = "text/csv, text/plain, */*";', roundThreeStripper],
+      ["a path glob inside a line comment", "// do NOT import outside src/db/**", roundTwoStripper],
+    ];
+    for (const [what, opener, retired] of blinding) {
+      const file = [opener, 'import { execFile } from "node:child_process";', "/** and a docstring after it. */"].join("\n");
+      expect(specifiersIn(file), `the census went blind behind ${what}`).toContain("node:child_process");
+      expect(
+        retired(file),
+        `the stripper this replaced did NOT lose the import behind ${what}, so this control proves nothing`,
+      ).not.toContain("node:child_process");
+    }
   });
 });

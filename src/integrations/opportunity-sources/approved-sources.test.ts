@@ -18,10 +18,11 @@
  *      REQUEST IS CHECKED AT RUNTIME, on the exact string about to leave, by
  *      the function that mints the only value the single `fetch` call site
  *      accepts. A bypass does not compile.
- *   3. SECTION 6 — A TRIPWIRE over the source text. It has its own docstring
- *      saying what it does and does not catch, and it is a tripwire because
- *      two rounds of calling a text detector a guard were both defeated by one
- *      level of ordinary indirection.
+ *   3. SECTION 6 — A TRIPWIRE over the parsed source of everything this
+ *      repository runs. It has its own docstring saying what it does and does
+ *      not catch, and it is a tripwire because three rounds of calling a text
+ *      detector a guard were defeated: twice by one level of ordinary
+ *      indirection, and once by the guard's own reading of the file.
  *
  * Nothing here takes a list of sources from anywhere. Every subject is derived:
  * the approved sources come from the registry itself, so an adapter added
@@ -35,13 +36,32 @@
  *
  * AND IT PROVES IT CAN FAIL. Every detector is run against a planted snippet
  * of the shape that beat its predecessor, so a green above means the detectors
- * still fire rather than that the regexes quietly stopped matching.
+ * still fire rather than that a query quietly stopped matching.
  */
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { opportunitySource } from "@/db/schema/opportunity";
+import {
+  addressesIn,
+  callTargets,
+  calls,
+  constructedTargets,
+  elementAccesses,
+  everyFileUnder,
+  isExecutable,
+  isVitestFile,
+  literalValues,
+  memberPaths,
+  moduleSpecifiers,
+  parseSource,
+  REPO_ROOT,
+  ROOT_DIRECTORIES,
+  syntaxErrorCount,
+  walkRepository,
+  writtenNames,
+  zoneOf,
+  type ParsedSource,
+} from "@/test/source-census";
 import {
   approvedOpportunitySources,
   defaultOpportunityFetch,
@@ -689,28 +709,49 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
   });
 });
 
-// --- 6. THE TRIPWIRE: a walk over `src/`, and an honest account of what it is ----------
+// --- 6. THE TRIPWIRE: a walk over everything that runs, and an honest account of what it is --
 
 /**
- * WHAT FOLLOWS IS A TRIPWIRE, NOT A WALL. This paragraph is the third attempt
- * to say that accurately, and the two failures are why it is written first.
+ * WHAT FOLLOWS IS A TRIPWIRE, NOT A WALL. This paragraph is the fourth attempt
+ * to say that accurately, and the three failures are why it is written first.
  *
  * Round one policed three directory prefixes and called itself a guard on the
  * product; a headless browser two directories away built green. Round two
  * policed the whole tree and called itself "a detector for the operation"; it
  * was a longer list of spellings, and seven harvesters written by a reviewer
  * passed the entire suite at byte-identical counts -- among them the round's
- * own reproduction, renamed `.mjs`. Both times the comment claimed more than
- * the code did, and the comment is what the next contributor reads.
+ * own reproduction, renamed `.mjs`. Round three fixed the spellings and left
+ * the READING of the source broken, and seven more harvesters went through.
+ * Every time, the comment claimed more than the code did, and the comment is
+ * what the next contributor reads.
  *
- * So: EVERY DETECTOR BELOW IS A PATTERN OVER SOURCE TEXT, AND SOURCE TEXT CAN
- * BE SPELLED ANOTHER WAY. What stops a scrape is the other two layers:
+ * HOW THIS FILE READS THE SOURCE, WHICH IS THE THING THAT KEPT BREAKING.
+ * Every detector below is a query against `ts.createSourceFile`'s tree, via
+ * `src/test/source-census.ts`. NOTHING HERE STRIPS COMMENTS AND NOTHING HERE
+ * MATCHES SOURCE TEXT WITH A PATTERN. The hand-rolled comment stripper this
+ * replaced was defeated twice by its own delimiters -- a `//` line containing
+ * `/*` (round two), then a STRING containing one (round three) -- and each
+ * time an ordinary line such as `const EXTRACT_GLOB = "extracts/*.csv";`
+ * deleted the rest of a file from EVERY census in this repository, silently,
+ * while the code still ran. One of those lines was live in `./index.ts`'s own
+ * `Accept` header. A regular expression cannot lex a language; the compiler
+ * can, it is already a devDependency, and a string is now a string because the
+ * parser says so and not because a pattern guessed right.
+ *
+ * THE WALK HAS MORE THAN ONE ROOT, for the same reason. It used to be `src/`,
+ * so `next.config.ts` (loaded at `next build` AND at `next start`, in
+ * production), `package.json`'s lifecycle scripts, `scripts/`, `evals/` and
+ * `e2e/` were policed by nothing at all, and a harvester in any of them passed
+ * the full gate. `src/test/source-census.ts` owns the roots and the zones now,
+ * and `capability.test.ts` pins `package.json`'s `scripts` map, which is not a
+ * module and which no walk can ever see.
+ *
+ * WHAT STOPS A SCRAPE IS STILL THE OTHER TWO LAYERS:
  *
  *   1. `capability.test.ts` -- the package is not installed, every module
- *      `src/` loads is a literal, and every literal is a declared dependency
- *      or a two-name builtin allowlist. `await import(driver)` does not need
- *      to be recognised if `puppeteer` is not on disk and nothing may load a
- *      module through a variable.
+ *      anything here loads is a literal, and every literal is a declared
+ *      dependency or a builtin its zone permits. `await import(driver)` does
+ *      not need to be recognised if `puppeteer` is not on disk.
  *   2. `assertEgressPermitted` in `./index.ts` -- checked at runtime, on the
  *      exact string about to be requested, and it mints the only value the one
  *      `fetch` call site accepts. A bypass does not compile.
@@ -724,142 +765,132 @@ describe("the seam that reaches the network reads a bounded body, on a clock, an
  * integrations and they make requests.
  *
  * WHAT IT DOES NOT CATCH, stated rather than left for the next reviewer.
- * MEASURED, not guessed: three attacks written against this file survived it,
- * two were closed here, and the third is disclosed rather than papered over.
+ * MEASURED, not guessed: five attacks written against this file survived it,
+ * four were closed here, and the last is disclosed rather than papered over.
  *
  *   - CLOSED: a global reached through a computed key
- *     (`globalThis[["fet","ch"].join("")]`). Censused below at zero, because
- *     this product indexes a global object nowhere.
+ *     (`globalThis[["fet","ch"].join("")]`). The parser sees an element access
+ *     on a global whatever the key is made of, and this product indexes a
+ *     global object nowhere, so the census is pinned empty.
+ *   - CLOSED: a harvester hidden behind a glob string or a wildcard media
+ *     range, which used to delete the rest of its file from every detector
+ *     here. There is no stripper left to blind.
+ *   - CLOSED: a harvester in `next.config.ts`, `evals/`, `scripts/`, `e2e/` or
+ *     a `postinstall`. The walk has roots now, and the lifecycle scripts are
+ *     pinned.
  *   - CLOSED, PARTLY: an outbound host read out of the environment rather
  *     than written down. `process.env` is censused per file, so a new file
  *     configured by a deployment secret is a diff -- but a target computed
  *     from a function argument or read out of a database column is still
  *     invisible here, and for the opportunity path that is exactly what
  *     `assertEgressPermitted` exists to catch instead.
- *   - OPEN: anything a `.test.ts` file does. Vitest runs them and this walk
- *     exempts them, because the planted snippets that prove these detectors
- *     fire live in one. A harvester written as a test still fails if it needs
- *     a package -- layer 1 does not exempt anything, and a `.test.ts`
- *     importing `puppeteer` dies on module resolution -- but one that uses
- *     only the platform `fetch` runs in CI and nothing here sees it. Test
- *     files do not ship; CI has a network; that is the residual risk, and it
- *     is written down rather than closed.
+ *   - PARTLY OPEN, AND SAY IT PROPERLY THIS TIME: what a `.test.ts` file does.
+ *     This walk exempts them from the CONTENT censuses below, because the
+ *     planted snippets that prove these detectors fire live in one. The
+ *     previous version of this paragraph said "layer 1 does not exempt
+ *     anything", and that was FALSE: layer 1 exempted test files too, so a
+ *     harvester written as a test could import `node:child_process`, shell
+ *     out, read the developer's home directory and post it, and nothing here
+ *     looked. Layer 1's module census covers test files now, with a four-name
+ *     builtin allowlist measured off this tree, which closes subprocess and
+ *     raw sockets outright. What is STILL open is a test file using only the
+ *     platform `fetch` and the four permitted builtins. Test files do not
+ *     ship -- a `.test.ts` vitest runs must import `vitest` at module scope,
+ *     so dragging one into a page would drag the runner into the bundle -- but
+ *     vitest runs them on every developer's machine and in CI, and CI has a
+ *     network. That is the residual risk, measured and written down rather
+ *     than described as smaller than it is.
  */
 
-const SRC = fileURLToPath(new URL("../../", import.meta.url));
+/** Every executable file in every root that runs, parsed once. Roots, zones and lexer all in one place. */
+const walked = walkRepository;
 
-/** Every file under `src/`, whatever it is called -- the extension census below needs all of them. */
-function everyFileUnder(dir: string, acc: string[] = []): string[] {
-  for (const entry of readdirSync(dir)) {
-    const full = `${dir}${entry}`;
-    if (statSync(full).isDirectory()) {
-      everyFileUnder(`${full}/`, acc);
-      continue;
-    }
-    acc.push(full);
-  }
-  return acc;
+/** What ships or is loaded by something that ships. `e2e/` drives a browser on purpose; test files carry the planted snippets. */
+function productFiles(): ParsedSource[] {
+  return walked().filter((parsed) => {
+    const zone = zoneOf(parsed.label);
+    return zone === "src" || zone === "src/test";
+  });
 }
 
-/**
- * Anything a JavaScript runtime will execute.
- *
- * This used to be `/\.tsx?$/`, and the review's own harvester -- the same
- * bytes, byte for byte -- became invisible to every detector below by being
- * saved as `.mjs`. The extension is a property of the file name, and a file
- * name is not a guard. The family is closed by the runtime rather than by
- * imagination, which is the difference between this and a denylist.
- */
-const EXECUTABLE = /\.[cm]?[jt]sx?$/;
-
-/** What vitest actually runs (see the include glob in `vitest.config.ts`), and therefore all that is exempt. */
-const VITEST_RUNS = /\.test\.tsx?$/;
-
-function sourceFiles(dir: string): string[] {
-  return everyFileUnder(dir).filter((full) => EXECUTABLE.test(full) && !VITEST_RUNS.test(full));
+/** Every executable file in every root except the ones vitest runs, which are exempt from the CONTENT censuses. */
+function censusedFiles(): ParsedSource[] {
+  return walked().filter((parsed) => zoneOf(parsed.label) !== "test");
 }
 
-/** EVERY executable non-test file in `src/`, labelled by its path. */
-function allSourceFiles(): { label: string; source: string }[] {
-  return sourceFiles(SRC)
-    .map((full) => ({ label: full.slice(SRC.length).replaceAll("\\", "/"), source: readFileSync(full, "utf8") }))
-    .sort((a, b) => a.label.localeCompare(b.label));
-}
-
-/** The subset of those on the opportunity surface, for the claims that are only about it. */
-function opportunitySurfaceFiles(): { label: string; source: string }[] {
-  return allSourceFiles().filter(
+/** The subset on the opportunity surface, for the claims that are only about it. */
+function opportunitySurfaceFiles(): ParsedSource[] {
+  return productFiles().filter(
     ({ label }) =>
-      label.startsWith("integrations/opportunity-sources/") ||
-      label.startsWith("modules/opportunity/") ||
+      label.startsWith("src/integrations/opportunity-sources/") ||
+      label.startsWith("src/modules/opportunity/") ||
       label.includes("/opportunities/"),
   );
 }
 
 /**
- * The code with its reasoning taken out. Half of the files below argue in
- * their docstrings for the rules these detectors enforce -- "no crawler, no
- * headless browser", "MUST NOT access any third-party service using a
- * contractor's credentials" -- and a detector that fired on the argument for
- * a rule is a detector somebody deletes.
- *
- * LINE COMMENTS COME OFF FIRST, AND THE ORDER IS THE WHOLE POINT. Stripping
- * block comments first treats the `/*` inside a `//` comment as an opening
- * delimiter, and everything from there to the next `*` `/` in the file
- * disappears. That is not hypothetical: `src/db/client.ts`'s header says "do
- * NOT import outside src/db/**", the `b/**` in that sentence opened a comment
- * that ran to the next docstring, and 341 characters of real code -- six
- * import statements among them -- were invisible to every detector in this
- * repository. One line of a comment, and a file drops out of the census.
- */
-function withoutComments(source: string): string {
-  return source.replace(/^[ \t]*\/\/.*$/gm, " ").replace(/\/\*[\s\S]*?\*\//g, " ");
-}
-
-/**
  * THE PLATFORM'S WAYS OUT OF A PROCESS, censused by NAME rather than by call.
  *
- * Two changes from the version that was defeated. First, the census counts the
- * IDENTIFIER and not `fetch(`: `const send = globalThis.fetch` followed by
- * `send(url)` made an entire second ingestion path invisible, and no shipped
- * file in this product needs to name the global at all, because the seam is
- * injected. Second, `fetch` is not the only door -- `EventSource` and
- * `WebSocket` are outbound HTTP that no detector here knew existed, and both
- * were used to walk past the previous version.
+ * Two properties, both bought by a defeat. First, the census counts the NAME
+ * and not `fetch(`: `const send = globalThis.fetch` followed by `send(url)`
+ * made an entire second ingestion path invisible, and no shipped file in this
+ * product needs to name the global at all, because the seam is injected.
+ * Second, `fetch` is not the only door -- `EventSource` and `WebSocket` are
+ * outbound HTTP that no detector here knew existed, and both were used to walk
+ * past the previous version.
+ *
+ * A name counts whether it is written as CODE or as DATA: `writtenNames` is
+ * every identifier the parser found plus every word inside every literal, so
+ * `globalThis["fetch"]` and `execFile("curl", ...)` are as visible as
+ * `fetch(url)`. Comments are not counted, because the parser threw them away
+ * before anybody looked -- which is what the stripper was for and what the
+ * stripper kept getting wrong.
  *
  * This list is bounded by the PLATFORM, which is the reason it can be a list
  * at all. The set of npm HTTP clients is open and a denylist of them is
  * hopeless (see `FORBIDDEN_MACHINERY` below, which is kept because it is free
  * and not because it works); the set of browser and node network globals is
  * finite and closable. `eval` and `new Function` are here for the same reason:
- * they are how source text stops being a description of what runs.
+ * they are how source text stops being a description of what runs, and both
+ * are asked of the parser as a call and a construction rather than as a word.
  */
-const NETWORK_PRIMITIVES: { name: string; pattern: RegExp }[] = [
-  { name: "fetch", pattern: /\bfetch\b/g },
-  { name: "XMLHttpRequest", pattern: /\bXMLHttpRequest\b/g },
-  { name: "WebSocket", pattern: /\bWebSocket\b/g },
-  { name: "EventSource", pattern: /\bEventSource\b/g },
-  { name: "sendBeacon", pattern: /\bsendBeacon\b/g },
-  { name: "Worker", pattern: /\b(?:Shared)?Worker\b/g },
-  { name: "importScripts", pattern: /\bimportScripts\b/g },
-  { name: "eval", pattern: /\beval\s*\(/g },
-  { name: "new Function", pattern: /\bnew\s+Function\b/g },
+const NETWORK_PRIMITIVES = [
+  "fetch",
+  "XMLHttpRequest",
+  "WebSocket",
+  "EventSource",
+  "sendBeacon",
+  "importScripts",
 ];
 
+/** `Worker` and `SharedWorker` are one door with two names, so they are counted as one. */
+const WORKER_NAMES = ["Worker", "SharedWorker"];
+
 /** What a file says about leaving the process, as one readable string. Empty when it says nothing. */
-function outboundMentions(source: string): string {
-  const code = withoutComments(source);
-  return NETWORK_PRIMITIVES.map(({ name, pattern }) => ({ name, hits: code.match(pattern)?.length ?? 0 }))
-    .filter(({ hits }) => hits > 0)
-    .map(({ name, hits }) => `${name}:${hits}`)
-    .join(", ");
+function outboundMentions(parsed: ParsedSource): string {
+  const names = writtenNames(parsed);
+  const parts: string[] = [];
+  for (const name of NETWORK_PRIMITIVES) {
+    const hits = names.get(name) ?? 0;
+    if (hits > 0) parts.push(`${name}:${hits}`);
+  }
+  const workers = WORKER_NAMES.reduce((total, name) => total + (names.get(name) ?? 0), 0);
+  if (workers > 0) parts.push(`Worker:${workers}`);
+  const evaluated = callTargets(parsed).filter((target) => target === "eval").length;
+  if (evaluated > 0) parts.push(`eval:${evaluated}`);
+  const synthesised = constructedTargets(parsed).filter((target) => target === "Function").length;
+  if (synthesised > 0) parts.push(`new Function:${synthesised}`);
+  return parts.join(", ");
 }
 
-/** A call to something named `fetch` — the injected seam AND the global look identical here, which is why the count is pinned per file. */
-const FETCH_CALL = /\bfetch\s*\(/g;
+/** A CALL to something named `fetch` — the injected seam and the global look identical here, which is why the count is pinned per file. */
+function fetchCalls(parsed: ParsedSource): number {
+  return callTargets(parsed).filter((target) => target !== null && (target === "fetch" || target.endsWith(".fetch")))
+    .length;
+}
 
 /**
- * EVERY MENTION OF A PLATFORM NETWORK PRIMITIVE IN `src/`, per file.
+ * EVERY MENTION OF A PLATFORM NETWORK PRIMITIVE, per file.
  *
  * A new row here is not automatically wrong -- this product has integrations,
  * and they make requests. It is a REVIEW TRIGGER: adding one means saying, in
@@ -869,38 +900,38 @@ const FETCH_CALL = /\bfetch\s*\(/g;
 const OUTBOUND_MENTIONS: Record<string, string> = {
   // Browser-side uploads and share-page interactions: same-origin calls to
   // this product's own routes, or a presigned PUT the server minted.
-  "app/(office)/properties/[id]/measurement/photo-uploader.tsx": "fetch:2",
-  "app/(office)/settings/company/logo-uploader.tsx": "fetch:2",
-  "app/(office)/settings/price-book/import/csv-uploader.tsx": "fetch:2",
-  "app/forms/[companySlug]/lead-form-client.tsx": "fetch:1",
-  "app/share/[token]/expired.tsx": "fetch:1",
-  "app/share/[token]/pay/pay-panel.tsx": "fetch:1",
-  "app/share/[token]/question-form.tsx": "fetch:1",
-  "app/share/[token]/select-option-button.tsx": "fetch:1",
-  "app/share/[token]/sign-panel.tsx": "fetch:1",
+  "src/app/(office)/properties/[id]/measurement/photo-uploader.tsx": "fetch:2",
+  "src/app/(office)/settings/company/logo-uploader.tsx": "fetch:2",
+  "src/app/(office)/settings/price-book/import/csv-uploader.tsx": "fetch:2",
+  "src/app/forms/[companySlug]/lead-form-client.tsx": "fetch:1",
+  "src/app/share/[token]/expired.tsx": "fetch:1",
+  "src/app/share/[token]/pay/pay-panel.tsx": "fetch:1",
+  "src/app/share/[token]/question-form.tsx": "fetch:1",
+  "src/app/share/[token]/select-option-button.tsx": "fetch:1",
+  "src/app/share/[token]/sign-panel.tsx": "fetch:1",
   // The embedded commodities (constitution V), each reached with this
   // product's own account and never with a contractor's.
-  "integrations/maps.ts": "fetch:1",
-  "integrations/sign.ts": "fetch:3",
-  "integrations/stripe.ts": "fetch:1",
-  "integrations/twilio.ts": "fetch:2",
-  "modules/contract/otp.ts": "fetch:1",
-  "modules/notifications/index.ts": "fetch:1",
+  "src/integrations/maps.ts": "fetch:1",
+  "src/integrations/sign.ts": "fetch:3",
+  "src/integrations/stripe.ts": "fetch:1",
+  "src/integrations/twilio.ts": "fetch:2",
+  "src/modules/contract/otp.ts": "fetch:1",
+  "src/modules/notifications/index.ts": "fetch:1",
   // Named parameters and injected seams rather than calls: these files pass a
   // fetch around, which is the shape that lets everything else be tested
   // without a network.
-  "jobs/payments.ts": "fetch:1",
-  "jobs/signing.ts": "fetch:1",
-  "modules/import/index.ts": "fetch:2",
+  "src/jobs/payments.ts": "fetch:1",
+  "src/jobs/signing.ts": "fetch:1",
+  "src/modules/import/index.ts": "fetch:2",
   // The opportunity surface: the seam's declaration, the one call site behind
   // the choke point, and the federal adapter calling the seam it was handed.
-  "integrations/opportunity-sources/types.ts": "fetch:1",
-  "integrations/opportunity-sources/index.ts": "fetch:3",
-  "integrations/opportunity-sources/federal.ts": "fetch:2",
+  "src/integrations/opportunity-sources/types.ts": "fetch:1",
+  "src/integrations/opportunity-sources/index.ts": "fetch:3",
+  "src/integrations/opportunity-sources/federal.ts": "fetch:2",
 };
 
 /**
- * EVERY ABSOLUTE URL WRITTEN DOWN IN `src/`.
+ * EVERY ABSOLUTE ADDRESS WRITTEN DOWN, per file.
  *
  * A harvester needs somewhere to go, and in every reproduction of this finding
  * the address was a literal in the file -- `https://vendor.demandstar.com`,
@@ -908,145 +939,313 @@ const OUTBOUND_MENTIONS: Record<string, string> = {
  * machinery fetches it: a host that appears in the source is a host somebody
  * has to justify, whether it is reached by `fetch`, by a browser driver, by an
  * SDK's `baseURL` override or by a shelled-out `curl`.
+ *
+ * The addresses are read out of literals the PARSER identified, so a URL in a
+ * docstring is not one and a URL inside a SQL fragment is.
  */
-const ABSOLUTE_URL = /["'`](https?:\/\/[^"'`\s]*)/g;
+const URL_SCHEMES = ["http://", "https://"];
 
 const ABSOLUTE_URLS: Record<string, string[]> = {
+  // The end-to-end suite's own dev server, which is where it drives a browser.
+  "e2e/playwright.config.ts": ["http://localhost:${PORT}"],
   // A CHECK constraint's LIKE pattern: `official_url LIKE 'https://%'`.
-  "db/schema/opportunity.ts": ["https://%", "https://%"],
+  "src/db/schema/opportunity.ts": ["https://%", "https://%"],
   // The embedded commodities, each this product's own account.
-  "integrations/maps.ts": ["https://maps.googleapis.com/maps/api/geocode/json"],
-  "integrations/r2.ts": ["https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com"],
-  "integrations/sign.ts": ["https://api.hellosign.com/v3"],
-  "integrations/stripe.ts": ["https://api.stripe.com/v1"],
-  "integrations/twilio.ts": ["https://api.twilio.com/2010-04-01", "https://api.twilio.com${payload.next_page_uri}"],
-  "integrations/wisetack.ts": ["https://www.wisetack.com/apply"],
-  "lib/env.ts": ["https://us.i.posthog.com"],
-  "modules/contract/otp.ts": ["https://api.resend.com/emails"],
-  "modules/notifications/index.ts": ["https://api.resend.com/emails"],
+  "src/integrations/maps.ts": ["https://maps.googleapis.com/maps/api/geocode/json"],
+  "src/integrations/r2.ts": ["https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com"],
+  "src/integrations/sign.ts": ["https://api.hellosign.com/v3"],
+  "src/integrations/stripe.ts": ["https://api.stripe.com/v1"],
+  "src/integrations/twilio.ts": [
+    "https://api.twilio.com/2010-04-01",
+    "https://api.twilio.com${payload.next_page_uri}",
+  ],
+  "src/integrations/wisetack.ts": ["https://www.wisetack.com/apply"],
+  "src/lib/env.ts": ["https://us.i.posthog.com"],
+  "src/modules/contract/otp.ts": ["https://api.resend.com/emails"],
+  "src/modules/notifications/index.ts": ["https://api.resend.com/emails"],
   // The one approved source, and the two `startsWith("https://")` guards that
   // refuse an opportunity with no official public link (SC-007).
-  "integrations/opportunity-sources/federal.ts": ["https://sam.gov", "https://"],
-  "integrations/opportunity-sources/index.ts": ["https://"],
+  "src/integrations/opportunity-sources/federal.ts": ["https://sam.gov", "https://"],
+  "src/integrations/opportunity-sources/index.ts": ["https://"],
   // A fixture's synthesised official link, on the approved origin.
-  "test/opportunity-fixtures.ts": ["https://sam.gov/opp/${notice.noticeId}/view"],
+  "src/test/opportunity-fixtures.ts": ["https://sam.gov/opp/${notice.noticeId}/view"],
 };
 
 /**
  * A GLOBAL REACHED THROUGH A KEY RATHER THAN THROUGH ITS NAME.
  *
  * `const KEY = ["fet", "ch"].join(""); globalThis[KEY]` is the one shape that
- * walks past every census above, because nothing in the file spells the name
- * of anything. I wrote it as an attack on this file's own guard, it survived,
- * and it is closed here rather than disclosed -- the census is free, because
- * this product indexes a global object exactly nowhere.
+ * walks past every census of names, because nothing in the file spells the
+ * name of anything. I wrote it as an attack on this file's own guard, it
+ * survived, and it is closed here rather than disclosed -- the census is free,
+ * because this product indexes a global object exactly nowhere.
  *
- * `Reflect.get` and `Reflect.apply` are the same door with a different handle.
+ * The parser reports an ELEMENT ACCESS whatever the key is made of and
+ * whatever the object is wrapped in, so `(globalThis as Record<string,
+ * unknown>)[k]` is the same finding as `globalThis[k]` rather than a second
+ * pattern somebody has to think of. `Reflect.get` and `Reflect.apply` are the
+ * same door with a different handle.
  */
-const DYNAMIC_GLOBAL_ACCESS =
-  /\b(?:globalThis|window|self|global)\b(?:\s+as\s+[^\n[]*)?\s*\)*\s*\[|\bReflect\s*\.\s*(?:get|apply)\s*\(/g;
+const GLOBAL_OBJECTS = ["globalThis", "window", "self", "global"];
+const REFLECTED_ACCESS = ["Reflect.get", "Reflect.apply"];
+
+function dynamicGlobalAccess(parsed: ParsedSource): number {
+  const indexed = elementAccesses(parsed).filter(
+    ({ object }) => object !== null && GLOBAL_OBJECTS.includes(object),
+  ).length;
+  const reflected = callTargets(parsed).filter(
+    (target) => target !== null && REFLECTED_ACCESS.includes(target),
+  ).length;
+  return indexed + reflected;
+}
 
 /**
- * WHERE THIS PRODUCT READS ITS ENVIRONMENT, per file.
+ * WHERE THIS REPOSITORY READS ITS ENVIRONMENT, per file.
  *
  * The second attack of my own that got through: the same request to the same
  * unapproved host, with the host read out of `process.env` instead of written
- * down, so the address census had no literal to see. This does not close
- * "an outbound target that is not a literal" in general -- a target computed
- * from a function argument or read out of a database column is still
- * invisible to every text census here, and for the opportunity path that is
- * what `assertEgressPermitted` is for -- but it does make a NEW file whose
+ * down, so the address census had no literal to see. This does not close "an
+ * outbound target that is not a literal" in general -- a target computed from
+ * a function argument or read out of a database column is still invisible to
+ * every text census here, and for the opportunity path that is what
+ * `assertEgressPermitted` is for -- but it does make a NEW file whose
  * behaviour depends on a deployment secret a diff, which is the shape a
  * quietly-configured second ingestion path takes.
  *
- * `lib/env.ts` is the parser everything else goes through; the other four are
- * the out-of-app scripts and the middleware, which run before it exists.
+ * `lib/env.ts` is the parser everything else goes through; the rest are the
+ * out-of-app scripts, the middleware, and the tooling roots, which run before
+ * it exists or outside the app entirely.
  */
 const ENVIRONMENT_READS: Record<string, number> = {
-  "db/migrate.ts": 1,
-  "db/seed.ts": 1,
-  "instrumentation.ts": 1,
-  "lib/env.ts": 1,
-  "middleware.ts": 4,
+  "drizzle.config.ts": 1,
+  "e2e/export.spec.ts": 10,
+  "e2e/golden-path.spec.ts": 2,
+  "e2e/lead-intake.spec.ts": 2,
+  "e2e/payment-retry.spec.ts": 4,
+  "e2e/playwright.config.ts": 15,
+  "evals/runner.ts": 2,
+  "scripts/provision-company.ts": 3,
+  "src/db/migrate.ts": 1,
+  "src/db/seed.ts": 1,
+  "src/instrumentation.ts": 1,
+  "src/lib/env.ts": 1,
+  "src/middleware.ts": 4,
 };
 
 /**
- * Every extension under `src/`, pinned as a SET.
+ * Every extension in the four code roots, pinned as a SET.
  *
  * The cheapest possible answer to the `.mjs` escape, and it is orthogonal to
- * the one above: even if a detector missed the file, a new KIND of file under
- * `src/` is a diff. Counts are deliberately not pinned -- adding a page is
- * routine, adding a new sort of file is not.
+ * the walk: even if a detector missed the file, a new KIND of file is a diff.
+ * Counts are deliberately not pinned -- adding a page is routine, adding a new
+ * sort of file is not. The repository's loose top-level files are outside this
+ * one census because `.env.local` and a build cache come and go per machine;
+ * every executable one of them is walked by everything else here.
  */
-const FILE_EXTENSIONS = ["css", "csv", "gitkeep", "json", "sql", "ts", "tsx", "woff2"];
+const FILE_EXTENSIONS = ["css", "csv", "gitkeep", "json", "md", "sql", "ts", "tsx", "woff2"];
 
 /**
- * Shapes that are never acceptable ANYWHERE in this product under any
- * argument: a second HTTP client, a headless browser, a raw socket, a
- * subprocess, a websocket.
+ * Shapes that are never acceptable in the PRODUCT under any argument: a second
+ * HTTP client, a headless browser, a raw socket, a subprocess, a websocket.
  *
- * KEPT BECAUSE IT IS FREE, NOT BECAUSE IT WORKS. This is a denylist of npm
- * package names, and the set of npm packages is not closable: `const DRIVER =
- * "puppeteer"; await import(DRIVER)` defeats every arm of it, and so does
- * choosing a client nobody listed. What actually makes those two impossible is
- * `capability.test.ts` -- the package is not installed, and nothing may load a
- * module through a variable. This catches the honest mistake, quickly, with a
- * message that explains the rule.
+ * KEPT BECAUSE IT IS FREE, NOT BECAUSE IT WORKS. This is a denylist of names,
+ * and the set of npm packages is not closable: choosing a client nobody listed
+ * defeats every arm of it. What actually makes that impossible is
+ * `capability.test.ts` -- the package is not installed, nothing may load a
+ * module through a variable, and every module every root loads is censused
+ * with the zone it is loaded in. This catches the honest mistake, quickly,
+ * with a message that explains the rule.
  *
- * Matched on IMPORT SPECIFIERS rather than on bare words, so `got` the HTTP
- * client is caught and "got" the English verb -- which appears in nineteen
- * docstrings in this repository -- is not.
+ * Asked of the PARSER rather than of the text: a package is a module
+ * specifier, a driver is a call on an object with a name, a subprocess is a
+ * call to one of five functions. So `got` the HTTP client is caught by being
+ * imported and "got" the English verb -- which appears in nineteen docstrings
+ * in this repository -- is not a module specifier and never was.
+ *
+ * SCOPED TO `src/` AND `src/test/`, deliberately: `e2e/` drives a real browser
+ * through `@playwright/test`, which is the legitimate use of the thing this
+ * denies, and the zone census in `capability.test.ts` is what keeps the driver
+ * there rather than anywhere else.
  */
-const FORBIDDEN_MACHINERY: { name: string; pattern: RegExp }[] = [
+interface Machinery {
+  readonly name: string;
+  /** Module specifiers, matched as the parser reports them and by package name. */
+  readonly modules: readonly string[];
+  /** `<object>.<method>`: an object with one of these names, called with one of these methods. */
+  readonly drivers?: { readonly objects: readonly string[]; readonly methods: readonly string[] };
+  /** Functions whose call is the finding, matched on the last segment of the call target. */
+  readonly functions?: readonly string[];
+  /** `new X(...)`. */
+  readonly constructs?: readonly string[];
+  /** An identifier written at all. */
+  readonly names?: readonly string[];
+}
+
+const FORBIDDEN_MACHINERY: Machinery[] = [
   {
     name: "a second HTTP client",
-    pattern:
-      /(?:from|require\s*\(|import\s*\()\s*["'](?:axios|got|superagent|node-fetch|undici|request-promise|phin|ky)["']/,
+    modules: ["axios", "got", "superagent", "node-fetch", "undici", "request-promise", "phin", "ky"],
   },
   {
     name: "a headless browser",
-    pattern:
-      /(?:from|require\s*\(|import\s*\()\s*["'](?:puppeteer|puppeteer-core|playwright|playwright-core|selenium-webdriver|webdriverio|cheerio|jsdom|happy-dom)["']|\b(?:puppeteer|chromium|webdriver|selenium|cheerio)\s*\.\s*(?:launch|connect|remote|load)\b/i,
+    modules: [
+      "puppeteer",
+      "puppeteer-core",
+      "playwright",
+      "playwright-core",
+      "@playwright/test",
+      "selenium-webdriver",
+      "webdriverio",
+      "cheerio",
+      "jsdom",
+      "happy-dom",
+    ],
+    drivers: {
+      objects: ["puppeteer", "chromium", "firefox", "webkit", "webdriver", "selenium", "cheerio"],
+      methods: ["launch", "connect", "remote", "load"],
+    },
   },
   {
     name: "a raw HTTP/socket client",
-    pattern:
-      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?(?:http|https|net|tls|dgram)["']|\b(?:https?|net)\.request\s*\(/,
+    modules: [
+      "http",
+      "https",
+      "net",
+      "tls",
+      "dgram",
+      "node:http",
+      "node:https",
+      "node:net",
+      "node:tls",
+      "node:dgram",
+    ],
+    drivers: { objects: ["http", "https", "net"], methods: ["request", "createConnection", "createServer"] },
   },
   {
     name: "a subprocess",
-    pattern:
-      /(?:from|require\s*\(|import\s*\()\s*["'](?:node:)?child_process["']|\b(?:execSync|execFile|execFileSync|spawn|spawnSync)\s*\(/,
+    modules: ["child_process", "node:child_process"],
+    functions: ["execSync", "execFile", "execFileSync", "spawn", "spawnSync"],
   },
-  { name: "a websocket", pattern: /\bnew\s+WebSocket\b|(?:from|require\s*\()\s*["'](?:ws|socket\.io-client)["']/ },
-  { name: "an XMLHttpRequest", pattern: /\bXMLHttpRequest\b/ },
+  { name: "a websocket", modules: ["ws", "socket.io-client"], constructs: ["WebSocket"] },
+  { name: "an XMLHttpRequest", modules: [], names: ["XMLHttpRequest"] },
 ];
+
+function machineryIn(parsed: ParsedSource): string[] {
+  const specifiers = moduleSpecifiers(parsed);
+  const targets = callTargets(parsed).filter((target): target is string => target !== null);
+  const constructed = constructedTargets(parsed).filter((target): target is string => target !== null);
+  const names = writtenNames(parsed);
+  const found: string[] = [];
+  for (const machinery of FORBIDDEN_MACHINERY) {
+    const imported = specifiers.some(
+      (specifier) => machinery.modules.includes(specifier) || machinery.modules.includes(packageNameOf(specifier)),
+    );
+    const driven =
+      machinery.drivers !== undefined &&
+      targets.some((target) => {
+        const parts = target.split(".");
+        if (parts.length < 2) return false;
+        return (
+          machinery.drivers!.objects.includes(parts[parts.length - 2]!.toLowerCase()) &&
+          machinery.drivers!.methods.includes(parts[parts.length - 1]!)
+        );
+      });
+    const called =
+      machinery.functions !== undefined &&
+      targets.some((target) => machinery.functions!.includes(target.split(".").pop()!));
+    const built =
+      machinery.constructs !== undefined &&
+      constructed.some((target) => machinery.constructs!.includes(target.split(".").pop()!));
+    const written = machinery.names !== undefined && machinery.names.some((name) => (names.get(name) ?? 0) > 0);
+    if (imported || driven || called || built || written) found.push(machinery.name);
+  }
+  return found;
+}
+
+/** `drizzle-orm/pg-core` -> `drizzle-orm`; `node:child_process` -> `node:child_process`. */
+function packageNameOf(specifier: string): string {
+  if (specifier.startsWith("node:")) return specifier;
+  const parts = specifier.split("/");
+  return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
+}
 
 /**
  * Credential material that has no innocent reading next to an outbound call:
- * a URL literal with userinfo in front of the host, and a browser being typed
- * into on a login form. Neither exists anywhere in this product and neither
- * ever should -- there is no exemption list for these two.
+ * a URL carrying userinfo in front of the host, and a browser being driven
+ * through a login form. Neither exists anywhere in this product and neither
+ * ever should -- there is no exemption list for these.
  *
- * The login-form arm no longer requires the selector to be a literal:
+ * The userinfo arm is decided by `URL` ITSELF rather than by a pattern: the
+ * literal is parsed, and `username`/`password` are read off the result. A
+ * template is flattened through its own parsed parts first, so
+ * `` `https://${user}:${pass}@host/x` `` is read as what it is, and
+ * `https://sam.gov:443/x` is a port rather than a credential without anybody
+ * having to write that exception down.
+ *
+ * The page-driving arm no longer needs the selector to be a literal:
  * `page.type(FIELD.account, credentials.account)` walked past a pattern that
- * demanded a quote immediately after the parenthesis, and a selector held in a
- * `const` is what anybody writing this would actually do.
+ * demanded a quote after the parenthesis, and the parser reports a call on an
+ * object called `page` whatever is inside it.
  */
-const CREDENTIAL_REPLAY: { name: string; pattern: RegExp }[] = [
-  { name: "a URL literal carrying userinfo", pattern: /["'`]https?:\/\/[^"'`\s/]*:[^"'`\s@/]*@/ },
-  {
-    name: "typing into a login form",
-    pattern: /\.\s*(?:type|fill|setValue)\s*\(\s*["'`][^"'`]*(?:email|user(?:name)?|pass|login|signin|sign-in)/i,
-  },
-  {
-    name: "driving a page through a selector",
-    pattern: /\b(?:page|frame|browser|driver)\s*\.\s*(?:type|fill|setValue|click|goto|\$\$?eval|waitForSelector)\s*\(/i,
-  },
-];
+/**
+ * Whether a literal is a URL carrying a username or a password in front of the
+ * host -- decided by `URL` ITSELF rather than by a pattern.
+ *
+ * A template is flattened through its own parsed parts before it is read, so
+ * `` `https://${user}:${pass}@host/x` `` is the credential replay it is, and
+ * `https://sam.gov:443/x` is a port and `https://sam.gov/opp/a@b` is a path,
+ * without either exception having to be written down.
+ */
+function urlLiteralsWithUserinfo(parsed: ParsedSource): string[] {
+  const found: string[] = [];
+  for (const value of literalValues(parsed, "x")) {
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      continue;
+    }
+    if (url.username !== "" || url.password !== "") found.push(value);
+  }
+  return found;
+}
+
+const PAGE_OBJECTS = ["page", "frame", "browser", "driver"];
+const PAGE_METHODS = ["type", "fill", "setValue", "click", "goto", "$eval", "$$eval", "waitForSelector"];
+const LOGIN_FIELD_WORDS = ["email", "user", "username", "pass", "login", "signin", "sign-in"];
+const TYPING_METHODS = ["type", "fill", "setValue"];
+
+function credentialReplayIn(parsed: ParsedSource): string[] {
+  const found: string[] = [];
+  if (urlLiteralsWithUserinfo(parsed).length > 0) found.push("a URL literal carrying userinfo");
+  for (const { target, args } of calls(parsed)) {
+    if (target === null) continue;
+    const parts = target.split(".");
+    const method = parts[parts.length - 1]!;
+    const object = parts.length >= 2 ? parts[parts.length - 2]!.toLowerCase() : "";
+    if (TYPING_METHODS.includes(method)) {
+      const selector = args[0]?.text?.toLowerCase() ?? null;
+      if (selector !== null && LOGIN_FIELD_WORDS.some((word) => selector.includes(word))) {
+        found.push("typing into a login form");
+      }
+    }
+    if (PAGE_OBJECTS.includes(object) && PAGE_METHODS.includes(method)) {
+      found.push("driving a page through a selector");
+    }
+  }
+  return [...new Set(found)];
+}
 
 /** The word itself, which HAS an innocent reading — in the one file whose job is refusing it. */
-const CREDENTIAL_WORD = /\bpass(?:word|wd)\b|\bpwd\b/gi;
+const CREDENTIAL_WORDS = ["password", "passwd", "pwd"];
+
+function credentialWordCount(parsed: ParsedSource): number {
+  let count = 0;
+  for (const [name, hits] of writtenNames(parsed)) {
+    if (CREDENTIAL_WORDS.some((word) => name.toLowerCase().includes(word))) count += hits;
+  }
+  return count;
+}
 
 /**
  * Where credential material may be NAMED, and how often. One entry, and it is
@@ -1056,156 +1255,189 @@ const CREDENTIAL_WORD = /\bpass(?:word|wd)\b|\bpwd\b/gi;
  * next to a network call, which is FR-037's second sentence.
  */
 const CREDENTIAL_WORD_CENSUS: Record<string, number> = {
-  "integrations/opportunity-sources/index.ts": 2,
+  "src/integrations/opportunity-sources/index.ts": 2,
 };
 
-describe("the tripwire: what src/ says about leaving this process is written down", () => {
-  it("walks a tree with files in it, so nothing below can pass on an empty set", () => {
-    // The whole tree, not three directories. An empty walk would make every
-    // case below vacuous, which is how the first version of this guard passed
-    // over a headless browser two directories away.
-    expect(allSourceFiles().length).toBeGreaterThan(150);
-    expect(allSourceFiles().map((f) => f.label)).toContain("lib/env.ts");
+/** `insert(opportunitySource)` / `update(opportunitySource)`, asked of the parser rather than of the spelling. */
+function sourceRegistryWrites(parsed: ParsedSource): number {
+  let count = 0;
+  for (const { target, args } of calls(parsed)) {
+    if (target === null) continue;
+    const method = target.split(".").pop()!;
+    if (method !== "insert" && method !== "update") continue;
+    if (args[0]?.name?.split(".").pop() === "opportunitySource") count += 1;
+  }
+  return count;
+}
+
+describe("the tripwire: what this repository says about leaving the process is written down", () => {
+  it("walks every root that runs, with files in it, so nothing below can pass on an empty set", () => {
+    // The whole tree and every root beside it, not three directories. An empty
+    // walk would make every case below vacuous, which is how the first version
+    // of this guard passed over a headless browser two directories away.
+    const labels = censusedFiles().map((parsed) => parsed.label);
+    expect(labels.length).toBeGreaterThan(150);
+    expect(labels).toContain("src/lib/env.ts");
+    // The roots the previous walk did not have, each of which runs with equal
+    // or greater privilege than a page render.
+    expect(labels).toContain("next.config.ts");
+    expect(labels).toContain("drizzle.config.ts");
+    expect(labels).toContain("scripts/provision-company.ts");
+    expect(labels).toContain("evals/runner.ts");
+    expect(labels).toContain("e2e/smoke.spec.ts");
     expect(opportunitySurfaceFiles().length).toBeGreaterThanOrEqual(3);
-    expect(opportunitySurfaceFiles().map((f) => f.label)).toContain("integrations/opportunity-sources/index.ts");
+    expect(opportunitySurfaceFiles().map((parsed) => parsed.label)).toContain(
+      "src/integrations/opportunity-sources/index.ts",
+    );
 
     // ...and it opens every kind of file a runtime executes, because the
     // review's own harvester became invisible by being renamed `.mjs`.
     for (const name of ["x.mjs", "x.cjs", "x.js", "x.jsx", "x.mts", "x.cts", "x.ts", "x.tsx"]) {
-      expect(EXECUTABLE.test(name), name).toBe(true);
+      expect(isExecutable(name), name).toBe(true);
     }
-    expect(VITEST_RUNS.test("copy.test.ts")).toBe(true);
-    expect(VITEST_RUNS.test("harvest.test.mjs"), "a .mjs 'test' is not run by vitest, so it is not exempt").toBe(false);
+    expect(isVitestFile("copy.test.ts")).toBe(true);
+    expect(isVitestFile("harvest.test.mjs"), "a .mjs 'test' is not run by vitest, so it is not exempt").toBe(false);
+
+    // AND THE PARSER READ ALL OF IT. A census that silently sees nothing in a
+    // file it could not parse is the same failure as one blinded by a comment.
+    const unreadable = censusedFiles()
+      .filter((parsed) => syntaxErrorCount(parsed) !== 0)
+      .map((parsed) => parsed.label);
+    expect(unreadable, "a walked file could not be parsed, so every census below is blind to it").toEqual([]);
   });
 
   it("holds no kind of file this repository has not seen before", () => {
     const extensions = new Set<string>();
-    for (const full of everyFileUnder(SRC)) extensions.add(/\.([^.\\/]+)$/.exec(full)?.[1] ?? "(no extension)");
+    for (const root of ROOT_DIRECTORIES) {
+      for (const full of everyFileUnder(`${REPO_ROOT}${root}`, [])) {
+        const base = full.slice(Math.max(full.lastIndexOf("/"), full.lastIndexOf("\\")) + 1);
+        const dot = base.lastIndexOf(".");
+        extensions.add(dot === -1 ? "(no extension)" : base.slice(dot + 1));
+      }
+    }
     expect(
       [...extensions].sort(),
-      "a new kind of file appeared under `src/`. Say what it is for. This is the cheapest half of the answer to a " +
-        "harvester that made itself invisible by being saved as `.mjs`: even a detector that missed the contents " +
-        "notices that the tree grew a new sort of file.",
+      "a new kind of file appeared in one of the code roots. Say what it is for. This is the cheapest half of the " +
+        "answer to a harvester that made itself invisible by being saved as `.mjs`: even a detector that missed " +
+        "the contents notices that the tree grew a new sort of file.",
     ).toEqual(FILE_EXTENSIONS);
   });
 
   it("every mention of a way out of this process is one somebody wrote down", () => {
     const census: Record<string, string> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const mentions = outboundMentions(source);
-      if (mentions.length > 0) census[label] = mentions;
+    for (const parsed of censusedFiles()) {
+      const mentions = outboundMentions(parsed);
+      if (mentions.length > 0) census[parsed.label] = mentions;
     }
     expect(
       census,
       "a platform network primitive appeared in a file the census does not name. FR-037: this product ingests only " +
         "from an explicit, recorded list of approved sources, and a second ingestion path is one whether or not it " +
         "lives in the opportunity directory -- a new adapter under `src/integrations/`, a retry helper under " +
-        "`src/lib/`, a 'just this once' call in an action. NOTE THE SHAPE: this counts the NAME, not the call, " +
-        "because `const send = globalThis.fetch` hid a whole second adapter from the version that counted calls. " +
-        "Add the row WITH the sentence that says which service is being called and on what basis, or go through " +
-        "an approved source.",
+        "`src/lib/`, a 'just this once' call in an action, a line in `next.config.ts` that runs at server boot. " +
+        "NOTE THE SHAPE: this counts the NAME, not the call, because `const send = globalThis.fetch` hid a whole " +
+        "second adapter from the version that counted calls. Add the row WITH the sentence that says which service " +
+        "is being called and on what basis, or go through an approved source.",
     ).toEqual(OUTBOUND_MENTIONS);
   });
 
   it("every CALL to a `fetch` on the opportunity surface is one of the two the design has", () => {
-    const calls: Record<string, number> = {};
-    for (const { label, source } of opportunitySurfaceFiles()) {
-      const matches = withoutComments(source).match(FETCH_CALL);
-      if (matches) calls[label] = matches.length;
+    const census: Record<string, number> = {};
+    for (const parsed of opportunitySurfaceFiles()) {
+      const count = fetchCalls(parsed);
+      if (count > 0) census[parsed.label] = count;
     }
     expect(
-      calls,
+      census,
       "a new network call appeared on the opportunity surface. There are exactly two places one belongs: " +
         "`egress`, which is the single call site behind the choke point, and the adapter's own call OF the " +
         "injected seam. Anything else is a fetch path FR-037 never approved — and an adapter that reaches the " +
         "network on its own is one that cannot be pointed at a fixture, which is how a test suite silently starts " +
         "needing the internet.",
     ).toEqual({
-      "integrations/opportunity-sources/index.ts": 1,
-      "integrations/opportunity-sources/federal.ts": 1,
+      "src/integrations/opportunity-sources/index.ts": 1,
+      "src/integrations/opportunity-sources/federal.ts": 1,
     });
   });
 
   it("reaches no global through a computed key, which is how a name stops being spelled at all", () => {
     const census: Record<string, number> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(DYNAMIC_GLOBAL_ACCESS);
-      if (matches) census[label] = matches.length;
+    for (const parsed of censusedFiles()) {
+      const hits = dynamicGlobalAccess(parsed);
+      if (hits > 0) census[parsed.label] = hits;
     }
     expect(
       census,
       "something indexes a global object instead of naming what it wants. `globalThis[['fet','ch'].join('')]` " +
-        "walks past every census in this file, because nothing in the file spells the name of anything -- and " +
+        "walks past every census of names, because nothing in the file spells the name of anything -- and " +
         "this product has no reason to reach a global that way. If there is one, say what it is.",
     ).toEqual({});
   });
 
-  it("reads its environment in five places, so a new file whose behaviour depends on a secret is a diff", () => {
+  it("reads its environment only where it was written down, so a new file that depends on a secret is a diff", () => {
     const census: Record<string, number> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(/\bprocess\s*\.\s*env\b/g);
-      if (matches) census[label] = matches.length;
+    for (const parsed of censusedFiles()) {
+      const reads = memberPaths(parsed).filter((path) => path === "process.env").length;
+      if (reads > 0) census[parsed.label] = reads;
     }
     expect(
       census,
       "a new file reads `process.env`. Configuration goes through `lib/env.ts`, which parses and validates it; " +
-        "the exceptions are the out-of-app scripts and the middleware, which run before it exists. This is also " +
-        "the census that catches a second ingestion path whose HOST is a deployment secret rather than a literal, " +
-        "which is how the address census below gets nothing to look at.",
+        "the exceptions are the out-of-app scripts, the middleware and the tooling roots, which run before it " +
+        "exists or outside the app entirely. This is also the census that catches a second ingestion path whose " +
+        "HOST is a deployment secret rather than a literal, which is how the address census below gets nothing to " +
+        "look at.",
     ).toEqual(ENVIRONMENT_READS);
   });
 
-  it("every absolute address written down in src/ is one somebody wrote down on purpose", () => {
+  it("every absolute address written down is one somebody wrote down on purpose", () => {
     const census: Record<string, string[]> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const found = [...withoutComments(source).matchAll(ABSOLUTE_URL)].map((match) => match[1]!);
-      if (found.length > 0) census[label] = found;
+    for (const parsed of censusedFiles()) {
+      const found = addressesIn(parsed, URL_SCHEMES);
+      if (found.length > 0) census[parsed.label] = found;
     }
     expect(
       census,
-      "a new absolute address appeared in `src/`. A harvester needs somewhere to go, and in every reproduction of " +
-        "this finding the address was a literal in the file. This census does not care what fetches it: a host in " +
-        "the source is a host somebody has to justify. research.md D14: no private bid network, in any form, ever.",
+      "a new absolute address appeared. A harvester needs somewhere to go, and in every reproduction of this " +
+        "finding the address was a literal in the file. This census does not care what fetches it: a host in the " +
+        "source is a host somebody has to justify. research.md D14: no private bid network, in any form, ever.",
     ).toEqual(ABSOLUTE_URLS);
   });
 
-  it("names no second HTTP client, headless browser, raw socket, subprocess or websocket ANYWHERE in src/", () => {
+  it("names no second HTTP client, headless browser, raw socket, subprocess or websocket in the product", () => {
     const offences: string[] = [];
-    for (const { label, source } of allSourceFiles()) {
-      const code = withoutComments(source);
-      for (const { name, pattern } of FORBIDDEN_MACHINERY) {
-        if (pattern.test(code)) offences.push(`${label}: ${name}`);
-      }
+    for (const parsed of productFiles()) {
+      for (const name of machineryIn(parsed)) offences.push(`${parsed.label}: ${name}`);
     }
     expect(
       offences,
       "research.md D14 and the constitution: no crawler, no headless browser, no credential replay. This is the " +
-        "WEAKEST of the three layers and it is kept because it is free -- a denylist of package names is defeated " +
-        "by putting the name in a const. The claim that holds is `capability.test.ts`: none of these is installed, " +
-        "and nothing in `src/` may load a module through a variable.",
+        "WEAKEST of the three layers and it is kept because it is free -- a denylist of names is defeated by " +
+        "choosing a name nobody listed. The claim that holds is `capability.test.ts`: none of these is installed, " +
+        "nothing may load a module through a variable, and every module every root loads is censused with the " +
+        "zone it is loaded in.",
     ).toEqual([]);
   });
 
-  it("no file in src/ carries a URL with credentials in it, or drives a page through a login form", () => {
+  it("carries no URL with credentials in it, and drives no page through a login form, in the product", () => {
     const offences: string[] = [];
-    for (const { label, source } of allSourceFiles()) {
-      const code = withoutComments(source);
-      for (const { name, pattern } of CREDENTIAL_REPLAY) {
-        if (pattern.test(code)) offences.push(`${label}: ${name}`);
-      }
+    for (const parsed of productFiles()) {
+      for (const name of credentialReplayIn(parsed)) offences.push(`${parsed.label}: ${name}`);
     }
     expect(
       offences,
       "FR-037: 'System MUST NOT access any third-party service using a contractor's credentials on their behalf.' " +
-        "There is no exemption for any of these shapes, anywhere in this product.",
+        "There is no exemption for any of these shapes anywhere in the product. `e2e/` drives a browser against " +
+        "this product's own dev server, which is the one legitimate use and the reason the driver is pinned to " +
+        "that zone in `capability.test.ts`.",
     ).toEqual([]);
   });
 
   it("names a password only where the job is refusing one", () => {
     const census: Record<string, number> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(CREDENTIAL_WORD);
-      if (matches) census[label] = matches.length;
+    for (const parsed of censusedFiles()) {
+      const count = credentialWordCount(parsed);
+      if (count > 0) census[parsed.label] = count;
     }
     expect(
       census,
@@ -1222,9 +1454,9 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     // RECORDED basis, gets bypassed. The guard clause inside refuses a blank
     // basis; this refuses a second caller.
     const mentions: Record<string, number> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(/\bretrieveFromSource\b/g);
-      if (matches) mentions[label] = matches.length;
+    for (const parsed of censusedFiles()) {
+      const count = writtenNames(parsed).get("retrieveFromSource") ?? 0;
+      if (count > 0) mentions[parsed.label] = count;
     }
     expect(
       mentions,
@@ -1232,12 +1464,12 @@ describe("the tripwire: what src/ says about leaving this process is written dow
         "the company's own `opportunity_source` rows -- the recorded half of FR-037's two locks. A caller that " +
         "builds a registration in memory is retrieving from a source nobody recorded.",
     ).toEqual({
-      "integrations/opportunity-sources/index.ts": 1,
-      "modules/opportunity/index.ts": 2,
+      "src/integrations/opportunity-sources/index.ts": 1,
+      "src/modules/opportunity/index.ts": 2,
     });
   });
 
-  it("nothing in src/ writes the source registry except the module that owns it and the vitest fixture", () => {
+  it("nothing writes the source registry except the module that owns it and the vitest fixture", () => {
     // THE DISCLOSURE, MADE ENFORCEABLE. `docs/known-limitations.md` 11.2 says
     // `opportunity_source.enabled` and `base_url` "have no interface": there
     // is no toggle on any page, and switching a source on for a company is a
@@ -1248,15 +1480,17 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     // prevent. But a limitation recorded only in a document rots the first
     // time somebody adds the toggle and forgets the document.
     //
-    // So it is a census. Two writers: the module that seeds a company's rows
-    // from the registry, and the fixture that switches one on the way an
-    // operator would so retrieval tests drive the real path. A third means a
-    // surface can now enable a source, and 11.2, launch gate 6.8 and T126 all
-    // need re-reading in the same commit.
+    // So it is a census, and it is asked of the parser: `insert(x)` where `x`
+    // resolves to the table, whatever the table was imported as. Two writers:
+    // the module that seeds a company's rows from the registry, and the
+    // fixture that switches one on the way an operator would so retrieval
+    // tests drive the real path. A third means a surface can now enable a
+    // source, and 11.2, launch gate 6.8 and T126 all need re-reading in the
+    // same commit.
     const writers: Record<string, number> = {};
-    for (const { label, source } of allSourceFiles()) {
-      const matches = withoutComments(source).match(/\b(?:insert|update)\s*\(\s*(?:\w+\.)?opportunitySource\s*\)/g);
-      if (matches) writers[label] = matches.length;
+    for (const parsed of censusedFiles()) {
+      const count = sourceRegistryWrites(parsed);
+      if (count > 0) writers[parsed.label] = count;
     }
     expect(
       writers,
@@ -1264,17 +1498,21 @@ describe("the tripwire: what src/ says about leaving this process is written dow
         "URL, that is T126 -- and `docs/known-limitations.md` 11.2 currently says in as many words that no such " +
         "surface exists. Update the limitation and the launch gate in the same commit, or go through the module.",
     ).toEqual({
-      "modules/opportunity/index.ts": 4,
-      "test/opportunity-fixtures.ts": 2,
+      "src/modules/opportunity/index.ts": 4,
+      "src/test/opportunity-fixtures.ts": 2,
     });
   });
 
-  it("reaches no private bid network's host, anywhere in src/", () => {
+  it("reaches no private bid network's host, anywhere that runs", () => {
+    // Over the RAW TEXT of the file, deliberately: nothing is stripped, so no
+    // delimiter can hide a host, and a private network named in a docstring is
+    // a conversation this project wants to have rather than a false positive
+    // it wants to suppress.
     const offences: string[] = [];
-    for (const { label, source } of allSourceFiles()) {
-      const lowered = source.toLowerCase();
+    for (const parsed of censusedFiles()) {
+      const lowered = parsed.text.toLowerCase();
       for (const host of PRIVATE_NETWORK_HOSTS) {
-        if (lowered.includes(host)) offences.push(`${label}: ${host}`);
+        if (lowered.includes(host)) offences.push(`${parsed.label}: ${host}`);
       }
     }
     expect(offences).toEqual([]);
@@ -1284,7 +1522,9 @@ describe("the tripwire: what src/ says about leaving this process is written dow
     // Every snippet here is a line out of something that BUILT GREEN against
     // an earlier version of this file. They are kept in the order they beat
     // it, because the list of things somebody has already got past is the only
-    // honest evidence a text detector can offer.
+    // honest evidence a detector of this kind can offer.
+    const planted = (snippet: string): ParsedSource => parseSource("planted.tsx", snippet);
+
     const outbound: [string, string][] = [
       ["fetch:1", 'const r = await fetch("https://sam.gov/x");'],
       // The alias. `fetch(` was the whole census, and this made a second
@@ -1299,9 +1539,12 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       ["Worker:1", 'const w = new Worker("./harvest.js");'],
       ["eval:1", "eval(downloaded);"],
       ["new Function:1", 'const run = new Function("return fetch");'],
+      // The name written as DATA rather than as code, which is what the
+      // identifier-only half of this census would have walked past.
+      ["fetch:1", 'const send = globalThis["fetch"];'],
     ];
     for (const [expected, snippet] of outbound) {
-      expect(outboundMentions(snippet), `nothing fired on ${JSON.stringify(snippet)}`).toContain(expected);
+      expect(outboundMentions(planted(snippet)), `nothing fired on ${JSON.stringify(snippet)}`).toContain(expected);
     }
     // ...and it stays quiet on the ordinary words that share a stem, because a
     // census that cries wolf is a census somebody deletes.
@@ -1311,7 +1554,35 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       "const evaluated = evaluateFormula(line);",
       "const worker = crewWorkerCount;",
     ]) {
-      expect(outboundMentions(innocent), innocent).toBe("");
+      expect(outboundMentions(planted(innocent)), innocent).toBe("");
+    }
+    // ...AND IT IS NOT FOOLED BY A COMMENT, in either direction. A docstring
+    // arguing against a crawler is not a mention; a harvester sitting after a
+    // glob string, a wildcard media range or a `//` line containing `/*` IS
+    // one. Those three lines each deleted the rest of a file from every
+    // detector in this repository, in two separate rounds.
+    expect(
+      outboundMentions(planted("/** No crawler, no headless browser: we never fetch a private board. */\nexport const X = 1;")),
+      "a docstring arguing for the rule is not a mention of the thing",
+    ).toBe("");
+    for (const opener of [
+      'const EXTRACT_GLOB = "extracts/*.csv";',
+      'const ACCEPT = "text/csv, text/plain, */*";',
+      "// do NOT import outside src/db/**",
+    ]) {
+      const file = [
+        opener,
+        'const send = globalThis.fetch;',
+        "/** A docstring, whose closing delimiter used to end the comment that line opened. */",
+        'await send("https://vendor.example.com/bids");',
+      ].join("\n");
+      expect(outboundMentions(planted(file)), `the census went blind behind ${JSON.stringify(opener)}`).toContain(
+        "fetch:1",
+      );
+      expect(
+        addressesIn(planted(file), URL_SCHEMES),
+        `the address census went blind behind ${JSON.stringify(opener)}`,
+      ).toEqual(["https://vendor.example.com/bids"]);
     }
 
     const machinery: [string, string][] = [
@@ -1328,22 +1599,23 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       ["a subprocess", 'spawn("curl", args);'],
       ["a websocket", "const ws = new WebSocket(url);"],
       ["an XMLHttpRequest", "const xhr = new XMLHttpRequest();"],
+      // The forms a pattern over line-starts never saw.
+      ["a headless browser", 'import type { Browser } from "puppeteer";'],
+      ["a subprocess", 'const cp = await import("node:child_process");'],
     ];
     for (const [name, snippet] of machinery) {
-      const fired = FORBIDDEN_MACHINERY.filter(({ pattern }) => pattern.test(snippet)).map((entry) => entry.name);
-      expect(fired, `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
+      expect(machineryIn(planted(snippet)), `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
     }
     // And they stay quiet on the English word that shares a name with an HTTP
-    // client, which is why this is matched on import specifiers.
+    // client, which is free now: a package is a module specifier, and prose is
+    // not one.
     for (const innocent of [
-      "an access-DENIED id got mutated to `failed`",
-      "a blended number cannot answer what this job would have got",
+      "const message = `an access-DENIED id got mutated to failed`;",
+      "const note = `a blended number cannot answer what this job would have got`;",
       "const parsed = new URL(baseUrl);",
+      "/** We never spawn a subprocess, and we never use got or axios. */",
     ]) {
-      expect(
-        FORBIDDEN_MACHINERY.filter(({ pattern }) => pattern.test(innocent)).map((entry) => entry.name),
-        innocent,
-      ).toEqual([]);
+      expect(machineryIn(planted(innocent)), innocent).toEqual([]);
     }
 
     const replay: [string, string][] = [
@@ -1353,21 +1625,23 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       ["typing into a login form", 'await page.fill("input[name=email]", email);'],
       // The selector held in a `const`, which walked past the two arms above.
       ["driving a page through a selector", "await page.type(FIELD.account, credentials.account);"],
-      ["driving a page through a selector", 'await page.goto(`${BOARD_ORIGIN}/login`);'],
+      ["driving a page through a selector", "await page.goto(`${BOARD_ORIGIN}/login`);"],
       ["driving a page through a selector", 'const rows = await page.$$eval("tr.bid", read);'],
     ];
     for (const [name, snippet] of replay) {
-      const fired = CREDENTIAL_REPLAY.filter(({ pattern }) => pattern.test(snippet)).map((entry) => entry.name);
-      expect(fired, `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
+      expect(credentialReplayIn(planted(snippet)), `nothing fired on ${JSON.stringify(snippet)}`).toContain(name);
     }
-    for (const innocent of ['await fetch("https://sam.gov:443/api/x.csv");', 'const href = "https://sam.gov/opp/a@b";']) {
-      expect(
-        CREDENTIAL_REPLAY.filter(({ pattern }) => pattern.test(innocent)).map((entry) => entry.name),
-        innocent,
-      ).toEqual([]);
+    // A port is not a credential, and neither is an `@` in a path — decided by
+    // `URL` rather than by an exception somebody had to think of.
+    for (const innocent of [
+      'await fetch("https://sam.gov:443/api/x.csv");',
+      'const href = "https://sam.gov/opp/a@b";',
+      'const link = `https://sam.gov/opp/${id}/view`;',
+    ]) {
+      expect(credentialReplayIn(planted(innocent)), innocent).toEqual([]);
     }
 
-    expect("await page.type(sel, password);".match(CREDENTIAL_WORD)).toHaveLength(1);
+    expect(credentialWordCount(planted("await page.type(sel, password);"))).toBe(1);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => 'fetch("https://api.planhub.com/bids")'.includes(host))).toBe(true);
     expect(PRIVATE_NETWORK_HOSTS.some((host) => '"https://app.bidnetdirect.com/login"'.includes(host))).toBe(true);
 
@@ -1379,41 +1653,17 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       'const send = window["fetch"];',
       'const send = Reflect.get(globalThis, "fetch");',
     ]) {
-      expect(snippet.match(DYNAMIC_GLOBAL_ACCESS), `nothing fired on ${JSON.stringify(snippet)}`).not.toBeNull();
+      expect(dynamicGlobalAccess(planted(snippet)), `nothing fired on ${JSON.stringify(snippet)}`).toBeGreaterThan(0);
     }
     for (const innocent of ["const rows = byCompany[companyId];", "const key = globalThis.crypto.randomUUID();"]) {
-      expect(innocent.match(DYNAMIC_GLOBAL_ACCESS), innocent).toBeNull();
+      expect(dynamicGlobalAccess(planted(innocent)), innocent).toBe(0);
     }
-    for (const snippet of ['endpoint: process.env.BOARD_ENDPOINT ?? "",', "const target = process . env . FEED;"]) {
-      expect(snippet.match(/\bprocess\s*\.\s*env\b/g), `nothing fired on ${JSON.stringify(snippet)}`).not.toBeNull();
+    for (const snippet of ['const x = { endpoint: process.env.BOARD_ENDPOINT ?? "" };', "const target = process . env . FEED;"]) {
+      expect(
+        memberPaths(planted(snippet)).filter((path) => path === "process.env").length,
+        `nothing fired on ${JSON.stringify(snippet)}`,
+      ).toBe(1);
     }
-
-    // THE COMMENT STRIPPER'S ORDER, which is a detector in its own right.
-    //
-    // Stripping block comments first reads the `/*` inside a `//` line as an
-    // opening delimiter and loses everything up to the next closing one. Found
-    // in this repository, not imagined: `src/db/client.ts`'s header sentence
-    // "do NOT import outside src/db/**" hid its own six import statements from
-    // every census here. Anything a contributor writes after such a line is
-    // invisible, and the line reads as ordinary prose.
-    const hiddenBehindALineComment = [
-      "// do NOT import outside src/db/**",
-      "const send = globalThis.fetch;",
-      "/** A docstring, whose closing delimiter used to end the comment that line opened. */",
-      'await send("https://vendor.example.com/bids");',
-    ].join("\n");
-    expect(outboundMentions(hiddenBehindALineComment), "the census went blind behind a line comment").toContain(
-      "fetch:1",
-    );
-    expect([...withoutComments(hiddenBehindALineComment).matchAll(ABSOLUTE_URL)].map((match) => match[1])).toEqual([
-      "https://vendor.example.com/bids",
-    ]);
-    // The control: the order this replaced really did lose it, so the case
-    // above is a repair and not a decoration.
-    expect(
-      hiddenBehindALineComment.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/^[ \t]*\/\/.*$/gm, " "),
-      "block comments first: the harvester between the two delimiters disappears",
-    ).not.toContain("globalThis.fetch");
 
     // The address census, which is the one detector that does not care HOW the
     // request is made -- the shape that beat everything else here.
@@ -1421,8 +1671,9 @@ describe("the tripwire: what src/ says about leaving this process is written dow
       'const BOARD_ORIGIN = "https://vendor.demandstar.com";',
       'new Anthropic({ baseURL: "https://vendor.example.com" });',
       'execFile("curl", ["-sSL", "https://vendor.example.com/bids"]);',
+      "const board = sql`${t.url} like 'https://vendor.example.com/%'`;",
     ]) {
-      expect([...snippet.matchAll(ABSOLUTE_URL)].length, snippet).toBeGreaterThan(0);
+      expect(addressesIn(planted(snippet), URL_SCHEMES).length, snippet).toBeGreaterThan(0);
     }
   });
 });
