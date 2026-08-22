@@ -392,16 +392,21 @@ describe("the bid package detail page", () => {
   });
 
   /**
-   * THE LINK IS FOR THE ROLE THAT CAN FOLLOW IT.
+   * THE LINK GOES WHERE THE READER MAY ACTUALLY GO.
    *
    * An estimator is exactly who this warning is written for — the module's
    * read guard admits them by name because "a surface that names it and then
    * refuses to show it would be worse than useless" — and
    * `settings/layout.tsx` redirects every non-owner session to `/`. So the
    * page named the lapsed certificate, offered the fix, and bounced them to
-   * the home page when they took it.
+   * the home page when they took it; the round after that drew them no link
+   * at all, which closed the trap and left the capability unreachable.
+   *
+   * T127 built the read-only vault their capability row has always granted,
+   * so each role now gets the vault it may open — and this case is what stops
+   * the two destinations being swapped back into one.
    */
-  it("offers the vault link to an owner and tells an estimator who can file it instead", async () => {
+  it("sends an owner to the settings sheet and an estimator to the read-only vault", async () => {
     const lapsed = detailFixture({
       complianceWarnings: [
         {
@@ -419,9 +424,12 @@ describe("the bid package detail page", () => {
 
     // The warning still reaches them, by name — that half is deliberate.
     expect(text).toContain("General liability 2025-26");
-    // ...and the door they cannot open is not offered.
+    // ...the door they cannot open is not offered...
     expect(html).not.toContain('href="/settings/compliance"');
-    expect(text).toContain("An owner or office user can file the renewal");
+    // ...and the one they can is.
+    expect(html).toContain('href="/compliance"');
+    expect(text).toContain("Open the compliance vault");
+    expect(text).toContain("An owner or office user files the renewal");
   });
 
   it("says nothing about compliance when nothing has lapsed — a warning nobody needs is one people learn to skip", async () => {

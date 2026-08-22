@@ -117,9 +117,19 @@ function assertCanReadCompliance(session: Session, action: string): void {
  * A compliance document is a representation the company makes to a general
  * contractor about its insurance and its licence. Filing one is the same
  * class of act as submitting the bid, and it is restricted the same way.
+ *
+ * THE PREDICATE IS EXPORTED and the guard calls it, so a surface deciding
+ * whether to draw a "file the renewal" control asks this rather than restating
+ * the role — the same shape `seesWholeCompany` already has. The read-only
+ * vault at `/compliance` is the caller: it is drawn for both reading roles and
+ * must offer the Settings link to only one of them.
  */
+export function canFileComplianceDocuments(role: Session["role"]): boolean {
+  return role === "owner_office";
+}
+
 function assertCanWriteCompliance(session: Session, action: string): void {
-  if (session.role !== "owner_office") {
+  if (!canFileComplianceDocuments(session.role)) {
     throw new ComplianceDomainError(
       `${action}: filing, editing or removing a compliance document requires the owner/office role (this session is "${session.role}") — ` +
         "an estimator can read the vault, but what this company tells a general contractor about its insurance is the owner's to state.",

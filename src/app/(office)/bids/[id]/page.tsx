@@ -165,25 +165,23 @@ export default async function BidPackagePage({ params, searchParams }: BidPackag
               <li key={`${warning.reason}-${warning.subject}`}>{warning.detail}</li>
             ))}
           </ul>
-          {/* THE LINK IS DRAWN FOR THE ROLE THAT CAN USE IT, and only that
-              role. `settings/layout.tsx` redirects every non-owner session
-              to `/`, and an estimator is EXACTLY who this warning is written
-              for (compliance-gate.test.ts asserts they receive it) — so the
-              shipped page used to name the lapsed certificate, offer the fix
-              and bounce them to the home page when they took it. An
-              estimator is told who can file it instead; a read-only vault
-              view outside `/settings` is the fix that would give them the
-              document itself, and it is a surface with its own route,
-              capability row and tests rather than a conditional
-              (known-limitations 12.3). */}
+          {/* THE LINK GOES WHERE THE READER MAY ACTUALLY GO, which is a
+              different page for each of the two roles that see this warning.
+              `settings/layout.tsx` redirects every non-owner to `/`, and an
+              estimator is EXACTLY who this warning is written for
+              (compliance-gate.test.ts asserts they receive it) — so for one
+              round the page named the lapsed certificate, offered the fix and
+              bounced them to the home page when they took it, and for the
+              round after that it drew them no link at all. `/compliance`
+              (T127) is the read-only vault their capability row has always
+              granted: the same list, every write control absent. The owner
+              still goes straight to the sheet they can act on, because the
+              value of this warning is the time it buys. */}
           <p className="mt-2">
-            {isOwner ? (
-              <Link href="/settings/compliance" className="t-link">
-                Open the compliance vault
-              </Link>
-            ) : (
-              "An owner or office user can file the renewal in Settings -> Compliance."
-            )}
+            <Link href={isOwner ? "/settings/compliance" : "/compliance"} className="t-link">
+              Open the compliance vault
+            </Link>
+            {!isOwner && " An owner or office user files the renewal."}
           </p>
         </Notice>
       )}
