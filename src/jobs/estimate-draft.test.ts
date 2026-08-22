@@ -1224,6 +1224,61 @@ describe("server authority over the model's advisory output (T101/T102, contract
     expect(review.modifierCodes.accepted.map((entry) => entry.code)).toEqual(["HIGH_2STORY"]);
     expect(review.modifierCodes.rejected).toEqual([]);
     expect(review.modifierCodes.appliedUnsuggested).toEqual([]);
+    // REVIEW J, R18 — and the sentence matters as much as the verdict. This
+    // reason is what a contractor reads for WHY a band the model named was
+    // applied, and it says the REPORT satisfied the predicate. Replacing it
+    // with "the model suggested it" — the assertion the whole of §5.2 exists
+    // to deny — used to leave the suite green.
+    expect(review.modifierCodes.accepted[0]!.reason).toBe(
+      "the measurement report's own values satisfy this condition",
+    );
+  });
+
+  /**
+   * REVIEW J, R3 — the suggestion list is deduplicated, and nothing pinned it.
+   * A model naming the same code twice must not produce two rejections of one
+   * judgement, or a `suggested` list that disagrees with its own partition.
+   */
+  it("counts a code the model named twice as one suggestion", async () => {
+    const { review } = await draftAuthority(
+      [{ price_book_item_id: authLaborItemId, base_quantity: 20 }],
+      { modifierCodesSuggested: ["STEEP_GT", "STEEP_GT", "HIGH_2STORY"] },
+    );
+
+    expect(review.modifierCodes.suggested).toEqual(["STEEP_GT", "HIGH_2STORY"]);
+    expect(review.modifierCodes.rejected.map((entry) => entry.code)).toEqual(["STEEP_GT"]);
+    expect(review.modifierCodes.accepted.map((entry) => entry.code)).toEqual(["HIGH_2STORY"]);
+  });
+
+  /**
+   * REVIEW J, R12 — WHAT THE MODEL IS SHOWN, AND THE WIDENING THAT MAKES §5.2
+   * AND §5.3 WORTH COMPLYING WITH.
+   *
+   * T099 widened the measurement the loader builds from a narrow prompt object
+   * to the whole vocabulary, including the condition fields. That is what makes
+   * `modifier_codes_suggested` worth reading (the model can see `stories` for
+   * itself) and `conditions_observed` possible to mean anything (it reports what
+   * the report does NOT record, which a model cannot identify while the
+   * recorded fields are hidden from it — it would report `layer_count` on every
+   * roof, including the ones that already have it).
+   *
+   * Narrowing it back left the whole suite green.
+   */
+  it("shows the model the whole measurement vocabulary, condition fields included", async () => {
+    await draftAuthority([{ price_book_item_id: authLaborItemId, base_quantity: 20 }]);
+
+    const shown = draftEstimateLinesMock.mock.calls.at(-1)![0].measurement as Record<string, unknown>;
+    // The condition fields, which the pre-T099 object did not carry.
+    expect(shown.stories).toBe(2);
+    expect(shown.pitch_rise).toBe(6);
+    expect(shown.access_rating).toBeNull();
+    // NULL is the fact worth showing: "nobody measured this" is exactly what
+    // an observation is supposed to be about.
+    expect(shown).toHaveProperty("layer_count");
+    expect(shown.layer_count).toBeNull();
+    // ...and no private storage key rode along with them.
+    expect(shown).not.toHaveProperty("report_document_url");
+    expect(shown).not.toHaveProperty("reportDocumentUrl");
   });
 
   it("rejects a suggested code this company has no condition for, saying that is why (FR-042)", async () => {
