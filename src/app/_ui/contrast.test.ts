@@ -261,6 +261,29 @@ describe("The Counter Ticket palette holds WCAG AA in both modes", () => {
    * is precisely how the twelve unmeasured wash pairings above came to exist.
    * Every `--*-wash` in the stylesheet must therefore be a sheet here.
    */
+  /**
+   * The three sets the matrix is derived FROM are themselves checked.
+   *
+   * A derived matrix is only as wide as its inputs, and nothing in a green
+   * suite objects to an input getting narrower: emptying `BOUNDARIES` deletes
+   * eighteen assertions per mode and every remaining case still passes. That
+   * is the shape of the defect this whole file exists to prevent, one level
+   * up — so each set must be non-empty and every name in it must be a token
+   * the shipped stylesheet actually defines.
+   */
+  it("is derived from three non-empty sets of real tokens", () => {
+    for (const [name, set] of [
+      ["SHEETS", SHEETS],
+      ["TEXTS", TEXTS],
+      ["BOUNDARIES", BOUNDARIES],
+    ] as const) {
+      expect(set.length, `${name} is empty, so its whole dimension of the matrix is unmeasured`).toBeGreaterThan(0);
+      for (const token of set) {
+        expect(LIGHT[token], `${name} names --${token}, which globals.css does not define`).toBeDefined();
+      }
+    }
+  });
+
   it("every wash token in the stylesheet is a sheet this matrix measures", () => {
     const washes = Object.keys(LIGHT).filter((name) => name.endsWith("-wash"));
     expect(washes.length).toBeGreaterThan(0);
