@@ -319,8 +319,9 @@ GC will see it. It is one sheet, in this order, and the order is fixed:
 4. **Alternates** — each priced and marked **ADD** or **DEDUCT**. "No alternates are offered." when
    there are none.
 5. **Optional items** — priced work the GC may elect, when the estimate carries any.
-6. **Unit-price schedule** — work, unit, rate, estimated quantity, extended amount, followed by the
-   statement that governs it: *"Unit-price work is billed at the actual quantity measured in the
+6. **Unit-price schedule** — work, rate, estimated quantity and extended amount (the downloadable
+   file adds a unit column; the print view leaves it out), followed by the statement that governs
+   it: *"Unit-price work is billed at the actual quantity measured in the
    field, at the rate quoted; the extended amounts shown assume the estimated quantities and are not
    part of the base bid."*
 7. **Allowances** — each carried in the base bid at its cap. There is no separate cap field on an
