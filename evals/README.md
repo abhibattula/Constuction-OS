@@ -171,6 +171,21 @@ corrected assembly. They were not hand-transcribed and not independently
 sourced from an expert estimate. For quantities, therefore, **this set
 validates the implementation against itself.**
 
+**And they are PRE-WASTE (T099).** The field is `base_quantity`, and the
+renaming is deliberate: it used to be `quantity`, a post-waste figure, because
+every case's own `quantity_formula` multiplied the waste factor in — the shape
+the seeded catalog had before T038 and the shape the old drafting prompt asked
+the model for. `contracts/api.md` §5 specifies a pre-waste `base_quantity`, and
+implementing that contract against the old prompt applied waste twice: 73
+bundles on a twenty-square roof where 66 is correct. The prompt, the output
+schema and all ten cases moved together, and `scoreGoldenFormulasArePreWaste`
+in the runner refuses a case whose formula applies waste itself, so one of them
+cannot move back alone.
+
+The consequence for a reader: **no quantity in this set is what a customer is
+billed.** The waste factor is applied to the LINE at pricing time, which this
+harness does not do. The runner prints that on every run.
+
 What that means in practice:
 
 - It **does** prove the harness, the formula evaluator, and the golden set

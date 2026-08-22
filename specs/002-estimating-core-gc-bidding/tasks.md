@@ -223,14 +223,14 @@ so the eval harness can import them under `tsx`.
 
 ## Phase 7: Polish & Cross-Cutting Concerns
 
-- [ ] T099 Update the AI output schema in `src/modules/ai/prompts/estimate.ts`: `base_quantity`, `line_type`, `measurement_refs`, `exclusions`, `unknowns`, `modifier_codes_suggested`, `conditions_observed`
-- [ ] T100 **Remove catalog unit costs from the model's context** in `src/modules/ai/prompts/estimate.ts` — the one input that makes "never return a price" hard to hold
-- [ ] T101 Implement server-side modifier authority in `src/jobs/estimate-draft.ts`: independently evaluate every predicate, record rejected suggestions on the `ai_event`, apply matching conditions the model did not suggest
-- [ ] T102 Implement the measurement-suggestion path in `src/jobs/estimate-draft.ts`: a model-supplied measurement never triggers a condition, becomes a suggestion requiring confirmation, and holds affected lines at low confidence
-- [ ] T103 Run quantity caps and the formula clamp against `base_quantity` in `src/jobs/estimate-draft.ts`, so waste cannot eat the clamp headroom
-- [ ] T104 [P] Red-first test in `src/jobs/estimate-draft.test.ts`: a suggested code failing its predicate is recorded and not applied; a model-supplied `layer_count` never produces an applied modifier (SC-008)
-- [ ] T105 [P] Extend `src/modules/audit/wiring.test.ts` with every new audit action from contracts/events.md
-- [ ] T106 [P] Add the new tables to the export bundle test fixture in `src/modules/export/index.test.ts`, seeding every column so the assertion cannot pass vacuously
+- [X] T099 Update the AI output schema in `src/modules/ai/prompts/estimate.ts`: `base_quantity`, `line_type`, `measurement_refs`, `exclusions`, `unknowns`, `modifier_codes_suggested`, `conditions_observed`
+- [X] T100 **Remove catalog unit costs from the model's context** in `src/modules/ai/prompts/estimate.ts` — the one input that makes "never return a price" hard to hold
+- [X] T101 Implement server-side modifier authority in `src/jobs/estimate-draft.ts`: independently evaluate every predicate, record rejected suggestions on the `ai_event`, apply matching conditions the model did not suggest
+- [X] T102 Implement the measurement-suggestion path in `src/jobs/estimate-draft.ts`: a model-supplied measurement never triggers a condition, becomes a suggestion requiring confirmation, and holds affected lines at low confidence
+- [X] T103 Run quantity caps and the formula clamp against `base_quantity` in `src/jobs/estimate-draft.ts`, so waste cannot eat the clamp headroom
+- [X] T104 [P] Red-first test in `src/jobs/estimate-draft.test.ts`: a suggested code failing its predicate is recorded and not applied; a model-supplied `layer_count` never produces an applied modifier (SC-008)
+- [X] T105 [P] Extend `src/modules/audit/wiring.test.ts` with every new audit action from contracts/events.md
+- [X] T106 [P] Add the new tables to the export bundle test fixture in `src/modules/export/index.test.ts`, seeding every column so the assertion cannot pass vacuously
 - [ ] T107 [P] Accessibility pass on the new surfaces: the condition panel, bid document, opportunities list and compliance pages — WCAG AA in both modes, keyboard operable, 360px
 - [ ] T108 Update `docs/manual/estimating.md` and add `docs/manual/bidding.md` describing conditions, line types and the bid package in contractor language
 - [ ] T109 [P] Update `docs/architecture.md` with the pricing computation order and the condition snapshot model

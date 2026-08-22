@@ -130,16 +130,6 @@ No wording may imply coverage of private bid networks.
 
 ## 5. AI contract (extends feature 001)
 
-> **⚠ KNOWN DIVERGENCE, deliberate, closes in T099/T103.** This section specifies a **pre-waste**
-> `base_quantity`. The shipped prompt asks the model for a **post-waste** quantity — rule 3 says
-> "adjust for waste factor", rule 4's worked example is "40 ridge ft + 10% waste", the schema field
-> is `quantity`, the eval runner grades against post-waste formulas, and the repo's own fixture is
-> `quantity: 63` against a formula yielding 60. Group D briefly implemented this section against
-> that prompt and produced a **10.6% overcharge** — 73 bundles where 66 is correct — because waste
-> was then applied a second time. The code now follows what the model is *actually asked for*.
-> Moving to pre-waste requires the prompt, the output schema and all ten golden fixtures to change
-> together; until then, **this section describes the destination, not the code**.
-
 **Model output** — quantities and judgement, never money:
 
 ```jsonc
@@ -148,7 +138,7 @@ No wording may imply coverage of private bid networks.
     "price_book_item_id": "…",
     "base_quantity": 31.5,          // PRE-waste
     "quantity_basis": "measurement" | "assembly_formula" | "assumption",
-    "line_type": "standard" | "unit_price" | "note",   // never allowance/alternate
+    "line_type": "standard" | "unit_price" | "note",   // never allowance/alternate/optional
     "measurement_refs": ["squares", "eave_ft"],
     "rationale": "…",
     "confidence": "high" | "medium" | "low"
@@ -166,13 +156,22 @@ No wording may imply coverage of private bid networks.
 1. Every cent is computed server-side. The model's context no longer contains catalog unit costs.
 2. `modifier_codes_suggested` is advisory. The server evaluates every predicate independently. A
    suggestion whose predicate fails is recorded on the `ai_event` as rejected and **not applied**; a
-   matching condition the model did not suggest is applied anyway.
-3. `conditions_observed` **never** feeds pricing. A model-supplied value for a NULL measurement field
-   becomes a measurement *suggestion* requiring human confirmation, routed through the existing
-   "editing quantities clears verification" path, and holds affected lines at low confidence until
-   confirmed.
+   matching condition the model did not suggest is applied anyway. Both directions land in
+   `ai_event.suggestion_review` (migration 0058) — accepted, rejected with the server's own reason,
+   and `appliedUnsuggested` — which is what FR-042 asks for.
+3. `conditions_observed` **never** feeds pricing, and the guarantee is structural rather than
+   careful: the observed value is not in the measurement object the server builds, so
+   `buildFormulaValues` never sees it and no predicate can read it. A model-supplied value for a
+   NULL measurement field becomes a measurement *suggestion* requiring human confirmation, routed
+   through the existing "editing quantities clears verification" path
+   (`updateMeasurementQuantities`), and holds at low confidence every line whose conditions could
+   not be evaluated for want of that exact field. A value the report ALREADY records is recorded as
+   `already_recorded` and does nothing — offering an estimator a choice between the number they
+   entered and the number the model guessed is how a verified measurement gets quietly replaced.
 4. Waste resolution and `waste_applies` ignore the model entirely.
-5. `allowance` and `alternate` line types are human-only — an allowance is a dollar figure, which is
-   a price.
+5. `allowance`, `alternate` and `optional` line types are human-only — an allowance IS a dollar
+   figure, and an alternate or an optional decides what sits in the base bid. The output schema
+   admits only the three above; `src/jobs/estimate-draft.ts` refuses the others again at the writer,
+   dropping the line rather than repricing an allowance as ordinary work.
 6. Quantity caps and the clamp against a formula baseline run against `base_quantity`, so a waste
    factor cannot eat the clamp headroom.
