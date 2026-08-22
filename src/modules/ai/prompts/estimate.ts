@@ -211,6 +211,32 @@ export const estimateDraftOutputSchema = z.object({
 });
 export type EstimateDraftOutput = z.infer<typeof estimateDraftOutputSchema>;
 
+/**
+ * THE READ SIDE OF A STORED `ai_event.output`, AND ONLY THE PART A READER
+ * NEEDS (review J HIGH 2).
+ *
+ * `estimateDraftOutputSchema` is a WRITE-side contract: it validates what a
+ * model just returned, this deploy, against this prompt. The AI review screen
+ * re-parses the STORED blob on every render to recover each line's rationale,
+ * and it used the write schema to do it — so T099's `quantity` ->
+ * `base_quantity` rename made every blob written before that deploy fail
+ * validation, and the screen dropped the model's account of itself for every
+ * pre-deploy draft, silently, on a `continue`.
+ *
+ * That is squarely constitutional: II requires AI output to be labelled as
+ * AI-generated until a human verifies it, and the rationale is the thing the
+ * estimator reviews the line AGAINST.
+ *
+ * So a reader parses for what it reads. Two fields, both of which have been in
+ * every shape this schema has ever had, and no `.strict()` — a blob carrying
+ * `quantity`, `base_quantity`, both or neither passes, because none of that is
+ * any of a rationale reader's business. The next rename cannot reach it.
+ */
+export const estimateDraftRationaleSchema = z.object({
+  lines: z.array(z.object({ price_book_item_id: z.string().min(1), rationale: z.string().min(1) })),
+});
+export type EstimateDraftRationales = z.infer<typeof estimateDraftRationaleSchema>;
+
 export interface EstimateDraftPromptContentBlock {
   text: string;
   cacheControl?: boolean;

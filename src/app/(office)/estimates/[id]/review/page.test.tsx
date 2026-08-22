@@ -502,3 +502,102 @@ describe("what the AI suggested, and what the server did", () => {
     expect(text).not.toContain("What the AI suggested, and what the server did");
   });
 });
+
+/**
+ * REVIEW J HIGH 2 — THE MODEL'S ACCOUNT OF ITSELF, AND WHAT HAPPENS WHEN THE
+ * RECORD IT IS STORED IN PREDATES THE READER.
+ *
+ * `loadRationaleByLineId` re-parses `ai_event.output` on every render of this
+ * screen. It used to do that with `estimateDraftOutputSchema` — the WRITE-side
+ * contract — and `continue` past a failure. T099 renamed the model's `quantity`
+ * field to `base_quantity`, so on the day that deployed, every AI draft made
+ * before it lost its per-line rationale here: no log line, nothing on the page,
+ * and a line that looked exactly like one the model had no reason for.
+ * Constitution II makes the rationale the thing an estimator reviews the line
+ * AGAINST, so losing it silently is not cosmetic.
+ *
+ * Two cases, because there are two failure modes and they are different facts:
+ * a blob in the OLD shape must still yield its rationale, and a blob this
+ * screen genuinely cannot read must SAY so.
+ */
+describe("the rationale on a stored draft, including one written by an older shape", () => {
+  const DRAFTED_LINE: EstimateLineWithAmounts = { ...LINE, aiEventId: "event-1" };
+
+  function withOutput(output: unknown): void {
+    h.getWithLines.mockResolvedValue({ ...WITH_LINES, lines: [DRAFTED_LINE] });
+    h.withCompany.mockResolvedValue([
+      { id: "event-1", output, createdAt: new Date("2026-08-02T00:00:00Z"), suggestionReview: null },
+    ]);
+  }
+
+  it("still shows the rationale from a blob written before the base_quantity rename", async () => {
+    // Exactly what a pre-T099 draft stored: `quantity`, and no `base_quantity`,
+    // `quantity_basis`, `line_type` or `measurement_refs` at all.
+    withOutput({
+      lines: [
+        {
+          price_book_item_id: "item-1",
+          quantity: 63,
+          rationale: "20 squares x 3 bundles/sq + waste",
+          confidence: "high",
+        },
+      ],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("20 squares x 3 bundles/sq + waste");
+    expect(text).not.toContain("recorded in an older format");
+  });
+
+  it("shows the rationale from a blob in the current shape", async () => {
+    withOutput({
+      lines: [
+        {
+          price_book_item_id: "item-1",
+          base_quantity: 60,
+          quantity_basis: "assembly_formula",
+          line_type: "standard",
+          measurement_refs: ["squares"],
+          rationale: "20 squares x 3 bundles/sq, pre-waste",
+          confidence: "high",
+        },
+      ],
+      modifier_codes_suggested: [],
+      conditions_observed: {},
+      scope_notes: [],
+      exclusions: [],
+      unknowns: [],
+    });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("20 squares x 3 bundles/sq, pre-waste");
+  });
+
+  /**
+   * DEGRADES VISIBLY, which is the half that was missing. An unreadable record
+   * and a model that said nothing are different facts, and before this they
+   * rendered identically — as nothing at all.
+   */
+  it("says so, on the line, when the stored record cannot be read at all", async () => {
+    withOutput({ lines: "not an array" });
+
+    const text = visibleText(await render());
+
+    expect(text).toContain("recorded in an older format");
+    expect(text).toContain("cannot be shown");
+  });
+
+  it("says nothing extra on a line that never came from an AI draft", async () => {
+    // `aiEventId: null` — the ordinary manual line. The absence of a rationale
+    // here is not a failure and must not be dressed up as one.
+    h.getWithLines.mockResolvedValue(WITH_LINES);
+    h.withCompany.mockResolvedValue([]);
+
+    const text = visibleText(await render());
+
+    expect(text).not.toContain("recorded in an older format");
+    expect(text).not.toContain("Why?");
+  });
+});

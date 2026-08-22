@@ -7,7 +7,7 @@ import { aiEvent } from "@/db/schema/ai";
 import { AuthError, requireSession, type Session } from "@/lib/auth";
 import { hasIntegration } from "@/lib/env";
 import { presignMediaUrl } from "@/integrations/r2";
-import { estimateDraftOutputSchema } from "@/modules/ai/prompts/estimate";
+import { estimateDraftRationaleSchema } from "@/modules/ai/prompts/estimate";
 import {
   aiSuggestionReviewSchema,
   measurementFieldWords,
@@ -63,37 +63,62 @@ const DRAFT_PHASE_SENTENCE: Record<string, string> = {
   none: "",
 };
 
+interface RationaleLookup {
+  /** estimate_line.id -> the model's own account of that line. */
+  byLineId: Map<string, string>;
+  /**
+   * `ai_event` ids whose stored `output` this screen could not read AT ALL.
+   * Every line belonging to one of these gets a sentence saying so, instead of
+   * quietly looking like a line the model had no reason for.
+   */
+  unreadableEventIds: Set<string>;
+}
+
 /**
  * Map each AI-drafted line to the rationale the model gave for it. One
  * `ai_event` row covers every line from a single draft RUN (its `output`
- * is `{lines: [{price_book_item_id, quantity, rationale, confidence}]}` —
- * see src/modules/ai/prompts/estimate.ts) — a line's own `source` embeds
- * the price_book_item_id (`price_book:<id>`), so joining line -> event ->
- * rationale is a lookup, not a query per line.
+ * carries a `lines` array, each entry naming a `price_book_item_id` and a
+ * `rationale` — see `estimateDraftRationaleSchema`) — a line's own `source`
+ * embeds the price_book_item_id (`price_book:<id>`), so joining line -> event
+ * -> rationale is a lookup, not a query per line.
+ *
+ * IT PARSES WITH THE READ SCHEMA, AND A FAILURE IS VISIBLE (review J HIGH 2).
+ * This used to parse the stored blob with `estimateDraftOutputSchema` — the
+ * WRITE-side contract — and `continue` past a failure. T099 renamed the
+ * model's `quantity` field to `base_quantity`, so every blob written before
+ * that deploy stopped validating, and every pre-deploy AI draft lost its
+ * per-line rationale on this screen with no log line and nothing on the page.
+ * The narrow schema is what stops the next rename reaching a reader; the set
+ * below is what stops a blob this screen genuinely cannot read from looking
+ * like a model that simply said nothing.
  */
-async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAmounts[]): Promise<Map<string, string>> {
+async function loadRationaleByLineId(session: Session, lines: EstimateLineWithAmounts[]): Promise<RationaleLookup> {
   const aiEventIds = [...new Set(lines.map((line) => line.aiEventId).filter((id): id is string => id !== null))];
-  if (aiEventIds.length === 0) return new Map();
+  if (aiEventIds.length === 0) return { byLineId: new Map(), unreadableEventIds: new Set() };
 
   const rows = await withCompany(session.companyId, (tx) =>
     tx.select({ id: aiEvent.id, output: aiEvent.output }).from(aiEvent).where(inArray(aiEvent.id, aiEventIds)),
   );
 
   const rationalesByEvent = new Map<string, Map<string, string>>();
+  const unreadableEventIds = new Set<string>();
   for (const row of rows) {
-    const parsed = estimateDraftOutputSchema.safeParse(row.output);
-    if (!parsed.success) continue;
+    const parsed = estimateDraftRationaleSchema.safeParse(row.output);
+    if (!parsed.success) {
+      unreadableEventIds.add(row.id);
+      continue;
+    }
     rationalesByEvent.set(row.id, new Map(parsed.data.lines.map((line) => [line.price_book_item_id, line.rationale])));
   }
 
-  const result = new Map<string, string>();
+  const byLineId = new Map<string, string>();
   for (const line of lines) {
     if (!line.aiEventId || !line.source.startsWith("price_book:")) continue;
     const priceBookItemId = line.source.slice("price_book:".length);
     const rationale = rationalesByEvent.get(line.aiEventId)?.get(priceBookItemId);
-    if (rationale) result.set(line.id, rationale);
+    if (rationale) byLineId.set(line.id, rationale);
   }
-  return result;
+  return { byLineId, unreadableEventIds };
 }
 
 /**
@@ -228,7 +253,9 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
   const isLocked = estimate.status === "approved";
 
   const [rationaleByLineId, suggestionReview, plate] = await Promise.all([
-    estimate.draftStatus === "ready" ? loadRationaleByLineId(session, lines) : Promise.resolve(new Map<string, string>()),
+    estimate.draftStatus === "ready"
+      ? loadRationaleByLineId(session, lines)
+      : Promise.resolve<RationaleLookup>({ byLineId: new Map(), unreadableEventIds: new Set() }),
     estimate.draftStatus === "ready" ? loadSuggestionReview(session, lines) : Promise.resolve(null),
     // The plate the estimate is priced from. Composed from the same scoped
     // reads the measurement page already uses — no new domain query — and only
@@ -436,7 +463,10 @@ export default async function EstimateReviewPage({ params, searchParams }: Revie
                       index={index}
                       estimateId={estimate.id}
                       isLocked={isLocked}
-                      rationale={rationaleByLineId.get(line.id)}
+                      rationale={rationaleByLineId.byLineId.get(line.id)}
+                      rationaleUnreadable={
+                        line.aiEventId !== null && rationaleByLineId.unreadableEventIds.has(line.aiEventId)
+                      }
                     />
                   ))}
                 </tbody>
@@ -593,12 +623,15 @@ function ReviewLineRow({
   estimateId,
   isLocked,
   rationale,
+  rationaleUnreadable = false,
 }: {
   line: EstimateLineWithAmounts;
   index: number;
   estimateId: string;
   isLocked: boolean;
   rationale?: string;
+  /** The draft's stored record could not be read at all — see `loadRationaleByLineId`. */
+  rationaleUnreadable?: boolean;
 }) {
   const isAiLine = line.aiEventId !== null;
   const isRejected = line.reviewState === "rejected";
@@ -622,11 +655,22 @@ function ReviewLineRow({
             {isAiLine ? "AI suggested" : "Manual"}
             {line.source ? ` · ${line.source}` : ""}
           </span>
-          {rationale && (
+          {rationale ? (
             <details className="text-xs text-ink-soft">
               <summary className="t-label w-fit cursor-pointer select-none text-ink-soft">Why?</summary>
               <p className="mt-1 max-w-[52ch] leading-relaxed">{rationale}</p>
             </details>
+          ) : (
+            rationaleUnreadable && (
+              /* An absent reason and an UNREADABLE one are different facts, and
+                 the second one used to look exactly like the first. This draft's
+                 stored record predates the current shape, so say so rather than
+                 let the line read as one the model never explained. */
+              <span className="max-w-[52ch] text-xs leading-relaxed text-pencil">
+                This draft was recorded in an older format, so the model&rsquo;s reason for this line cannot be
+                shown. Re-draft the estimate to get it back.
+              </span>
+            )
           )}
         </span>
       </th>
