@@ -230,7 +230,7 @@ Each condition carries:
 | --- | --- |
 | **Code** | What a bid document prints — `STEEP_GT`, `HIGH_2STORY` |
 | **Name** | What a person calls it |
-| **Kind of condition** | pitch, height, layers, access, and so on |
+| **Kind of condition** | one of `pitch`, `story`, `layers`, `access`, `shift`, `complexity`, `region`, `other`. It files the condition; it does not decide anything |
 | **Adjusts** | which part of the cost this moves: material, labor, equipment, sub, other, or every component |
 | **By (%)** | `+25` adds a quarter. A negative number is a discount |
 | **Order** | Low first. Conditions stack multiplicatively, so order decides cents |
@@ -341,11 +341,11 @@ four of the six carry money that is not in the Subtotal:
 | Line type | What it does to the money |
 | --- | --- |
 | **Standard — priced into the estimate** | The ordinary kind. In the Subtotal. |
-| **Allowance — a capped figure** | In the Subtotal, like a standard line. |
+| **Allowance — a capped figure** | In the Subtotal, like a standard line. The bid document restates it under Allowances, at the amount the base bid carries — there is no separate cap field, so the amount you price it at *is* the cap. |
 | **Unit price — a rate, billed at actual** | A rate you are quoting. **Not** in the Subtotal; it appears under **Not in this total** and, on a bid document, in its own schedule. |
 | **Alternate — priced, outside the base bid** | An add or a deduct the customer may take. **Not** in the Subtotal. |
 | **Optional — offered, not included** | Priced work they may elect. **Not** in the Subtotal. |
-| **Note — no money** | Carries nothing at all. Prints as scope. |
+| **Note — no money** | Carries nothing at all. It still prints, on the estimate and on the bid document, with no price against it. |
 
 The moment you change a line to one of the four, the **Subtotal falls by that line's price** and the
 amount reappears under **Not in this total**. Nothing is lost and nothing is hidden — but if you

@@ -323,7 +323,9 @@ GC will see it. It is one sheet, in this order, and the order is fixed:
    statement that governs it: *"Unit-price work is billed at the actual quantity measured in the
    field, at the rate quoted; the extended amounts shown assume the estimated quantities and are not
    part of the base bid."*
-7. **Allowances** — each carried in the base bid at its cap.
+7. **Allowances** — each carried in the base bid at its cap. There is no separate cap field on an
+   allowance line, so the amount you price it at is the amount printed: if you mean to carry
+   $2,000 for a stone coping you cannot yet price, price the line at $2,000.
 8. **Scope of work** — inclusions, exclusions, clarifications and assumptions, numbered, in the
    order you put them in.
 9. **Addenda acknowledged** — by number, with the date each was issued. Acknowledged ones only.
