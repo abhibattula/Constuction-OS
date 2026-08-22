@@ -133,7 +133,7 @@ afterAll(async () => {
 /** Insert a `pending`-then-completed ai_event whose output names every given price_book_item_id, mirroring what src/modules/ai/draft-estimate.ts's aiCall writes. */
 async function insertAiEvent(
   session: Session,
-  lines: { priceBookItemId: string; quantity: number; rationale: string; confidence: "high" | "medium" | "low" }[],
+  lines: { priceBookItemId: string; baseQuantity: number; rationale: string; confidence: "high" | "medium" | "low" }[],
 ): Promise<string> {
   return withCompany(
     session.companyId,
@@ -145,7 +145,17 @@ async function insertAiEvent(
           kind: "estimate_draft",
           model: "claude-opus-5",
           inputHash: "test-hash",
-          output: { lines: lines.map((l) => ({ price_book_item_id: l.priceBookItemId, quantity: l.quantity, rationale: l.rationale, confidence: l.confidence })) },
+          // The shape `estimateDraftOutputSchema` actually produces (T099):
+          // a PRE-waste `base_quantity`, never a `quantity`. Nothing reads
+          // this blob back, which is exactly why it could go stale quietly.
+          output: {
+            lines: lines.map((l) => ({
+              price_book_item_id: l.priceBookItemId,
+              base_quantity: l.baseQuantity,
+              rationale: l.rationale,
+              confidence: l.confidence,
+            })),
+          },
           disposition: "pending",
         })
         .returning({ id: aiEvent.id });
@@ -215,7 +225,7 @@ async function getAiEvent(id: string) {
 describe("acceptLine", () => {
   it("sets review_state=accepted, ai_event.disposition=accepted, and writes an audit row", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 60, rationale: "20 sq x 3", confidence: "high" }]);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, baseQuantity: 60, rationale: "20 sq x 3", confidence: "high" }]);
     const lineId = await insertLine({
       estimateId,
       session: ownerSession,
@@ -263,7 +273,7 @@ describe("acceptLine", () => {
 describe("rejectLine", () => {
   it("sets review_state=rejected, ai_event.disposition=rejected, and excludes the line from totals", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 60, rationale: "x", confidence: "medium" }]);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, baseQuantity: 60, rationale: "x", confidence: "medium" }]);
     const lineId = await insertLine({
       estimateId,
       session: ownerSession,
@@ -294,7 +304,7 @@ describe("rejectLine", () => {
 describe("editLine", () => {
   it("wraps updateLine's patch logic, always forcing review_state=edited, and records ai_event.disposition=edited atomically", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 60, rationale: "x", confidence: "high" }]);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, baseQuantity: 60, rationale: "x", confidence: "high" }]);
     const lineId = await insertLine({
       estimateId,
       session: ownerSession,
@@ -332,7 +342,7 @@ describe("acceptAllHighConfidence", () => {
   it("accepts only unreviewed+high lines, leaving medium/low/already-decided lines untouched", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
     const aiEventId = await insertAiEvent(ownerSession, [
-      { priceBookItemId: regularItemId, quantity: 60, rationale: "x", confidence: "high" },
+      { priceBookItemId: regularItemId, baseQuantity: 60, rationale: "x", confidence: "high" },
     ]);
     const highLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "high", aiEventId });
     const mediumLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "medium", aiEventId });
@@ -461,7 +471,7 @@ describe("race safety (Finding 5, group-H fix-round-1): accept/reject vs. a conc
 
   it("setLineReviewState: bails (returns false) without writing a phantom ai_event disposition or audit row when the row vanishes between read and write", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 10, rationale: "x", confidence: "high" }]);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, baseQuantity: 10, rationale: "x", confidence: "high" }]);
     const lineId = await insertLine({
       estimateId,
       session: ownerSession,
@@ -492,7 +502,7 @@ describe("race safety (Finding 5, group-H fix-round-1): accept/reject vs. a conc
 
   it("acceptAllHighConfidence silently excludes (rather than fails on) a candidate that vanishes mid-batch", async () => {
     const { id: estimateId } = await createEstimate(ownerSession, { propertyId, jobType: "replacement" }, testDb.db);
-    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, quantity: 10, rationale: "x", confidence: "high" }]);
+    const aiEventId = await insertAiEvent(ownerSession, [{ priceBookItemId: regularItemId, baseQuantity: 10, rationale: "x", confidence: "high" }]);
     const survivingLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "high", aiEventId });
     const vanishingLine = await insertLine({ estimateId, session: ownerSession, priceBookItemId: regularItemId, source: `price_book:${regularItemId}`, reviewState: "unreviewed", confidence: "high", aiEventId });
 
