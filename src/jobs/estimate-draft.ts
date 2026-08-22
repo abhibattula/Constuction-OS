@@ -815,6 +815,13 @@ async function applyPricedLines(
         const status = classifyObservation(field, value, pricingContext.values);
         if (status === null) continue;
         measurementSuggestions.push({ field, value: value as number, status, heldLineCount: 0 });
+        // ONLY the fields awaiting confirmation can hold a line, and the test
+        // is belt-and-braces rather than load-bearing: a field the report
+        // already records has a finite value in `pricingContext.values`, so
+        // `evaluateCondition` can read it and it can never appear in a
+        // `missingVars` list. Proved by mutation — dropping this condition
+        // changes no behaviour, which is why it is a stated intention here
+        // rather than a guard something can catch.
         if (status === "awaiting_confirmation") heldFields.add(field);
       }
       const suggestionByField = new Map(measurementSuggestions.map((entry) => [entry.field, entry]));
