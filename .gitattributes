@@ -1,0 +1,26 @@
+# Line endings, settled once.
+#
+# This repository's blobs are LF and always have been. The WORKING TREE drifted
+# to CRLF on 435 of 658 tracked text files, because the system gitconfig sets
+# `core.autocrlf=true` and nothing here overrode it. `git status` stayed clean
+# only through the stat cache, so the drift was invisible until somebody edited
+# one of those files byte-preserving -- at which point a six-line change
+# committed as an 885-line whole-file diff, destroying reviewability and blame.
+#
+# That cost three separate rounds rework before it was repaired. `text=auto
+# eol=lf` makes the checkout match the blob, so the trap cannot re-arm.
+
+* text=auto eol=lf
+
+# EXCEPT this one, and the exception is the point rather than an oversight.
+#
+# `federal-bulk-extract.csv` reproduces the real bytes of the federal bulk
+# extract the opportunity adapter parses. RFC 4180 specifies CRLF for
+# `text/csv`, the publisher sends CRLF, and the fixture exists to be
+# byte-faithful to what arrives over the wire. Normalising it to LF would
+# quietly change what the adapter is tested against -- the parser would stop
+# meeting the line ending it actually has to handle.
+#
+# `-text` means git performs no end-of-line conversion at all: whatever is
+# committed is what lands on disk, on every platform.
+*.csv -text
