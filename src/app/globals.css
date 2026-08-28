@@ -39,7 +39,19 @@
 
   /* Structure */
   --rule: #c9c3b4; /* the printed hairline a row sits on */
-  --edge: #8b8375; /* control boundaries — WCAG 1.4.11 needs >= 3:1 */
+  /* Control boundaries — WCAG 1.4.11 needs >= 3:1 against whatever the border
+     is drawn against. PINNED, and deliberately absent from the dark and print
+     blocks below: `--edge` outlines every canary and pink Chip and runs beside
+     both copy-band strips, and those two are PAPER — byte-identical in every
+     mode. A border that re-resolves with the theme, drawn on a band that does
+     not, has no defined contrast at all, and this one measured 2.62:1 on
+     canary in light and 3.19:1 in dark: the same defect P-1 found in the inks,
+     one token over. Pinning it costs nothing either — to clear 3:1 on pink the
+     light cut had to darken to about here anyway, and the dark cut had to sit
+     between the dark canary wash and pink, so the two windows are one window.
+     #767167 measures 3.05:1 at its worst against EVERY ground the product
+     paints, in all three palettes. */
+  --edge: #767167;
 
   /* Stamp */
   --stamp: #c8372d; /* Stamp Red — fills: primary action, attention */
@@ -81,15 +93,10 @@
     --pencil: #9a9384;
 
     --rule: #3a3630;
-    /* Lifted from #726b5e (group K). `--edge` draws control boundaries and
-       owes WCAG 1.4.11's 3:1 against whatever sheet it is drawn on. It cleared
-       that on the three grounds and was measured for the first time against
-       the three WASHES, which is where a field or a button sits inside a
-       canary, pink or stamp-toned block: 2.81:1 on `--canary-wash` and 2.93:1
-       on `--pink-wash`, in dark only. Now 3.25:1 at its worst across all six.
-       src/app/_ui/contrast.test.ts derives that matrix, so the number is what
-       fails, not an eye. */
-    --edge: #7c7568;
+    /* --edge is deliberately NOT overridden here. It was #726b5e, then #7c7568
+       when group K first measured it against the washes; both were dark cuts
+       of a token that also has to hold 3:1 on canary and pink, which are the
+       same paper in this block as in the one above. See the note beside it. */
 
     --stamp: #f0705f;
     --stamp-text: #f0705f;
@@ -600,9 +607,19 @@ body {
   }
 }
 
-/* The print view is the ticket's own natural output. */
+/* The print view is the ticket's own natural output — and the bid document's
+   only delivery path, so this is a shipped palette, not a nicety.
+   THE SELECTOR CARRIES A REPEAT OF THE DARK BLOCK'S ON PURPOSE (review K, L3).
+   `:root` alone is specificity (0,1,0) and the dark block's
+   `:root:not([data-theme="light"])` is (0,2,0), so on a machine set to dark a
+   printed page took the DARK palette on every token both blocks define —
+   near-white ink on white paper. Matching at equal specificity and later in
+   source order is what makes print win. src/app/_ui/contrast.test.ts measures
+   this block as a third mode now, for the same reason it measures the other
+   two: a palette nobody parses is a palette nobody checked. */
 @media print {
-  :root {
+  :root,
+  :root:not([data-theme="light"]) {
     color-scheme: light;
     --ground: #ffffff;
     --ground-raised: #ffffff;
@@ -611,7 +628,11 @@ body {
     --ink-soft: #333333;
     --pencil: #666666;
     --rule: #999999;
-    --edge: #444444;
+    /* --edge is not overridden: it is pinned at #767167 for the copy bands,
+       which do not change on paper either, and it measures 4.85:1 on white and
+       3.05:1 at its worst against every other ground in this block. The old
+       #444444 was 2.16:1 against this block's pure-black `--ink` fill, which is
+       the strip on the share letterhead. */
   }
   .no-print {
     display: none !important;
